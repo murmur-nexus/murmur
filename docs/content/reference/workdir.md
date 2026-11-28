@@ -631,29 +631,24 @@ for its context. `mur run --resume` loads the record under any value, for that l
 **Turning it off creates nothing.** [`context.record: off`](manifest.md#context-record) means no
 `~/.murmur/conversations/` directory at all.
 
+**A failure to write never fails a task.** An unresolvable `HOME`, a full disk or an unwritable
+directory is reported once to stderr and to `logs/bootstrap.log`, and the task runs on unrecorded.
+
 ### What a stateless capsule leaves on disk { #stateless-on-disk }
 
-A capsule that declares `lifecycle.conversation: stateless`, and none of the exceptions below,
-leaves this behind after each launch:
+A capsule that declares `lifecycle.conversation: stateless`, and none of the exceptions that keep
+the record, leaves this behind after each launch:
 
 | Location | What it holds |
 |---|---|
 | The session's [records directory](#records-directory) | Everything any session keeps there: `trace.jsonl`, `out/`, `logs/` and the rest, and the image `blobs/` the session needed within its task |
 | `~/.murmur/conversations/` | Nothing. The directory is not created |
 
-Each of these keeps the record in `~/.murmur/conversations/` as usual:
-
-| Exception | Why |
-|---|---|
-| [`context.record: on`](manifest.md#context-record), written explicitly | The capsule asks for a record to resume or inspect later |
-| A `runtime: hook` entry granted [`capabilities.conversation.read`](manifest.md#hook-capabilities) | The hook reads the record across sessions |
-| A [`mur run --resume`](cli.md#mur-run) launch that found a record | The launch appends its own turn to the record it continues |
+The exceptions that keep the record in `~/.murmur/conversations/` as usual are listed under
+[`lifecycle.conversation`](manifest.md#lifecycle-conversation).
 
 [`context.retain`](manifest.md#context-retain) still prunes records under the capsule's record
 store that an earlier configuration wrote.
-
-**A failure to write never fails a task.** An unresolvable `HOME`, a full disk or an unwritable
-directory is reported once to stderr and to `logs/bootstrap.log`, and the task runs on unrecorded.
 
 ### Reading it from an artifact
 
