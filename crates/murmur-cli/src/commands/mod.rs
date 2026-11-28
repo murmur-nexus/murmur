@@ -26,6 +26,7 @@ pub(crate) mod pinned_programs;
 pub(crate) mod precompile;
 pub(crate) mod ps;
 pub(crate) mod publish;
+pub(crate) mod records_discard;
 pub(crate) mod run;
 pub(crate) mod run_output;
 pub(crate) mod run_roster;

@@ -1491,7 +1491,10 @@ pub struct TraceConfig {
     /// How much of the records directory this session keeps — resolved from `trace.records`.
     /// [`TraceRecords::Light`] replaces `session_start.effective_grants` with its SHA-256
     /// (`effective_grants_sha256`) and removes `home/` and `tmp/` at session end when they are
-    /// empty. Absent is [`TraceRecords::Full`].
+    /// empty. [`TraceRecords::OnFailure`] writes the full record and lets a top-level `mur run`
+    /// that succeeds remove it; a manifest that also asks for a record read after the session
+    /// ends (`observability.eval`, a `filesystem.records` hook) is refused. Absent is
+    /// [`TraceRecords::Full`].
     pub records: TraceRecords,
 }
 
@@ -4341,6 +4344,11 @@ impl RuntimeManifest {
                 })
             })
             .transpose()?;
+        refuse_on_failure_beside_records_read_after_end(
+            trace.as_ref(),
+            observability.as_ref(),
+            &artifacts,
+        )?;
         let network = raw
             .network
             .map(|n| {
@@ -4883,6 +4891,51 @@ fn door_scope_list(
         scopes.push(scope);
     }
     Ok(scopes)
+}
+
+/// Refuses `trace.records: on_failure` beside a setting that reads the session's record after
+/// the session ends: `observability.eval`, whose score is read from the record, and a
+/// `runtime: hook` entry declaring `capabilities.filesystem.records: true`, whose `hooks/` (with
+/// `hooks/eval.jsonl` sealed beside the trace) `mur eval` reads. `on_failure` removes the record
+/// of a session that succeeds, so neither could ever be read. One error names every cause.
+/// `trace.sync` is allowed: a host crash is a failure, and a failure record is kept.
+fn refuse_on_failure_beside_records_read_after_end(
+    trace: Option<&TraceConfig>,
+    observability: Option<&ObservabilityConfig>,
+    artifacts: &[RuntimeArtifact],
+) -> Result<(), RuntimeManifestError> {
+    if !trace.is_some_and(|trace| trace.records.is_on_failure()) {
+        return Ok(());
+    }
+    let mut causes = Vec::new();
+    if observability.is_some_and(|observability| observability.eval.is_some()) {
+        causes.push("observability.eval".to_string());
+    }
+    for artifact in artifacts {
+        let records_hook = artifact.runtime == ArtifactRuntime::Hook
+            && artifact
+                .capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.filesystem.as_ref())
+                .is_some_and(|filesystem| filesystem.records);
+        if records_hook {
+            causes.push(format!(
+                "artifact '{}' declares capabilities.filesystem.records: true",
+                artifact.name
+            ));
+        }
+    }
+    if causes.is_empty() {
+        return Ok(());
+    }
+    Err(RuntimeManifestError::InvalidTraceConfig {
+        field: "trace.records".into(),
+        message: format!(
+            "'on_failure' removes the record of a session that succeeds, but this manifest asks \
+             for a record read after the session ends: {}; use 'full' or 'light'",
+            causes.join("; ")
+        ),
+    })
 }
 
 /// Refuses `network.authentication` on a capsule that declares `capabilities.spawn.allow`.
@@ -6784,9 +6837,9 @@ fn parse_trace_sync(
     Ok(Some(TraceSync::Interval { secs }))
 }
 
-/// Resolves `trace.records`: `full` or `light`. Absent is [`TraceRecords::Full`];
+/// Resolves `trace.records`: `full`, `light` or `on_failure`. Absent is [`TraceRecords::Full`];
 /// `records:` with nothing under it, a block, a list and any other text are refused naming the
-/// field and both accepted values.
+/// field and every accepted value.
 fn parse_trace_records(
     raw: Option<serde_norway::Value>,
 ) -> Result<TraceRecords, RuntimeManifestError> {
@@ -6796,6 +6849,7 @@ fn parse_trace_records(
     let shown = match scalar_text(&raw) {
         Some(text) if text == "full" => return Ok(TraceRecords::Full),
         Some(text) if text == "light" => return Ok(TraceRecords::Light),
+        Some(text) if text == "on_failure" => return Ok(TraceRecords::OnFailure),
         Some(text) => text,
         None => match &raw {
             serde_norway::Value::Null => String::new(),
@@ -7889,6 +7943,123 @@ mod tests {
         );
         assert_eq!(TraceRecords::Full.as_str(), "full");
         assert_eq!(TraceRecords::Light.as_str(), "light");
+    }
+
+    #[test]
+    fn trace_records_accepts_on_failure() {
+        let records = trace_records_of("  records: on_failure\n").unwrap();
+        assert_eq!(records, TraceRecords::OnFailure);
+        assert_eq!(records.as_str(), "on_failure");
+        assert!(records.is_on_failure());
+        assert!(!records.is_light());
+        assert!(!TraceRecords::Full.is_on_failure());
+        assert!(!TraceRecords::Light.is_on_failure());
+        assert_eq!(
+            TRACE_RECORDS_ACCEPTED_VALUES,
+            ["full", "light", "on_failure"]
+        );
+    }
+
+    #[test]
+    fn trace_records_names_every_accepted_value_when_refusing_heavy() {
+        let message = trace_records_of("  records: heavy\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("must be one of: full, light, on_failure; got 'heavy'"),
+            "{message}"
+        );
+    }
+
+    /// A manifest under `trace.records: <records>` with `extra` appended at the top level.
+    fn trace_records_manifest(
+        records: &str,
+        extra: &str,
+    ) -> Result<RuntimeManifest, RuntimeManifestError> {
+        RuntimeManifest::from_yaml_str(&format!(
+            "name: cap\nversion: 0.0.1\ntrace:\n  records: {records}\n{extra}"
+        ))
+    }
+
+    const EVAL_BLOCK: &str =
+        "observability:\n  eval:\n    scorers:\n      - type: exit_ok\n        name: ok\n";
+    const RECORDS_HOOK: &str = "artifacts:\n  - name: local/scorer\n    version: 0.1.0\n    \
+                                runtime: hook\n    capabilities:\n      filesystem:\n        \
+                                records: true\n";
+
+    fn on_failure_refusal(extra: &str) -> String {
+        match trace_records_manifest("on_failure", extra) {
+            Err(RuntimeManifestError::InvalidTraceConfig { field, message }) => {
+                assert_eq!(field, "trace.records");
+                assert!(
+                    message.contains("'on_failure' removes the record of a session that succeeds"),
+                    "{message}"
+                );
+                message
+            }
+            other => panic!("expected a trace.records refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trace_records_on_failure_refuses_observability_eval() {
+        let message = on_failure_refusal(EVAL_BLOCK);
+        assert!(message.contains("observability.eval"), "{message}");
+        assert!(!message.contains("filesystem.records"), "{message}");
+        // `eval:` with nothing but defaults still asks for a score.
+        let bare = on_failure_refusal("observability:\n  eval: {}\n");
+        assert!(bare.contains("observability.eval"), "{bare}");
+    }
+
+    #[test]
+    fn trace_records_on_failure_refuses_a_records_hook() {
+        let message = on_failure_refusal(RECORDS_HOOK);
+        assert!(
+            message
+                .contains("artifact 'local/scorer' declares capabilities.filesystem.records: true"),
+            "{message}"
+        );
+        assert!(!message.contains("observability.eval"), "{message}");
+    }
+
+    #[test]
+    fn trace_records_on_failure_names_both_causes_once() {
+        let message = on_failure_refusal(&format!("{EVAL_BLOCK}{RECORDS_HOOK}"));
+        assert_eq!(
+            message.matches("observability.eval").count(),
+            1,
+            "{message}"
+        );
+        assert_eq!(
+            message
+                .matches("capabilities.filesystem.records: true")
+                .count(),
+            1,
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn trace_records_on_failure_allows_sync_and_other_levels_allow_eval() {
+        let synced = RuntimeManifest::from_yaml_str(
+            "name: cap\nversion: 0.0.1\ntrace:\n  records: on_failure\n  sync: line\n",
+        )
+        .expect("on_failure beside trace.sync parses");
+        let trace = synced.trace.unwrap();
+        assert_eq!(trace.records, TraceRecords::OnFailure);
+        assert_eq!(trace.sync, Some(TraceSync::Line));
+        for records in ["full", "light"] {
+            trace_records_manifest(records, EVAL_BLOCK)
+                .unwrap_or_else(|e| panic!("{records} beside observability.eval: {e}"));
+            trace_records_manifest(records, RECORDS_HOOK)
+                .unwrap_or_else(|e| panic!("{records} beside a records hook: {e}"));
+        }
+        // A hook without `filesystem.records` is no cause.
+        trace_records_manifest(
+            "on_failure",
+            "artifacts:\n  - name: local/plain\n    version: 0.1.0\n    runtime: hook\n",
+        )
+        .expect("on_failure beside a hook without filesystem.records parses");
     }
 
     #[test]

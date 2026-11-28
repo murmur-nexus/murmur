@@ -13,7 +13,7 @@ use capsule_runtime::session_status::{DeadlineSource, SessionDeadline};
 use capsule_runtime::{
     capability_policy_from_runtime_manifest, configured_artifact_names, explain_scope,
     explain_scope_probe, launch_session_handling_sigterm, preopen_reports, stage_session,
-    state_store_reports, AfterTask, ArtifactRequest, LaunchEnding, LifecycleOverride,
+    state_store_reports, AfterTask, ArtifactRequest, LaunchEnding, LaunchResult, LifecycleOverride,
     LockExpectation, ResumeMode, ResumeRequest, RuntimeError, StageRequest, TaskAcceptance,
     WorkdirError,
 };
@@ -24,7 +24,7 @@ use murmur_artifact::{
     LocalRegistry, LockOrigin, LockedArtifact, LockfileError, MurmurLock, Registry, RegistryError,
     ResolvedArtifact, LOCK_VERSION,
 };
-use murmur_artifact::{runtime_warning_link, W_RUN_007, W_RUN_014};
+use murmur_artifact::{runtime_warning_link, W_RUN_007, W_RUN_014, W_RUN_017};
 
 use crate::{
     commands::trace::{resolve_session_dir, trace_head},
@@ -1139,6 +1139,9 @@ pub(crate) fn run_run(
     };
     let formation_id = staged.formation_id().cloned();
     let script = runtime_manifest.inference.is_none();
+    // Where the runtime created this launch's work folder, which `trace.records: on_failure`
+    // removes after a run that succeeds; `None` under `--workdir`.
+    let created_workdirs = staged.created_workdirs().map(Path::to_path_buf);
 
     if json {
         let session_id_for_closure = session_id.clone();
@@ -1181,8 +1184,11 @@ pub(crate) fn run_run(
         })
         .map_err(CliError::from)
         .and_then(|launched| {
-            if let (LaunchEnding::Completed, Some(output)) = (launched.ending, &output) {
-                output.deliver(&launched.records_dir, &launched.workdir, script)?;
+            if launched.ending == LaunchEnding::Completed {
+                if let Some(output) = &output {
+                    output.deliver(&launched.records_dir, &launched.workdir, script)?;
+                }
+                discard_records_after_success(&launched, created_workdirs.as_deref());
             }
             deadline_outcome(launched.ending, session_deadline)
         })
@@ -1250,6 +1256,9 @@ pub(crate) fn run_run(
                         return Err(error);
                     }
                 }
+                if status == RunStatus::Success {
+                    discard_records_after_success(&launched, created_workdirs.as_deref());
+                }
                 print_run_output(&launched.session_id, &launched.workdir, status);
                 deadline_outcome(launched.ending, session_deadline)
             }
@@ -1258,6 +1267,19 @@ pub(crate) fn run_run(
                 Err(CliError::from(error))
             }
         }
+    }
+}
+
+/// Under `trace.records: on_failure`, removes the record of a run that succeeded and has delivered
+/// its `--output`. A failed removal is one `W-RUN-017` warning naming what is left; it never
+/// changes the run's exit status or stdout.
+fn discard_records_after_success(launched: &LaunchResult, created_workdirs: Option<&Path>) {
+    if let Err(error) = super::records_discard::discard_records(launched, created_workdirs) {
+        capsule_runtime::runtime_err!(
+            "warning[{W_RUN_017}]: trace.records: on_failure could not remove the records of a \
+             session that succeeded; {error} ({})",
+            runtime_warning_link(W_RUN_017)
+        );
     }
 }
 

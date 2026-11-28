@@ -1,10 +1,12 @@
 //! The session's records directory: every record the runtime writes about a session, outside the
-//! workdir the capsule's commands can write, and kept after the session ends.
+//! workdir the capsule's commands can write, and kept after the session ends — except under
+//! `trace.records: on_failure`, where `mur run` removes it after a session that succeeds.
 //!
 //! ```text
 //! ~/.murmur/records/                              0700
 //! └── <workdir root without its leading />/       0700, each component
 //!     └── <session-id>/                           0700, created at staging, kept after the session
+//!                                                 unless `on_failure` and the run succeeded
 //!         ├── trace.jsonl
 //!         ├── blobs/<sha256>
 //!         ├── logs/bootstrap.log | otel.log | hook-<name>.log
@@ -31,6 +33,14 @@
 //! what holds. Unlike the runtime directory it is not removed when the session ends;
 //! `trace.retain` ([`crate::retention::prune_sessions`]) prunes it. Under `trace.records: light`
 //! [`RemoveEmptyScratchOnDrop`] removes `tmp/` and `home/` at session end when they are empty.
+//!
+//! Under `trace.records: on_failure` the session writes this directory exactly as under `full`:
+//! commands need `home/` and `tmp/`, hooks write `hooks/` and a delegated child's work folder is
+//! in `children/` while it runs. The runtime only decides, by [`discards_records_on_success`],
+//! whether the launcher may remove it, and says so on
+//! [`crate::LaunchResult::discard_records_on_success`]; `mur run` removes it after a run that ends
+//! `status: ok` and has delivered its `--output`. The group directory is never removed: a sibling
+//! launch may have created it and not yet its own session directory.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -63,6 +73,19 @@ pub const RESULT_FILE: &str = "out/result.txt";
 
 /// The mode every directory beneath `~/.murmur/records` is created at.
 const PRIVATE_DIR_MODE: u32 = crate::murmur_home::MURMUR_HOME_DIR_MODE;
+
+/// Whether a top-level launcher may remove this session's records directory once the run has
+/// succeeded: `trace.records: on_failure` on a session that is neither a delegated child, whose
+/// parent reads its answer and `completion.json` from the directory after it exits, nor a
+/// formation member, whose records the formation's trace view joins. Every other level keeps the
+/// record.
+pub(crate) fn discards_records_on_success(
+    records: murmur_artifact::TraceRecords,
+    delegated: bool,
+    formation_member: bool,
+) -> bool {
+    records.is_on_failure() && !delegated && !formation_member
+}
 
 /// `~/.murmur/records`, decided without creating anything.
 pub fn records_dir_root() -> Result<PathBuf, HomeUnusable> {
@@ -204,6 +227,28 @@ impl Drop for RemoveEmptyScratchOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only `on_failure` on a top-level session lets the launcher remove the record: a delegated
+    /// child and a formation member keep it, and `full` and `light` always keep it.
+    #[test]
+    fn records_dir_discard_eligibility_is_on_failure_on_a_top_level_session_only() {
+        use murmur_artifact::TraceRecords;
+        for records in [
+            TraceRecords::Full,
+            TraceRecords::Light,
+            TraceRecords::OnFailure,
+        ] {
+            for delegated in [false, true] {
+                for member in [false, true] {
+                    assert_eq!(
+                        discards_records_on_success(records, delegated, member),
+                        records == TraceRecords::OnFailure && !delegated && !member,
+                        "{records:?} delegated={delegated} member={member}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn records_dir_mirror_drops_the_root_and_every_dot_segment() {

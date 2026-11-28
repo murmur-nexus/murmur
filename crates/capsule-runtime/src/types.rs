@@ -967,6 +967,12 @@ impl StagedSession {
         self.formation_id.as_ref()
     }
 
+    /// `<manifest-dir>/workdir`, which holds the work folder the runtime created for this launch,
+    /// or `None` under `--workdir`, whose folder is the operator's.
+    pub fn created_workdirs(&self) -> Option<&std::path::Path> {
+        self.created_workdirs.as_deref()
+    }
+
     /// Hand this session the lifeline its process was launched with. Honoured only by
     /// [`crate::launch_session_handling_sigterm`] on an agent capsule: every other launch of a
     /// session holding one is refused with [`crate::RuntimeError::FormationLifelineUnreadable`]
@@ -991,10 +997,18 @@ pub struct LaunchResult {
     pub session_id: String,
     /// The session's work folder, [`StagedSession::accessible_workdir`].
     pub workdir: PathBuf,
-    /// The session's records directory, where its trace is, kept after the session.
+    /// The session's records directory, where its trace is. Kept after the session, unless
+    /// [`Self::discard_records_on_success`] is set and the launcher removes it.
     pub records_dir: PathBuf,
     /// How a launch that reports no error ended.
     pub ending: LaunchEnding,
+    /// Whether the launcher should remove [`Self::records_dir`] (and a runtime-created work
+    /// folder) once the run has succeeded: `ending` is [`LaunchEnding::Completed`] and any
+    /// `--output` file is delivered. Set by [`crate::records_dir::discards_records_on_success`]:
+    /// `trace.records: on_failure` on a session that is neither a delegated child nor a
+    /// formation member. The runtime removes nothing itself; a launcher that scores the session
+    /// from its record (`mur eval run`) ignores it.
+    pub discard_records_on_success: bool,
 }
 
 /// How a launch that reports no error ended. A launch whose task did not complete for any other

@@ -730,6 +730,21 @@ impl WorkdirRoot {
             .map_err(|errno| self.io(&rel, errno.into()))
     }
 
+    /// Unlinks the entry at `rel` that is not a directory — a file or a link, which is removed
+    /// itself and never followed — by one `unlinkat` from its parent's descriptor. A directory is
+    /// left in place (`EISDIR`); a link at a parent is refused. For removing a tree's own entries,
+    /// where a link a command planted is to go, not be refused like [`Self::remove_file`] does.
+    pub fn unlink(&self, rel: impl AsRef<Path>) -> Result<(), WorkdirError> {
+        let rel = rel.as_ref().to_string_lossy();
+        let op = WorkdirOperation::Remove;
+        let (parent, name) = self.parent_of(&rel, op, false)?;
+        let Some(parent) = parent else {
+            return Err(self.io(&rel, std::io::ErrorKind::NotFound.into()));
+        };
+        rustix::fs::unlinkat(&parent, name, AtFlags::empty())
+            .map_err(|errno| self.io(&rel, errno.into()))
+    }
+
     /// Removes the directory `rel` only if it is empty: one `unlinkat(…, AT_REMOVEDIR)` from its
     /// parent's descriptor, which the kernel refuses (`ENOTEMPTY`) on a directory holding
     /// anything, so nothing beneath it is ever deleted. `Ok(())` when `rel` is absent. A link at
@@ -1722,6 +1737,25 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fixture.outside_snapshot(), before);
+    }
+
+    #[test]
+    fn unlink_removes_a_file_or_a_link_itself_and_leaves_a_directory() {
+        let fixture = fixture();
+        std::fs::write(fixture.workdir.join("file"), b"x").unwrap();
+        fixture.root.unlink("file").unwrap();
+        assert!(!fixture.workdir.join("file").exists());
+
+        symlink(&fixture.outside, fixture.workdir.join("escape")).unwrap();
+        let before = fixture.outside_snapshot();
+        fixture.root.unlink("escape").unwrap();
+        assert!(std::fs::symlink_metadata(fixture.workdir.join("escape")).is_err());
+        assert_eq!(fixture.outside_snapshot(), before);
+
+        std::fs::create_dir(fixture.workdir.join("dir")).unwrap();
+        assert!(fixture.root.unlink("dir").is_err());
+        assert!(fixture.workdir.join("dir").is_dir());
+        assert!(fixture.root.unlink("missing").unwrap_err().is_not_found());
     }
 
     #[test]

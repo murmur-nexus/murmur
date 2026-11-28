@@ -29,7 +29,9 @@ pub(crate) struct TraceWriter {
     trace_sync: Option<murmur_artifact::TraceSync>,
     /// `trace.records`, set by [`Self::set_trace_records`]. Under
     /// [`murmur_artifact::TraceRecords::Light`] `session_start` carries `effective_grants_sha256`
-    /// and `trace_records` in place of the `effective_grants` object.
+    /// and `trace_records` in place of the `effective_grants` object; under
+    /// [`murmur_artifact::TraceRecords::OnFailure`] it carries both `effective_grants` and
+    /// `trace_records`.
     trace_records: murmur_artifact::TraceRecords,
     /// The records directory the trace is in, which its seal is written beside.
     records_root: WorkdirRoot,
@@ -505,8 +507,8 @@ struct SessionStartEvent {
     /// set; absent rather than `null` otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_sync: Option<SessionTraceSync>,
-    /// `"light"` under `trace.records: light`; absent at the default, so an absent key means a
-    /// full record.
+    /// `"light"` under `trace.records: light`, `"on_failure"` under `trace.records: on_failure`;
+    /// absent at the default, so an absent key means a full record.
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_records: Option<&'static str>,
 }
@@ -3182,7 +3184,9 @@ impl TraceWriter {
     /// Records `trace.records` for `session_start`: under
     /// [`murmur_artifact::TraceRecords::Light`] the event carries `effective_grants_sha256`,
     /// `trace_records: "light"` and, on an unconfined session, a top-level `unconfined`, in place
-    /// of the `effective_grants` object. Called before `session_start` is written.
+    /// of the `effective_grants` object; under [`murmur_artifact::TraceRecords::OnFailure`] it
+    /// carries the whole object and `trace_records: "on_failure"`. Called before
+    /// `session_start` is written.
     pub(crate) fn set_trace_records(&mut self, records: murmur_artifact::TraceRecords) {
         self.trace_records = records;
     }
@@ -3347,6 +3351,14 @@ impl TraceWriter {
                         Some(self.trace_records.as_str()),
                     )
                 }
+                // The full record, saying which level wrote it: whether a successful run removes
+                // it is `mur run`'s decision after the session, not the writer's.
+                murmur_artifact::TraceRecords::OnFailure => (
+                    Some(self.effective_grants.clone()),
+                    None,
+                    None,
+                    Some(self.trace_records.as_str()),
+                ),
             };
         let event = SessionStartEvent {
             event_type: "session_start",
@@ -8367,6 +8379,57 @@ mod tests {
                 assert_eq!(light_event[mirror], full_event[mirror], "{mirror}");
             }
         }
+    }
+
+    /// `trace.records: on_failure` writes the full line plus `"trace_records":"on_failure"` as
+    /// the last field before the chain's `prev_hash`: the `effective_grants` raw text is the full
+    /// line's, there is no digest, and the key set is full's plus `trace_records`. Light is
+    /// written beside it from the same report to show the three levels differ only as intended.
+    #[tokio::test]
+    async fn session_start_on_failure_records_the_full_grant_set_and_says_so() {
+        let report = report_for(
+            ContainmentClass::Advisory,
+            EnforcementTier::EnvironmentOnly,
+            false,
+        );
+        let full = session_start_line(&report, murmur_artifact::TraceRecords::Full).await;
+        let light = session_start_line(&report, murmur_artifact::TraceRecords::Light).await;
+        let on_failure =
+            session_start_line(&report, murmur_artifact::TraceRecords::OnFailure).await;
+
+        // Both lines carry the serializer's bytes of the report as the value, so their raw
+        // `effective_grants` text is equal.
+        let report_bytes = serde_json::to_string(&report).unwrap();
+        assert!(
+            full.contains(&format!("\"effective_grants\":{report_bytes}")),
+            "{full}"
+        );
+        assert!(
+            on_failure.contains(&format!("\"effective_grants\":{report_bytes}")),
+            "{on_failure}"
+        );
+        assert!(
+            on_failure.contains(",\"trace_records\":\"on_failure\",\"prev_hash\":"),
+            "trace_records is the last field before prev_hash: {on_failure}"
+        );
+        assert!(
+            !on_failure.contains("\"effective_grants_sha256\""),
+            "{on_failure}"
+        );
+        assert!(light.contains("\"effective_grants_sha256\""), "{light}");
+        assert!(!full.contains("\"trace_records\""), "{full}");
+
+        let keys = |line: &str| -> std::collections::BTreeSet<String> {
+            let value: Value = serde_json::from_str(line).unwrap();
+            value.as_object().unwrap().keys().cloned().collect()
+        };
+        let mut expected = keys(&full);
+        expected.insert("trace_records".to_string());
+        assert_eq!(keys(&on_failure), expected);
+        let event: Value = serde_json::from_str(&on_failure).unwrap();
+        assert_eq!(event["trace_records"], "on_failure");
+        let full_event: Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(event["effective_grants"], full_event["effective_grants"]);
     }
 
     /// Central property: `session_start.effective_grants` is the *whole* `ScopeReport`,

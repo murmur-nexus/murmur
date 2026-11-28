@@ -203,6 +203,7 @@ section that explains it.
 | `W-RUN-014` | The build cache holds an entry for the work folder's `Cargo.lock`, and it could not be seeded into the session | [W-RUN-014](#w-run-014) |
 | `W-RUN-015` | `mur doctor --programs` probed a program `capabilities.shell.allow` grants, and it cannot run in this capsule | [W-RUN-015](#w-run-015) |
 | `W-RUN-016` | `mur doctor` found a soft open-file limit below 65,536 | [W-RUN-016](#w-run-016) |
+| `W-RUN-017` | `trace.records: on_failure` could not remove the record of a `mur run` that succeeded | [W-RUN-017](#w-run-017) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -3955,6 +3956,27 @@ allows:
 
 Nothing is refused: the verdict stays `ready` and the exit status `0`. `mur run` does not print
 this warning.
+
+### W-RUN-017 — the record of a run that succeeded was not removed { #w-run-017 }
+
+```text
+warning[W-RUN-017]: trace.records: on_failure could not remove the records of a session that succeeded; <path> is left behind: <error> (https://docs.murmur.nexus/reference/diagnostics/#w-run-017)
+```
+
+**Fires when** a `mur run` under [`trace.records: on_failure`](manifest.md#trace-records-on-failure)
+ends `status: ok`, has written its `--output` file, and a step of the removal fails:
+
+| `<path>` | Removed |
+|---|---|
+| `<manifest-dir>/workdir/<session-id>` | The work folder the runtime created for a launch without `--workdir`. The records directory has not been touched. |
+| The records directory | Part of it, or nothing. While `trace.jsonl` is left it says `trace_records: "on_failure"` and ends `exit_status: "ok"`. |
+
+A link where a directory is expected is refused rather than followed, and is a cause like any
+other. The warning goes to stderr once per launch. The run's exit status and stdout are those of a
+run that succeeded.
+
+**What to do:** remove what is left with [`mur trace rm`](cli.md#mur-trace-rm), or let
+[`trace.retain`](manifest.md#trace-retain) prune it at a later launch.
 
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 
