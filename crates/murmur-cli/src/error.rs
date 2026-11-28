@@ -760,7 +760,9 @@ impl From<RuntimeError> for CliError {
                 concat!(
                     "a session is resumable only if its capsule kept something to continue it \
                      with: a conversation record under transport: http, or a harness-session.json \
-                     under transport: process. Either way context.record: off keeps neither. Run \
+                     under transport: process. Either way context.record: off keeps neither, and \
+                     a capsule that declares lifecycle.conversation: stateless keeps a record only \
+                     with context.record: on or a hook granted capabilities.conversation.read. Run \
                      `mur trace show <session>` to see what that session did, and omit --resume to \
                      start a fresh conversation — see ",
                     murmur_artifact::docs_reference_url!("cli/")

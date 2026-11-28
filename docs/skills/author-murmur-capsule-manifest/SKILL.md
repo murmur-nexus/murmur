@@ -510,7 +510,7 @@ inference:
 
 The actual compaction behavior also depends on a suitable hook artifact whose binding is defined by the artifact itself. The capsule operator includes the hook but does not rewrite the hook's binding contract in the capsule manifest.
 
-Use `context.record: off` when durable conversation recording is intentionally unwanted. Otherwise the current default is `on` for HTTP sessions.
+Use `context.record: off` when durable conversation recording is intentionally unwanted. Otherwise the default is `on` for HTTP sessions, except that a capsule declaring `lifecycle.conversation: stateless` keeps a record only with an explicit `context.record: on`, a hook granted `conversation.read`, or a `mur run --resume` launch. Write `context.record: on` beside a declared `stateless` when the operator will resume its sessions.
 
 Use retention only when you have an actual retention requirement. Omission means records are not automatically deleted.
 

@@ -347,10 +347,10 @@ fn a_task_that_spends_its_turns_records_every_turn_it_took() {
     drop(f.project);
 }
 
-/// `lifecycle.conversation` governs what a task *loads*, never what the record holds: both modes
-/// write both runs, and only `threaded` starts the second run from the first.
+/// A capsule that leaves `lifecycle.conversation` out keeps the record of every run without
+/// reloading it: each task starts from its own message, and both runs are on disk.
 #[test]
-fn stateless_writes_the_record_without_reloading_it() {
+fn an_undeclared_conversation_writes_the_record_without_reloading_it() {
     let f = fixture(vec![end_turn("first"), end_turn("second")], "", &[]);
 
     run(&f.home, &f.manifest, &["--context", CONTEXT_ID]).success();
@@ -395,6 +395,208 @@ fn threaded_reloads_the_record_into_the_next_run() {
         "a reloaded message is never written a second time"
     );
     drop(f.project);
+}
+
+/// Every file byte and every directory under `<home>/.murmur/conversations`, or `(0, 0)` when it
+/// does not exist.
+fn conversations_footprint(home: &TempDir) -> (u64, usize) {
+    fn walk(dir: &Path, bytes: &mut u64, dirs: &mut usize) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                *dirs += 1;
+                walk(&entry.path(), bytes, dirs);
+            } else {
+                *bytes += entry.metadata().unwrap().len();
+            }
+        }
+    }
+    let root = home.path().join(".murmur/conversations");
+    let (mut bytes, mut dirs) = (0, 0);
+    if root.exists() {
+        dirs += 1;
+        walk(&root, &mut bytes, &mut dirs);
+    }
+    (bytes, dirs)
+}
+
+/// A capsule that declares `lifecycle.conversation: stateless` keeps no record: whether its runs
+/// share a context id or each mint their own, nothing is created under
+/// `~/.murmur/conversations/`, and each task still starts from its own message.
+#[test]
+fn a_declared_stateless_capsule_writes_nothing_under_conversations() {
+    let f = fixture(
+        vec![end_turn("first"), end_turn("second"), end_turn("third")],
+        "lifecycle:\n  conversation: stateless\n",
+        &[],
+    );
+
+    run(&f.home, &f.manifest, &["--context", "ctx_shared"]).success();
+    run(&f.home, &f.manifest, &["--context", "ctx_shared"]).success();
+    run(&f.home, &f.manifest, &[]).success();
+
+    let requests = f.server.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(
+            request_messages(request).len(),
+            1,
+            "a stateless task starts from its own message alone: {request:#?}"
+        );
+    }
+    assert!(
+        !f.home.path().join(".murmur/conversations").exists(),
+        "a declared stateless capsule creates nothing under conversations/"
+    );
+    drop(f.project);
+}
+
+/// The shape of a one-task game capsule launched many times: `task_acceptance: single`,
+/// `after_task: exit`, a declared `stateless`, light trace records; `context.max_tokens` sits
+/// above the fixture driver's 8192-token output cap, which leaves an input budget. Ten launches,
+/// each minting its own context id, leave zero bytes and zero directories under
+/// `~/.murmur/conversations/`; the same ten without the `conversation: stateless` line leave ten
+/// context directories, each holding its record.
+#[test]
+fn an_ultimatum_shaped_capsule_leaves_zero_bytes_under_conversations() {
+    const LAUNCHES: usize = 10;
+    let blocks = |conversation: &str| {
+        format!(
+            "lifecycle:\n  task_acceptance: single\n  after_task: exit\n{conversation}\
+             context:\n  max_tokens: 16384\ntrace:\n  records: light\n"
+        )
+    };
+    let replies = || {
+        (0..LAUNCHES)
+            .map(|i| end_turn(&format!("offer {i}")))
+            .collect()
+    };
+
+    let stateless = fixture(replies(), &blocks("  conversation: stateless\n"), &[]);
+    for _ in 0..LAUNCHES {
+        run(&stateless.home, &stateless.manifest, &[]).success();
+    }
+    assert_eq!(stateless.server.requests().len(), LAUNCHES);
+    let (bytes, dirs) = conversations_footprint(&stateless.home);
+    println!("declared stateless, {LAUNCHES} launches: {bytes} bytes, {dirs} directories");
+    assert_eq!((bytes, dirs), (0, 0));
+    assert!(!stateless.home.path().join(".murmur/conversations").exists());
+
+    let undeclared = fixture(replies(), &blocks(""), &[]);
+    for _ in 0..LAUNCHES {
+        run(&undeclared.home, &undeclared.manifest, &[]).success();
+    }
+    let (bytes, dirs) = conversations_footprint(&undeclared.home);
+    println!(
+        "lifecycle.conversation absent, {LAUNCHES} launches: {bytes} bytes, {dirs} directories"
+    );
+    let store = undeclared
+        .home
+        .path()
+        .join(".murmur/conversations")
+        .join(CAPSULE_NAME);
+    let contexts: Vec<PathBuf> = fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        contexts.len(),
+        LAUNCHES,
+        "one context per launch: {contexts:?}"
+    );
+    for context in &contexts {
+        assert!(
+            context.join("conversation.jsonl").is_file(),
+            "{} holds its record",
+            context.display()
+        );
+    }
+    assert!(bytes > 0);
+    drop(stateless.project);
+    drop(undeclared.project);
+}
+
+/// A declared `stateless` capsule keeps its record when a hook is granted
+/// `capabilities.conversation.read`, because the reader reads across sessions; the record is kept
+/// without being reloaded. The same capsule with the hook left ungranted keeps none.
+#[test]
+fn a_granted_reader_keeps_the_record_of_a_declared_stateless_capsule() {
+    const STATELESS: &str = "lifecycle:\n  conversation: stateless\n";
+    let reader = || {
+        vec![(
+            "reader",
+            "on-task-end",
+            "reopen-task",
+            conversation_reading_task_end_hook_wasm(),
+        )]
+    };
+    // Each run is one answer and, after the reader reopens it once, one more.
+    let replies = || {
+        vec![
+            end_turn("first"),
+            end_turn("first, reopened"),
+            end_turn("second"),
+            end_turn("second, reopened"),
+        ]
+    };
+
+    let granted = fixture(replies(), STATELESS, &reader());
+    grant_conversation_read(&granted.manifest, "reader");
+    run(
+        &granted.home,
+        &granted.manifest,
+        &["--context", "ctx_reader"],
+    )
+    .success();
+    run(
+        &granted.home,
+        &granted.manifest,
+        &["--context", "ctx_reader"],
+    )
+    .success();
+
+    let requests = granted.server.requests();
+    assert_eq!(requests.len(), 4, "{requests:#?}");
+    let second_run = request_messages(&requests[2]);
+    assert_eq!(
+        second_run.len(),
+        1,
+        "the second run starts from its own task message alone: {second_run:#?}"
+    );
+    let tasks = record_messages(&granted.home, CAPSULE_NAME, "ctx_reader")
+        .into_iter()
+        .filter(|message| {
+            let text = message["content"].to_string();
+            // The reader's feedback quotes what it read, the task included; it opens "Reopen 1".
+            message["role"] == "user" && text.contains(TASK_TEXT) && !text.contains("Reopen 1")
+        })
+        .count();
+    assert_eq!(tasks, 2, "the record holds both runs' task messages");
+
+    let ungranted = fixture(replies(), STATELESS, &reader());
+    run(
+        &ungranted.home,
+        &ungranted.manifest,
+        &["--context", "ctx_unread"],
+    )
+    .success();
+    run(
+        &ungranted.home,
+        &ungranted.manifest,
+        &["--context", "ctx_unread"],
+    )
+    .success();
+    assert!(
+        !record_path(&ungranted.home, CAPSULE_NAME, "ctx_unread")
+            .parent()
+            .unwrap()
+            .exists(),
+        "an ungranted hook keeps no record for a declared stateless capsule"
+    );
+    assert!(!ungranted.home.path().join(".murmur/conversations").exists());
+    drop(granted.project);
+    drop(ungranted.project);
 }
 
 /// `context.record: off` is the whole mechanism off: no root, no record directory, no file.

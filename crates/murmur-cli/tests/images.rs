@@ -233,6 +233,60 @@ fn wasm_tool_png() {
     assert_attached(&run, "img-1.png");
 }
 
+/// A capsule that declares `lifecycle.conversation: stateless` keeps no record, and its images
+/// still reach the model: the blobs land in `blobs/` in the session's records directory, and
+/// nothing is created under `$HOME/.murmur/conversations/`.
+#[test]
+fn a_stateless_capsule_keeps_its_images_in_the_session_records() {
+    let name = "img-stateless";
+    let (home, artifacts) = publish_fixtures();
+    let project = TempDir::new().unwrap();
+    let manifest_path = project.path().join("murmur.yaml");
+    fs::write(
+        &manifest_path,
+        manifest(name, "", "lifecycle:\n  conversation: stateless\n"),
+    )
+    .unwrap();
+    let staged = common::stage_agent_session(&home, project.path(), &manifest_path);
+    let workdir = staged.accessible_workdir.clone();
+    let records_dir = staged.records_dir.clone();
+    let turns = json!([{"index": 1}]);
+    fs::write(
+        workdir.join("task.md"),
+        format!("PROBE image-tool {turns}\n"),
+    )
+    .unwrap();
+    if let Err(error) = launch_session(staged, |_| {}) {
+        panic!("the session must launch: {error}");
+    }
+    let report = fs::read_to_string(records_dir.join("out/result.txt")).unwrap_or_default();
+    println!("probe report:\n{report}");
+
+    let bytes = fs::read(workdir.join("img-1.png")).unwrap();
+    let sha = sha256_hex(&bytes);
+    let shown = report.lines().any(|line| {
+        let fields: Vec<&str> = line.splitn(7, ' ').collect();
+        fields.len() == 7
+            && fields[1] == "tool"
+            && fields[2] == "image"
+            && fields[3] == "base64"
+            && fields[4] == "image/png"
+            && fields[5] == sha
+    });
+    assert!(shown, "the driver was handed the image's bytes: {report}");
+    assert_eq!(
+        fs::read(records_dir.join("blobs").join(&sha)).unwrap(),
+        bytes,
+        "the blob is kept beside the session's records"
+    );
+    let home_dir = PathBuf::from(std::env::var_os("HOME").expect("staging set a scratch HOME"));
+    assert!(
+        !home_dir.join(".murmur/conversations").join(name).exists(),
+        "a declared stateless capsule keeps no record store"
+    );
+    drop((home, artifacts, project));
+}
+
 #[test]
 fn text_named_png_is_refused() {
     let run = run("img-text", "", "image-tool", json!([{"mode": "text_png"}]));

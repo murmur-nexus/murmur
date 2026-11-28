@@ -58,7 +58,7 @@
 
 *[mur_version]: the deploy.mur_version pin — the mur release mur deploy installs on the target · omit to use the running version
 
-*[lifecycle.conversation]: stateless: each task independent · default | threaded: tasks share history per contextId
+*[lifecycle.conversation]: absent: each task independent, record kept | stateless: each task independent, no record kept | threaded: tasks share history per contextId
 
 *[observability.otel_endpoint]: OTLP/HTTP endpoint for span export · absent = no external telemetry
 

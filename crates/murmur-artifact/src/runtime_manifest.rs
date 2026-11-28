@@ -55,6 +55,10 @@ pub struct LifecycleConfig {
     /// Stateless (default): each task is fully independent; Threaded: history is loaded
     /// and persisted per contextId within a session.
     pub conversation_mode: ConversationMode,
+    /// Whether the manifest wrote `lifecycle.conversation`, with either value. A declared
+    /// `stateless` keeps no conversation record unless something needs one (see
+    /// `context.record`); an absent key keeps the record. `false` in [`Default`].
+    pub conversation_declared: bool,
     /// Maximum times an `on-task-end` hook may reopen a single task (re-run its agent
     /// loop with injected feedback). Defaults to 1 when absent. `0` disables reopening
     /// entirely. Unlike `inference.max_turns`, `0` is a valid explicit value. Reopening
@@ -182,6 +186,7 @@ impl Default for LifecycleConfig {
             queue_depth: 1,
             input_timeout_secs: None,
             conversation_mode: ConversationMode::Stateless,
+            conversation_declared: false,
             max_task_reopens: 1,
             shell_grace_secs: None,
             delegation_deadline_secs: 600,
@@ -1400,6 +1405,10 @@ pub struct ContextConfig {
     /// the manifest says `record: off`; `false` turns the mechanism off entirely, creating
     /// nothing under `~/.murmur/conversations/`.
     pub record: bool,
+    /// Whether the manifest wrote `context.record`, with either value. An explicit `on` keeps
+    /// the record under a declared `lifecycle.conversation: stateless`, which otherwise keeps
+    /// none.
+    pub record_declared: bool,
     /// Directory segment under `~/.murmur/conversations/` this capsule's records live in.
     /// `None` means the capsule name. Validated as one path segment by the runtime, on the same
     /// terms as `capabilities.state.store`. Inert when [`Self::record`] is `false`.
@@ -4351,6 +4360,7 @@ impl RuntimeManifest {
                     after_task: raw_lc.after_task.unwrap_or(defaults.after_task),
                     queue_depth: raw_lc.queue_depth.unwrap_or(defaults.queue_depth),
                     input_timeout_secs: raw_lc.input_timeout_secs,
+                    conversation_declared: raw_lc.conversation.is_some(),
                     conversation_mode: raw_lc.conversation.unwrap_or(defaults.conversation_mode),
                     max_task_reopens: raw_lc.max_task_reopens.unwrap_or(defaults.max_task_reopens),
                     shell_grace_secs: raw_lc.shell_grace_secs,
@@ -6557,6 +6567,7 @@ fn parse_context(
     Ok(Some(ContextConfig {
         max_tokens: raw.max_tokens,
         record,
+        record_declared: raw.record.is_some(),
         record_store: raw.record_store.map(|store| store.trim().to_string()),
         seed_budget: fraction("context.seed_budget", raw.seed_budget, DEFAULT_SEED_BUDGET)?,
         seed_overflow_margin: fraction(
@@ -9707,6 +9718,43 @@ capabilities:
         let msg = err.to_string();
         assert!(msg.contains("context.record"), "was: {msg}");
         assert!(msg.contains("sometimes"), "was: {msg}");
+    }
+
+    /// `record_declared` says whether the manifest wrote `context.record` at all, for either
+    /// value — the only way to tell an explicit `on` from the default one.
+    #[test]
+    fn record_declared_is_true_exactly_when_record_is_written() {
+        assert!(
+            !context_of("context:\n  max_tokens: 1000\n")
+                .unwrap()
+                .record_declared
+        );
+        let on = context_of("context:\n  record: on\n").unwrap();
+        assert!(on.record && on.record_declared);
+        let off = context_of("context:\n  record: off\n").unwrap();
+        assert!(!off.record && off.record_declared);
+    }
+
+    /// `conversation_declared` says whether the manifest wrote `lifecycle.conversation`, for
+    /// either value; an absent key, or an absent `lifecycle:` block, leaves it `false`.
+    #[test]
+    fn conversation_declared_is_true_exactly_when_conversation_is_written() {
+        let lifecycle_of = |block: &str| {
+            RuntimeManifest::from_yaml_str(&format!("name: cap\nversion: 0.0.1\n{block}"))
+                .unwrap()
+                .lifecycle
+        };
+        assert!(!LifecycleConfig::default().conversation_declared);
+        assert_eq!(lifecycle_of(""), None);
+        let undeclared = lifecycle_of("lifecycle:\n  after_task: exit\n").unwrap();
+        assert!(!undeclared.conversation_declared);
+        assert_eq!(undeclared.conversation_mode, ConversationMode::Stateless);
+        let stateless = lifecycle_of("lifecycle:\n  conversation: stateless\n").unwrap();
+        assert!(stateless.conversation_declared);
+        assert_eq!(stateless.conversation_mode, ConversationMode::Stateless);
+        let threaded = lifecycle_of("lifecycle:\n  conversation: threaded\n").unwrap();
+        assert!(threaded.conversation_declared);
+        assert_eq!(threaded.conversation_mode, ConversationMode::Threaded);
     }
 
     /// `record_store` is a name the runtime turns into a directory, so it is kept verbatim apart

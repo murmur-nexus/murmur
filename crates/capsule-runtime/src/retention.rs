@@ -1688,6 +1688,34 @@ mod tests {
         assert_eq!(names(root.path()), vec!["current", "theirs", "unowned"]);
     }
 
+    /// Retention runs over a capsule's record store whether or not the launch writes to it — a
+    /// declared `lifecycle.conversation: stateless` keeps none — so on a store that does not exist
+    /// both policies read nothing and create nothing.
+    #[test]
+    fn retention_on_a_missing_store_creates_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("conversations").join("mine");
+        let pruned = prune_records(
+            &root,
+            "mine",
+            Some("ctx_current"),
+            &ContextRetainConfig {
+                max_messages: Some(2),
+                max_age_secs: Some(1),
+            },
+            now_ms() + 3_600_000,
+        );
+        assert!(pruned.is_empty());
+        let outcome =
+            truncate_record(&root.join("ctx_current").join(RECORD_FILE_NAME), 2, "mine").unwrap();
+        assert_eq!(outcome.dropped, 0);
+        assert_eq!(
+            std::fs::read_dir(home.path()).unwrap().count(),
+            0,
+            "nothing was created under the home"
+        );
+    }
+
     /// a record inside the window stays. Age is last write, so a record written a moment ago
     /// survives a 90-day policy however long ago its conversation started.
     #[test]

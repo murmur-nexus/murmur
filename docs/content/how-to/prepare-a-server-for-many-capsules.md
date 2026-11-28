@@ -344,12 +344,13 @@ mur doctor | grep "open files"
 `ulimit -n 65536` needs a hard limit of at least 65,536; `mur doctor`'s `open files:` line prints
 both. The raised limit lasts for that shell and what it starts.
 
-## Step 5 — watch the journal and removed memory cgroups on long bursts { #long-bursts }
+## Step 5 — watch the journal, conversation records and removed memory cgroups on long bursts { #long-bursts }
 
-Two things build up over tens of thousands of launches on one host:
+Three things build up over tens of thousands of launches on one host:
 
 | Grows | Measured | How to read it |
 |---|---|---|
+| Conversation records under `~/.murmur/conversations/` | A one-task capsule that leaves [`lifecycle.conversation`](../reference/manifest.md#lifecycle-conversation) out adds one context directory per launch: about 15 KB per launch and 573 MB after about 37,000 launches, with an older `mur` on an AWS VM. One that declares `lifecycle.conversation: stateless` leaves nothing there — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) | `du -sh ~/.murmur/conversations` |
 | The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With the current `mur` on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
 | Removed memory cgroups the kernel still keeps | 2 per launch on kernel 6.8; about 62,000 after 30,000 launches, when launches with 50 in flight were 16–20 % slower than on a fresh host | `grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat` |
 
