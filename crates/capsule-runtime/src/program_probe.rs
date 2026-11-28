@@ -75,12 +75,6 @@ const E_CAP_005_GRANT: &str = concat!(
     "make this host able to create the capsule's network namespace \u{2014} see ",
     murmur_artifact::docs_reference_url!("diagnostics/#e-cap-005")
 );
-const E_RUN_012_GRANT: &str = concat!(
-    "give `mur` a delegated cgroup v2 scope: run it under a systemd user unit with \
-     `Delegate=yes` for memory, pids, cpu and io (for example `systemd-run --user --scope -p \
-     Delegate=yes mur run`) \u{2014} see ",
-    murmur_artifact::docs_reference_url!("resource-limits/#platform-behavior")
-);
 const SANDBOX_UNPREPARED_GRANT: &str =
     "see the Host and Containment sections of mur doctor for what this host can back";
 
@@ -1438,10 +1432,20 @@ fn prepare(
         Ok(prepared) => prepared.scope,
         Err(error) => {
             cleanup(&probes);
+            // The grant is the fix the refusal carries, so the probe and `mur run` name one fix.
+            let hint = match &error {
+                crate::errors::RuntimeError::CgroupDelegationUnavailable { fix, .. } => fix.clone(),
+                _ => {
+                    crate::cgroup::launch_refusal_cause_and_fix(crate::cgroup::declares_io_limit(
+                        &scope_policy,
+                    ))
+                    .1
+                }
+            };
             return Err(NoSandbox {
                 code: Some(E_RUN_012),
                 reason: error.to_string(),
-                hint: E_RUN_012_GRANT.to_string(),
+                hint,
             });
         }
     };
@@ -1986,7 +1990,8 @@ mod tests {
 
     #[test]
     fn no_sandbox_carries_the_code_and_its_hint() {
-        for (code, hint) in [(E_CAP_005, E_CAP_005_GRANT), (E_RUN_012, E_RUN_012_GRANT)] {
+        let e_run_012_fix = "the fix the E-RUN-012 refusal carried";
+        for (code, hint) in [(E_CAP_005, E_CAP_005_GRANT), (E_RUN_012, e_run_012_fix)] {
             let outcome = StepOutcome::NoSandbox {
                 code: Some(code),
                 reason: "the host refused".to_string(),
@@ -2207,13 +2212,15 @@ mod tests {
         let runner = ProgramProbeRunner::new(scoped_inputs(&["bash"]), HostProbe::probe());
         crate::cgroup::FORCE_DELEGATION_FAILURE.with(|flag| flag.set(false));
         let report = runner.report(&[probe_spec("bash"), probe_spec("sh")]);
+        // The grant is the fix the refusal carried: this host's, for a capsule with no io limit.
+        let fix = crate::cgroup::launch_refusal_cause_and_fix(false).1;
         for probe in &report.probed {
             assert_eq!(probe.cause, Some(ProbeCause::NoSandbox), "{report:#?}");
             assert!(
                 probe.reason.as_deref().unwrap().starts_with("E-RUN-012: "),
                 "{probe:?}"
             );
-            assert_eq!(probe.grant.as_deref(), Some(E_RUN_012_GRANT));
+            assert_eq!(probe.grant.as_deref(), Some(fix.as_str()));
             assert_eq!(probe.exit_code, None);
         }
         // Nothing was created to spawn into.

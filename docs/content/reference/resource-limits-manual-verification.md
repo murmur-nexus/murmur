@@ -649,7 +649,7 @@ error[E-RUN-012]: this capsule can spawn subprocesses but no cgroup v2 scope cou
 |---|---|
 | `{reason}` | What the failed operation was missing, such as the delegated cgroup directory or a controller the runtime needs |
 | `{cause}` | The cause found on this host: the `cause:` line of `mur doctor`'s [`Cgroup scope`](cli.md#doctor-cgroup-scope) block, run with the same environment |
-| `{fix}` | The fix for that cause: that block's `fix:` text. When the host's cgroups look delegated, `{cause}` says the operation itself failed and `{fix}` is ``the systemd user unit `mur` runs under needs `Delegate=yes` for memory, pids, cpu and io — see https://docs.murmur.nexus/reference/resource-limits/#platform-behavior`` |
+| `{fix}` | The fix for that cause: that block's `fix:` text. When the block shows no cause, `{cause}` names the route that looked usable and says the step named in `{reason}` is what failed, and `{fix}` is the fix for the setup, as the [`Cgroup scope`](cli.md#doctor-cgroup-scope) setup table lists |
 
 Confirm no shell subprocess ran at all: the newest session `mur trace list --workdir workdir`
 lists is the refused launch, and its [records directory](workdir.md#records-directory) holds no

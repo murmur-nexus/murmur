@@ -229,6 +229,169 @@ fn a_clean_project_is_ready() {
     );
 }
 
+/// This process's `RLIMIT_NOFILE` hard limit, `None` for unlimited.
+#[cfg(target_os = "linux")]
+fn open_files_hard_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes only the struct it is handed, which outlives the call.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(read, 0, "getrlimit: {}", std::io::Error::last_os_error());
+    (limit.rlim_max != libc::RLIM_INFINITY).then_some(limit.rlim_max)
+}
+
+/// `mur doctor`, with `--json` when `json`, under `home`, from `cwd`, its soft open-file limit
+/// set to `soft` and its hard limit left as this process's.
+#[cfg(target_os = "linux")]
+fn doctor_with_open_files(home: &Path, cwd: &Path, json: bool, soft: libc::rlim_t) -> Output {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"));
+    command
+        .env("HOME", home)
+        .env_remove("MURMUR_ROOST_URL")
+        .current_dir(cwd)
+        .arg("doctor");
+    if json {
+        command.arg("--json");
+    }
+    // SAFETY: the closure runs between `fork` and `exec` and makes one `getrlimit` and one
+    // `setrlimit` call on a struct on its own stack; both are async-signal-safe and change only
+    // the child's limit.
+    unsafe {
+        command.pre_exec(move || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = soft;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.output().unwrap()
+}
+
+/// S9: a soft open-file limit of 1024 is one counted `W-RUN-016` warning in both forms, with the
+/// verdict still `ready` and the exit status `0`; at 65536 there is none.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_low_open_file_limit_is_one_counted_warning() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    write_manifest(project.path(), "artifacts: []\n");
+    let hard_limit = open_files_hard_limit();
+    let hard = hard_limit.map_or_else(|| "unlimited".to_string(), |hard| hard.to_string());
+    let message = format!(
+        "the open-file limit here is 1024 (hard {hard}), below 65536: a launcher started with it \
+         runs out of file descriptors with a few hundred capsules in flight"
+    );
+    let link = "https://docs.murmur.nexus/reference/diagnostics/#w-run-016";
+    let fix = if hard_limit.is_none_or(|hard| hard >= 65_536) {
+        format!(
+            "raise it where the launcher starts: LimitNOFILE=65536 in its systemd unit, or ulimit \
+             -n 65536 in its shell \u{2014} see {link}"
+        )
+    } else {
+        format!(
+            "raise it where the launcher starts: LimitNOFILE=65536 in its systemd unit; ulimit -n \
+             65536 needs a hard limit of at least 65536, and this one is {hard} \u{2014} see {link}"
+        )
+    };
+    let block_line = format!(
+        "  open files: 1024 (hard {hard}) \u{2014} below 65536, too few to launch many capsules \
+         at once"
+    );
+    let stderr_line = format!("[mur doctor] warning[W-RUN-016]: {message}");
+
+    let output = doctor_with_open_files(home.path(), project.path(), true, 1024);
+    let report = document(&output);
+    assert_consistent(&output, &report);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(report["verdict"], "ready");
+    assert_eq!(report["errors"], 0);
+    assert_eq!(report["warnings"], 1);
+    assert_eq!(
+        report["findings"],
+        serde_json::json!([{
+            "severity": "warning",
+            "code": "W-RUN-016",
+            "block": "cgroup-scope",
+            "subject": null,
+            "message": message,
+            "fix": fix,
+        }])
+    );
+    assert_eq!(report["cgroup_host"]["open_files"]["soft"], 1024);
+    let text = stderr(&output);
+    assert!(text.lines().any(|line| line == stderr_line), "{text}");
+    assert!(text.lines().any(|line| line == block_line), "{text}");
+
+    let text_run = doctor_with_open_files(home.path(), project.path(), false, 1024);
+    assert_eq!(text_run.status.code(), Some(0), "{}", stderr(&text_run));
+    let (out, err) = (stdout(&text_run), stderr(&text_run));
+    assert_eq!(
+        err.lines()
+            .filter(|line| line.contains("W-RUN-016"))
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(err.lines().any(|line| line == stderr_line), "{err}");
+    assert!(out.lines().any(|line| line == block_line), "{out}");
+    let tally = out
+        .lines()
+        .find(|line| line.contains(" passed, "))
+        .unwrap_or_else(|| panic!("no tally in:\n{out}"));
+    assert!(
+        tally.ends_with(" checks passed, 0 errors found, 1 warning."),
+        "{tally}"
+    );
+    let (_, fixes) = text_tally(&out);
+    assert_eq!(fixes, vec![fix.clone()], "{out}");
+
+    if hard_limit.is_none_or(|hard| hard >= 65_536) {
+        let quiet = doctor_with_open_files(home.path(), project.path(), true, 65_536);
+        let report = document(&quiet);
+        assert_consistent(&quiet, &report);
+        assert_eq!(report["warnings"], 0);
+        assert_eq!(report["findings"], serde_json::json!([]));
+        assert_eq!(report["cgroup_host"]["open_files"]["soft"], 65_536);
+        let text = stderr(&quiet);
+        assert!(!text.contains("W-RUN-016"), "{text}");
+        let quiet_line = format!("  open files: 65536 (hard {hard})");
+        assert!(text.lines().any(|line| line == quiet_line), "{text}");
+        assert!(text.ends_with("All checks passed.\n"), "{text}");
+    }
+}
+
+/// S7b: a session bus address naming a socket that does not exist is no reachable bus.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_bus_address_naming_a_missing_socket_is_unreachable() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    write_manifest(project.path(), "artifacts: []\n");
+    let missing = home.path().join("nonexistent");
+    let address = format!("unix:path={}", missing.display());
+    let output = doctor(
+        home.path(),
+        project.path(),
+        true,
+        &[("DBUS_SESSION_BUS_ADDRESS", address.as_str())],
+    );
+    let report = document(&output);
+    assert_consistent(&output, &report);
+    assert_eq!(report["cgroup_host"]["session_bus"], false, "{report:#}");
+}
+
 /// The text form's tally numbers and its `Fix:` lines, in order.
 fn text_tally(text: &str) -> (Vec<u64>, Vec<String>) {
     let tally = text

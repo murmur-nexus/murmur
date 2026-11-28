@@ -117,6 +117,14 @@ pub const W_RUN_014: &str = "W-RUN-014";
 /// did. Printed by `mur doctor --programs`, once per program.
 pub const W_RUN_015: &str = "W-RUN-015";
 
+/// `mur doctor` read a soft open-file limit (`RLIMIT_NOFILE`) below 65,536: a launcher started
+/// with it runs out of file descriptors with a few hundred capsules in flight.
+///
+/// Counted in the doctor tally, and nothing is refused: the verdict stays `ready` and the exit
+/// status `0`. An unlimited or unreadable limit is silent. Printed by `mur doctor`, once per
+/// project; `mur run` does not print it.
+pub const W_RUN_016: &str = "W-RUN-016";
+
 /// Builds the doc link for a `W-RUN-*` code, e.g. `.../diagnostics/#w-run-001`.
 pub fn runtime_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -132,7 +140,7 @@ mod tests {
     fn every_code_is_unique_and_well_formed() {
         let codes = [
             W_RUN_001, W_RUN_002, W_RUN_003, W_RUN_004, W_RUN_007, W_RUN_008, W_RUN_009, W_RUN_010,
-            W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015,
+            W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016,
         ];
         for code in codes {
             assert!(code.starts_with("W-RUN-"), "malformed code: {code}");

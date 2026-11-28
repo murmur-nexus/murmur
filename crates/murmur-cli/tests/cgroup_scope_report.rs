@@ -202,6 +202,20 @@ fn step(out: &Path, name: &str) -> Run {
     }
 }
 
+/// The text after `prefix` on the first line starting with it, joined with the four-space
+/// indented command lines that follow it: a fix as `mur doctor` and `mur run` print it.
+fn text_after(text: &str, prefix: &str) -> Option<String> {
+    let mut lines = text.lines().skip_while(|line| !line.starts_with(prefix));
+    let first = lines.next()?.strip_prefix(prefix)?;
+    let commands = lines.take_while(|line| line.starts_with("    "));
+    Some(
+        std::iter::once(first)
+            .chain(commands)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// The four invocations, run one after another by one shell inside one construction, so they
 /// share one cgroup and a reason naming its path names the same path in each.
 const IN_ONE_SCOPE: &str = r#"
@@ -314,14 +328,6 @@ fn a_read_only_cgroup_hierarchy_is_reported_as_the_refusal_it_causes() {
         "{}",
         doctor.all()
     );
-    assert!(
-        doctor
-            .stdout
-            .lines()
-            .any(|line| line.starts_with("Fix: give `mur` a delegated cgroup v2 scope")),
-        "{}",
-        doctor.all()
-    );
     assert_eq!(doctor.code, Some(1), "{}", doctor.all());
 
     let launch = step(out.path(), "launch");
@@ -330,6 +336,24 @@ fn a_read_only_cgroup_hierarchy_is_reported_as_the_refusal_it_causes() {
         launch.stderr.contains("error[E-RUN-012]"),
         "{}",
         launch.all()
+    );
+    // Doctor's `Fix:` for E-RUN-012 is the fix the refusal carries as its hint.
+    let hint = text_after(&launch.stderr, "  hint: ")
+        .unwrap_or_else(|| panic!("the refusal carries no hint:\n{}", launch.all()));
+    let doctor_fixes: Vec<String> = doctor
+        .stdout
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("Fix: "))
+        .filter_map(|(index, _)| {
+            let rest: Vec<&str> = doctor.stdout.lines().skip(index).collect();
+            text_after(&rest.join("\n"), "Fix: ")
+        })
+        .collect();
+    assert!(
+        doctor_fixes.contains(&hint),
+        "doctor's fixes {doctor_fixes:#?} do not hold the launch's hint {hint:?}:\n{}",
+        doctor.all()
     );
     assert!(
         launch.stderr.contains(&format!("({reason})")),

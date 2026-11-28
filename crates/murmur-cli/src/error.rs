@@ -1751,21 +1751,43 @@ mod tests {
         );
     }
 
-    /// A refusal whose facts looked delegated keeps the generic fix, verbatim.
+    /// A refusal on a host that looked ready names the route that looked usable, and a system
+    /// unit's multi-line fix renders as the hint's sentence and its indented commands.
     #[test]
-    fn e_run_012_keeps_the_generic_fix_when_the_host_looked_ready() {
-        let generic = "the systemd user unit `mur` runs under needs `Delegate=yes` for memory, \
-                       pids, cpu and io \u{2014} see \
-                       https://docs.murmur.nexus/reference/resource-limits/#platform-behavior";
+    fn e_run_012_on_a_host_that_looked_ready_names_the_route_and_the_units_fix() {
+        let cause = "a session bus reaches the systemd user manager (user@1000.service), which \
+                     delegates memory, pids, cpu, so the step named above is what failed";
+        let fix = "give launcher.service Delegate=yes, then restart it (see \
+                   https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):\n    \
+                   sudo mkdir -p /etc/systemd/system/launcher.service.d\n    printf \
+                   \"[Service]\\nDelegate=yes\\nLimitNOFILE=65536\\n\" | sudo tee \
+                   /etc/systemd/system/launcher.service.d/delegate.conf\n    sudo systemctl \
+                   daemon-reload && sudo systemctl restart launcher.service";
         let cli = CliError::from(RuntimeError::CgroupDelegationUnavailable {
             reason: "could not create /sys/fs/cgroup/x: Read-only file system (os error 30)"
                 .to_string(),
-            cause: "the cgroups mur reads look delegated to uid 1000, so the operation named \
-                    above is what failed"
-                .to_string(),
-            fix: generic.to_string(),
+            cause: cause.to_string(),
+            fix: fix.to_string(),
         });
-        assert_eq!(cli.hint.as_deref(), Some(generic));
+        assert_eq!(cli.code, E_RUN_012);
+        assert_eq!(cli.hint.as_deref(), Some(fix));
+        assert!(
+            cli.message.contains(&format!("; this host: {cause}; ")),
+            "{}",
+            cli.message
+        );
+        let rendered = cli.to_string();
+        assert!(
+            rendered.ends_with(
+                "\n  hint: give launcher.service Delegate=yes, then restart it (see \
+                 https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):\n    \
+                 sudo mkdir -p /etc/systemd/system/launcher.service.d\n    printf \
+                 \"[Service]\\nDelegate=yes\\nLimitNOFILE=65536\\n\" | sudo tee \
+                 /etc/systemd/system/launcher.service.d/delegate.conf\n    sudo systemctl \
+                 daemon-reload && sudo systemctl restart launcher.service"
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]
