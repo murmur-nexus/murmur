@@ -170,18 +170,6 @@ pub(crate) fn table_bytes_from(bpe: &tiktoken_rs::CoreBPE) -> Vec<u8> {
     out
 }
 
-/// Lowercase hex sha256 of `bytes`.
-fn sha256_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
-}
-
 /// Why [`MappedTable::open`] did not trust a table file. Each check is made before anything past
 /// it is read; a refused file is never counted with.
 #[derive(Debug)]
@@ -410,7 +398,7 @@ impl MappedTable {
                 actual,
             });
         }
-        let digest = sha256_hex(bytes);
+        let digest = murmur_artifact::sha256_hex(bytes);
         if digest != CL100K_TABLE_SHA256 {
             return Err(TableRefusal::Digest {
                 path: at(),
@@ -672,7 +660,12 @@ mod tests {
         let bytes = table_bytes();
         let _ = std::io::Write::write_all(
             &mut std::io::stdout(),
-            format!("{} bytes, sha256 {}\n", bytes.len(), sha256_hex(bytes)).as_bytes(),
+            format!(
+                "{} bytes, sha256 {}\n",
+                bytes.len(),
+                murmur_artifact::sha256_hex(bytes)
+            )
+            .as_bytes(),
         );
     }
 
@@ -681,7 +674,7 @@ mod tests {
     fn the_table_digest_is_pinned() {
         let again = table_bytes_from(built());
         assert!(again == table_bytes(), "two builds of the table differ");
-        assert_eq!(sha256_hex(&again), CL100K_TABLE_SHA256);
+        assert_eq!(murmur_artifact::sha256_hex(&again), CL100K_TABLE_SHA256);
         assert_eq!(
             shared_table_path(Path::new("/h/.murmur")),
             PathBuf::from(format!(
@@ -1012,14 +1005,8 @@ mod tests {
     }
 
     /// CPU of the calling thread, in milliseconds.
-    #[allow(unsafe_code)]
     fn thread_cpu_ms() -> f64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid, exclusively borrowed timespec for the call's duration.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
         ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6
     }
 

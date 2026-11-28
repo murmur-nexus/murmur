@@ -233,8 +233,9 @@ binary's facts out again, runs the interpreter and replaces the entry:
 - `~/.murmur` is outside every tree the capsule's commands can write. When it is inside,
   `mur run` neither reads nor writes `host_facts/`.
 
-`mur run` uses the file in `token_tables/` only when all of these hold, and otherwise builds the
-tables in its own process and writes the file again:
+`mur run` uses the file in `token_tables/` only when all of these hold. Otherwise it builds the
+tables in its own process and starts writing the file again, which a launch that exits first does
+not finish; `mur install` and `mur precompile` always rewrite a file that does not pass:
 
 - `token_tables/` is a real directory, not a symlink, and it is yours and owner-only.
 - The file is a regular file, not a symlink, and it is yours and owner-only.

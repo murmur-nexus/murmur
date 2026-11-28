@@ -91,6 +91,8 @@ escape-probe = []
 race-windows = []
 
 [dev-dependencies]
+# Dev-only: a thread CPU clock for the token table's preparation measurement.
+rustix = { version = "1", features = ["time"] }
 mur-roost = { path = "../mur-roost" }
 tempfile = "3"
 # Dev-only: hand-authored WAT component doubles for the hook-instantiation tests

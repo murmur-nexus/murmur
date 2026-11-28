@@ -6106,7 +6106,7 @@ static TOKEN_TABLE_BUILD_SPAWNS: std::sync::atomic::AtomicUsize =
 
 /// Builds the `cl100k_base` tables behind [`count_tokens`] on a `cl100k-build` thread of their
 /// own, at most once per process, unless the shared table file is present, which the first count
-/// maps in about a millisecond instead. Staging calls it only for a session whose manifest reads
+/// maps instead. Staging calls it only for a session whose manifest reads
 /// an exact count before the send or from a hook ([`crate::runtime::TokenDemand::Declared`]),
 /// where the build would otherwise delay the first count; started at staging, it overlaps
 /// artifact loading. A [`count_tokens`] call that arrives mid-build blocks on the `LazyLock`
