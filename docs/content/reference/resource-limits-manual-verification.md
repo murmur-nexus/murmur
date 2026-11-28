@@ -641,7 +641,7 @@ env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/nonexistent-for-this-test \
 spawned:
 
 ```
-error[E-RUN-012]: this capsule can spawn subprocesses but no cgroup v2 scope could be created to bound them ({reason}); this host: {cause}; on Linux the runtime refuses to launch rather than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the systemd user delegation requirement at https://docs.murmur.nexus/reference/resource-limits/#platform-behavior
+error[E-RUN-012]: this capsule can spawn subprocesses but no cgroup v2 scope could be created to bound them ({reason}); this host: {cause}; on Linux the runtime refuses to launch rather than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the cgroup delegation requirement at https://docs.murmur.nexus/reference/resource-limits/#platform-behavior
   hint: {fix}
 ```
 

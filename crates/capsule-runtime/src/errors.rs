@@ -659,8 +659,8 @@ pub enum RuntimeError {
     #[error(
         "this capsule can spawn subprocesses but no cgroup v2 scope could be created to \
          bound them ({reason}); this host: {cause}; on Linux the runtime refuses to launch rather \
-         than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the systemd \
-         user delegation requirement at {}",
+         than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the cgroup \
+         delegation requirement at {}",
         RESOURCE_LIMITS_PLATFORM_URL
     )]
     CgroupDelegationUnavailable {

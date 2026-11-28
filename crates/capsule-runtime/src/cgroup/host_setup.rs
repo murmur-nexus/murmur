@@ -510,30 +510,13 @@ pub(super) fn session_bus_at(
     SessionBus { reachable, detail }
 }
 
-/// A D-Bus address value with its `%XX` escapes decoded, as a path. A `%` not followed by two hex
-/// digits is kept as written.
+/// A D-Bus address value with its `%XX` escapes decoded, as a path.
 #[cfg(target_os = "linux")]
 fn percent_decoded(value: &str) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let escape = (bytes[index] == b'%')
-            .then(|| bytes.get(index + 1..index + 3))
-            .flatten()
-            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        if let Some(byte) = escape {
-            decoded.push(byte);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    PathBuf::from(std::ffi::OsString::from_vec(decoded))
+    PathBuf::from(std::ffi::OsString::from_vec(
+        crate::resource_plane::percent_decode(value),
+    ))
 }
 
 /// `getrlimit(RLIMIT_NOFILE)`, `RLIM_INFINITY` as `None`.
@@ -1107,7 +1090,7 @@ mod tests {
         }
 
         /// The lookup with `DBUS_SESSION_BUS_ADDRESS` a `unix:path=` naming a file that does not
-        /// exist: the reproducer's `unix:path=/nonexistent`.
+        /// exist.
         fn missing_socket(&self) -> SessionBus {
             let address = format!("unix:path={}/nonexistent", self.runtime_text());
             session_bus_at(Some(OsStr::new(&address)), None, 0)
@@ -1465,10 +1448,10 @@ mod tests {
         .to_string()
     }
 
-    /// S1, S3, S4 and S5: the reproducer (a transient system unit without `Delegate=`, its
-    /// session bus address naming a socket that does not exist, the user manager delegating
-    /// everything), a transient unit whose parent enables nothing, a login session whose user
-    /// manager delegates too little, and a login session with no bus in both own-cgroup variants.
+    /// The full refusal text for a transient system unit without `Delegate=` (its session bus
+    /// address naming a socket that does not exist, the user manager delegating everything), a
+    /// transient unit whose parent enables nothing, a login session whose user manager delegates
+    /// too little, and a login session with no bus in both own-cgroup variants.
     #[test]
     fn the_four_host_cases_give_their_full_refusal_text() {
         let uid = uid();
@@ -1506,7 +1489,7 @@ mod tests {
 
         let cases = [
             (
-                "S1 system unit without Delegate",
+                "system unit without Delegate",
                 system.facts(Some(&system_own), root_owned, system.missing_socket()),
                 format!(
                     "mur runs in the system unit run-u83.service, whose cgroup \
@@ -1520,7 +1503,7 @@ mod tests {
                 fix_system_unit_text(&system_mount),
             ),
             (
-                "S3 transient unit whose parent enables nothing",
+                "transient unit whose parent enables nothing",
                 transient_facts,
                 format!(
                     "the cgroup above mur's ({transient_parent_path}) is delegated to uid {uid} \
@@ -1529,7 +1512,7 @@ mod tests {
                 fix_parent_for(&transient_parent_path),
             ),
             (
-                "S4 login session, user manager delegating memory and pids",
+                "login session, user manager delegating memory and pids",
                 session.facts(Some(&session_own), uid, session.bus()),
                 format!(
                     "this host's systemd user manager (user@{uid}.service) delegates only memory, \
@@ -1538,7 +1521,7 @@ mod tests {
                 FIX_USER_MANAGER.to_string(),
             ),
             (
-                "S5 login session with no bus, own cgroup this uid's",
+                "login session with no bus, own cgroup this uid's",
                 no_bus.facts(Some(&no_bus_own), uid, no_bus.no_bus()),
                 format!(
                     "mur runs in login session (session-3.scope) but no session bus reaches the \
@@ -1550,7 +1533,7 @@ mod tests {
                 FIX_NO_BUS.to_string(),
             ),
             (
-                "S5 login session with no bus, own cgroup another uid's",
+                "login session with no bus, own cgroup another uid's",
                 no_bus.facts(Some(&no_bus_own), root_owned, no_bus.no_bus()),
                 format!(
                     "mur runs in login session (session-3.scope) but no session bus reaches the \
@@ -1573,7 +1556,7 @@ mod tests {
                     "this capsule can spawn subprocesses but no cgroup v2 scope could be created \
                      to bound them ({REASON}); this host: {cause}; on Linux the runtime refuses \
                      to launch rather than run a subprocess tree with no aggregate \
-                     memory/pids/cpu ceiling \u{2014} see the systemd user delegation requirement \
+                     memory/pids/cpu ceiling \u{2014} see the cgroup delegation requirement \
                      at https://docs.murmur.nexus/reference/resource-limits/#platform-behavior"
                 ),
                 "{name}"
@@ -1581,11 +1564,12 @@ mod tests {
             for text in [&message, &found_fix] {
                 assert!(!text.contains(RETIRED_READY_PHRASE), "{name}: {text}");
                 assert!(!text.contains("systemd user unit"), "{name}: {text}");
+                assert!(!text.contains("systemd user delegation"), "{name}: {text}");
             }
         }
     }
 
-    /// S2: a named system unit gets a drop-in giving it `Delegate=yes`, and `mur doctor` prints
+    /// A named system unit gets a drop-in giving it `Delegate=yes`, and `mur doctor` prints
     /// the drop-in's commands under its `fix:` line.
     #[test]
     fn a_named_system_unit_without_delegate_gets_a_drop_in_fix() {
@@ -1724,7 +1708,7 @@ mod tests {
         assert_eq!(report.fix.as_deref(), Some(FIX_USER_MANAGER));
     }
 
-    /// S6: a session bus whose socket file exists but refused the launch's connection is read
+    /// A session bus whose socket file exists but refused the launch's connection is read
     /// again as no bus, so the refusal blames the unit, not the user manager it never reached.
     #[test]
     fn a_refusal_after_the_bus_failed_reads_the_host_as_having_no_bus() {
@@ -1785,7 +1769,7 @@ mod tests {
         );
     }
 
-    /// S7: the session bus lookup, every row of its detail table. Nothing is connected to and
+    /// The session bus lookup, every row of its detail table. Nothing is connected to and
     /// nothing is written.
     #[test]
     fn the_session_bus_lookup_checks_unix_paths_without_connecting() {
@@ -1835,6 +1819,15 @@ mod tests {
                 0,
                 true,
                 format!("DBUS_SESSION_BUS_ADDRESS is unix:path={d}/with%20space,guid=0123"),
+            ),
+            (
+                Some(format!("unix:path={d}/nonexistent;unix:path={d}/socket")),
+                None,
+                0,
+                true,
+                format!(
+                    "DBUS_SESSION_BUS_ADDRESS is unix:path={d}/nonexistent;unix:path={d}/socket"
+                ),
             ),
             (
                 Some("unix:abstract=/tmp/dbus-gone".to_string()),
@@ -1900,6 +1893,15 @@ mod tests {
                 0,
                 true,
                 format!("{d}/run/bus exists"),
+            ),
+            // A set but empty `XDG_RUNTIME_DIR` is used as given: `bus`, relative to the working
+            // directory.
+            (
+                None,
+                Some(Path::new("")),
+                0,
+                false,
+                "DBUS_SESSION_BUS_ADDRESS is unset and bus does not exist".to_string(),
             ),
             (
                 None,
@@ -2006,7 +2008,7 @@ mod tests {
         fixtures
     }
 
-    /// S8: over every fixture, io limit and user-manager request, no refusal says a cgroup looks
+    /// Over every fixture, io limit and user-manager request, no refusal says a cgroup looks
     /// or is delegated unless the facts show it, and the systemd user unit fix is named only for
     /// a process in a user manager's tree. The three ready causes and the setup-neutral fix,
     /// verbatim.
@@ -2115,7 +2117,7 @@ mod tests {
         );
     }
 
-    /// S10: the open-file decision table: the `open files:` line, whether `W-RUN-016` fires,
+    /// The open-file decision table: the `open files:` line, whether `W-RUN-016` fires,
     /// and which fix it names.
     #[test]
     fn open_file_limits_below_the_floor_warn_and_name_their_fix() {

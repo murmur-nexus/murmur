@@ -279,7 +279,7 @@ fn doctor_with_open_files(home: &Path, cwd: &Path, json: bool, soft: libc::rlim_
     command.output().unwrap()
 }
 
-/// S9: a soft open-file limit of 1024 is one counted `W-RUN-016` warning in both forms, with the
+/// A soft open-file limit of 1024 is one counted `W-RUN-016` warning in both forms, with the
 /// verdict still `ready` and the exit status `0`; at 65536 there is none.
 #[cfg(target_os = "linux")]
 #[test]
@@ -357,22 +357,26 @@ fn a_low_open_file_limit_is_one_counted_warning() {
     let (_, fixes) = text_tally(&out);
     assert_eq!(fixes, vec![fix.clone()], "{out}");
 
-    if hard_limit.is_none_or(|hard| hard >= 65_536) {
-        let quiet = doctor_with_open_files(home.path(), project.path(), true, 65_536);
-        let report = document(&quiet);
-        assert_consistent(&quiet, &report);
-        assert_eq!(report["warnings"], 0);
-        assert_eq!(report["findings"], serde_json::json!([]));
-        assert_eq!(report["cgroup_host"]["open_files"]["soft"], 65_536);
-        let text = stderr(&quiet);
-        assert!(!text.contains("W-RUN-016"), "{text}");
-        let quiet_line = format!("  open files: 65536 (hard {hard})");
-        assert!(text.lines().any(|line| line == quiet_line), "{text}");
-        assert!(text.ends_with("All checks passed.\n"), "{text}");
-    }
+    // The quiet half sets a soft limit of 65536, which needs a hard limit at least that high.
+    assert!(
+        hard_limit.is_none_or(|hard| hard >= 65_536),
+        "setting a soft open-file limit of 65536 needs a hard limit of at least 65536, and this \
+         one is {hard}"
+    );
+    let quiet = doctor_with_open_files(home.path(), project.path(), true, 65_536);
+    let report = document(&quiet);
+    assert_consistent(&quiet, &report);
+    assert_eq!(report["warnings"], 0);
+    assert_eq!(report["findings"], serde_json::json!([]));
+    assert_eq!(report["cgroup_host"]["open_files"]["soft"], 65_536);
+    let text = stderr(&quiet);
+    assert!(!text.contains("W-RUN-016"), "{text}");
+    let quiet_line = format!("  open files: 65536 (hard {hard})");
+    assert!(text.lines().any(|line| line == quiet_line), "{text}");
+    assert!(text.ends_with("All checks passed.\n"), "{text}");
 }
 
-/// S7b: a session bus address naming a socket that does not exist is no reachable bus.
+/// A session bus address naming a socket that does not exist is no reachable bus.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_session_bus_address_naming_a_missing_socket_is_unreachable() {
