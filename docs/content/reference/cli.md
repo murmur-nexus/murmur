@@ -1281,7 +1281,7 @@ Then a blank line, one `Fix:` line per error, and one per warning.
 First refusal: error[E-CAP-005]: this host cannot give the capsule's subprocess tree its own network namespace, so capabilities.network.allow cannot be enforced for it: unshare(CLONE_NEWUSER | CLONE_NEWNET) failed with ENOSPC (No space left on device). Likely cause: …
 
 Fix: make this host able to create the capsule's network namespace — see https://docs.murmur.nexus/reference/diagnostics/#e-cap-005
-Fix: give `mur` a delegated cgroup v2 scope: …
+Fix: `mur` needs a cgroup delegated to its uid with memory, pids, cpu and io: …
 ```
 
 ### `mur doctor --json` { #mur-doctor-json }
@@ -1356,7 +1356,7 @@ lines: errors in print order, then warnings in print order. When `verdict` is `r
 | `harness` | [`Process harness`](#doctor-process-harness) |
 | `resources` | [`W-RUN-010`](diagnostics.md#w-run-010) |
 | `wit-level` | [`WIT level`](#doctor-interface-versions): [`W-REG-003`](diagnostics.md#w-reg-003) |
-| `cgroup-scope` | [`Cgroup scope`](#doctor-cgroup-scope): `E-RUN-012` |
+| `cgroup-scope` | [`Cgroup scope`](#doctor-cgroup-scope): `E-RUN-012`, [`W-RUN-016`](diagnostics.md#w-run-016) |
 | `runtime-directory` | [`Runtime directory`](#doctor-runtime-directory): [`E-IO-004`](diagnostics.md#e-io-004) |
 | `host-paths` | [`Host paths`](#doctor-host-paths): [`E-CFG-004`](diagnostics.md#e-cfg-004) |
 | `programs` | [`Programs`](#doctor-programs): [`W-RUN-015`](diagnostics.md#w-run-015) |
@@ -1465,7 +1465,7 @@ refused document have no `cgroup_host` key.
 | `cgroup_host.delegated_parent.adopts` | boolean | Whether a launch adopts the parent |
 | `cgroup_host.delegated_parent.reason` | string or `null` | Why not: the `delegated parent: not adopted` reason; `null` when `adopts` |
 | `cgroup_host.own_controllers` | array of strings | `mur`'s own `cgroup.controllers` |
-| `cgroup_host.session_bus` | boolean | Whether a session bus is reachable |
+| `cgroup_host.session_bus` | boolean | Whether a session bus is reachable, by the check in the `<how>` table of [Cgroup scope](#doctor-cgroup-scope) |
 | `cgroup_host.user_manager` | object or `null` | The systemd user manager's cgroup; `null` when it does not exist |
 | `cgroup_host.user_manager.cgroup` | string | Its path under the cgroup2 mount |
 | `cgroup_host.user_manager.controllers` | array of strings | Its `cgroup.controllers`: what it can delegate to the scopes it creates |
@@ -1625,7 +1625,7 @@ Cgroup scope
   cgroup scope: unavailable — …
   host setup: cgroup /launcher — no delegated cgroup is reachable
   delegated parent: not adopted — parent does not enable memory,pids,cpu
-  open files: 1024 (hard 1048576)
+  open files: 1024 (hard 1048576) — below 65536, too few to launch many capsules at once
   cause: the cgroup above mur's (/sys/fs/cgroup) is delegated to uid 0 but does not enable memory, pids, cpu for its children
   fix: enable the controllers for the children of /sys/fs/cgroup, with no process left directly in it (see https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):
       echo "+memory +pids +cpu +io" > /sys/fs/cgroup/cgroup.subtree_control
@@ -1636,7 +1636,7 @@ Cgroup scope
 |---|---|---|
 | `host setup:` | always | `<setup> — <how>`, from the tables below |
 | `delegated parent:` | always | `would be adopted — <parent path>`, or `not adopted — <reason>`: the first check of [Delegated parent](resource-limits.md#delegated-parent) that fails |
-| `open files:` | always | `<soft> (hard <hard>)` of the open-file limit; `unlimited` for no limit |
+| `open files:` | always | `<soft> (hard <hard>)` of the open-file limit; `unlimited` for no limit. A finite soft limit below 65,536 adds ` — below 65536, too few to launch many capsules at once` and the warning [`W-RUN-016`](diagnostics.md#w-run-016) |
 | `cause:` | when a launch here gets no scope | Why, as found on this host; the same text `E-RUN-012` prints after `this host:` |
 | `fix:` | when a launch here gets no scope | The fix for that cause: a sentence, then each command on its own line. `mur doctor` prints it and runs nothing |
 
@@ -1653,14 +1653,31 @@ Cgroup scope
 | `<how>` | When |
 |---|---|
 | `a launch adopts the delegated parent <path>` | The [delegated parent](resource-limits.md#delegated-parent) passes every check |
-| `a launch asks the systemd user manager for a scope; it delegates <controllers>` | A session bus is reachable (`DBUS_SESSION_BUS_ADDRESS` is set, or `$XDG_RUNTIME_DIR/bus` exists, `/run/user/<uid>/bus` when `XDG_RUNTIME_DIR` is unset) and the user manager's cgroup exists. A launch gets its scope when `<controllers>` include memory, pids and cpu |
+| `a launch asks the systemd user manager for a scope; it delegates <controllers>` | A session bus is reachable, by the session bus table below, and the user manager's cgroup exists. A launch gets its scope when `<controllers>` include memory, pids and cpu |
 | `a launch builds under mur's own cgroup, delegated to uid <uid>` | `mur`'s own cgroup is owned by its uid and lists memory, pids and cpu |
 | `no delegated cgroup is reachable` | None of the above |
 
+The session bus is reachable when, checked without connecting:
+
+| `DBUS_SESSION_BUS_ADDRESS` | Reachable when |
+|---|---|
+| Set, not empty | One of its `;`-separated entries is a `unix:path=` whose socket exists, or uses any other transport (`unix:abstract=`, `tcp:` and the rest) |
+| Set, empty | Never |
+| Unset | `$XDG_RUNTIME_DIR/bus` exists; `/run/user/<uid>/bus` when `XDG_RUNTIME_DIR` is unset |
+
 On a host where a launch gets its scope there is no `cause:` or `fix:` line. When the capsule needs
-a scope and `cgroup scope:` reads `unavailable`, the `E-RUN-012` finding's `Fix:` is the `fix:`
-text; when the host lines show no cause, it is the generic delegation fix. Off Linux the block
-prints `host setup: not Linux — no cgroup scope is needed` in place of the three lines.
+a scope and `cgroup scope:` reads `unavailable`, the `E-RUN-012` finding's `Fix:` is the fix the
+`E-RUN-012` refusal carries as its `hint:`: the `fix:` text when the host lines show a cause, else
+the fix for the setup:
+
+| `<setup>` | `Fix:` when the host lines show no cause |
+|---|---|
+| `system unit (<name>)` | `Delegate=yes` on that unit: a drop-in for a named `.service` unit, a new `systemd-run -p Delegate=yes` unit for a transient `run-*` unit |
+| `systemd user manager (user@<n>.service)` | ``the systemd user unit `mur` runs under needs `Delegate=yes` for memory, pids, cpu and io — see …`` |
+| Any other | `` `mur` needs a cgroup delegated to its uid with memory, pids, cpu and io: `Delegate=yes` on the systemd unit it runs in, or a session bus to a systemd user manager that delegates them — see … `` |
+
+Off Linux the block prints `host setup: not Linux — no cgroup scope is needed` in place of the
+three lines.
 
 ### Runtime directory { #doctor-runtime-directory }
 

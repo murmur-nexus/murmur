@@ -9,11 +9,11 @@ use capsule_runtime::{
     check_interpreted_entrypoints_reachable, check_roost_health, check_staged_runtime_floor,
     declares_io_limit, detect_landlock_abi, doctor_runtime_dir, find_on_path,
     has_subprocess_route_at_staging, inspect_installed_profile, install_from_places,
-    landlock_doctor_lines, launch_host_report, preopen_reports, probe_scope,
-    profile_gap_remedy_parts, read_only_advisory_for, render_cgroup_scope, render_install,
-    render_launch_host, render_read_only, render_records_dir, render_routes, render_runtime_dir,
-    render_temp_dir, route_table, runtime_dir_inside_warning, served_wit_level,
-    undeclarable_runtime_pin_role, warn_on_gateway_endpoint_in_network_allow,
+    landlock_doctor_lines, launch_host_report, launch_refusal_cause_and_fix, open_files_warning,
+    preopen_reports, probe_scope, profile_gap_remedy_parts, read_only_advisory_for,
+    render_cgroup_scope, render_install, render_launch_host, render_read_only, render_records_dir,
+    render_routes, render_runtime_dir, render_temp_dir, route_table, runtime_dir_inside_warning,
+    served_wit_level, undeclarable_runtime_pin_role, warn_on_gateway_endpoint_in_network_allow,
     warn_on_interpreter_runtime_grants, warn_on_launch_only_gateway_credential,
     warn_on_secret_shaped_env_grants, warn_on_uncovered_routes, warn_on_unmetered_gateways,
     warn_on_unreachable_toolchain_helpers, warn_on_userns_restriction_disabled_host_wide,
@@ -905,12 +905,13 @@ fn report_routes(
 /// removing a child cgroup the way a launch does, then the host setup `host` read without
 /// privilege ([`render_launch_host`]): with its cause and fix when a launch here gets no scope.
 /// Printed for every project. Returns the `Fix:` for a capsule that `needs_scope` on a host that
-/// cannot give one, which `mur run` refuses with `E-RUN-012`: the host's fix when its facts found
-/// a cause, else the generic one.
+/// cannot give one, which `mur run` refuses with `E-RUN-012`: `refusal_fix`, the fix that refusal
+/// carries ([`launch_refusal_cause_and_fix`]).
 fn report_cgroup_scope(
     report: &CgroupScopeReport,
     host: &LaunchHostReport,
     needs_scope: bool,
+    refusal_fix: String,
 ) -> Option<String> {
     capsule_runtime::report_println!("Cgroup scope");
     capsule_runtime::report_println!("  {}", render_cgroup_scope(report));
@@ -929,18 +930,7 @@ fn report_cgroup_scope(
         );
     }
     capsule_runtime::report_println!();
-    refused.then(|| {
-        host.fix.clone().unwrap_or_else(|| {
-            concat!(
-                "give `mur` a delegated cgroup v2 scope: run it under a systemd user unit with \
-                 `Delegate=yes` for memory, pids, cpu and io (for example `systemd-run --user \
-                 --scope -p Delegate=yes mur run`), or `mur run` refuses this capsule with \
-                 E-RUN-012 \u{2014} see ",
-                murmur_artifact::docs_reference_url!("resource-limits/#platform-behavior")
-            )
-            .to_string()
-        })
-    })
+    refused.then_some(refusal_fix)
 }
 
 /// Prints the workdir subtrees `capabilities.filesystem.read_only` protects, and whether that
@@ -3493,11 +3483,31 @@ fn check_project(
         &project_root.join("workdir"),
     );
     capsule_runtime::report_println!();
+    // Read after the probe, which may have asked the systemd user manager for a scope, so the fix
+    // is the one a launch refused after that request would carry.
+    let (_, refusal_fix) = launch_refusal_cause_and_fix(declares_io_limit(&capability_policy));
     let cgroup_fix = report_cgroup_scope(
         &cgroup_probe.cgroup_scope,
         &cgroup_host,
         can_spawn_subprocess,
+        refusal_fix,
     );
+    // The open-file limit belongs to the shell or unit that starts the launcher, so it is checked
+    // for every project, whether or not the capsule needs a scope.
+    if let Some(warning) = open_files_warning(&cgroup_host.open_files) {
+        capsule_runtime::report_eprintln!(
+            "[mur doctor] warning[{}]: {}",
+            murmur_artifact::W_RUN_016,
+            warning.message
+        );
+        findings.warning(
+            murmur_artifact::W_RUN_016,
+            DoctorBlock::CgroupScope,
+            None,
+            warning.message,
+            warning.fix,
+        );
+    }
     findings.cgroup_host = Some(cgroup_host);
     if let Some(fix) = cgroup_fix {
         findings.coded(

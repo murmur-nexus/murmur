@@ -55,7 +55,7 @@ Cgroup scope
   cgroup scope: unavailable — cgroup controllers [cpu] are not delegated to /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/murmur-8065-0.scope; the unit `mur` runs under needs `Delegate=yes` (or `Delegate=memory pids cpu io`); no delegated parent was adopted: parent not owned by this uid
   host setup: login session (session-23.scope) — a launch asks the systemd user manager for a scope; it delegates memory, pids
   delegated parent: not adopted — parent not owned by this uid
-  open files: 1024 (hard 1048576)
+  open files: 1024 (hard 1048576) — below 65536, too few to launch many capsules at once
   cause: this host's systemd user manager (user@1000.service) delegates only memory, pids to the scopes it creates, and a launch needs memory, pids, cpu
   fix: give the systemd user manager memory, pids, cpu and io to delegate (see https://docs.murmur.nexus/reference/resource-limits/#platform-behavior), then restart it — the restart ends this user's running processes; on a desktop, log out and back in instead:
       sudo mkdir -p /etc/systemd/system/user@.service.d
@@ -64,14 +64,19 @@ Cgroup scope
   refused: `mur run` refuses this capsule here with E-RUN-012, because it can run a subprocess and no cgroup scope can be created to bound it
 ```
 
-The uid (`1000`), the session and the `murmur-<pid>-0.scope` name differ on your host.
+The uid (`1000`), the session and the `murmur-<pid>-0.scope` name differ on your host. Below the
+block, `mur doctor` warns about the open-file limit, and its tally counts the warning:
+
+```text
+[mur doctor] warning[W-RUN-016]: the open-file limit here is 1024 (hard 1048576), below 65536: a launcher started with it runs out of file descriptors with a few hundred capsules in flight
+```
 
 | Line | What it tells you |
 |---|---|
 | `cgroup scope:` | Whether a launch from this shell gets its scope |
 | `host setup:` | Where `mur` runs, and where a launch takes its scope from |
 | `delegated parent:` | Whether a launch would build under the cgroup above `mur`'s, and the first check that declines it |
-| `open files:` | The open-file limit of this shell, the subject of [Step 4](#open-files) |
+| `open files:` | The open-file limit of this shell, the subject of [Step 4](#open-files); below 65,536 it says so, and `mur doctor` warns with [`W-RUN-016`](../reference/diagnostics.md#w-run-016) |
 | `cause:` | Why a launch gets no scope here; printed only then |
 | `fix:` | The commands that fix that cause; `mur doctor` prints them and runs nothing |
 
@@ -84,7 +89,7 @@ mur run --task task.md
 
 ```text
 status:  failed
-error[E-RUN-012]: this capsule can spawn subprocesses but no cgroup v2 scope could be created to bound them (cgroup controllers [cpu] are not delegated to /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/murmur-8085-0.scope; the unit `mur` runs under needs `Delegate=yes` (or `Delegate=memory pids cpu io`); no delegated parent was adopted: parent not owned by this uid); this host: this host's systemd user manager (user@1000.service) delegates only memory, pids to the scopes it creates, and a launch needs memory, pids, cpu; on Linux the runtime refuses to launch rather than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the systemd user delegation requirement at https://docs.murmur.nexus/reference/resource-limits/#platform-behavior
+error[E-RUN-012]: this capsule can spawn subprocesses but no cgroup v2 scope could be created to bound them (cgroup controllers [cpu] are not delegated to /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/murmur-8085-0.scope; the unit `mur` runs under needs `Delegate=yes` (or `Delegate=memory pids cpu io`); no delegated parent was adopted: parent not owned by this uid); this host: this host's systemd user manager (user@1000.service) delegates only memory, pids to the scopes it creates, and a launch needs memory, pids, cpu; on Linux the runtime refuses to launch rather than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the cgroup delegation requirement at https://docs.murmur.nexus/reference/resource-limits/#platform-behavior
   hint: give the systemd user manager memory, pids, cpu and io to delegate (see https://docs.murmur.nexus/reference/resource-limits/#platform-behavior), then restart it — the restart ends this user's running processes; on a desktop, log out and back in instead:
     sudo mkdir -p /etc/systemd/system/user@.service.d
     printf "[Service]\nDelegate=memory pids cpu io\n" | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
@@ -163,7 +168,7 @@ Cgroup scope
   cgroup scope: delegated
   host setup: login session (session-36.scope) — a launch asks the systemd user manager for a scope; it delegates memory, pids, cpu, io
   delegated parent: not adopted — parent not owned by this uid
-  open files: 1024 (hard 1048576)
+  open files: 1024 (hard 1048576) — below 65536, too few to launch many capsules at once
 ```
 
 `delegated parent: not adopted` is expected here: a login session's parent cgroup is not yours to
@@ -343,6 +348,10 @@ mur doctor | grep "open files"
 
 `ulimit -n 65536` needs a hard limit of at least 65,536; `mur doctor`'s `open files:` line prints
 both. The raised limit lasts for that shell and what it starts.
+
+Below a soft limit of 65,536, `mur doctor` warns with
+[`W-RUN-016`](../reference/diagnostics.md#w-run-016), and its `Fix:` line names
+`LimitNOFILE=65536` and `ulimit -n 65536`. At 65,536 or above the warning is gone.
 
 ## Step 5 — watch the journal, conversation records and removed memory cgroups on long bursts { #long-bursts }
 

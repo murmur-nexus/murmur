@@ -202,6 +202,7 @@ section that explains it.
 | `W-RUN-013` | `mur doctor` could not tell whether a `transport: process` harness is logged in | [W-RUN-013](#w-run-013) |
 | `W-RUN-014` | The build cache holds an entry for the work folder's `Cargo.lock`, and it could not be seeded into the session | [W-RUN-014](#w-run-014) |
 | `W-RUN-015` | `mur doctor --programs` probed a program `capabilities.shell.allow` grants, and it cannot run in this capsule | [W-RUN-015](#w-run-015) |
+| `W-RUN-016` | `mur doctor` found a soft open-file limit below 65,536 | [W-RUN-016](#w-run-016) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -3925,6 +3926,35 @@ cause and its grant.
 
 Nothing is refused: `mur run` still launches, and a command naming the program fails as the probe
 did.
+
+### W-RUN-016 — an open-file limit too low for many launches at once { #w-run-016 }
+
+```text
+[mur doctor] warning[W-RUN-016]: the open-file limit here is 1024 (hard 1048576), below 65536: a launcher started with it runs out of file descriptors with a few hundred capsules in flight
+```
+
+**Fires when** [`mur doctor`](cli.md#doctor-cgroup-scope) reads a soft open-file limit
+(`RLIMIT_NOFILE`) that is finite and below 65,536. The line goes to stderr and the warning is
+counted. The finding's `block` is `cgroup-scope` and its `subject` is `null`. The check runs for
+every project, whether or not its capsule runs a subprocess, because the limit belongs to the shell
+or unit that starts the launcher. An unlimited or unreadable limit, and any host that is not Linux,
+gives no warning.
+
+**Why 65,536:** a launcher started at a soft limit of 1,024 failed at about 500 launches in flight.
+It holds about two descriptors per launch in flight, its pipes to each `mur run`. 65,536 is the
+value [Prepare a server for many capsules](../how-to/prepare-a-server-for-many-capsules.md#open-files)
+sets, so applying the fix silences the warning.
+
+**Fix:** raise the limit where the launcher starts. The `Fix:` line names the form the hard limit
+allows:
+
+| Hard limit | `Fix:` |
+|---|---|
+| Unlimited, or at least 65,536 | `raise it where the launcher starts: LimitNOFILE=65536 in its systemd unit, or ulimit -n 65536 in its shell — see …` |
+| Below 65,536 | `raise it where the launcher starts: LimitNOFILE=65536 in its systemd unit; ulimit -n 65536 needs a hard limit of at least 65536, and this one is <hard> — see …` |
+
+Nothing is refused: the verdict stays `ready` and the exit status `0`. `mur run` does not print
+this warning.
 
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 

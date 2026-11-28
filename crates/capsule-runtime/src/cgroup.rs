@@ -103,8 +103,8 @@ mod host_setup;
 mod parent;
 
 pub use host_setup::{
-    render_launch_host, DelegatedParentReport, HostSetup, LaunchHostReport, OpenFiles, ScopeSource,
-    UserManagerReport,
+    open_files_warning, render_launch_host, DelegatedParentReport, HostSetup, LaunchHostReport,
+    OpenFiles, OpenFilesWarning, ScopeSource, UserManagerReport, OPEN_FILES_FLOOR,
 };
 
 use crate::resources::HostResourceLimits;
@@ -2500,13 +2500,44 @@ pub fn launch_host_report(declares_io_limit: bool) -> LaunchHostReport {
     }
 }
 
+/// The cause and fix `E-RUN-012` carries for a launch refused here, for a capsule that does or
+/// does not declare `capabilities.resources.cgroup_io_bytes_per_sec`: the host's facts diagnosed
+/// as [`launch_host_report`] does, read again with the session bus unreachable when this process
+/// asked the systemd user manager for a scope and could not connect to its bus. Makes no request
+/// of its own: a process that made none is diagnosed as `mur doctor` diagnoses it. Off Linux, a
+/// cause saying no scope is needed and the setup-neutral fix.
+#[must_use]
+pub fn launch_refusal_cause_and_fix(declares_io_limit: bool) -> (String, String) {
+    #[cfg(target_os = "linux")]
+    {
+        let request = match SCOPE_ATTEMPT.get() {
+            None => host_setup::UserManagerRequest::NotMade,
+            Some(ScopeAttempt::NotCreated(reason)) => reason
+                .strip_prefix(NO_SESSION_BUS)
+                .map_or(host_setup::UserManagerRequest::Made, |error| {
+                    host_setup::UserManagerRequest::NoBus(error.to_string())
+                }),
+            Some(_) => host_setup::UserManagerRequest::Made,
+        };
+        host_setup::refusal_cause_and_fix(launch_host_facts(), declares_io_limit, &request)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = declares_io_limit;
+        (
+            "this host is not Linux, where no cgroup scope is needed".to_string(),
+            host_setup::FIX_ANY.to_string(),
+        )
+    }
+}
+
 /// `E-RUN-012` for a launch refused with `reason`: the cause found on this host and its fix
-/// beside it, from [`launch_host_report`] for the capsule's own `declares_io_limit`.
+/// beside it, from [`launch_refusal_cause_and_fix`] for the capsule's own `declares_io_limit`.
 pub(crate) fn delegation_unavailable(
     reason: String,
     declares_io_limit: bool,
 ) -> crate::errors::RuntimeError {
-    let (cause, fix) = host_setup::refusal_cause_and_fix(&launch_host_report(declares_io_limit));
+    let (cause, fix) = launch_refusal_cause_and_fix(declares_io_limit);
     crate::errors::RuntimeError::CgroupDelegationUnavailable { reason, cause, fix }
 }
 
@@ -2524,6 +2555,17 @@ const SCOPE_MOVE_DEADLINE: Duration = Duration::from_secs(30);
 /// How long a launch waits for systemd to answer `StopUnit` for a unit it gave up on.
 #[cfg(target_os = "linux")]
 const SCOPE_STOP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// What this process's one request for its own transient scope came to
+/// ([`move_self_into_own_systemd_scope`]); unset until the request is made. A refusal reads it
+/// without making one ([`launch_refusal_cause_and_fix`]).
+#[cfg(target_os = "linux")]
+static SCOPE_ATTEMPT: std::sync::OnceLock<ScopeAttempt> = std::sync::OnceLock::new();
+
+/// How a [`ScopeAttempt::NotCreated`] reason starts when the request could not connect to the
+/// session bus; the connection's error follows it.
+#[cfg(target_os = "linux")]
+const NO_SESSION_BUS: &str = "no systemd session bus: ";
 
 /// What asking systemd for this process's own transient scope came to.
 #[cfg(target_os = "linux")]
@@ -2640,7 +2682,6 @@ fn with_give_up(error: CgroupError, give_up: Option<String>) -> CgroupError {
 /// success, so the guard has to live here.
 #[cfg(target_os = "linux")]
 fn move_self_into_own_systemd_scope() -> &'static ScopeAttempt {
-    static SCOPE_ATTEMPT: std::sync::OnceLock<ScopeAttempt> = std::sync::OnceLock::new();
     SCOPE_ATTEMPT.get_or_init(|| {
         request_transient_scope(
             &transient_scope_unit_name(),
@@ -2807,7 +2848,7 @@ fn start_transient_scope(unit: &str, pids: &[u32]) -> Result<(), StartFailure> {
     zbus::block_on(async {
         let connection = zbus::Connection::session()
             .await
-            .map_err(|error| StartFailure::NoUnit(format!("no systemd session bus: {error}")))?;
+            .map_err(|error| StartFailure::NoUnit(format!("{NO_SESSION_BUS}{error}")))?;
         connection
             .call_method(
                 Some("org.freedesktop.systemd1"),
@@ -2850,7 +2891,7 @@ fn stop_transient_scope(unit: &str, deadline: Duration) -> Result<(), String> {
         zbus::block_on(async {
             let connection = zbus::Connection::session()
                 .await
-                .map_err(|error| format!("no systemd session bus: {error}"))?;
+                .map_err(|error| format!("{NO_SESSION_BUS}{error}"))?;
             match connection
                 .call_method(
                     Some("org.freedesktop.systemd1"),

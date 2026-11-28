@@ -654,13 +654,13 @@ pub enum RuntimeError {
     },
 
     /// `reason` is the failed operation's; `cause` and `fix` are what
-    /// [`crate::cgroup::launch_host_report`] found on this host, read before the launch moved
-    /// anywhere: the cause in the message, the fix as the CLI's hint.
+    /// [`crate::cgroup::launch_refusal_cause_and_fix`] found on this host, from facts read before
+    /// the launch moved anywhere: the cause in the message, the fix as the CLI's hint.
     #[error(
         "this capsule can spawn subprocesses but no cgroup v2 scope could be created to \
          bound them ({reason}); this host: {cause}; on Linux the runtime refuses to launch rather \
-         than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the systemd \
-         user delegation requirement at {}",
+         than run a subprocess tree with no aggregate memory/pids/cpu ceiling — see the cgroup \
+         delegation requirement at {}",
         RESOURCE_LIMITS_PLATFORM_URL
     )]
     CgroupDelegationUnavailable {

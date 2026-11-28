@@ -13,6 +13,8 @@
 //! so a refusal that comes after the process moved into a scope still describes where it started.
 
 #[cfg(target_os = "linux")]
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
@@ -27,12 +29,27 @@ const URL_PARENT: &str = murmur_artifact::docs_reference_url!("resource-limits/#
 /// The controllers a report names, in the order it names them.
 const NAMED_CONTROLLERS: &[&str] = &["memory", "pids", "cpu", "io"];
 
-/// `E-RUN-012`'s fix when no cause particular to this host was found.
-pub(crate) const FIX_GENERIC: &str = concat!(
+/// `E-RUN-012`'s fix for a process in a systemd user manager's tree when no cause particular to
+/// this host was found.
+#[cfg(target_os = "linux")]
+const FIX_GENERIC: &str = concat!(
     "the systemd user unit `mur` runs under needs `Delegate=yes` for memory, pids, cpu and io \
      \u{2014} see ",
     murmur_artifact::docs_reference_url!("resource-limits/#platform-behavior")
 );
+
+/// `E-RUN-012`'s fix when no cause particular to this host was found, for a process outside a
+/// systemd user manager's tree and a system unit, and off Linux.
+pub(super) const FIX_ANY: &str = concat!(
+    "`mur` needs a cgroup delegated to its uid with memory, pids, cpu and io: `Delegate=yes` on \
+     the systemd unit it runs in, or a session bus to a systemd user manager that delegates them \
+     \u{2014} see ",
+    murmur_artifact::docs_reference_url!("resource-limits/#platform-behavior")
+);
+
+/// The soft open-file limit below which `mur doctor` warns with `W-RUN-016`: the value the fix it
+/// prints sets, so applying the fix silences the warning.
+pub const OPEN_FILES_FLOOR: u64 = 65_536;
 
 #[cfg(target_os = "linux")]
 const FIX_NO_CGROUP_V2: &str = concat!(
@@ -137,6 +154,54 @@ pub struct OpenFiles {
     /// Whether `getrlimit` answered: with it, `None` above means unlimited.
     #[serde(skip)]
     pub read: bool,
+}
+
+impl OpenFiles {
+    /// Whether the soft limit was read, is finite and is below [`OPEN_FILES_FLOOR`].
+    #[must_use]
+    pub fn is_low(&self) -> bool {
+        self.read && self.soft.is_some_and(|soft| soft < OPEN_FILES_FLOOR)
+    }
+}
+
+/// `mur doctor`'s `W-RUN-016` for a low open-file limit: the warning's one-line message and its
+/// `Fix:` text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFilesWarning {
+    /// The warning's headline, naming the soft and hard limits.
+    pub message: String,
+    /// Where to raise the limit; names `ulimit -n` as a fix only when the hard limit allows it.
+    pub fix: String,
+}
+
+/// The `W-RUN-016` warning for `open_files`, `None` unless [`OpenFiles::is_low`].
+#[must_use]
+pub fn open_files_warning(open_files: &OpenFiles) -> Option<OpenFilesWarning> {
+    let soft = open_files.soft.filter(|_| open_files.is_low())?;
+    let hard = show_limit(open_files.hard);
+    let link = murmur_artifact::diagnostic_link(murmur_artifact::W_RUN_016);
+    let message = format!(
+        "the open-file limit here is {soft} (hard {hard}), below {OPEN_FILES_FLOOR}: a launcher \
+         started with it runs out of file descriptors with a few hundred capsules in flight"
+    );
+    let fix = if open_files.hard.is_none_or(|hard| hard >= OPEN_FILES_FLOOR) {
+        format!(
+            "raise it where the launcher starts: LimitNOFILE={OPEN_FILES_FLOOR} in its systemd \
+             unit, or ulimit -n {OPEN_FILES_FLOOR} in its shell \u{2014} see {link}"
+        )
+    } else {
+        format!(
+            "raise it where the launcher starts: LimitNOFILE={OPEN_FILES_FLOOR} in its systemd \
+             unit; ulimit -n {OPEN_FILES_FLOOR} needs a hard limit of at least \
+             {OPEN_FILES_FLOOR}, and this one is {hard} \u{2014} see {link}"
+        )
+    };
+    Some(OpenFilesWarning { message, fix })
+}
+
+/// A limit as the reports show it: the number, or `unlimited` for `RLIM_INFINITY`.
+fn show_limit(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "unlimited".to_string(), |n| n.to_string())
 }
 
 /// What [`diagnose`] found: `mur doctor --json`'s `cgroup_host`, and the lines of `mur doctor`'s
@@ -270,18 +335,21 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
     lines
 }
 
-/// The `open files:` line.
+/// The `open files:` line, saying so when the limit [`OpenFiles::is_low`].
 fn render_open_files(open_files: &OpenFiles) -> String {
     if !open_files.read {
         return "open files: unknown".to_string();
     }
-    let show =
-        |limit: Option<u64>| limit.map_or_else(|| "unlimited".to_string(), |n| n.to_string());
-    format!(
+    let line = format!(
         "open files: {} (hard {})",
-        show(open_files.soft),
-        show(open_files.hard)
-    )
+        show_limit(open_files.soft),
+        show_limit(open_files.hard)
+    );
+    if open_files.is_low() {
+        format!("{line} \u{2014} below {OPEN_FILES_FLOOR}, too few to launch many capsules at once")
+    } else {
+        line
+    }
 }
 
 /// The named controllers in `listed`, comma-space joined in [`NAMED_CONTROLLERS`]'s order, or
@@ -311,8 +379,8 @@ fn named_in(listed: &[String]) -> Vec<&'static str> {
 pub(super) struct HostFacts {
     /// The parent facts [`parent::decide`] reads.
     pub parent: ParentFacts,
-    /// Whether a session bus is reachable ([`session_bus_reachable`]).
-    pub session_bus: bool,
+    /// The session bus lookup ([`session_bus_at`]).
+    pub session_bus: SessionBus,
     /// The uid owning this process's own cgroup directory; `None` when it could not be read.
     pub own_owner: Option<u32>,
     /// The systemd user manager's cgroup and its `cgroup.controllers`, `None` when that directory
@@ -338,25 +406,117 @@ pub(super) fn read_host_facts() -> HostFacts {
         proc_self_cgroup.as_deref(),
         mount,
         euid,
-        session_bus_reachable(euid),
+        read_session_bus(euid),
         read_open_files(),
     )
 }
 
-/// Whether `zbus::Connection::session()`, which a launch's systemd request connects with, would
-/// find a bus address to connect to, asked without connecting: `DBUS_SESSION_BUS_ADDRESS` set and
-/// non-empty, or else `<runtime dir>/bus` exists, the runtime dir being `$XDG_RUNTIME_DIR` or,
-/// when that is unset, `/run/user/<euid>`.
+/// Whether a session bus is reachable, and what the lookup checked to say so.
 #[cfg(target_os = "linux")]
-fn session_bus_reachable(euid: u32) -> bool {
-    match std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
-        Some(address) => !address.is_empty(),
-        None => {
-            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-                .map_or_else(|| PathBuf::from(format!("/run/user/{euid}")), PathBuf::from);
-            std::fs::symlink_metadata(runtime_dir.join("bus")).is_ok()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SessionBus {
+    /// Whether the address a launch's systemd request connects to could be reached, as far as
+    /// can be told without connecting.
+    pub reachable: bool,
+    /// One clause naming what was checked, which the causes quote in parentheses.
+    pub detail: String,
+}
+
+/// [`session_bus_at`] for this process's `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`.
+#[cfg(target_os = "linux")]
+fn read_session_bus(euid: u32) -> SessionBus {
+    session_bus_at(
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        euid,
+    )
+}
+
+/// Whether `zbus::Connection::session()`, which a launch's systemd request connects with, would
+/// find a bus to connect to, asked without connecting: with `address` (the value of
+/// `DBUS_SESSION_BUS_ADDRESS`) set, whether one of its `;`-separated entries can be reached;
+/// unset, whether `<runtime dir>/bus` exists, the runtime dir being `runtime_dir`
+/// (`$XDG_RUNTIME_DIR`) or `/run/user/<euid>` when that is unset.
+///
+/// A `unix` entry with a `path=` key counts only when that path exists. Every other transport
+/// (`unix:abstract=`, `tcp:` and the rest) counts, because it cannot be checked without
+/// connecting. Reads metadata only: no socket is opened and nothing is written.
+#[cfg(target_os = "linux")]
+pub(super) fn session_bus_at(
+    address: Option<&OsStr>,
+    runtime_dir: Option<&OsStr>,
+    euid: u32,
+) -> SessionBus {
+    let Some(address) = address else {
+        let runtime_dir =
+            runtime_dir.map_or_else(|| PathBuf::from(format!("/run/user/{euid}")), PathBuf::from);
+        let bus = runtime_dir.join("bus");
+        let reachable = std::fs::symlink_metadata(&bus).is_ok();
+        let detail = if reachable {
+            format!("{} exists", bus.display())
+        } else {
+            format!(
+                "DBUS_SESSION_BUS_ADDRESS is unset and {} does not exist",
+                bus.display()
+            )
+        };
+        return SessionBus { reachable, detail };
+    };
+    if address.is_empty() {
+        return SessionBus {
+            reachable: false,
+            detail: "DBUS_SESSION_BUS_ADDRESS is set but empty".to_string(),
+        };
+    }
+    let value = address.to_string_lossy();
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut reachable = false;
+    for entry in value.split(';').filter(|entry| !entry.is_empty()) {
+        let Some((transport, keys)) = entry.split_once(':') else {
+            continue;
+        };
+        if transport.is_empty() {
+            continue;
+        }
+        let path = (transport == "unix")
+            .then(|| {
+                keys.split(',')
+                    .find_map(|pair| pair.strip_prefix("path="))
+                    .map(percent_decoded)
+            })
+            .flatten();
+        match path {
+            Some(path) if std::fs::symlink_metadata(&path).is_err() => missing.push(path),
+            _ => reachable = true,
         }
     }
+    let detail = if reachable {
+        format!("DBUS_SESSION_BUS_ADDRESS is {value}")
+    } else if missing.is_empty() {
+        format!(
+            "DBUS_SESSION_BUS_ADDRESS is {value}, which names no transport a launch can connect to"
+        )
+    } else {
+        let paths: Vec<String> = missing
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let verb = if paths.len() == 1 { "does" } else { "do" };
+        format!(
+            "DBUS_SESSION_BUS_ADDRESS is {value}, and {} {verb} not exist",
+            paths.join(", ")
+        )
+    };
+    SessionBus { reachable, detail }
+}
+
+/// A D-Bus address value with its `%XX` escapes decoded, as a path.
+#[cfg(target_os = "linux")]
+fn percent_decoded(value: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(
+        crate::resource_plane::percent_decode(value),
+    ))
 }
 
 /// `getrlimit(RLIMIT_NOFILE)`, `RLIM_INFINITY` as `None`.
@@ -385,7 +545,7 @@ pub(super) fn read_host_facts_at(
     proc_self_cgroup: Option<&str>,
     mount: PathBuf,
     euid: u32,
-    session_bus: bool,
+    session_bus: SessionBus,
     open_files: OpenFiles,
 ) -> HostFacts {
     let parent = parent::read_parent_facts_from(proc_self_cgroup, mount, euid);
@@ -518,7 +678,7 @@ pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHost
 
     let (scope_source, ready) = if decision.is_ok() {
         (ScopeSource::DelegatedParent, true)
-    } else if let (true, Some(lacks)) = (facts.session_bus, &user_manager_lacks) {
+    } else if let (true, Some(lacks)) = (facts.session_bus.reachable, &user_manager_lacks) {
         (ScopeSource::UserManager, lacks.is_empty())
     } else if facts.own_owner == Some(euid)
         && missing_controllers(&parent_facts.own_controllers, REQUIRED_CONTROLLERS).is_empty()
@@ -537,7 +697,7 @@ pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHost
         ready,
         delegated_parent: Some(delegated_parent),
         own_controllers: listed(&parent_facts.own_controllers),
-        session_bus: facts.session_bus,
+        session_bus: facts.session_bus.reachable,
         user_manager,
         missing: Vec::new(),
         cause: None,
@@ -603,22 +763,41 @@ fn cause_and_fix(
         }
         _ => {}
     }
-    if facts.session_bus {
+    let own = own_cgroup(facts);
+    if report.setup == HostSetup::SystemUnit && !own.delegated {
+        let unit = report.unit.as_deref().unwrap_or_default();
+        let unit_does = if own.owned {
+            "delegates too few controllers"
+        } else {
+            "does not delegate it"
+        };
+        let tail = match (facts.session_bus.reachable, &facts.user_manager) {
+            (false, _) => format!(
+                "no session bus reaches a systemd user manager ({})",
+                facts.session_bus.detail
+            ),
+            (true, Some((directory, controllers))) => format!(
+                "the systemd user manager a session bus reaches ({}) delegates {}",
+                unit_name(directory),
+                delegated_controllers(controllers)
+            ),
+            (true, None) => format!("no systemd user manager runs for uid {euid}"),
+        };
+        let cause = format!(
+            "mur runs in the system unit {unit}, whose cgroup {}, so the unit {unit_does}; no \
+             delegated parent was adopted ({decline_reason}), and {tail}",
+            own.phrase
+        );
+        return (own.missing, cause, fix_system_unit_for(unit, &mount));
+    }
+    if facts.session_bus.reachable {
         if let Some((directory, controllers)) = &facts.user_manager {
             let missing = missing_controllers(controllers, REQUIRED_CONTROLLERS);
-            let named = named_in(&listed(controllers));
-            let delegated = if named.is_empty() {
-                "no controllers".to_string()
-            } else {
-                format!("only {}", named.join(", "))
-            };
-            let unit = directory
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
             let cause = format!(
-                "this host's systemd user manager ({unit}) delegates {delegated} to the scopes it \
-                 creates, and a launch needs memory, pids, cpu"
+                "this host's systemd user manager ({}) delegates {} to the scopes it creates, and \
+                 a launch needs memory, pids, cpu",
+                unit_name(directory),
+                delegated_controllers(controllers)
             );
             return (missing, cause, FIX_USER_MANAGER.to_string());
         }
@@ -630,31 +809,97 @@ fn cause_and_fix(
         return (Vec::new(), cause, FIX_LINGER.to_string());
     }
     match report.setup {
-        HostSetup::SystemUnit => {
-            let cause = format!(
-                "mur runs in the system unit {}, whose cgroup is not delegated to uid {euid} \
-                 ({decline_reason}), and no session bus reaches a systemd user manager",
-                report.unit.as_deref().unwrap_or_default()
-            );
-            (Vec::new(), cause, fix_system_unit(&mount))
-        }
         HostSetup::UserManager | HostSetup::LoginSession => {
             let cause = format!(
-                "mur runs in {} but no session bus reaches the systemd user manager \
-                 (DBUS_SESSION_BUS_ADDRESS is unset and $XDG_RUNTIME_DIR/bus does not exist), and \
-                 its own cgroup is not delegated to uid {euid}",
-                report.setup_label()
+                "mur runs in {} but no session bus reaches the systemd user manager ({}), and its \
+                 own cgroup {}",
+                report.setup_label(),
+                facts.session_bus.detail,
+                own.phrase
             );
-            (Vec::new(), cause, FIX_NO_BUS.to_string())
+            (own.missing, cause, FIX_NO_BUS.to_string())
         }
         _ => {
             let cause = format!(
-                "mur's cgroup ({}) is not delegated to uid {euid}, no delegated parent was adopted \
-                 ({decline_reason}), and no session bus reaches a systemd user manager",
-                report.cgroup.as_deref().unwrap_or_default()
+                "mur's cgroup {}; no delegated parent was adopted ({decline_reason}), and no \
+                 session bus reaches a systemd user manager ({})",
+                own.phrase, facts.session_bus.detail
             );
-            (Vec::new(), cause, FIX_GENERIC.to_string())
+            (own.missing, cause, FIX_ANY.to_string())
         }
+    }
+}
+
+/// What the causes say about this process's own cgroup, read from its owner and its
+/// `cgroup.controllers`.
+#[cfg(target_os = "linux")]
+struct OwnCgroup {
+    /// `(<absolute path>) is …`: which uid owns it, and when the euid does, which of memory,
+    /// pids, cpu it does not list.
+    phrase: String,
+    /// Those unlisted controllers when the euid owns it, else none.
+    missing: Vec<String>,
+    /// Whether the euid owns it.
+    owned: bool,
+    /// Whether the euid owns it and it lists memory, pids and cpu.
+    delegated: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn own_cgroup(facts: &HostFacts) -> OwnCgroup {
+    let parent_facts = &facts.parent;
+    let euid = parent_facts.euid;
+    let path = display_path(&parent::under_mount(
+        &parent_facts.mount,
+        parent_facts.unified_path.as_deref().unwrap_or("/"),
+    ));
+    let lacks = missing_controllers(&parent_facts.own_controllers, REQUIRED_CONTROLLERS);
+    match facts.own_owner {
+        None => OwnCgroup {
+            phrase: format!("({path}) is not owned by uid {euid}"),
+            missing: Vec::new(),
+            owned: false,
+            delegated: false,
+        },
+        Some(owner) if owner != euid => OwnCgroup {
+            phrase: format!("({path}) is owned by uid {owner}, not uid {euid}"),
+            missing: Vec::new(),
+            owned: false,
+            delegated: false,
+        },
+        Some(_) => OwnCgroup {
+            phrase: format!(
+                "({path}) is owned by uid {euid} but does not list {}",
+                lacks.join(", ")
+            ),
+            delegated: lacks.is_empty(),
+            missing: lacks,
+            owned: true,
+        },
+    }
+}
+
+/// The last component of a cgroup directory: the user manager's unit name.
+#[cfg(target_os = "linux")]
+fn unit_name(directory: &Path) -> String {
+    directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// What a user manager whose `cgroup.controllers` is `controllers` delegates, as a cause words
+/// it: `no controllers`, `only <named>`, or every named controller when it lacks none a launch
+/// needs.
+#[cfg(target_os = "linux")]
+fn delegated_controllers(controllers: &str) -> String {
+    let named = named_in(&listed(controllers));
+    if named.is_empty() {
+        "no controllers".to_string()
+    } else if missing_controllers(controllers, REQUIRED_CONTROLLERS).is_empty() {
+        named.join(", ")
+    } else {
+        format!("only {}", named.join(", "))
     }
 }
 
@@ -668,7 +913,8 @@ fn fix_parent(parent_path: &str) -> String {
     )
 }
 
-/// The fix for a system unit whose cgroup is not delegated, for the cgroup2 hierarchy at `mount`.
+/// The fix for a system unit whose cgroup is not delegated, for the cgroup2 hierarchy at `mount`:
+/// a new transient unit with `Delegate=yes`.
 #[cfg(target_os = "linux")]
 fn fix_system_unit(mount: &str) -> String {
     format!(
@@ -682,27 +928,125 @@ fn fix_system_unit(mount: &str) -> String {
     )
 }
 
-/// The cause and fix `E-RUN-012` carries for a launch refused on the host `report` describes:
-/// the report's own when it is not ready, and when it is (the cgroups look delegated, so the
-/// operation itself failed: `EROFS`, `EBUSY`, a systemd give-up) a cause saying so and
-/// [`FIX_GENERIC`].
-#[must_use]
-pub(super) fn refusal_cause_and_fix(report: &LaunchHostReport) -> (String, String) {
-    match (&report.cause, &report.fix, report.setup) {
-        (Some(cause), Some(fix), _) => (cause.clone(), fix.clone()),
-        (_, _, HostSetup::NotLinux) => (
-            "this host is not Linux, where no cgroup scope is needed".to_string(),
-            FIX_GENERIC.to_string(),
-        ),
-        _ => (
-            format!(
-                "the cgroups mur reads look delegated to uid {}, so the operation named above is \
-                 what failed",
-                report.euid.unwrap_or_default()
-            ),
-            FIX_GENERIC.to_string(),
-        ),
+/// The fix for the system unit `unit` whose cgroup is not delegated, on the cgroup2 hierarchy at
+/// `mount`: a drop-in for a named `.service` unit ([`fix_named_unit`]); for a transient `run-*`
+/// unit or any other, a new transient unit with `Delegate=yes` ([`fix_system_unit`]).
+#[cfg(target_os = "linux")]
+fn fix_system_unit_for(unit: &str, mount: &str) -> String {
+    if unit.ends_with(".service") && !unit.starts_with("run-") {
+        fix_named_unit(unit)
+    } else {
+        fix_system_unit(mount)
     }
+}
+
+/// The fix for the named system unit `unit`: a drop-in giving it `Delegate=yes`, then a restart.
+#[cfg(target_os = "linux")]
+fn fix_named_unit(unit: &str) -> String {
+    format!(
+        "give {unit} Delegate=yes, then restart it (see {URL_PARENT}):\n    sudo mkdir -p \
+         /etc/systemd/system/{unit}.d\n    printf \
+         \"[Service]\\nDelegate=yes\\nLimitNOFILE=65536\\n\" | sudo tee \
+         /etc/systemd/system/{unit}.d/delegate.conf\n    sudo systemctl daemon-reload && sudo \
+         systemctl restart {unit}"
+    )
+}
+
+/// The fix `E-RUN-012` carries when the host looked ready, by the setup `report` names, on the
+/// cgroup2 hierarchy at `mount`: a system unit's own fix ([`fix_system_unit_for`]), the systemd
+/// user unit fix ([`FIX_GENERIC`]) for a process in a user manager's tree, else [`FIX_ANY`].
+#[cfg(target_os = "linux")]
+fn fix_for_setup(report: &LaunchHostReport, mount: &str) -> String {
+    match report.setup {
+        HostSetup::SystemUnit => {
+            fix_system_unit_for(report.unit.as_deref().unwrap_or_default(), mount)
+        }
+        HostSetup::UserManager => FIX_GENERIC.to_string(),
+        _ => FIX_ANY.to_string(),
+    }
+}
+
+/// What a launch's request to the systemd user manager for its own transient scope came to, as
+/// far as the refusal's cause depends on it.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UserManagerRequest {
+    /// No request was made.
+    NotMade,
+    /// The request could not connect to the session bus; the connection's error.
+    NoBus(String),
+    /// The request reached the bus, whatever systemd answered.
+    Made,
+}
+
+/// The cause and fix `E-RUN-012` carries for a launch refused on the host `facts` describe, for a
+/// capsule that does or does not declare an io limit, after the user-manager `request` the launch
+/// made.
+///
+/// When the report chose the user-manager route and the launch could not connect to its bus, the
+/// host is diagnosed again with the bus unreachable, so a stale socket or a dead address gets the
+/// cause of a missing bus. A report that is not ready gives its own cause and fix. A ready one
+/// names the route that looked usable, so the step the refusal names is what failed, with the fix
+/// for the setup ([`fix_for_setup`]).
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(super) fn refusal_cause_and_fix(
+    facts: &HostFacts,
+    declares_io_limit: bool,
+    request: &UserManagerRequest,
+) -> (String, String) {
+    let first = diagnose(facts, declares_io_limit);
+    let rediagnosed;
+    let (facts, report) = match request {
+        UserManagerRequest::NoBus(error) if first.scope_source == ScopeSource::UserManager => {
+            rediagnosed = HostFacts {
+                session_bus: SessionBus {
+                    reachable: false,
+                    detail: format!("a launch's connection to it failed: {error}"),
+                },
+                ..facts.clone()
+            };
+            (&rediagnosed, diagnose(&rediagnosed, declares_io_limit))
+        }
+        _ => (facts, first),
+    };
+    if let (Some(cause), Some(fix)) = (&report.cause, &report.fix) {
+        return (cause.clone(), fix.clone());
+    }
+    let euid = facts.parent.euid;
+    let cause = match report.scope_source {
+        ScopeSource::DelegatedParent => format!(
+            "the cgroup above mur's ({}) is delegated to uid {euid} and enables memory, pids, cpu \
+             for its children, so the step named above is what failed",
+            report
+                .delegated_parent
+                .as_ref()
+                .and_then(|parent| parent.path.as_deref())
+                .unwrap_or_default()
+        ),
+        ScopeSource::UserManager => format!(
+            "a session bus reaches the systemd user manager ({}), which delegates memory, pids, \
+             cpu, so the step named above is what failed",
+            facts
+                .user_manager
+                .as_ref()
+                .map(|(directory, _)| unit_name(directory))
+                .unwrap_or_default()
+        ),
+        ScopeSource::OwnCgroup => format!(
+            "mur's own cgroup ({}) is owned by uid {euid} and lists memory, pids, cpu, so the step \
+             named above is what failed",
+            display_path(&parent::under_mount(
+                &facts.parent.mount,
+                facts.parent.unified_path.as_deref().unwrap_or("/"),
+            ))
+        ),
+        ScopeSource::None => "no delegated cgroup is reachable".to_string(),
+    };
+    (
+        cause,
+        fix_for_setup(&report, &display_path(&facts.parent.mount)),
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -714,13 +1058,42 @@ mod tests {
     /// A cgroup tree under a temporary directory standing in for the cgroup2 mount.
     struct FakeRoot {
         dir: tempfile::TempDir,
+        /// Stands in for `$XDG_RUNTIME_DIR`, outside the cgroup tree.
+        runtime: tempfile::TempDir,
     }
 
     impl FakeRoot {
         fn new() -> Self {
             Self {
                 dir: tempfile::tempdir().expect("tempdir"),
+                runtime: tempfile::tempdir().expect("tempdir"),
             }
+        }
+
+        fn runtime_text(&self) -> String {
+            self.runtime.path().display().to_string()
+        }
+
+        /// The lookup with `DBUS_SESSION_BUS_ADDRESS` unset and a runtime dir holding no `bus`.
+        fn no_bus(&self) -> SessionBus {
+            session_bus_at(None, Some(self.runtime.path().as_os_str()), 0)
+        }
+
+        /// The lookup with `DBUS_SESSION_BUS_ADDRESS` a `unix:path=` naming a file that exists.
+        fn bus(&self) -> SessionBus {
+            let socket = self.runtime.path().join("session-socket");
+            std::fs::write(&socket, "").expect("write");
+            let address = format!("unix:path={}", socket.display());
+            let bus = session_bus_at(Some(OsStr::new(&address)), None, 0);
+            assert!(bus.reachable, "{bus:?}");
+            bus
+        }
+
+        /// The lookup with `DBUS_SESSION_BUS_ADDRESS` a `unix:path=` naming a file that does not
+        /// exist.
+        fn missing_socket(&self) -> SessionBus {
+            let address = format!("unix:path={}/nonexistent", self.runtime_text());
+            session_bus_at(Some(OsStr::new(&address)), None, 0)
         }
 
         fn mount(&self) -> PathBuf {
@@ -748,8 +1121,29 @@ mod tests {
             parent::under_mount(self.dir.path(), relative)
         }
 
-        /// The facts for a process in `own` (`None`: no `0::` line), as `euid`.
-        fn facts(&self, own: Option<&str>, euid: u32, session_bus: bool) -> HostFacts {
+        /// The facts for a process in `own` (`None`: no `0::` line), as `euid`, with a soft
+        /// open-file limit of 1024 and no hard limit.
+        fn facts(&self, own: Option<&str>, euid: u32, session_bus: SessionBus) -> HostFacts {
+            self.facts_with(
+                own,
+                euid,
+                session_bus,
+                OpenFiles {
+                    soft: Some(1024),
+                    hard: None,
+                    read: true,
+                },
+            )
+        }
+
+        /// [`Self::facts`] with `open_files` as given.
+        fn facts_with(
+            &self,
+            own: Option<&str>,
+            euid: u32,
+            session_bus: SessionBus,
+            open_files: OpenFiles,
+        ) -> HostFacts {
             let proc_self_cgroup = match own {
                 Some(path) => format!("0::{path}\n"),
                 None => "12:pids:/user.slice\n1:name=systemd:/user.slice\n".to_string(),
@@ -759,11 +1153,7 @@ mod tests {
                 self.mount(),
                 euid,
                 session_bus,
-                OpenFiles {
-                    soft: Some(1024),
-                    hard: None,
-                    read: true,
-                },
+                open_files,
             )
         }
     }
@@ -797,7 +1187,7 @@ mod tests {
         let root = FakeRoot::new();
         let own = login_session(&root, Some(""));
         let uid = uid();
-        let report = diagnose(&root.facts(Some(&own), uid, true), false);
+        let report = diagnose(&root.facts(Some(&own), uid, root.bus()), false);
         assert_eq!(report.setup, HostSetup::LoginSession);
         assert_eq!(report.unit.as_deref(), Some("session-3.scope"));
         assert_eq!(report.scope_source, ScopeSource::UserManager);
@@ -841,7 +1231,7 @@ mod tests {
         let root = FakeRoot::new();
         let own = login_session(&root, Some("memory pids\n"));
         let uid = uid();
-        let report = diagnose(&root.facts(Some(&own), uid, true), true);
+        let report = diagnose(&root.facts(Some(&own), uid, root.bus()), true);
         assert_eq!(report.scope_source, ScopeSource::UserManager);
         assert!(!report.ready);
         assert_eq!(report.missing, strings(&["cpu"]));
@@ -866,7 +1256,7 @@ mod tests {
         let own = format!("{manager}/app.slice/tmux-spawn-1.scope");
         root.file(&manager, "cgroup.controllers", "cpu io memory pids\n")
             .file(&own, "cgroup.controllers", "cpu io memory pids\n");
-        let report = diagnose(&root.facts(Some(&own), uid, true), true);
+        let report = diagnose(&root.facts(Some(&own), uid, root.bus()), true);
         assert_eq!(report.setup, HostSetup::UserManager);
         assert_eq!(report.unit, Some(format!("user@{uid}.service")));
         assert_eq!(report.scope_source, ScopeSource::UserManager);
@@ -888,7 +1278,11 @@ mod tests {
             lines[1].starts_with("delegated parent: not adopted \u{2014} "),
             "{lines:?}"
         );
-        assert_eq!(lines[2], "open files: 1024 (hard unlimited)");
+        assert_eq!(
+            lines[2],
+            "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many \
+             capsules at once"
+        );
         assert_eq!(lines.len(), 3, "{lines:?}");
     }
 
@@ -903,7 +1297,7 @@ mod tests {
     fn a_correct_delegated_parent_is_adopted_and_quiet() {
         let root = FakeRoot::new();
         delegated_root(&root, "memory pids cpu io\n", "memory pids cpu io\n");
-        let report = diagnose(&root.facts(Some("/launcher"), uid(), false), true);
+        let report = diagnose(&root.facts(Some("/launcher"), uid(), root.no_bus()), true);
         assert_eq!(report.setup, HostSetup::Other);
         assert_eq!(report.cgroup.as_deref(), Some("/launcher"));
         assert_eq!(report.scope_source, ScopeSource::DelegatedParent);
@@ -935,7 +1329,9 @@ mod tests {
                     "delegated parent: would be adopted \u{2014} {}",
                     root.mount_text()
                 ),
-                "open files: 1024 (hard unlimited)".to_string(),
+                "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many \
+                 capsules at once"
+                    .to_string(),
             ]
         );
     }
@@ -954,9 +1350,10 @@ mod tests {
                 "cgroup.controllers",
                 "memory pids cpu io\n",
             );
-        let euid = uid() + 1;
+        let uid = uid();
+        let euid = uid + 1;
         let report = diagnose(
-            &root.facts(Some("/system.slice/fake.service"), euid, false),
+            &root.facts(Some("/system.slice/fake.service"), euid, root.no_bus()),
             false,
         );
         assert_eq!(report.setup, HostSetup::SystemUnit);
@@ -970,34 +1367,861 @@ mod tests {
             parent.reason.as_deref(),
             Some("parent not owned by this uid")
         );
+        let (mount, runtime) = (root.mount_text(), root.runtime_text());
         assert_eq!(
-            report.cause.as_deref(),
-            Some(
-                format!(
-                    "mur runs in the system unit fake.service, whose cgroup is not delegated to \
-                     uid {euid} (parent not owned by this uid), and no session bus reaches a \
-                     systemd user manager"
-                )
-                .as_str()
-            )
+            report.cause,
+            Some(format!(
+                "mur runs in the system unit fake.service, whose cgroup \
+                 ({mount}/system.slice/fake.service) is owned by uid {uid}, not uid {euid}, so the \
+                 unit does not delegate it; no delegated parent was adopted (parent not owned by \
+                 this uid), and no session bus reaches a systemd user manager \
+                 (DBUS_SESSION_BUS_ADDRESS is unset and {runtime}/bus does not exist)"
+            ))
         );
+        assert_eq!(report.fix, Some(fix_named_unit_for("fake.service")));
+    }
+
+    /// `fix_system_unit`'s text, verbatim, for the cgroup2 hierarchy at `mount`.
+    fn fix_system_unit_text(mount: &str) -> String {
+        format!(
+            "run the launcher in a system unit with Delegate=yes as this user, moved into a leaf \
+             with the controllers enabled for its children (see \
+             https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):\n    sudo \
+             systemd-run --uid=$(id -u) --gid=$(id -g) -p Delegate=yes -p LimitNOFILE=65536 \
+             --wait --collect --pipe --setenv=HOME=$HOME --setenv=PATH=$PATH sh -c \
+             'U={mount}$(cut -d: -f3 /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \
+             \"$U/launcher/cgroup.procs\" && echo \"+memory +pids +cpu +io\" > \
+             \"$U/cgroup.subtree_control\" && exec \"$@\"' sh <launcher command>"
+        )
+    }
+
+    /// `fix_named_unit`'s text, verbatim, for `unit`.
+    fn fix_named_unit_for(unit: &str) -> String {
+        format!(
+            "give {unit} Delegate=yes, then restart it (see \
+             https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):\n    sudo \
+             mkdir -p /etc/systemd/system/{unit}.d\n    printf \
+             \"[Service]\\nDelegate=yes\\nLimitNOFILE=65536\\n\" | sudo tee \
+             /etc/systemd/system/{unit}.d/delegate.conf\n    sudo systemctl daemon-reload && \
+             sudo systemctl restart {unit}"
+        )
+    }
+
+    /// `/system.slice/<unit>` as mur's cgroup under `/system.slice`, a domain that enables every
+    /// controller, the unit's cgroup listing them. Every directory is the test user's, so a
+    /// process run as `uid() + 1` sees the tree a root-owned system unit has.
+    fn system_unit(root: &FakeRoot, unit: &str) -> String {
+        let own = format!("/system.slice/{unit}");
+        root.file("/system.slice", "cgroup.type", "domain\n")
+            .file(
+                "/system.slice",
+                "cgroup.subtree_control",
+                "memory pids cpu io\n",
+            )
+            .file(&own, "cgroup.controllers", "memory pids cpu io\n");
+        own
+    }
+
+    /// The systemd user manager of `euid`, its `cgroup.controllers` `delegates`.
+    fn user_manager_of(root: &FakeRoot, euid: u32, delegates: &str) {
+        root.file(
+            &format!("/user.slice/user-{euid}.slice/user@{euid}.service"),
+            "cgroup.controllers",
+            delegates,
+        );
+    }
+
+    /// The phrase no cause may use: it described every ready host as delegated. Split so that a
+    /// search of the tree for it finds no use.
+    const RETIRED_READY_PHRASE: &str = concat!("look", " delegated");
+
+    /// The reason the refusals in these tests carry.
+    const REASON: &str = "cgroup controllers [cpu] are not delegated to /x";
+
+    /// `E-RUN-012`'s message for a refusal with [`REASON`], `cause` and `fix`.
+    fn refusal_message(cause: &str, fix: &str) -> String {
+        crate::errors::RuntimeError::CgroupDelegationUnavailable {
+            reason: REASON.to_string(),
+            cause: cause.to_string(),
+            fix: fix.to_string(),
+        }
+        .to_string()
+    }
+
+    /// The full refusal text for a transient system unit without `Delegate=` (its session bus
+    /// address naming a socket that does not exist, the user manager delegating everything), a
+    /// transient unit whose parent enables nothing, a login session whose user manager delegates
+    /// too little, and a login session with no bus in both own-cgroup variants.
+    #[test]
+    fn the_four_host_cases_give_their_full_refusal_text() {
+        let uid = uid();
+        let root_owned = uid + 1;
+
+        let system = FakeRoot::new();
+        let system_own = system_unit(&system, "run-u83.service");
+        user_manager_of(&system, root_owned, "cpu io memory pids\n");
+        let (system_mount, system_runtime) = (system.mount_text(), system.runtime_text());
+
+        let transient = FakeRoot::new();
+        let transient_parent = "/system.slice/run-u83.service";
+        transient
+            .file(transient_parent, "cgroup.type", "domain\n")
+            .file(transient_parent, "cgroup.subtree_control", "")
+            .file(
+                &format!("{transient_parent}/launcher"),
+                "cgroup.controllers",
+                "",
+            );
+        let mut transient_facts = transient.facts(
+            Some(&format!("{transient_parent}/launcher")),
+            uid,
+            transient.no_bus(),
+        );
+        transient_facts.parent.grandparent_owner = Some(root_owned);
+        let transient_parent_path = format!("{}{transient_parent}", transient.mount_text());
+
+        let session = FakeRoot::new();
+        let session_own = login_session(&session, Some("memory pids\n"));
+
+        let no_bus = FakeRoot::new();
+        let no_bus_own = login_session(&no_bus, Some("cpu io memory pids\n"));
+        let (no_bus_mount, no_bus_runtime) = (no_bus.mount_text(), no_bus.runtime_text());
+
+        let cases = [
+            (
+                "system unit without Delegate",
+                system.facts(Some(&system_own), root_owned, system.missing_socket()),
+                format!(
+                    "mur runs in the system unit run-u83.service, whose cgroup \
+                     ({system_mount}/system.slice/run-u83.service) is owned by uid {uid}, not uid \
+                     {root_owned}, so the unit does not delegate it; no delegated parent was \
+                     adopted (parent not owned by this uid), and no session bus reaches a \
+                     systemd user manager (DBUS_SESSION_BUS_ADDRESS is \
+                     unix:path={system_runtime}/nonexistent, and {system_runtime}/nonexistent \
+                     does not exist)"
+                ),
+                fix_system_unit_text(&system_mount),
+            ),
+            (
+                "transient unit whose parent enables nothing",
+                transient_facts,
+                format!(
+                    "the cgroup above mur's ({transient_parent_path}) is delegated to uid {uid} \
+                     but does not enable memory, pids, cpu for its children"
+                ),
+                fix_parent_for(&transient_parent_path),
+            ),
+            (
+                "login session, user manager delegating memory and pids",
+                session.facts(Some(&session_own), uid, session.bus()),
+                format!(
+                    "this host's systemd user manager (user@{uid}.service) delegates only memory, \
+                     pids to the scopes it creates, and a launch needs memory, pids, cpu"
+                ),
+                FIX_USER_MANAGER.to_string(),
+            ),
+            (
+                "login session with no bus, own cgroup this uid's",
+                no_bus.facts(Some(&no_bus_own), uid, no_bus.no_bus()),
+                format!(
+                    "mur runs in login session (session-3.scope) but no session bus reaches the \
+                     systemd user manager (DBUS_SESSION_BUS_ADDRESS is unset and \
+                     {no_bus_runtime}/bus does not exist), and its own cgroup \
+                     ({no_bus_mount}{no_bus_own}) is owned by uid {uid} but does not list memory, \
+                     pids, cpu"
+                ),
+                FIX_NO_BUS.to_string(),
+            ),
+            (
+                "login session with no bus, own cgroup another uid's",
+                no_bus.facts(Some(&no_bus_own), root_owned, no_bus.no_bus()),
+                format!(
+                    "mur runs in login session (session-3.scope) but no session bus reaches the \
+                     systemd user manager (DBUS_SESSION_BUS_ADDRESS is unset and \
+                     {no_bus_runtime}/bus does not exist), and its own cgroup \
+                     ({no_bus_mount}{no_bus_own}) is owned by uid {uid}, not uid {root_owned}"
+                ),
+                FIX_NO_BUS.to_string(),
+            ),
+        ];
+        for (name, facts, cause, fix) in &cases {
+            let (found_cause, found_fix) =
+                refusal_cause_and_fix(facts, false, &UserManagerRequest::NotMade);
+            assert_eq!(&found_cause, cause, "{name}");
+            assert_eq!(&found_fix, fix, "{name}");
+            let message = refusal_message(&found_cause, &found_fix);
+            assert_eq!(
+                message,
+                format!(
+                    "this capsule can spawn subprocesses but no cgroup v2 scope could be created \
+                     to bound them ({REASON}); this host: {cause}; on Linux the runtime refuses \
+                     to launch rather than run a subprocess tree with no aggregate \
+                     memory/pids/cpu ceiling \u{2014} see the cgroup delegation requirement \
+                     at https://docs.murmur.nexus/reference/resource-limits/#platform-behavior"
+                ),
+                "{name}"
+            );
+            for text in [&message, &found_fix] {
+                assert!(!text.contains(RETIRED_READY_PHRASE), "{name}: {text}");
+                assert!(!text.contains("systemd user unit"), "{name}: {text}");
+                assert!(!text.contains("systemd user delegation"), "{name}: {text}");
+            }
+        }
+    }
+
+    /// A named system unit gets a drop-in giving it `Delegate=yes`, and `mur doctor` prints
+    /// the drop-in's commands under its `fix:` line.
+    #[test]
+    fn a_named_system_unit_without_delegate_gets_a_drop_in_fix() {
+        let root = FakeRoot::new();
+        let own = system_unit(&root, "launcher.service");
+        let uid = uid();
+        let euid = uid + 1;
+        let facts = root.facts(Some(&own), euid, root.no_bus());
+        let report = diagnose(&facts, false);
+        assert_eq!(report.setup, HostSetup::SystemUnit);
+        assert_eq!(report.unit.as_deref(), Some("launcher.service"));
+        assert!(!report.ready);
+        let fix = "give launcher.service Delegate=yes, then restart it (see \
+                   https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):\n    \
+                   sudo mkdir -p /etc/systemd/system/launcher.service.d\n    printf \
+                   \"[Service]\\nDelegate=yes\\nLimitNOFILE=65536\\n\" | sudo tee \
+                   /etc/systemd/system/launcher.service.d/delegate.conf\n    sudo systemctl \
+                   daemon-reload && sudo systemctl restart launcher.service";
+        assert_eq!(report.fix.as_deref(), Some(fix));
+        let (mount, runtime) = (root.mount_text(), root.runtime_text());
+        let cause = format!(
+            "mur runs in the system unit launcher.service, whose cgroup \
+             ({mount}/system.slice/launcher.service) is owned by uid {uid}, not uid {euid}, so the \
+             unit does not delegate it; no delegated parent was adopted (parent not owned by this \
+             uid), and no session bus reaches a systemd user manager (DBUS_SESSION_BUS_ADDRESS is \
+             unset and {runtime}/bus does not exist)"
+        );
+        assert_eq!(report.cause.as_deref(), Some(cause.as_str()));
+        assert_eq!(
+            refusal_cause_and_fix(&facts, false, &UserManagerRequest::NotMade),
+            (cause.clone(), fix.to_string())
+        );
+        let lines = render_launch_host(&report);
+        assert_eq!(
+            lines[lines.len() - 5..],
+            [
+                format!("cause: {cause}"),
+                "fix: give launcher.service Delegate=yes, then restart it (see \
+                 https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):"
+                    .to_string(),
+                "    sudo mkdir -p /etc/systemd/system/launcher.service.d".to_string(),
+                "    printf \"[Service]\\nDelegate=yes\\nLimitNOFILE=65536\\n\" | sudo tee \
+                 /etc/systemd/system/launcher.service.d/delegate.conf"
+                    .to_string(),
+                "    sudo systemctl daemon-reload && sudo systemctl restart launcher.service"
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// A system unit's cause names what its own cgroup lacks and ends with what the user-manager
+    /// route offers; a unit whose own cgroup is delegated is not blamed, and the user manager's
+    /// cause applies.
+    #[test]
+    fn a_system_unit_cause_names_its_cgroup_and_the_user_manager_route() {
+        let uid = uid();
+        let root_owned = uid + 1;
+
+        let too_few = FakeRoot::new();
+        let too_few_own = system_unit(&too_few, "run-u7.service");
+        too_few.file(&too_few_own, "cgroup.controllers", "memory\n");
+        let report = diagnose(
+            &too_few.facts(Some(&too_few_own), uid, too_few.no_bus()),
+            false,
+        );
+        assert_eq!(report.missing, strings(&["pids", "cpu"]));
+        assert_eq!(
+            report.cause,
+            Some(format!(
+                "mur runs in the system unit run-u7.service, whose cgroup \
+                 ({}/system.slice/run-u7.service) is owned by uid {uid} but does not list pids, \
+                 cpu, so the unit delegates too few controllers; no delegated parent was adopted \
+                 (parent is not a delegation boundary: its parent is also owned by this uid), and \
+                 no session bus reaches a systemd user manager (DBUS_SESSION_BUS_ADDRESS is unset \
+                 and {}/bus does not exist)",
+                too_few.mount_text(),
+                too_few.runtime_text()
+            ))
+        );
+        assert_eq!(
+            report.fix,
+            Some(fix_system_unit_text(&too_few.mount_text()))
+        );
+
+        let lacking = FakeRoot::new();
+        let lacking_own = system_unit(&lacking, "run-u7.service");
+        user_manager_of(&lacking, root_owned, "memory pids\n");
+        let report = diagnose(
+            &lacking.facts(Some(&lacking_own), root_owned, lacking.bus()),
+            false,
+        );
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+        assert_eq!(
+            report.cause,
+            Some(format!(
+                "mur runs in the system unit run-u7.service, whose cgroup \
+                 ({}/system.slice/run-u7.service) is owned by uid {uid}, not uid {root_owned}, so \
+                 the unit does not delegate it; no delegated parent was adopted (parent not owned \
+                 by this uid), and the systemd user manager a session bus reaches \
+                 (user@{root_owned}.service) delegates only memory, pids",
+                lacking.mount_text()
+            ))
+        );
+
+        let absent = FakeRoot::new();
+        let absent_own = system_unit(&absent, "run-u7.service");
+        let report = diagnose(
+            &absent.facts(Some(&absent_own), root_owned, absent.bus()),
+            false,
+        );
+        assert_eq!(
+            report.cause,
+            Some(format!(
+                "mur runs in the system unit run-u7.service, whose cgroup \
+                 ({}/system.slice/run-u7.service) is owned by uid {uid}, not uid {root_owned}, so \
+                 the unit does not delegate it; no delegated parent was adopted (parent not owned \
+                 by this uid), and no systemd user manager runs for uid {root_owned}",
+                absent.mount_text()
+            ))
+        );
+
+        let delegated = FakeRoot::new();
+        let delegated_own = system_unit(&delegated, "run-u7.service");
+        user_manager_of(&delegated, uid, "memory pids\n");
+        let report = diagnose(
+            &delegated.facts(Some(&delegated_own), uid, delegated.bus()),
+            false,
+        );
+        assert_eq!(
+            report.cause,
+            Some(format!(
+                "this host's systemd user manager (user@{uid}.service) delegates only memory, \
+                 pids to the scopes it creates, and a launch needs memory, pids, cpu"
+            ))
+        );
+        assert_eq!(report.fix.as_deref(), Some(FIX_USER_MANAGER));
+    }
+
+    /// A session bus whose socket file exists but refused the launch's connection is read
+    /// again as no bus, so the refusal blames the unit, not the user manager it never reached.
+    #[test]
+    fn a_refusal_after_the_bus_failed_reads_the_host_as_having_no_bus() {
+        let root = FakeRoot::new();
+        let own = system_unit(&root, "run-u83.service");
+        let uid = uid();
+        let euid = uid + 1;
+        user_manager_of(&root, euid, "cpu io memory pids\n");
+        let facts = root.facts(Some(&own), euid, root.bus());
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+        assert!(report.ready);
         let mount = root.mount_text();
         assert_eq!(
-            report.fix.as_deref(),
-            Some(
+            refusal_cause_and_fix(
+                &facts,
+                false,
+                &UserManagerRequest::NoBus("Connection refused (os error 111)".to_string())
+            ),
+            (
                 format!(
-                    "run the launcher in a system unit with Delegate=yes as this user, moved into \
-                     a leaf with the controllers enabled for its children (see \
-                     https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):\n    \
-                     sudo systemd-run --uid=$(id -u) --gid=$(id -g) -p Delegate=yes -p \
-                     LimitNOFILE=65536 --wait --collect --pipe --setenv=HOME=$HOME \
-                     --setenv=PATH=$PATH sh -c 'U={mount}$(cut -d: -f3 /proc/self/cgroup); mkdir \
-                     -p \"$U/launcher\" && echo $$ > \"$U/launcher/cgroup.procs\" && echo \
-                     \"+memory +pids +cpu +io\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
-                     <launcher command>"
-                )
-                .as_str()
+                    "mur runs in the system unit run-u83.service, whose cgroup \
+                     ({mount}/system.slice/run-u83.service) is owned by uid {uid}, not uid \
+                     {euid}, so the unit does not delegate it; no delegated parent was adopted \
+                     (parent not owned by this uid), and no session bus reaches a systemd user \
+                     manager (a launch's connection to it failed: Connection refused (os error \
+                     111))"
+                ),
+                fix_system_unit_text(&mount)
             )
+        );
+        for request in [UserManagerRequest::Made, UserManagerRequest::NotMade] {
+            assert_eq!(
+                refusal_cause_and_fix(&facts, false, &request),
+                (
+                    format!(
+                        "a session bus reaches the systemd user manager (user@{euid}.service), \
+                         which delegates memory, pids, cpu, so the step named above is what \
+                         failed"
+                    ),
+                    fix_system_unit_text(&mount)
+                ),
+                "{request:?}"
+            );
+        }
+
+        // A failed connection changes nothing when the report did not choose the user manager.
+        let adopted = FakeRoot::new();
+        delegated_root(&adopted, "memory pids cpu io\n", "memory pids cpu io\n");
+        let facts = adopted.facts(Some("/launcher"), uid, adopted.bus());
+        assert_eq!(
+            refusal_cause_and_fix(
+                &facts,
+                false,
+                &UserManagerRequest::NoBus("Connection refused (os error 111)".to_string())
+            ),
+            refusal_cause_and_fix(&facts, false, &UserManagerRequest::NotMade)
+        );
+    }
+
+    /// The session bus lookup, every row of its detail table. Nothing is connected to and
+    /// nothing is written.
+    #[test]
+    fn the_session_bus_lookup_checks_unix_paths_without_connecting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let d = dir.path().display().to_string();
+        std::fs::write(dir.path().join("socket"), "").expect("write");
+        std::fs::write(dir.path().join("with space"), "").expect("write");
+        std::fs::create_dir(dir.path().join("run")).expect("mkdir");
+        std::fs::write(dir.path().join("run").join("bus"), "").expect("write");
+        std::fs::create_dir(dir.path().join("empty-run")).expect("mkdir");
+        let before = snapshot(dir.path());
+        let run = dir.path().join("run");
+        let empty_run = dir.path().join("empty-run");
+        // The address, the runtime dir, the euid, and the lookup's answer.
+        type Case<'a> = (Option<String>, Option<&'a Path>, u32, bool, String);
+        let cases: Vec<Case> = vec![
+            (
+                Some(format!("unix:path={d}/nonexistent")),
+                None,
+                0,
+                false,
+                format!(
+                    "DBUS_SESSION_BUS_ADDRESS is unix:path={d}/nonexistent, and {d}/nonexistent \
+                     does not exist"
+                ),
+            ),
+            (
+                Some(format!("unix:path={d}/a;unix:path={d}/b")),
+                None,
+                0,
+                false,
+                format!(
+                    "DBUS_SESSION_BUS_ADDRESS is unix:path={d}/a;unix:path={d}/b, and {d}/a, \
+                     {d}/b do not exist"
+                ),
+            ),
+            (
+                Some(format!("unix:path={d}/socket")),
+                None,
+                0,
+                true,
+                format!("DBUS_SESSION_BUS_ADDRESS is unix:path={d}/socket"),
+            ),
+            (
+                Some(format!("unix:path={d}/with%20space,guid=0123")),
+                None,
+                0,
+                true,
+                format!("DBUS_SESSION_BUS_ADDRESS is unix:path={d}/with%20space,guid=0123"),
+            ),
+            (
+                Some(format!("unix:path={d}/nonexistent;unix:path={d}/socket")),
+                None,
+                0,
+                true,
+                format!(
+                    "DBUS_SESSION_BUS_ADDRESS is unix:path={d}/nonexistent;unix:path={d}/socket"
+                ),
+            ),
+            (
+                Some("unix:abstract=/tmp/dbus-gone".to_string()),
+                None,
+                0,
+                true,
+                "DBUS_SESSION_BUS_ADDRESS is unix:abstract=/tmp/dbus-gone".to_string(),
+            ),
+            (
+                Some("tcp:host=127.0.0.1,port=1".to_string()),
+                None,
+                0,
+                true,
+                "DBUS_SESSION_BUS_ADDRESS is tcp:host=127.0.0.1,port=1".to_string(),
+            ),
+            (
+                Some(format!(
+                    "unix:path={d}/nonexistent;tcp:host=127.0.0.1,port=1"
+                )),
+                None,
+                0,
+                true,
+                format!(
+                    "DBUS_SESSION_BUS_ADDRESS is unix:path={d}/nonexistent;tcp:host=127.0.0.1,\
+                     port=1"
+                ),
+            ),
+            (
+                Some("nonsense".to_string()),
+                None,
+                0,
+                false,
+                "DBUS_SESSION_BUS_ADDRESS is nonsense, which names no transport a launch can \
+                 connect to"
+                    .to_string(),
+            ),
+            (
+                Some(";:path=x;".to_string()),
+                None,
+                0,
+                false,
+                "DBUS_SESSION_BUS_ADDRESS is ;:path=x;, which names no transport a launch can \
+                 connect to"
+                    .to_string(),
+            ),
+            (
+                Some(String::new()),
+                Some(run.as_path()),
+                0,
+                false,
+                "DBUS_SESSION_BUS_ADDRESS is set but empty".to_string(),
+            ),
+            (
+                None,
+                Some(empty_run.as_path()),
+                0,
+                false,
+                format!("DBUS_SESSION_BUS_ADDRESS is unset and {d}/empty-run/bus does not exist"),
+            ),
+            (
+                None,
+                Some(run.as_path()),
+                0,
+                true,
+                format!("{d}/run/bus exists"),
+            ),
+            // A set but empty `XDG_RUNTIME_DIR` is used as given: `bus`, relative to the working
+            // directory.
+            (
+                None,
+                Some(Path::new("")),
+                0,
+                false,
+                "DBUS_SESSION_BUS_ADDRESS is unset and bus does not exist".to_string(),
+            ),
+            (
+                None,
+                None,
+                4_000_000_000,
+                false,
+                "DBUS_SESSION_BUS_ADDRESS is unset and /run/user/4000000000/bus does not exist"
+                    .to_string(),
+            ),
+        ];
+        for (address, runtime_dir, euid, reachable, detail) in cases {
+            let found = session_bus_at(
+                address.as_deref().map(OsStr::new),
+                runtime_dir.map(Path::as_os_str),
+                euid,
+            );
+            assert_eq!(
+                found,
+                SessionBus { reachable, detail },
+                "{address:?} {runtime_dir:?}"
+            );
+        }
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    /// Every fixture the matrix below diagnoses, with a name.
+    fn every_fixture() -> Vec<(&'static str, FakeRoot, HostFacts)> {
+        let uid = uid();
+        let mut fixtures = Vec::new();
+        let mut add = |name: &'static str, build: &dyn Fn(&FakeRoot) -> HostFacts| {
+            let root = FakeRoot::new();
+            let facts = build(&root);
+            fixtures.push((name, root, facts));
+        };
+        add("user manager delegating nothing", &|root| {
+            let own = login_session(root, Some(""));
+            root.facts(Some(&own), uid, root.bus())
+        });
+        add("user manager delegating memory and pids", &|root| {
+            let own = login_session(root, Some("memory pids"));
+            root.facts(Some(&own), uid, root.bus())
+        });
+        add("ready user manager", &|root| {
+            let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+            let own = format!("{manager}/app.slice/tmux-spawn-1.scope");
+            root.file(&manager, "cgroup.controllers", "cpu io memory pids\n")
+                .file(&own, "cgroup.controllers", "cpu io memory pids\n");
+            root.facts(Some(&own), uid, root.bus())
+        });
+        add("user manager tree with no bus", &|root| {
+            let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+            let own = format!("{manager}/app.slice/tmux-spawn-1.scope");
+            root.file(&manager, "cgroup.controllers", "cpu io memory pids\n")
+                .file(&own, "cgroup.controllers", "");
+            root.facts(Some(&own), uid, root.no_bus())
+        });
+        add("ready delegated parent", &|root| {
+            delegated_root(root, "memory pids cpu io\n", "memory pids cpu io\n");
+            root.facts(Some("/launcher"), uid, root.no_bus())
+        });
+        add("parent enabling too little", &|root| {
+            delegated_root(root, "memory pids\n", "memory pids\n");
+            root.facts(Some("/launcher"), uid, root.no_bus())
+        });
+        add("own cgroup listing too little", &|root| {
+            delegated_root(root, "memory pids cpu io\n", "memory pids\n");
+            root.facts(Some("/launcher"), uid, root.no_bus())
+        });
+        add("named system unit", &|root| {
+            let own = system_unit(root, "fake.service");
+            root.facts(Some(&own), uid + 1, root.no_bus())
+        });
+        add("transient system unit, missing socket", &|root| {
+            let own = system_unit(root, "run-u83.service");
+            user_manager_of(root, uid + 1, "cpu io memory pids\n");
+            root.facts(Some(&own), uid + 1, root.missing_socket())
+        });
+        add("transient system unit, stale socket", &|root| {
+            let own = system_unit(root, "run-u83.service");
+            user_manager_of(root, uid + 1, "cpu io memory pids\n");
+            root.facts(Some(&own), uid + 1, root.bus())
+        });
+        add("login session with no bus", &|root| {
+            let own = login_session(root, Some("cpu io memory pids"));
+            root.facts(Some(&own), uid, root.no_bus())
+        });
+        add("login session with no user manager", &|root| {
+            let own = login_session(root, None);
+            root.facts(Some(&own), uid, root.bus())
+        });
+        add("no cgroup v2", &|root| root.facts(None, uid, root.bus()));
+        add("ready own cgroup", &|root| {
+            root.file("/srv/mur", "cgroup.controllers", "cpu memory pids\n");
+            root.facts(Some("/srv/mur"), uid, root.no_bus())
+        });
+        add("other cgroup", &|root| {
+            root.file("/srv", "cgroup.type", "domain\n").file(
+                "/srv/mur",
+                "cgroup.controllers",
+                "memory\n",
+            );
+            root.facts(Some("/srv/mur"), uid, root.no_bus())
+        });
+        fixtures
+    }
+
+    /// Over every fixture, io limit and user-manager request, no refusal says a cgroup looks
+    /// or is delegated unless the facts show it, and the systemd user unit fix is named only for
+    /// a process in a user manager's tree. The three ready causes and the setup-neutral fix,
+    /// verbatim.
+    #[test]
+    fn refusals_never_call_a_cgroup_delegated_that_was_not_found_delegated() {
+        let uid = uid();
+        let requests = [
+            UserManagerRequest::NotMade,
+            UserManagerRequest::NoBus("Connection refused (os error 111)".to_string()),
+            UserManagerRequest::Made,
+        ];
+        let fixtures = every_fixture();
+        for (name, _root, facts) in &fixtures {
+            let euid = facts.parent.euid;
+            for declares_io_limit in [false, true] {
+                let report = diagnose(facts, declares_io_limit);
+                for request in &requests {
+                    let (cause, fix) = refusal_cause_and_fix(facts, declares_io_limit, request);
+                    let at = format!("{name}, io {declares_io_limit}, {request:?}");
+                    for text in [&cause, &fix] {
+                        assert!(!text.contains(RETIRED_READY_PHRASE), "{at}: {text}");
+                        assert!(!text.contains("not delegated to uid"), "{at}: {text}");
+                    }
+                    if fix.contains("the systemd user unit `mur` runs under") {
+                        assert_eq!(report.setup, HostSetup::UserManager, "{at}: {fix}");
+                    }
+                    if cause.contains(&format!("is delegated to uid {euid}")) {
+                        assert_eq!(facts.parent.parent_owner, Some(euid), "{at}: {cause}");
+                    }
+                    if cause.contains(&format!("is owned by uid {euid} and lists")) {
+                        assert_eq!(facts.own_owner, Some(euid), "{at}: {cause}");
+                        assert!(
+                            missing_controllers(
+                                &facts.parent.own_controllers,
+                                REQUIRED_CONTROLLERS
+                            )
+                            .is_empty(),
+                            "{at}: {cause}"
+                        );
+                    }
+                    if cause.contains("which delegates memory, pids, cpu") {
+                        let (_, controllers) = facts.user_manager.as_ref().expect(&at);
+                        assert!(
+                            missing_controllers(controllers, REQUIRED_CONTROLLERS).is_empty(),
+                            "{at}: {cause}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let ready = |wanted: &str| {
+            let (_, root, facts) = fixtures
+                .iter()
+                .find(|(name, _, _)| *name == wanted)
+                .expect(wanted);
+            (
+                root.mount_text(),
+                refusal_cause_and_fix(facts, false, &UserManagerRequest::NotMade),
+            )
+        };
+        let (mount, refusal) = ready("ready delegated parent");
+        assert_eq!(
+            refusal,
+            (
+                format!(
+                    "the cgroup above mur's ({mount}) is delegated to uid {uid} and enables \
+                     memory, pids, cpu for its children, so the step named above is what failed"
+                ),
+                FIX_ANY.to_string()
+            )
+        );
+        let (_, refusal) = ready("ready user manager");
+        assert_eq!(
+            refusal,
+            (
+                format!(
+                    "a session bus reaches the systemd user manager (user@{uid}.service), which \
+                     delegates memory, pids, cpu, so the step named above is what failed"
+                ),
+                FIX_GENERIC.to_string()
+            )
+        );
+        let (mount, refusal) = ready("ready own cgroup");
+        assert_eq!(
+            refusal,
+            (
+                format!(
+                    "mur's own cgroup ({mount}/srv/mur) is owned by uid {uid} and lists memory, \
+                     pids, cpu, so the step named above is what failed"
+                ),
+                FIX_ANY.to_string()
+            )
+        );
+        assert_eq!(
+            FIX_ANY,
+            "`mur` needs a cgroup delegated to its uid with memory, pids, cpu and io: \
+             `Delegate=yes` on the systemd unit it runs in, or a session bus to a systemd user \
+             manager that delegates them \u{2014} see \
+             https://docs.murmur.nexus/reference/resource-limits/#platform-behavior"
+        );
+        assert_eq!(
+            FIX_GENERIC,
+            "the systemd user unit `mur` runs under needs `Delegate=yes` for memory, pids, cpu \
+             and io \u{2014} see https://docs.murmur.nexus/reference/resource-limits/#platform-behavior"
+        );
+    }
+
+    /// The open-file decision table: the `open files:` line, whether `W-RUN-016` fires,
+    /// and which fix it names.
+    #[test]
+    fn open_file_limits_below_the_floor_warn_and_name_their_fix() {
+        assert_eq!(OPEN_FILES_FLOOR, 65_536);
+        let link = "https://docs.murmur.nexus/reference/diagnostics/#w-run-016";
+        let roomy = format!(
+            "raise it where the launcher starts: LimitNOFILE=65536 in its systemd unit, or ulimit \
+             -n 65536 in its shell \u{2014} see {link}"
+        );
+        let capped = |hard: &str| {
+            format!(
+                "raise it where the launcher starts: LimitNOFILE=65536 in its systemd unit; ulimit \
+                 -n 65536 needs a hard limit of at least 65536, and this one is {hard} \u{2014} \
+                 see {link}"
+            )
+        };
+        let message = |soft: &str, hard: &str| {
+            format!(
+                "the open-file limit here is {soft} (hard {hard}), below 65536: a launcher started \
+                 with it runs out of file descriptors with a few hundred capsules in flight"
+            )
+        };
+        let low = " \u{2014} below 65536, too few to launch many capsules at once";
+        let read = |soft: Option<u64>, hard: Option<u64>| OpenFiles {
+            soft,
+            hard,
+            read: true,
+        };
+        let cases = [
+            (
+                read(Some(1024), Some(1_048_576)),
+                format!("open files: 1024 (hard 1048576){low}"),
+                Some((message("1024", "1048576"), roomy.clone())),
+            ),
+            (
+                read(Some(1024), None),
+                format!("open files: 1024 (hard unlimited){low}"),
+                Some((message("1024", "unlimited"), roomy.clone())),
+            ),
+            (
+                read(Some(1024), Some(4096)),
+                format!("open files: 1024 (hard 4096){low}"),
+                Some((message("1024", "4096"), capped("4096"))),
+            ),
+            (
+                read(Some(65_535), Some(65_535)),
+                format!("open files: 65535 (hard 65535){low}"),
+                Some((message("65535", "65535"), capped("65535"))),
+            ),
+            (
+                read(Some(65_535), Some(65_536)),
+                format!("open files: 65535 (hard 65536){low}"),
+                Some((message("65535", "65536"), roomy.clone())),
+            ),
+            (
+                read(Some(65_536), Some(65_536)),
+                "open files: 65536 (hard 65536)".to_string(),
+                None,
+            ),
+            (
+                read(Some(1_048_576), Some(1_048_576)),
+                "open files: 1048576 (hard 1048576)".to_string(),
+                None,
+            ),
+            (
+                read(None, None),
+                "open files: unlimited (hard unlimited)".to_string(),
+                None,
+            ),
+            (
+                OpenFiles::default(),
+                "open files: unknown".to_string(),
+                None,
+            ),
+        ];
+        for (open_files, line, warning) in cases {
+            assert_eq!(render_open_files(&open_files), line, "{open_files:?}");
+            assert_eq!(open_files.is_low(), warning.is_some(), "{open_files:?}");
+            assert_eq!(
+                open_files_warning(&open_files),
+                warning.map(|(message, fix)| OpenFilesWarning { message, fix }),
+                "{open_files:?}"
+            );
+        }
+        assert_eq!(
+            open_files_warning(&LaunchHostReport::not_linux().open_files),
+            None
+        );
+
+        // The line in `mur doctor`'s block comes from the report's own limit.
+        let root = FakeRoot::new();
+        delegated_root(&root, "memory pids cpu io\n", "memory pids cpu io\n");
+        let report = diagnose(
+            &root.facts_with(
+                Some("/launcher"),
+                uid(),
+                root.no_bus(),
+                read(Some(1024), Some(1_048_576)),
+            ),
+            false,
+        );
+        assert_eq!(
+            render_launch_host(&report)[2],
+            format!("open files: 1024 (hard 1048576){low}")
         );
     }
 
@@ -1014,7 +2238,7 @@ mod tests {
         let root = FakeRoot::new();
         delegated_root(&root, "memory pids\n", "memory pids\n");
         let uid = uid();
-        let report = diagnose(&root.facts(Some("/launcher"), uid, false), false);
+        let report = diagnose(&root.facts(Some("/launcher"), uid, root.no_bus()), false);
         assert_eq!(report.scope_source, ScopeSource::None);
         assert!(!report.ready);
         assert_eq!(report.missing, strings(&["cpu"]));
@@ -1044,7 +2268,7 @@ mod tests {
         let root = FakeRoot::new();
         delegated_root(&root, "", "");
         let uid = uid();
-        let report = diagnose(&root.facts(Some("/launcher"), uid, false), false);
+        let report = diagnose(&root.facts(Some("/launcher"), uid, root.no_bus()), false);
         assert_eq!(report.missing, strings(&["memory", "pids", "cpu"]));
         let mount = root.mount_text();
         assert_eq!(
@@ -1065,9 +2289,9 @@ mod tests {
         let root = FakeRoot::new();
         delegated_root(&root, "memory pids cpu\n", "memory pids cpu\n");
         let uid = uid();
-        let undeclared = diagnose(&root.facts(Some("/launcher"), uid, false), false);
+        let undeclared = diagnose(&root.facts(Some("/launcher"), uid, root.no_bus()), false);
         assert_eq!(undeclared.scope_source, ScopeSource::DelegatedParent);
-        let declared = diagnose(&root.facts(Some("/launcher"), uid, false), true);
+        let declared = diagnose(&root.facts(Some("/launcher"), uid, root.no_bus()), true);
         assert_eq!(declared.scope_source, ScopeSource::OwnCgroup);
         assert!(declared.ready);
         assert_eq!(declared.cause, None);
@@ -1098,7 +2322,7 @@ mod tests {
             "memory pids cpu\n",
         );
         let uid = uid();
-        let report = diagnose(&root.facts(Some("/launcher"), uid, false), true);
+        let report = diagnose(&root.facts(Some("/launcher"), uid, root.no_bus()), true);
         assert!(!report.ready);
         assert_eq!(report.missing, strings(&["io"]));
         let mount = root.mount_text();
@@ -1117,7 +2341,7 @@ mod tests {
         let root = FakeRoot::new();
         delegated_root(&root, "memory pids cpu io\n", "memory pids\n");
         let uid = uid();
-        let report = diagnose(&root.facts(Some("/launcher"), uid, false), false);
+        let report = diagnose(&root.facts(Some("/launcher"), uid, root.no_bus()), false);
         assert!(!report.ready);
         assert_eq!(report.missing, strings(&["cpu"]));
         let mount = root.mount_text();
@@ -1136,17 +2360,20 @@ mod tests {
         let root = FakeRoot::new();
         let own = login_session(&root, Some("cpu io memory pids"));
         let uid = uid();
-        let report = diagnose(&root.facts(Some(&own), uid, false), false);
+        let report = diagnose(&root.facts(Some(&own), uid, root.no_bus()), false);
         assert_eq!(report.setup, HostSetup::LoginSession);
         assert_eq!(report.scope_source, ScopeSource::None);
         assert!(!report.ready);
-        assert!(report.missing.is_empty());
+        assert!(!report.session_bus);
+        assert_eq!(report.missing, strings(&["memory", "pids", "cpu"]));
+        let (mount, runtime) = (root.mount_text(), root.runtime_text());
         assert_eq!(
             report.cause,
             Some(format!(
                 "mur runs in login session (session-3.scope) but no session bus reaches the \
-                 systemd user manager (DBUS_SESSION_BUS_ADDRESS is unset and $XDG_RUNTIME_DIR/bus \
-                 does not exist), and its own cgroup is not delegated to uid {uid}"
+                 systemd user manager (DBUS_SESSION_BUS_ADDRESS is unset and {runtime}/bus does \
+                 not exist), and its own cgroup ({mount}{own}) is owned by uid {uid} but does not \
+                 list memory, pids, cpu"
             ))
         );
         assert_eq!(
@@ -1165,7 +2392,7 @@ mod tests {
         let root = FakeRoot::new();
         let own = login_session(&root, None);
         let uid = uid();
-        let report = diagnose(&root.facts(Some(&own), uid, true), false);
+        let report = diagnose(&root.facts(Some(&own), uid, root.bus()), false);
         assert_eq!(report.scope_source, ScopeSource::None);
         assert_eq!(report.user_manager, None);
         assert!(!report.ready);
@@ -1191,7 +2418,7 @@ mod tests {
     #[test]
     fn no_cgroup_v2_names_the_boot_option() {
         let root = FakeRoot::new();
-        let report = diagnose(&root.facts(None, uid(), true), false);
+        let report = diagnose(&root.facts(None, uid(), root.bus()), false);
         assert_eq!(report.setup, HostSetup::NoCgroupV2);
         assert_eq!(report.cgroup, None);
         assert_eq!(report.scope_source, ScopeSource::None);
@@ -1218,7 +2445,7 @@ mod tests {
     fn an_own_cgroup_owned_and_listing_the_controllers_is_ready_without_a_bus() {
         let root = FakeRoot::new();
         root.file("/srv/mur", "cgroup.controllers", "cpu memory pids\n");
-        let report = diagnose(&root.facts(Some("/srv/mur"), uid(), false), false);
+        let report = diagnose(&root.facts(Some("/srv/mur"), uid(), root.no_bus()), false);
         assert_eq!(report.setup, HostSetup::Other);
         assert_eq!(report.scope_source, ScopeSource::OwnCgroup);
         assert!(report.ready);
@@ -1226,7 +2453,7 @@ mod tests {
     }
 
     #[test]
-    fn any_other_cgroup_gets_the_generic_cause_and_fix() {
+    fn any_other_cgroup_names_its_owner_and_gets_the_setup_neutral_fix() {
         let root = FakeRoot::new();
         root.file("/srv", "cgroup.type", "domain\n").file(
             "/srv/mur",
@@ -1234,17 +2461,45 @@ mod tests {
             "memory\n",
         );
         let uid = uid();
-        let report = diagnose(&root.facts(Some("/srv/mur"), uid, false), false);
+        let report = diagnose(&root.facts(Some("/srv/mur"), uid, root.no_bus()), false);
         assert_eq!(report.scope_source, ScopeSource::None);
+        assert_eq!(report.missing, strings(&["pids", "cpu"]));
+        let (mount, runtime) = (root.mount_text(), root.runtime_text());
         assert_eq!(
             report.cause,
             Some(format!(
-                "mur's cgroup (/srv/mur) is not delegated to uid {uid}, no delegated parent was \
-                 adopted (parent is not a delegation boundary: its parent is also owned by this \
-                 uid), and no session bus reaches a systemd user manager"
+                "mur's cgroup ({mount}/srv/mur) is owned by uid {uid} but does not list pids, cpu; \
+                 no delegated parent was adopted (parent is not a delegation boundary: its parent \
+                 is also owned by this uid), and no session bus reaches a systemd user manager \
+                 (DBUS_SESSION_BUS_ADDRESS is unset and {runtime}/bus does not exist)"
             ))
         );
-        assert_eq!(report.fix.as_deref(), Some(FIX_GENERIC));
+        assert_eq!(report.fix.as_deref(), Some(FIX_ANY));
+
+        let other_uid = diagnose(&root.facts(Some("/srv/mur"), uid + 1, root.no_bus()), false);
+        assert!(other_uid.missing.is_empty());
+        assert!(
+            other_uid
+                .cause
+                .as_deref()
+                .is_some_and(|cause| cause.starts_with(&format!(
+                    "mur's cgroup ({mount}/srv/mur) is owned by uid {uid}, not uid {}; ",
+                    uid + 1
+                ))),
+            "{:?}",
+            other_uid.cause
+        );
+        let unreadable = diagnose(&root.facts(Some("/srv/gone"), uid, root.no_bus()), false);
+        assert!(
+            unreadable
+                .cause
+                .as_deref()
+                .is_some_and(|cause| cause.starts_with(&format!(
+                    "mur's cgroup ({mount}/srv/gone) is not owned by uid {uid}; "
+                ))),
+            "{:?}",
+            unreadable.cause
+        );
     }
 
     #[test]
@@ -1340,7 +2595,7 @@ mod tests {
     fn the_report_serializes_with_its_keys_in_order() {
         let root = FakeRoot::new();
         let own = login_session(&root, Some("memory pids"));
-        let report = diagnose(&root.facts(Some(&own), uid(), true), false);
+        let report = diagnose(&root.facts(Some(&own), uid(), root.bus()), false);
         let text = serde_json::to_string(&report).expect("json");
         let keys = [
             "setup",
@@ -1365,6 +2620,7 @@ mod tests {
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
         let value = serde_json::to_value(&report).expect("json");
         assert_eq!(value["setup"], "login-session");
+        assert_eq!(value["session_bus"], true);
         assert_eq!(value["scope_source"], "user-manager");
         assert_eq!(value["missing"], serde_json::json!(["cpu"]));
         assert_eq!(
@@ -1394,56 +2650,69 @@ mod tests {
         let root = FakeRoot::new();
         let own = login_session(&root, Some("memory"));
         delegated_root(&root, "memory pids\n", "memory pids\n");
-        let before = snapshot(&root.mount());
-        for (path, bus) in [
-            (own.as_str(), true),
-            ("/launcher", false),
-            ("/gone/x", true),
+        let (bus, no_bus) = (root.bus(), root.no_bus());
+        let before = (snapshot(&root.mount()), snapshot(root.runtime.path()));
+        let requests = [
+            UserManagerRequest::NotMade,
+            UserManagerRequest::NoBus("Connection refused (os error 111)".to_string()),
+            UserManagerRequest::Made,
+        ];
+        for (path, session_bus) in [
+            (own.as_str(), &bus),
+            ("/launcher", &no_bus),
+            ("/gone/x", &bus),
         ] {
             for declares_io_limit in [false, true] {
-                let report = diagnose(&root.facts(Some(path), uid(), bus), declares_io_limit);
+                let facts = root.facts(Some(path), uid(), session_bus.clone());
+                let report = diagnose(&facts, declares_io_limit);
                 let _ = render_launch_host(&report);
-                let _ = refusal_cause_and_fix(&report);
+                let _ = open_files_warning(&report.open_files);
+                for request in &requests {
+                    let _ = refusal_cause_and_fix(&facts, declares_io_limit, request);
+                }
             }
         }
-        assert_eq!(snapshot(&root.mount()), before);
+        let _ = root.missing_socket();
+        assert_eq!(
+            (snapshot(&root.mount()), snapshot(root.runtime.path())),
+            before
+        );
     }
 
     #[test]
     fn refusal_on_a_host_that_is_not_ready_carries_its_cause_and_fix() {
         let root = FakeRoot::new();
         delegated_root(&root, "", "");
-        let report = diagnose(&root.facts(Some("/launcher"), uid(), false), false);
-        assert_eq!(
-            refusal_cause_and_fix(&report),
-            (
-                report.cause.clone().expect("cause"),
-                report.fix.clone().expect("fix")
-            )
-        );
+        let facts = root.facts(Some("/launcher"), uid(), root.no_bus());
+        let report = diagnose(&facts, false);
+        for request in [UserManagerRequest::NotMade, UserManagerRequest::Made] {
+            assert_eq!(
+                refusal_cause_and_fix(&facts, false, &request),
+                (
+                    report.cause.clone().expect("cause"),
+                    report.fix.clone().expect("fix")
+                )
+            );
+        }
     }
 
     #[test]
-    fn refusal_on_a_host_that_looks_ready_keeps_the_generic_fix() {
+    fn refusal_on_a_ready_host_names_the_route_that_looked_usable() {
         let root = FakeRoot::new();
         delegated_root(&root, "memory pids cpu io\n", "memory pids cpu io\n");
         let uid = uid();
-        let report = diagnose(&root.facts(Some("/launcher"), uid, false), false);
-        assert!(report.ready);
+        let facts = root.facts(Some("/launcher"), uid, root.no_bus());
+        assert!(diagnose(&facts, false).ready);
         assert_eq!(
-            refusal_cause_and_fix(&report),
+            refusal_cause_and_fix(&facts, false, &UserManagerRequest::NotMade),
             (
                 format!(
-                    "the cgroups mur reads look delegated to uid {uid}, so the operation named \
-                     above is what failed"
+                    "the cgroup above mur's ({}) is delegated to uid {uid} and enables memory, \
+                     pids, cpu for its children, so the step named above is what failed",
+                    root.mount_text()
                 ),
-                FIX_GENERIC.to_string()
+                FIX_ANY.to_string()
             )
-        );
-        assert_eq!(
-            FIX_GENERIC,
-            "the systemd user unit `mur` runs under needs `Delegate=yes` for memory, pids, cpu \
-             and io \u{2014} see https://docs.murmur.nexus/reference/resource-limits/#platform-behavior"
         );
     }
 
@@ -1466,7 +2735,7 @@ mod tests {
         delegated_root(&enables_too_little, "memory pids", "memory pids");
         let cases = [
             (
-                no_delegation.facts(Some(&no_delegation_own), uid, true),
+                no_delegation.facts(Some(&no_delegation_own), uid, no_delegation.bus()),
                 format!(
                     "this host's systemd user manager (user@{uid}.service) delegates no \
                      controllers to the scopes it creates, and a launch needs memory, pids, cpu"
@@ -1474,7 +2743,7 @@ mod tests {
                 FIX_USER_MANAGER.to_string(),
             ),
             (
-                without_cpu.facts(Some(&without_cpu_own), uid, true),
+                without_cpu.facts(Some(&without_cpu_own), uid, without_cpu.bus()),
                 format!(
                     "this host's systemd user manager (user@{uid}.service) delegates only memory, \
                      pids to the scopes it creates, and a launch needs memory, pids, cpu"
@@ -1482,25 +2751,34 @@ mod tests {
                 FIX_USER_MANAGER.to_string(),
             ),
             (
-                adopted.facts(Some("/launcher"), uid, false),
+                adopted.facts(Some("/launcher"), uid, adopted.no_bus()),
                 format!(
-                    "the cgroups mur reads look delegated to uid {uid}, so the operation named \
-                     above is what failed"
+                    "the cgroup above mur's ({}) is delegated to uid {uid} and enables memory, \
+                     pids, cpu for its children, so the step named above is what failed",
+                    adopted.mount_text()
                 ),
-                FIX_GENERIC.to_string(),
+                FIX_ANY.to_string(),
             ),
             (
-                not_owned.facts(Some("/system.slice/fake.service"), uid + 1, false),
-                format!(
-                    "mur runs in the system unit fake.service, whose cgroup is not delegated to \
-                     uid {} (parent not owned by this uid), and no session bus reaches a systemd \
-                     user manager",
-                    uid + 1
+                not_owned.facts(
+                    Some("/system.slice/fake.service"),
+                    uid + 1,
+                    not_owned.no_bus(),
                 ),
-                fix_system_unit(&not_owned.mount_text()),
+                format!(
+                    "mur runs in the system unit fake.service, whose cgroup \
+                     ({}/system.slice/fake.service) is owned by uid {uid}, not uid {}, so the unit \
+                     does not delegate it; no delegated parent was adopted (parent not owned by \
+                     this uid), and no session bus reaches a systemd user manager \
+                     (DBUS_SESSION_BUS_ADDRESS is unset and {}/bus does not exist)",
+                    not_owned.mount_text(),
+                    uid + 1,
+                    not_owned.runtime_text()
+                ),
+                fix_named_unit_for("fake.service"),
             ),
             (
-                enables_too_little.facts(Some("/launcher"), uid, false),
+                enables_too_little.facts(Some("/launcher"), uid, enables_too_little.no_bus()),
                 format!(
                     "the cgroup above mur's ({}) is delegated to uid {uid} but does not enable cpu \
                      for its children",
@@ -1510,18 +2788,13 @@ mod tests {
             ),
         ];
         for (facts, cause, fix) in cases {
-            let (found_cause, found_fix) = refusal_cause_and_fix(&diagnose(&facts, false));
+            let (found_cause, found_fix) =
+                refusal_cause_and_fix(&facts, false, &UserManagerRequest::NotMade);
             assert_eq!((&found_cause, &found_fix), (&cause, &fix));
-            let reason = "cgroup controllers [cpu] are not delegated to /x".to_string();
-            let message = crate::errors::RuntimeError::CgroupDelegationUnavailable {
-                reason: reason.clone(),
-                cause: found_cause,
-                fix: found_fix,
-            }
-            .to_string();
+            let message = refusal_message(&found_cause, &found_fix);
             assert!(
                 message.contains(&format!(
-                    "({reason}); this host: {cause}; on Linux the runtime refuses"
+                    "({REASON}); this host: {cause}; on Linux the runtime refuses"
                 )),
                 "{message}"
             );
@@ -1536,6 +2809,7 @@ mod tests {
             render_launch_host(&report),
             vec!["host setup: not Linux \u{2014} no cgroup scope is needed".to_string()]
         );
-        assert_eq!(refusal_cause_and_fix(&report).1, FIX_GENERIC);
+        assert_eq!(fix_for_setup(&report, ""), FIX_ANY);
+        assert_eq!(open_files_warning(&report.open_files), None);
     }
 }

@@ -409,7 +409,7 @@ pub fn symlink_policy(class: ContainmentClass) -> SymlinkPolicy {
 /// opaque-looking component that the filesystem then reads as `../`. An incomplete or non-hex
 /// escape is left as the literal bytes it was written with rather than rejected here — whatever
 /// it decodes to still has to survive [`export_relpath_components`].
-fn percent_decode(raw: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(raw: &str) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

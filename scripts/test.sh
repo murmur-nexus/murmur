@@ -35,6 +35,10 @@ LOG_DIR="target/test-logs"
 mkdir -p "$LOG_DIR"
 LOG="$PWD/$LOG_DIR/test-$(date +%Y%m%d-%H%M%S).log"
 
+# Raise the soft open-file limit to the hard limit, as nextest does: below 65536, `mur doctor`
+# counts W-RUN-016 and every doctor test expecting no warning fails.
+ulimit -S -n "$(ulimit -H -n)" 2>/dev/null || true
+
 cargo test --workspace --no-fail-fast --features "$FEATURES" "$@" 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 
