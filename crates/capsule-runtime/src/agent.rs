@@ -100,8 +100,10 @@ pub(crate) struct AgentRunConfig {
     /// is trimmed rather than summarized. From `context.seed_overflow_margin`.
     pub seed_overflow_margin: f32,
     /// `~/.murmur/conversations/<record>` for this capsule, resolved once per launch. `None`
-    /// means this session keeps no durable record: `context.record: off`, a `process`-transport
-    /// capsule, or a host whose home directory could not be resolved.
+    /// means this session keeps no durable record: `context.record: off`, a declared
+    /// `lifecycle.conversation: stateless` that nothing needs a record for (see
+    /// [`crate::conversation::launch_keeps_record`]), a `process`-transport capsule, or a host
+    /// whose home directory could not be resolved.
     pub conversation_root: Option<PathBuf>,
     /// The capsule name to stamp on this record's header line, or `None` when the capsule
     /// declares no `context.retain`.

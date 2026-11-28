@@ -405,7 +405,7 @@ network:
 
 context:
   max_tokens: 200000   # optional; overrides the context_window the driver declares for the model
-  record: on           # on (default) | off — the durable conversation record
+  record: on           # on | off — the durable conversation record; see context.record for the default
   record_store: shey   # optional; directory under ~/.murmur/conversations/, default: capsule name
   retain:              # optional; omit to keep every record whole and forever
     max_messages: 2000 # truncate the front of the record this launch opens beyond this
@@ -469,7 +469,7 @@ lifecycle:
   after_task: sleep       # exit (default) | sleep
   queue_depth: 2          # only meaningful for queue mode; default: 1
   input_timeout_secs: 60  # optional; absent = wait indefinitely for request-input reply
-  conversation: threaded  # stateless (default) | threaded
+  conversation: threaded  # stateless | threaded; absent: each task starts fresh, record kept
 
 exports:
   files:
@@ -1541,7 +1541,7 @@ has no compaction step. Under `transport: process`, `threshold`, `model`, `syste
 | `context.max_tokens` | integer | no | The context window every driver choice's [input budget](#inference-max-tokens) is cut from: compaction and the seed budget measure against that budget. Default: the `context_window` the driver's [`models:`](#driver-models) table declares for the choice's model; with neither, the choice has no window, and compaction does not run on it. Must be > 0. A value at or below a choice's output cap leaves it no input budget and refuses the launch with [`E-RUN-055`](diagnostics.md#e-run-055). Read only under `transport: http`, like the [`inference.compaction`](#field-inference) block it drives. Distinct from [`inference.max_tokens`](#field-inference), the per-turn output cap. |
 | `context.seed_budget` | float (0.0–1.0) | no | Default: `0.10`. Fraction of the primary choice's [input budget](#inference-max-tokens) at launch an `on-task-start` hook's `seed-context` may occupy. The product, rounded down, is sent to the hook as `task-start-event.budget-tokens`; `task-start-event.context-window` carries the window. Requires a window: with none there is no ceiling, and a returned seed is refused with `reason: "no_budget"`. Inert under `transport: process`, where a seed is refused with `reason: "unsupported_transport"`. |
 | `context.seed_overflow_margin` | float (0.0–1.0) | no | Default: `0.10`. Slack above `context.seed_budget`, as a fraction of it, within which an over-budget seed has its oldest messages dropped rather than being handed to the compaction hook. Requires a window and is inert under `transport: process`, exactly like `context.seed_budget`. |
-| `context.record` { #context-record } | `on \| off` | no | Default: `on`. Whether the runtime keeps a [durable conversation record](workdir.md#the-conversation-record) for this capsule. `off` turns the mechanism off: nothing is created under `~/.murmur/conversations/`, and a hook granted `capabilities.conversation.read` reads an empty page. Under `transport: process` no record is written either way, and `off` additionally turns off the [harness session map](workdir.md#harness-session-map). |
+| `context.record` { #context-record } | `on \| off` | no | Default: `on`, except under a declared [`lifecycle.conversation: stateless`](#lifecycle-conversation), where it is `off` unless a hook is granted `capabilities.conversation.read`. An explicit value always wins. Whether the runtime keeps a [durable conversation record](workdir.md#the-conversation-record) for this capsule. `off` turns the mechanism off: nothing is created under `~/.murmur/conversations/`, and a hook granted `capabilities.conversation.read` reads an empty page. Under `transport: process` no record is written either way, and `off` additionally turns off the [harness session map](workdir.md#harness-session-map). |
 | `context.record_store` | string | no | Default: the capsule name. Directory under `~/.murmur/conversations/` this capsule's records live in. One path segment: no `/`, no `.` or `..`, not absolute, not starting with a dot — anything else refuses the launch with [`E-CAP-011`](diagnostics.md#e-cap-011). Accepted and inert alongside `record: off`. |
 | `context.retain` { #context-retain } | block | no | What bounds this capsule's [conversation records](workdir.md#the-conversation-record). Omitted, nothing is ever deleted. See [Retention](#retention). |
 | `context.retain.max_messages` | integer ≥ 1 | no | Messages to keep. At each launch, the record that launch opens — the context named by `mur run --context` — is truncated to its newest N; the older ones are dropped and the [header line](workdir.md#record-header) records the drop. A truncation whose newest N fail the [record check](observability-schemas.md#record-check-failed) — a cut that keeps a tool result and drops its call — is not made: the launch writes a `record_check_failed` line and the record keeps every message until a later launch's cut passes. A launch with no `--context` mints a context per task and opens no record to truncate; bound those with `context.retain.max_age`. |
@@ -1676,7 +1676,7 @@ mur run --manifest murmur.yaml --explain-scope --json | head -c -1 | sha256sum
 | `lifecycle.after_task` | `exit \| sleep` | no | Default: `exit`. What the capsule does after completing a task — see [`lifecycle.after_task`](#lifecycle-after-task). |
 | `lifecycle.queue_depth` | integer | no | Default: `1`. Maximum number of pending, not-yet-started tasks the capsule holds under `task_acceptance: queue`, where it is at least `1`: `0` there is refused with [`E-MAN-003`](diagnostics.md#e-man-003). Under `single` and `none` it has no effect. A task beyond this limit is answered in [`TASK_STATE_REJECTED`](agent-card.md#task-states). For a [roster](roster.md) member, [`W-ROS-001`](diagnostics.md#w-ros-001) warns when more members may call it than it holds at once. |
 | `lifecycle.input_timeout_secs` | integer | no | Maximum seconds to wait for a `SendMessage` reply after a tool component calls `request-input`, or to a driver's [safety checks](wit-interfaces.md#safety-checks) on a tool call. Absent means wait indefinitely — see [`lifecycle.input_timeout_secs`](#lifecycle-input-timeout-secs). |
-| `lifecycle.conversation` | `stateless \| threaded` | no | Default: `stateless`. Whether tasks sharing a `contextId` accumulate history — see [`lifecycle.conversation`](#lifecycle-conversation). |
+| `lifecycle.conversation` | `stateless \| threaded` | no | Absent: every task starts fresh and the record is kept. Whether tasks sharing a `contextId` accumulate history, and whether a declared `stateless` keeps the conversation record — see [`lifecycle.conversation`](#lifecycle-conversation). |
 | `lifecycle.max_task_reopens` | integer | no | Default: `1`. Maximum times an `on-task-end` hook (`commit_policy: reopen-task`) may reopen a single task. `0` is a valid explicit value and disables reopening. Reopening never grants turns past `inference.max_turns`; see [Task reopening](../concepts/session-loop.md#task-reopening-commit_policy-reopen-task). |
 | `lifecycle.shell_grace_secs` | integer | no | Default: not set — a command runs in the foreground until it exits. Seconds a shell command runs in the foreground before it is demoted to the background — see [`lifecycle.shell_grace_secs`](#lifecycle-shell-grace-secs). |
 | `lifecycle.delegation_deadline_secs` | integer | no | Default: `600`. Seconds a delegated sub-capsule may run before it is ended, and a [`call-member`](runtime-provided-tools.md#call-member) call may spend offering a busy member the task and waiting for its answer — see [`lifecycle.delegation_deadline_secs`](#lifecycle-delegation-deadline-secs). |
@@ -2952,7 +2952,7 @@ lifecycle:
   task_acceptance: single
   after_task: exit
   queue_depth: 1
-  conversation: stateless
+  # conversation: absent — every task starts fresh and the record is kept; see lifecycle.conversation
   max_task_reopens: 1
   # shell_grace_secs: absent, so a shell command runs in the foreground until it exits
   delegation_deadline_secs: 600
@@ -3277,14 +3277,24 @@ the feedback a reopened attempt receives are in
 
 ### `lifecycle.conversation` { #lifecycle-conversation }
 
-Controls whether a task starts from the conversation its `contextId` already has. It governs what
-a task *loads*, never what is recorded: both modes append every message to the conversation
-record, which [`context.record`](#context-record) is what turns off.
+Controls whether a task starts from the conversation its `contextId` already has, and whether the
+[conversation record](workdir.md#the-conversation-record) is kept.
 
-| Value | Behaviour |
+| Value | A task starts from | Conversation record |
+|---|---|---|
+| absent | An empty message history. The `contextId` on the incoming message is recorded but has no effect on context. | Kept: every message is appended, as for `threaded`. |
+| `stateless` | An empty message history, as above. | Not kept, unless one of the exceptions below holds. Nothing is created under `~/.murmur/conversations/` — see [What a stateless capsule leaves on disk](workdir.md#stateless-on-disk). |
+| `threaded` | The whole conversation record for that context, including messages an earlier session wrote. Each completed task also writes a per-task result to `out/result_<taskId>.txt` in the session's [records directory](workdir.md#records-directory), alongside the shared `out/result.txt`. | Kept. |
+
+Under a declared `stateless`, each of these keeps the record:
+
+| Keeps the record | Why |
 |---|---|
-| `stateless` (default) | Every task starts with an empty message history. The `contextId` on the incoming message is recorded but has no effect on context. |
-| `threaded` | A task that arrives with a `contextId` starts from the whole [conversation record](workdir.md#the-conversation-record) for that context, including messages an earlier session wrote. Each completed task also writes a per-task result to `out/result_<taskId>.txt` in the session's [records directory](workdir.md#records-directory), alongside the shared `out/result.txt`. |
+| [`context.record: on`](#context-record), written explicitly | The capsule asks for the record to resume or inspect later. Tasks still start fresh. |
+| A `runtime: hook` entry granted [`capabilities.conversation.read`](#hook-capabilities) | The hook reads the record across sessions. Tasks still start fresh. |
+| A [`mur run --resume`](cli.md#mur-run) launch | The launch loads the record it continues and appends its own turn to it. |
+
+[`context.record: off`](#context-record) keeps no record under any value.
 
 Under [`transport: process`](#transport-process) the harness holds the conversation, so the setting
 decides what the harness is handed rather than what the runtime loads: `stateless` launches it on a

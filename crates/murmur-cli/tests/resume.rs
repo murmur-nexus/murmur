@@ -253,6 +253,7 @@ fn resume_at_1_continues_the_previous_runs_conversation() {
 
 /// `--resume` overrides `lifecycle.conversation`, and changes nothing without it: the capsule's
 /// own behaviour is what it always was, and the operator overrides it once at the command line.
+/// A declared `stateless` keeps a record to resume only with `context.record: on`.
 #[test]
 fn a_stateless_capsule_resumes_and_is_unchanged_without_resume() {
     let f = fixture(
@@ -262,7 +263,7 @@ fn a_stateless_capsule_resumes_and_is_unchanged_without_resume() {
             end_turn("r3"),
             end_turn("r4"),
         ],
-        "lifecycle:\n  conversation: stateless\n",
+        "lifecycle:\n  conversation: stateless\ncontext:\n  record: on\n",
         &[],
     );
 
@@ -287,6 +288,103 @@ fn a_stateless_capsule_resumes_and_is_unchanged_without_resume() {
         "a stateless capsule without --resume starts from its own message alone: {control}"
     );
     assert!(control.contains("control two"));
+    drop(f.project);
+}
+
+/// How many session records directories the fixture's records group holds.
+fn session_count(f: &Fixture) -> usize {
+    fs::read_dir(f.records_group())
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("ses_"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// A declared `stateless` capsule without `context.record: on` keeps nothing to continue, so
+/// `--resume` refuses at staging with a reason naming both keys, creates no session directory,
+/// and leaves `~/.murmur/conversations/` uncreated.
+#[test]
+fn a_declared_stateless_session_that_kept_nothing_refuses_resume() {
+    let f = fixture(
+        vec![end_turn("only reply")],
+        "lifecycle:\n  conversation: stateless\n",
+        &[],
+    );
+
+    f.run("first task", &[]).success();
+    let sessions = session_count(&f);
+    assert_eq!(sessions, 1);
+
+    let assert = f.run("second task", &["--resume", "@1"]).failure();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("error[E-RUN-017]"), "{stderr}");
+    assert!(
+        stderr.contains("lifecycle.conversation: stateless"),
+        "the reason names the declaration: {stderr}"
+    );
+    assert!(
+        stderr.contains("context.record: on"),
+        "and the key that keeps a record: {stderr}"
+    );
+    assert_eq!(session_count(&f), sessions, "no new session directory");
+    assert!(!f.home.path().join(".murmur/conversations").exists());
+    assert_eq!(
+        f.server.requests().len(),
+        1,
+        "nothing more reached the driver"
+    );
+    drop(f.project);
+}
+
+/// A record written while the capsule did not declare `stateless` is still there to resume after
+/// it does, and the resumed launch appends its own turn to it.
+#[test]
+fn a_resume_launch_that_finds_a_record_writes_to_it() {
+    let f = fixture(
+        vec![end_turn("first reply"), end_turn("resumed reply")],
+        "",
+        &[],
+    );
+
+    f.run("first task", &[]).success();
+    // The run minted its own context id, which only the record directory names.
+    let store = f
+        .home
+        .path()
+        .join(".murmur/conversations")
+        .join(CAPSULE_NAME);
+    let contexts: Vec<String> = fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(contexts.len(), 1, "{contexts:?}");
+    let context_id = contexts[0].clone();
+    assert_eq!(record_lines(&f.home, &context_id).len(), 2);
+
+    let manifest = fs::read_to_string(&f.manifest).unwrap();
+    let declared = manifest.replacen(
+        "version: 0.1.0\n",
+        "version: 0.1.0\nlifecycle:\n  conversation: stateless\n",
+        1,
+    );
+    assert_ne!(manifest, declared);
+    fs::write(&f.manifest, declared).unwrap();
+
+    f.run("resumed task", &["--resume", "@1"]).success();
+
+    let requests = f.server.requests();
+    assert!(
+        request_text(&requests[1]).contains("first task"),
+        "the resumed request carries the first task: {}",
+        request_text(&requests[1])
+    );
+    let lines = record_lines(&f.home, &context_id);
+    assert_eq!(lines.len(), 4, "the resumed turn is appended: {lines:#?}");
+    assert!(lines[2].contains("resumed task"), "{}", lines[2]);
+    assert!(lines[3].contains("resumed reply"), "{}", lines[3]);
     drop(f.project);
 }
 

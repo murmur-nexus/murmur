@@ -167,6 +167,26 @@ pub(crate) fn resolve_record_name(
     }
 }
 
+/// Whether a launch keeps its conversation record, before `context.record: off` (decided by
+/// [`resolve_record_name`]) is considered.
+///
+/// `false` exactly when the manifest declares `lifecycle.conversation: stateless` and nothing
+/// needs the record: no explicit `context.record: on`, no hook granted
+/// `capabilities.conversation.read` (`hook_reads_record`), and not a `mur run --resume` launch
+/// (`resuming`). A capsule that leaves `lifecycle.conversation` out keeps the record, as does one
+/// that declares `threaded`.
+pub(crate) fn launch_keeps_record(
+    lifecycle: &murmur_artifact::LifecycleConfig,
+    context: Option<&murmur_artifact::ContextConfig>,
+    hook_reads_record: bool,
+    resuming: bool,
+) -> bool {
+    let declared_stateless = lifecycle.conversation_declared
+        && lifecycle.conversation_mode == murmur_artifact::ConversationMode::Stateless;
+    let record_on = context.is_some_and(|context| context.record_declared && context.record);
+    !declared_stateless || record_on || hook_reads_record || resuming
+}
+
 /// Where `record`'s conversations live. Resolves only — nothing is created and nothing is checked
 /// for existence — so a launch that never appends a message leaves no directory behind.
 pub(crate) fn record_root(record: &str) -> Result<PathBuf, String> {
@@ -1452,6 +1472,7 @@ mod tests {
         let off = murmur_artifact::ContextConfig {
             max_tokens: None,
             record: false,
+            record_declared: true,
             record_store: Some("shey".to_string()),
             seed_budget: murmur_artifact::DEFAULT_SEED_BUDGET,
             seed_overflow_margin: murmur_artifact::DEFAULT_SEED_OVERFLOW_MARGIN,
@@ -1473,6 +1494,85 @@ mod tests {
             Some("capsule".to_string()),
             "a capsule declaring no context block still records"
         );
+    }
+
+    /// The full table of [`launch_keeps_record`]: only a declared `stateless` with nothing that
+    /// needs the record goes without one.
+    #[test]
+    fn launch_keeps_record_follows_the_declared_stateless_rule() {
+        use murmur_artifact::{ConversationMode, LifecycleConfig};
+        let lifecycle = |mode, declared| LifecycleConfig {
+            conversation_mode: mode,
+            conversation_declared: declared,
+            ..LifecycleConfig::default()
+        };
+        let context = |record, declared| murmur_artifact::ContextConfig {
+            max_tokens: None,
+            record,
+            record_declared: declared,
+            record_store: None,
+            seed_budget: murmur_artifact::DEFAULT_SEED_BUDGET,
+            seed_overflow_margin: murmur_artifact::DEFAULT_SEED_OVERFLOW_MARGIN,
+            retain: None,
+            images: murmur_artifact::ContextImagesConfig::default(),
+        };
+        let undeclared = lifecycle(ConversationMode::Stateless, false);
+        let stateless = lifecycle(ConversationMode::Stateless, true);
+        let threaded = lifecycle(ConversationMode::Threaded, true);
+        let implicit_on = context(true, false);
+        let explicit_on = context(true, true);
+        let explicit_off = context(false, true);
+
+        // An omitted lifecycle.conversation and a declared threaded keep the record, whatever else.
+        for lc in [&undeclared, &threaded] {
+            for ctx in [
+                None,
+                Some(&implicit_on),
+                Some(&explicit_on),
+                Some(&explicit_off),
+            ] {
+                for hook in [false, true] {
+                    for resuming in [false, true] {
+                        assert!(
+                            launch_keeps_record(lc, ctx, hook, resuming),
+                            "{lc:?} {ctx:?} hook={hook} resuming={resuming}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // A declared stateless keeps none on its own, nor beside an implicit record: on.
+        assert!(!launch_keeps_record(&stateless, None, false, false));
+        assert!(!launch_keeps_record(
+            &stateless,
+            Some(&implicit_on),
+            false,
+            false
+        ));
+        // `record: off` is left to resolve_record_name; here it simply does not keep one either.
+        assert!(!launch_keeps_record(
+            &stateless,
+            Some(&explicit_off),
+            false,
+            false
+        ));
+
+        // Each of the three exceptions keeps it.
+        assert!(launch_keeps_record(
+            &stateless,
+            Some(&explicit_on),
+            false,
+            false
+        ));
+        assert!(launch_keeps_record(&stateless, None, true, false));
+        assert!(launch_keeps_record(&stateless, None, false, true));
+        assert!(launch_keeps_record(
+            &stateless,
+            Some(&explicit_off),
+            true,
+            true
+        ));
     }
 
     /// Every refusal names the value the operator wrote and the rule it broke.

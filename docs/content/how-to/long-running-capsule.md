@@ -352,6 +352,7 @@ This is useful for running the same capsule in both ephemeral mode (CI) and pers
 | `task_acceptance: queue` + `after_task: sleep` | Capsule persists, processes tasks from an mpsc channel one at a time, loops back to wait after each task |
 | `queue_depth: N` | Buffers up to N pending tasks; any positive integer — tasks beyond the limit are rejected immediately |
 | `conversation: threaded` | Tasks sharing a `contextId` accumulate history — each task sees the full prior exchange for that thread |
-| `conversation: stateless` (default) | Every task starts with a blank context regardless of `contextId` |
+| `conversation: stateless` | Every task starts with a blank context regardless of `contextId`, and nothing is written under `~/.murmur/conversations/` unless `context.record: on` is declared or a hook is granted `capabilities.conversation.read` — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) |
+| `conversation` absent | Every task starts with a blank context, as under `stateless`, and the conversation record is kept |
 | Shutdown | External only — host closes the task channel or process receives SIGTERM; no idle self-exit |
 | `GetTask` + task ID | Look up any task — current or historical — from the `TaskRegistry` |

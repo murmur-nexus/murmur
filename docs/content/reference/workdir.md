@@ -16,7 +16,8 @@ directory, and each peer's is `~/.murmur/formations/<frm_id>/<member>/` — see
 
 Two more directories sit outside these and outlive every session: a
 [durable state store](#state-store), for artifacts that ask for one by name, and the
-[conversation record](#the-conversation-record), which every `http` capsule keeps by default.
+[conversation record](#the-conversation-record), which every `http` capsule keeps by default unless
+it declares [`lifecycle.conversation: stateless`](#stateless-on-disk).
 
 ---
 
@@ -502,7 +503,7 @@ See [Tool and driver capabilities](manifest.md#tool-capabilities),
 ## The conversation record { #the-conversation-record }
 
 Every task on `inference.transport: http` appends the messages it puts in front of the model to one
-durable file:
+durable file, unless the capsule [keeps none](#stateless-on-disk):
 
 ```
 ~/.murmur/conversations/<record>/<context-id>/conversation.jsonl
@@ -619,13 +620,37 @@ writes no trace.
 **It is written as the context is built, not at the end.** A task that fails, and one that spends
 `inference.max_turns`, have both already recorded everything they sent.
 
-**`lifecycle.conversation` governs loading, not recording.** A `stateless` capsule appends to its
-record like any other and simply starts every task from nothing;
-[`threaded`](manifest.md#lifecycle-conversation) starts a task from the whole record for its
-context. [`mur run --resume`](cli.md#mur-run) loads the record either way, for that launch only.
+**A declared `stateless` keeps no record.** A capsule that declares
+[`lifecycle.conversation: stateless`](manifest.md#lifecycle-conversation) writes nothing here unless
+it declares `context.record: on`, grants a hook `capabilities.conversation.read`, or is launched
+with [`mur run --resume`](cli.md#mur-run). A capsule that leaves `lifecycle.conversation` out
+appends to its record and starts every task from nothing;
+[`threaded`](manifest.md#lifecycle-conversation) appends and starts a task from the whole record
+for its context. `mur run --resume` loads the record under any value, for that launch only.
 
 **Turning it off creates nothing.** [`context.record: off`](manifest.md#context-record) means no
 `~/.murmur/conversations/` directory at all.
+
+### What a stateless capsule leaves on disk { #stateless-on-disk }
+
+A capsule that declares `lifecycle.conversation: stateless`, and none of the exceptions below,
+leaves this behind after each launch:
+
+| Location | What it holds |
+|---|---|
+| The session's [records directory](#records-directory) | Everything any session keeps there: `trace.jsonl`, `out/`, `logs/` and the rest, and the image `blobs/` the session needed within its task |
+| `~/.murmur/conversations/` | Nothing. The directory is not created |
+
+Each of these keeps the record in `~/.murmur/conversations/` as usual:
+
+| Exception | Why |
+|---|---|
+| [`context.record: on`](manifest.md#context-record), written explicitly | The capsule asks for a record to resume or inspect later |
+| A `runtime: hook` entry granted [`capabilities.conversation.read`](manifest.md#hook-capabilities) | The hook reads the record across sessions |
+| A [`mur run --resume`](cli.md#mur-run) launch that found a record | The launch appends its own turn to the record it continues |
+
+[`context.retain`](manifest.md#context-retain) still prunes records under the capsule's record
+store that an earlier configuration wrote.
 
 **A failure to write never fails a task.** An unresolvable `HOME`, a full disk or an unwritable
 directory is reported once to stderr and to `logs/bootstrap.log`, and the task runs on unrecorded.

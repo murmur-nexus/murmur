@@ -2215,6 +2215,7 @@ fn check_resume_launchable(
     resume: &ResumeRequest,
     context_id: Option<&str>,
     context: Option<&ContextConfig>,
+    lifecycle: Option<&LifecycleConfig>,
     capsule_name: &str,
     inference: Option<&InferenceConfig>,
     hooks: &[StagedHookArtifact],
@@ -2265,6 +2266,19 @@ fn check_resume_launchable(
     }
     let path = crate::conversation::record_file(&root, &context_id);
     if !path.is_file() {
+        // Asked as the launch that wrote this session asked it — a resume keeps its record
+        // whatever the manifest declares, so `resuming` would always say yes.
+        let hook_reads_record = hooks.iter().any(|hook| hook.grant.conversation_read);
+        let declared_stateless = lifecycle.is_some_and(|lifecycle| {
+            !crate::conversation::launch_keeps_record(lifecycle, context, hook_reads_record, false)
+        });
+        if declared_stateless {
+            return Err(missing(format!(
+                "the capsule declares lifecycle.conversation: stateless, which keeps no \
+                 conversation record unless context.record: on is declared; there is none at {}",
+                path.display()
+            )));
+        }
         return Err(missing(format!(
             "no conversation record at {}",
             path.display()
@@ -3648,6 +3662,7 @@ pub fn stage_session(
             resume,
             request.context_id.as_deref(),
             request.context.as_ref(),
+            request.lifecycle.as_ref(),
             &request.capsule_name,
             request.inference.as_ref(),
             &hook_components,
@@ -4514,6 +4529,24 @@ fn launch(
         // Computed once for the whole launch: the ceiling depends only on the primary's input
         // budget, and every `on-task-start` in the session is measured against the same number.
         let seed_budget_tokens = agent::seed_budget_tokens(primary_input_budget, seed_budget);
+        // Where this capsule's records live, resolved once so an unresolvable home is reported
+        // once. Retention prunes this store whether or not this launch writes to it: records an
+        // earlier configuration wrote stay bounded after the capsule declares `stateless`.
+        let record_store = resolve_conversation_root(
+            staged.context.as_ref(),
+            &staged.capsule_name,
+            inference,
+            &records_root,
+        );
+        let keeps_record = crate::conversation::launch_keeps_record(
+            &staged.lifecycle,
+            staged.context.as_ref(),
+            staged
+                .hook_components
+                .iter()
+                .any(|hook| hook.grant.conversation_read),
+            staged.resume.is_some(),
+        );
 
         let run_config = agent::AgentRunConfig {
             primary_input_budget,
@@ -4540,12 +4573,7 @@ fn launch(
                 .as_ref()
                 .map(|c| c.seed_overflow_margin)
                 .unwrap_or(murmur_artifact::DEFAULT_SEED_OVERFLOW_MARGIN),
-            conversation_root: resolve_conversation_root(
-                staged.context.as_ref(),
-                &staged.capsule_name,
-                inference,
-                &records_root,
-            ),
+            conversation_root: record_store.clone().filter(|_| keeps_record),
             // Ownership is claimed only by a capsule that declares a record policy: without one
             // there is nothing retention needs the header for, and an upgrading capsule's record
             // keeps the exact bytes it had.
@@ -4956,7 +4984,7 @@ fn launch(
         // nothing, ever.
         let trace_retain = staged.trace_retain;
         let context_retain = staged.context.as_ref().and_then(|context| context.retain);
-        let retention_conversation_root = run_config.conversation_root.clone();
+        let retention_conversation_root = record_store;
         // The trace records the *resolved* prompt — what `resolve_system_prompt` returned, before
         // `build_augmented_system_prompt` prepends the `[Capsule]` block — so a reader compares
         // what the manifest (or `--system-prompt`) actually said, not the runtime's framing of it.
@@ -14960,9 +14988,14 @@ fn task_context_id(supplied: Option<&str>) -> String {
         .unwrap_or_else(|| format!("ctx_{}", uuid::Uuid::now_v7().simple()))
 }
 
-/// `~/.murmur/conversations/<record>` for this launch, or `None` when it keeps no record.
+/// `~/.murmur/conversations/<record>`, the store this capsule's records live in, or `None` when
+/// it has none.
 ///
-/// Three ways to have none, and all three are ordinary: `context.record: off`, a
+/// Whether this launch writes to the store is a separate question, answered by
+/// [`crate::conversation::launch_keeps_record`]: a declared `lifecycle.conversation: stateless`
+/// has a store, which retention still prunes, and no record of its own.
+///
+/// Three ways to have no store, and all three are ordinary: `context.record: off`, a
 /// `process`-transport capsule (whose CLI owns its own conversation and whose loop never builds a
 /// message list), and a host whose home directory cannot be resolved. The last is reported and
 /// survived rather than refused — the record is on by default for every `http` capsule, so a host

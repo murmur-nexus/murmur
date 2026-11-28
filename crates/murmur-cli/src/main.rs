@@ -432,7 +432,9 @@ enum Commands {
         /// (@1 = most recent), or a path to a session directory or its trace.jsonl.
         /// Given with no value, it means @1 — the session that just finished.
         /// Resolves that session's context id and runs under it, loading its conversation
-        /// record even when the capsule declares lifecycle.conversation: stateless.
+        /// record even when the capsule declares lifecycle.conversation: stateless. A capsule
+        /// that declares stateless keeps a record to resume only with context.record: on or a
+        /// hook granted capabilities.conversation.read.
         /// Cannot be combined with --context, which names the same thing directly.
         #[arg(long, num_args = 0..=1, default_missing_value = "@1", value_name = "SESSION")]
         resume: Option<String>,

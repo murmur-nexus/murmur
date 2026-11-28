@@ -674,7 +674,7 @@ context and which of the reasons applies:
 
 ```text
 error[E-RUN-017]: cannot resume session ses_0193f2…: context 'ctx_0193f2…' has no conversation record (no conversation record at /home/you/.murmur/conversations/shey/ctx_0193f2…/conversation.jsonl)
-  hint: a session is resumable only if its capsule kept something to continue it with: a conversation record under transport: http, or a harness-session.json under transport: process. Either way context.record: off keeps neither. Run `mur trace show <session>` to see what that session did, and omit --resume to start a fresh conversation — see https://docs.murmur.nexus/reference/cli/
+  hint: a session is resumable only if its capsule kept something to continue it with: a conversation record under transport: http, or a harness-session.json under transport: process. Either way context.record: off keeps neither, and a capsule that declares lifecycle.conversation: stateless keeps a record only with context.record: on or a hook granted capabilities.conversation.read. Run `mur trace show <session>` to see what that session did, and omit --resume to start a fresh conversation — see https://docs.murmur.nexus/reference/cli/
 ```
 
 What "nothing to continue" means is the one thing the transport decides:
@@ -683,6 +683,15 @@ What "nothing to continue" means is the one thing the transport decides:
 |---|---|
 | `http` | The context's [`conversation.jsonl`](workdir.md#the-conversation-record) |
 | `process` | The context's [`harness-session.json`](workdir.md#harness-session-map), which holds the session id the harness answers to |
+
+Under `http`, a capsule that declares
+[`lifecycle.conversation: stateless`](manifest.md#lifecycle-conversation) keeps a record to resume
+only with `context.record: on` or a hook granted `capabilities.conversation.read`. Without either,
+the reason names both keys:
+
+```text
+error[E-RUN-017]: cannot resume session ses_0193f2…: context 'ctx_0193f2…' has no conversation record (the capsule declares lifecycle.conversation: stateless, which keeps no conversation record unless context.record: on is declared; there is none at /home/you/.murmur/conversations/shey/ctx_0193f2…/conversation.jsonl)
+```
 
 The other reasons apply to both: [`context.record: off`](manifest.md#context-record), a capsule
 with no `inference:` block, and a host whose home directory cannot be resolved. Refused at staging,
