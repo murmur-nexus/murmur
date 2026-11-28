@@ -1201,3 +1201,380 @@ fn trace_records_light_is_smaller_on_a_one_turn_capsule() {
     drop(default.project);
     drop(light.project);
 }
+
+// ── trace.records: on_failure ──────────────────────────────────────────────
+
+const ON_FAILURE: &str = "trace:\n  records: on_failure\n";
+
+/// A body the fixture Anthropic driver reads as a provider error that is not transient, so the
+/// turn fails at once with no retry, even though the scripted server answers HTTP 200.
+const FAILING_BODY: &str =
+    r#"{"type":"error","error":{"type":"invalid_request_error","message":"scripted failure"}}"#;
+
+fn stderr_of(assert: &Assert) -> String {
+    String::from_utf8(assert.get_output().stderr.clone()).unwrap()
+}
+
+/// The `session: <id>` line of a plain `mur run`'s stdout.
+fn session_id_of(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("session: "))
+        .unwrap_or_else(|| panic!("no session: line in {stdout}"))
+        .trim()
+        .to_string()
+}
+
+/// `ses_*` entries under `~/.murmur/sessions/`, where a session's runtime directory is.
+fn runtime_sessions(f: &Fixture) -> Vec<String> {
+    sessions(&f.home.path().join(".murmur/sessions"))
+}
+
+/// A manifest beside `f`'s, of the same capsule against the same server, under `blocks`: run with
+/// `f`'s home and `--workdir`, its session lands in the same records group, so its record differs
+/// from one of `f`'s own manifest by what `blocks` changes and nothing else.
+fn sibling_manifest(f: &Fixture, dir: &str, blocks: &str) -> PathBuf {
+    let dir = f.project.path().join(dir);
+    fs::create_dir_all(&dir).unwrap();
+    write_manifest(&dir, CAPSULE_NAME, &f._server.endpoint, blocks)
+}
+
+/// A manifest that asks for a record read after the session ends is refused at parse, before
+/// anything is staged, naming `on_failure` and the setting that conflicts with it.
+#[test]
+fn trace_records_on_failure_refuses_observability_eval() {
+    let f = Fixture::new(
+        responses(1),
+        "trace:\n  records: on_failure\nobservability:\n  eval:\n    scorers:\n      \
+         - type: exit_ok\n        name: ok\n",
+    );
+    let assert = f.run(&[]).failure();
+    let stderr = stderr_of(&assert);
+    for expected in [
+        "E-MAN-003",
+        "trace.records",
+        "on_failure",
+        "observability.eval",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert!(sessions(&f.sessions_root()).is_empty());
+    assert!(runtime_sessions(&f).is_empty());
+    drop(f.project);
+}
+
+/// A run that succeeds under `on_failure` leaves its `--output` file and nothing else: no records
+/// directory (the group stays), the `--workdir` folder untouched, and without `--workdir` no
+/// created work folder (the folder holding it stays).
+#[test]
+fn trace_records_on_failure_success_leaves_only_the_output_file() {
+    // With --workdir.
+    let f = Fixture::new(responses(1), ON_FAILURE);
+    fs::write(f.workdir.path().join("operator.txt"), "mine").unwrap();
+    let answer = f.project.path().join("answer.txt");
+    let assert = f.run(&["--output", answer.to_str().unwrap()]).success();
+    let stdout = stdout_of(assert);
+    assert!(stdout.contains("status:  ok"), "{stdout}");
+    assert_eq!(fs::read_to_string(&answer).unwrap().trim_end(), "reply 0");
+    assert!(sessions(&f.sessions_root()).is_empty());
+    assert!(f.sessions_root().is_dir(), "the records group stays");
+    assert_eq!(f.work_folder_entries(), ["operator.txt"]);
+    assert_eq!(
+        fs::read_to_string(f.workdir.path().join("operator.txt")).unwrap(),
+        "mine"
+    );
+    assert!(runtime_sessions(&f).is_empty());
+    drop(f.project);
+
+    // `--json` takes its own branch through `mur run`; it removes the record the same way.
+    let f = Fixture::new(responses(1), ON_FAILURE);
+    let answer = f.project.path().join("answer.txt");
+    let assert = f
+        .run(&["--json", "--output", answer.to_str().unwrap()])
+        .success();
+    let ready: Value = serde_json::from_str(stdout_of(assert).lines().next().unwrap()).unwrap();
+    assert_eq!(fs::read_to_string(&answer).unwrap().trim_end(), "reply 0");
+    assert!(
+        !Path::new(ready["records_dir"].as_str().unwrap()).exists(),
+        "{ready}"
+    );
+    assert!(sessions(&f.sessions_root()).is_empty());
+    assert!(f.sessions_root().is_dir());
+    drop(f.project);
+
+    // Without --workdir: the runtime creates `<manifest-dir>/workdir/<id>` and the run removes it.
+    let f = Fixture::new(responses(1), ON_FAILURE);
+    let answer = f.project.path().join("answer.txt");
+    let mut cmd = Command::cargo_bin("mur").unwrap();
+    cmd.env("HOME", f.home.path());
+    let assert = cmd
+        .args([
+            "run",
+            "--manifest",
+            f.manifest.to_str().unwrap(),
+            "--task",
+            TASK_TEXT,
+            "--output",
+            answer.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let stdout = stdout_of(assert);
+    assert!(stdout.contains("status:  ok"), "{stdout}");
+    let id = session_id_of(&stdout);
+    let workdirs = f.project.path().join("workdir");
+    assert_eq!(fs::read_to_string(&answer).unwrap().trim_end(), "reply 0");
+    assert!(
+        !workdirs.join(&id).exists(),
+        "the created work folder is removed"
+    );
+    assert!(
+        workdirs.is_dir(),
+        "the folder holding created work folders stays"
+    );
+    let group = common::records_group(f.home.path(), &workdirs);
+    assert!(sessions(&group).is_empty(), "{:?}", sessions(&group));
+    assert!(group.is_dir(), "the records group stays");
+    assert!(runtime_sessions(&f).is_empty());
+    drop(f.project);
+}
+
+/// Entries of a records directory, with content-addressed blob names folded to one shape: two
+/// sessions' request bodies differ by their ids.
+fn record_entries(records: &Path) -> Vec<String> {
+    let mut entries: Vec<String> = records_size(records)
+        .entries
+        .into_iter()
+        .map(|entry| match entry.strip_prefix("blobs/") {
+            Some(name) if !name.is_empty() => "blobs/<sha256>".to_string(),
+            _ => entry,
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// One failing run of `f`'s home and `--workdir` under `manifest`, returning its records
+/// directory and stderr.
+fn failing_run(f: &Fixture, manifest: &Path, extra: &[&str]) -> (PathBuf, String) {
+    let before = sessions(&f.sessions_root());
+    let assert = run_manifest(&f.home, manifest, f.workdir.path(), extra).failure();
+    let stderr = stderr_of(&assert);
+    let after = sessions(&f.sessions_root());
+    let new: Vec<_> = after.iter().filter(|s| !before.contains(s)).collect();
+    assert_eq!(new.len(), 1, "{after:?}: {stderr}");
+    (f.sessions_root().join(new[0]), stderr)
+}
+
+/// A run that fails under `on_failure` keeps the record a `full` run of the same failure keeps,
+/// plus `session_start.trace_records: "on_failure"`: the same entries, the same events, the same
+/// grant set and ending, sealed and verified. No `--output` file is written.
+#[test]
+fn trace_records_on_failure_failure_keeps_the_full_record() {
+    for (case, f, extra, error) in [
+        (
+            "failing provider body",
+            Fixture::new(vec![FAILING_BODY.to_string(); 2], ON_FAILURE),
+            vec![],
+            "scripted failure",
+        ),
+        (
+            "deadline",
+            Fixture::with_delay(responses(3), ON_FAILURE, Duration::from_secs(5)),
+            vec!["--deadline", "1"],
+            "E-RUN-053",
+        ),
+    ] {
+        let full_manifest = sibling_manifest(&f, "full", "trace:\n  records: full\n");
+        if !extra.is_empty() {
+            // A run that succeeds first compiles the driver, so neither deadline run spends its
+            // one second compiling and both reach the task before the deadline cancels it. It
+            // succeeds under on_failure, so it leaves no record behind.
+            f.run(&[]).success();
+            assert!(sessions(&f.sessions_root()).is_empty(), "{case}");
+        }
+        let answer = f.project.path().join("answer.txt");
+        let mut args: Vec<&str> = vec!["--output", answer.to_str().unwrap()];
+        args.extend(extra.iter().copied());
+
+        let (full, full_stderr) = failing_run(&f, &full_manifest, &args);
+        let (kept, stderr) = failing_run(&f, &f.manifest, &args);
+        assert!(stderr.contains(error), "{case}: {stderr}");
+        assert!(full_stderr.contains(error), "{case}: {full_stderr}");
+        assert!(!answer.exists(), "{case}: no --output file on a failure");
+
+        assert_eq!(record_entries(&kept), record_entries(&full), "{case}");
+        let events = trace_events(&kept);
+        let full_events = trace_events(&full);
+        let types = |events: &[Value]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| e["event_type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(types(&events), types(&full_events), "{case}");
+        let start = event_of(&events, "session_start");
+        let full_start = event_of(&full_events, "session_start");
+        let mut expected = keys_of(full_start);
+        expected.push("trace_records".to_string());
+        expected.sort();
+        assert_eq!(keys_of(start), expected, "{case}");
+        assert_eq!(start["trace_records"], "on_failure", "{case}");
+        assert!(full_start.get("trace_records").is_none(), "{case}");
+        assert_eq!(
+            start["effective_grants"], full_start["effective_grants"],
+            "{case}"
+        );
+        assert_eq!(
+            event_of(&events, "session_end")["exit_status"],
+            event_of(&full_events, "session_end")["exit_status"],
+            "{case}"
+        );
+        println!(
+            "{case}: exit_status {}; entries {:?}; events {:?}",
+            event_of(&events, "session_end")["exit_status"],
+            record_entries(&kept),
+            types(&events)
+        );
+        assert_sealed_and_verified(&f, &kept);
+        assert_sealed_and_verified(&f, &full);
+
+        let shown = trace_show(&f, &kept);
+        let line = shown
+            .lines()
+            .find(|line| line.starts_with("records:"))
+            .unwrap_or_else(|| panic!("{case}: no records: line: {shown}"));
+        assert!(line.ends_with("on_failure"), "{case}: {line}");
+        let full_shown = trace_show(&f, &full);
+        assert!(
+            !full_shown.lines().any(|line| line.starts_with("records:")),
+            "{case}: {full_shown}"
+        );
+        drop(f.project);
+    }
+}
+
+/// A run killed mid-session never reaches the removal: its record is on disk as written so far,
+/// saying `on_failure`, with the whole grant set and no `session_end`.
+#[test]
+fn trace_records_on_failure_killed_keeps_the_record_so_far() {
+    let f = Fixture::with_delay(responses(1), ON_FAILURE, Duration::from_secs(30));
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .env("HOME", f.home.path())
+        .args([
+            "run",
+            "--manifest",
+            f.manifest.to_str().unwrap(),
+            "--task",
+            TASK_TEXT,
+            "--workdir",
+            f.workdir.path().to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let records = loop {
+        let started = sessions(&f.sessions_root()).into_iter().find_map(|name| {
+            let dir = f.sessions_root().join(name);
+            fs::read_to_string(dir.join("trace.jsonl"))
+                .ok()
+                .filter(|trace| trace.contains("\"event_type\":\"session_start\""))
+                .map(|_| dir)
+        });
+        if let Some(dir) = started {
+            break dir;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no session_start within 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    common::signal(child.id(), libc::SIGKILL);
+    child.wait().unwrap();
+
+    assert!(records.is_dir(), "the killed session keeps its record");
+    let events: Vec<Value> = fs::read_to_string(records.join("trace.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let start = event_of(&events, "session_start");
+    assert_eq!(start["trace_records"], "on_failure", "{start}");
+    assert!(start["effective_grants"].is_object(), "{start}");
+    assert!(
+        !events.iter().any(|e| e["event_type"] == "session_end"),
+        "{events:?}"
+    );
+    drop(f.project);
+}
+
+/// Every entry beneath `dir`, relative to it, directories with a trailing `/`; nothing when
+/// `dir` is absent.
+fn tree_entries(dir: &Path) -> Vec<String> {
+    if dir.is_dir() {
+        records_size(dir).entries
+    } else {
+        Vec::new()
+    }
+}
+
+/// What a second launch of the same capsule with the same `--workdir` adds on disk under each
+/// level: the growth of `$HOME/.murmur/records`, and every `$HOME` entry the launch added or
+/// removed. `on_failure` adds nothing to the records tree.
+#[test]
+fn trace_records_bytes_per_launch() {
+    let mut growth = Vec::new();
+    for level in ["full", "light", "on_failure"] {
+        let f = Fixture::new(responses(2), &format!("trace:\n  records: {level}\n"));
+        let records_root = f.home.path().join(".murmur/records");
+        f.run(&[]).success();
+        let before = records_size(&records_root);
+        let home_before = tree_entries(f.home.path());
+        f.run(&[]).success();
+        let after = records_size(&records_root);
+        let home_after = tree_entries(f.home.path());
+
+        let apparent = after.apparent as i64 - before.apparent as i64;
+        let allocated = after.allocated as i64 - before.allocated as i64;
+        let files = after.files as i64 - before.files as i64;
+        let dirs = after.dirs as i64 - before.dirs as i64;
+        eprintln!(
+            "bytes-per-launch {level}: apparent={apparent} allocated={allocated} files={files} \
+             dirs={dirs}"
+        );
+        let added: Vec<_> = home_after
+            .iter()
+            .filter(|e| !home_before.contains(e))
+            .collect();
+        let removed: Vec<_> = home_before
+            .iter()
+            .filter(|e| !home_after.contains(e))
+            .collect();
+        eprintln!(
+            "bytes-per-launch {level} $HOME: added {} entries {added:?}; removed {} entries \
+             {removed:?}",
+            added.len(),
+            removed.len()
+        );
+        growth.push((level, apparent, files, dirs));
+        drop(f.project);
+    }
+    let [(_, full, _, _), (_, light, _, _), (_, on_failure, on_failure_files, on_failure_dirs)] =
+        growth[..]
+    else {
+        unreachable!()
+    };
+    assert!(full > light, "full {full} vs light {light}");
+    assert!(
+        light > on_failure,
+        "light {light} vs on_failure {on_failure}"
+    );
+    assert_eq!(
+        (on_failure, on_failure_files, on_failure_dirs),
+        (0, 0, 0),
+        "on_failure adds nothing to the records tree"
+    );
+}

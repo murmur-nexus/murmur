@@ -100,10 +100,10 @@ pub fn resolve_trace_capture(capture: Option<&str>) -> Result<TraceCapture, Runt
 }
 
 /// The `trace.records` values a manifest may name, in the order this crate reports them.
-pub const TRACE_RECORDS_ACCEPTED_VALUES: &[&str] = &["full", "light"];
+pub const TRACE_RECORDS_ACCEPTED_VALUES: &[&str] = &["full", "light", "on_failure"];
 
-/// How much of the records directory a session keeps beyond its events — resolved from
-/// `trace.records`.
+/// How much of the records directory a session keeps beyond its events, and whether it keeps
+/// the directory at all — resolved from `trace.records`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TraceRecords {
     /// `session_start` carries the whole `effective_grants` object, and `home/` and `tmp/` are
@@ -115,6 +115,13 @@ pub enum TraceRecords {
     /// and `home/` and `tmp/` are removed at session end when they are empty. Every other event,
     /// field and file is written as under [`Self::Full`].
     Light,
+    /// The session writes its records exactly as under [`Self::Full`], plus
+    /// `trace_records: "on_failure"` on `session_start`. When a top-level `mur run` ends
+    /// `status: ok` and its `--output` file is written, `mur run` removes the session's records
+    /// directory and, for a launch without `--workdir`, the work folder the runtime created. Any
+    /// other ending keeps the record. A delegated child, a formation member and `mur eval run`
+    /// always keep it.
+    OnFailure,
 }
 
 impl TraceRecords {
@@ -124,6 +131,7 @@ impl TraceRecords {
         match self {
             Self::Full => "full",
             Self::Light => "light",
+            Self::OnFailure => "on_failure",
         }
     }
 
@@ -131,6 +139,12 @@ impl TraceRecords {
     #[must_use]
     pub fn is_light(self) -> bool {
         matches!(self, Self::Light)
+    }
+
+    /// Whether this is [`Self::OnFailure`].
+    #[must_use]
+    pub fn is_on_failure(self) -> bool {
+        matches!(self, Self::OnFailure)
     }
 }
 

@@ -1572,7 +1572,7 @@ has no compaction step. Under `transport: process`, `threshold`, `model`, `syste
 | `trace.retain.max_sessions` | integer ≥ 1 | no | Sessions to keep in the running session's records group, counting the running session itself. The rest are removed whole: the records directory, with its `trace.jsonl`, `blobs/`, `out/`, `home/`, `tmp/` and `children/`, and, for a launch without `--workdir`, its work folder `<manifest-dir>/workdir/<session-id>`. On an entry member, also the project's formation directories to keep, counting the current formation's. |
 | `trace.retain.max_age` | duration | no | Age beyond which a session is removed, measured from the millisecond timestamp inside its own uuid-v7 `ses_` id. No file metadata is read. On an entry member, also the age beyond which an ended formation directory is removed, measured from its `frm_` id. |
 | `trace.sync` | `line`, or a duration | no | No default. When each line of `trace.jsonl` is synced to disk, so it survives the host going down. A duration is an integer, optionally suffixed `s`/`m`/`h`/`d`; a bare integer is seconds. `0` and any other value are refused with [`E-MAN-003`](diagnostics.md#e-man-003). Omitted, no sync call is made. See [Syncing the trace](#trace-sync). |
-| `trace.records` | `full \| light` | no | Default: `full`. How much each session keeps in its [records directory](workdir.md#records-directory) besides its events. Any other value is refused with [`E-MAN-003`](diagnostics.md#e-man-003). See [Light records](#trace-records). |
+| `trace.records` | `full \| light \| on_failure` | no | Default: `full`. How much each session keeps in its [records directory](workdir.md#records-directory) besides its events, and whether a `mur run` that succeeds keeps the directory at all. Any other value is refused with [`E-MAN-003`](diagnostics.md#e-man-003). See [Light records](#trace-records) and [Records only on failure](#trace-records-on-failure). |
 
 | `trace.capture` | `inference` content hashes | `a2a_task_received.message_sha256` | `network_request` body hashes | `blobs/` | `tool_call.output` |
 |---|---|---|---|---|---|
@@ -1667,6 +1667,76 @@ mur run --manifest murmur.yaml --explain-scope --json | head -c -1 | sha256sum
 | `trace.retain` | Independent. `trace.retain` removes whole sessions at a later launch; `trace.records` makes each session's record smaller. |
 | A delegated child or a formation member | Follows its own manifest's `trace.records` |
 | A [`mur eval run` check](cli.md#mur-eval-run-check) | Runs after the session has ended with `home/` and `tmp/` as its `$HOME` and `$TMPDIR`, created again for it; each is removed when the check exits if it is empty |
+
+##### Records only on failure { #trace-records-on-failure }
+
+`trace.records: on_failure` keeps a session's record only when the session went wrong. The session
+writes its full record while it runs. When a top-level `mur run` ends `status: ok`, `mur run`
+removes the record, so a launch that succeeds leaves nothing on disk except its `--output` file.
+
+| `trace.records` | After a `mur run` that succeeds | After a `mur run` that fails |
+|---|---|---|
+| `full` | The full record | The full record |
+| `light` | The light record: the grant set as its digest, empty `home/` and `tmp/` removed | The light record |
+| `on_failure` | No records directory; the records group stays. For a launch without `--workdir`, no work folder either | The full record, plus `session_start.trace_records: "on_failure"` |
+
+A run succeeds when all of these hold:
+
+| Condition | Otherwise |
+|---|---|
+| The session ends `session_end.exit_status: "ok"` and `mur run` prints `status:  ok` | An error, a refused launch, `deadline_reached`, `formation_ended`, a cancel, a trap or a limit kill keeps the record |
+| The [`--output`](cli.md#mur-run) file, when given, is written | A failed write ends `status: failed`, and the record that still holds the answer is kept |
+
+These sessions keep their record whatever `trace.records` says:
+
+| Session | Why |
+|---|---|
+| A delegated child | Its parent reads the child's answer and `completion.json` from the child's records directory after the child exits |
+| A [formation](roster.md) member | The formation's trace view joins its members' records |
+| A session [`mur eval run`](cli.md#mur-eval-run) launches | Each case is scored from its trace |
+
+A record that is kept is the one `full` writes, apart from `trace_records: "on_failure"`, the last
+field of `session_start` before `prev_hash`. It is chained and sealed with the rest of the line, so
+[`mur trace verify`](cli.md#mur-trace-verify) checks it the same way, and
+[`mur trace show`](cli.md#mur-trace-show) prints `records:    on_failure`.
+
+What a kill leaves:
+
+| The process is killed | What is left |
+|---|---|
+| Before the run ends (`SIGKILL`, a second `SIGTERM`, the teardown deadline, the host going down) | The record as written up to the kill, with `trace_records: "on_failure"` and no `session_end`. [`trace.sync`](#trace-sync) applies as under `full`. |
+| While the record is being removed | Part of the records directory. Its trace, while it is left, says `on_failure` and ends `exit_status: "ok"`: a record being discarded, not a lost one. |
+
+`mur run` removes, in this order, each by descriptor without following a link:
+
+1. For a launch without `--workdir`, the work folder the runtime created,
+   `<manifest-dir>/workdir/<session-id>`. `<manifest-dir>/workdir` stays.
+2. Every entry of the records directory except `trace.jsonl` and `trace.jsonl.seal`.
+3. `trace.jsonl.seal`.
+4. `trace.jsonl`.
+5. The records directory itself.
+
+The work folder goes first, as under [`mur trace rm`](cli.md#mur-trace-rm), so whatever a kill
+leaves is still a session `trace.retain` can prune. A removal that fails prints
+[`W-RUN-017`](diagnostics.md#w-run-017) naming what is left; the run's exit status and stdout are
+unchanged.
+
+The records group, `~/.murmur/records/<workdir root>/`, is never removed: a sibling launch may have
+created it and not yet its own session directory. A launcher that gives every launch its own
+`--workdir` therefore leaves one empty group directory chain per workdir root.
+
+| Setting | With `on_failure` |
+|---|---|
+| [`observability.eval`](#field-observability), any value | Refused with [`E-MAN-003`](diagnostics.md#e-man-003): the score is read from the session's record after it ends |
+| A `runtime: hook` entry with [`capabilities.filesystem.records: true`](#hook-capabilities) | Refused with `E-MAN-003`: `mur eval` reads the hook's `hooks/eval.jsonl` beside the trace after the session ends |
+| `trace.sync` | Independent. A host crash is a failure, and its synced record is kept. |
+| `trace.capture` | Independent. It sets what a kept record holds. |
+| `trace.retain` | Independent. It prunes kept records at a later launch. |
+| `--workdir` | Never touched. Without it, the created work folder is removed with the record, so pass `--workdir` to keep what the capsule wrote. |
+| [`mur run --resume`](cli.md#mur-run) | Cannot continue a session whose record was removed |
+
+The refusal happens when the manifest is parsed, before anything is staged, and names every
+setting that caused it. `mur doctor` reports the same error.
 
 #### `lifecycle` { #field-lifecycle }
 
@@ -2901,7 +2971,9 @@ Three stores grow as capsules run:
 **There are no defaults. A capsule with no `retain:` block deletes nothing, ever.**
 
 `trace.retain` removes whole sessions at a later launch. [`trace.records: light`](#trace-records)
-makes each session's record smaller as it is written.
+makes each session's record smaller as it is written, and
+[`trace.records: on_failure`](#trace-records-on-failure) removes the record of a `mur run` that
+succeeds.
 
 | Rule | Effect |
 |---|---|

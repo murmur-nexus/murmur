@@ -2001,6 +2001,9 @@ struct TraceMetrics {
     unconfined: Option<TraceUnconfined>,
     /// `effective_grants_sha256` of a light record; `None` on a full one.
     light_grants_sha256: Option<String>,
+    /// Whether `session_start` says `trace_records: "on_failure"`: a full record that a `mur run`
+    /// which succeeded would have removed.
+    records_on_failure: bool,
     workdir_exec: Option<bool>,
     userns_grant: Option<String>,
     system_prompt_source: Option<String>,
@@ -3500,6 +3503,7 @@ fn compute_metrics(
                 Some("light") => Some(ss.effective_grants_sha256.unwrap_or_default()),
                 _ => None,
             },
+            records_on_failure: ss.trace_records.as_deref() == Some("on_failure"),
             workdir_exec: ss.workdir_exec,
             userns_grant: ss.userns_grant,
             system_prompt_source: ss.system_prompt_source,
@@ -4086,6 +4090,10 @@ fn print_show(m: &TraceMetrics) {
             "records:",
             fmt_sha_short(sha)
         );
+    }
+    // An on_failure record is whole; the line says which level kept it.
+    if m.records_on_failure {
+        capsule_runtime::report_println!("{:<11} on_failure", "records:");
     }
     if let Some(exec) = m.workdir_exec {
         capsule_runtime::report_println!(
@@ -7736,6 +7744,43 @@ mod tests {
         let (metrics, _) = load_metrics_for_show(&path).expect("the trace shows");
         assert_eq!(metrics.light_grants_sha256, None);
         assert_eq!(metrics.unconfined, None);
+    }
+
+    /// An on_failure record keeps the whole grant set and says which level wrote it; neither a
+    /// full nor a light record reads as one.
+    #[test]
+    fn trace_show_reads_an_on_failure_record() {
+        let start = |extra: &str| {
+            format!(
+                r#"{{"event_type":"session_start","session_id":"ses_child","timestamp":1791000000000,"capsule_name":"worker","capsule_version":"0.1.0","model":"m","max_turns":5{extra}}}"#
+            )
+        };
+        let on_failure = start(
+            r#","effective_grants":{"unconfined":{"user":"dev","uid":1000,"home":"/home/dev"}},"trace_records":"on_failure""#,
+        );
+        let (_dir, path) = trace_of(&format!("{on_failure}\n{UNENDED_TURN}\n"));
+        let (metrics, _) = load_metrics_for_show(&path).expect("the trace shows");
+        assert!(metrics.records_on_failure);
+        assert_eq!(metrics.light_grants_sha256, None);
+        assert_eq!(
+            metrics.unconfined,
+            Some(TraceUnconfined {
+                user: Some("dev".to_string()),
+                home: Some("/home/dev".to_string()),
+            })
+        );
+
+        let sha = "ab".repeat(32);
+        for other in [
+            start(r#","effective_grants":{"unconfined":null}"#),
+            start(&format!(
+                r#","effective_grants_sha256":"{sha}","trace_records":"light""#
+            )),
+        ] {
+            let (_dir, path) = trace_of(&format!("{other}\n{UNENDED_TURN}\n"));
+            let (metrics, _) = load_metrics_for_show(&path).expect("the trace shows");
+            assert!(!metrics.records_on_failure, "{other}");
+        }
     }
 
     /// `spend_tokens` of a trace holding `UNENDED_START` and then `lines`.

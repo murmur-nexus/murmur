@@ -4318,6 +4318,13 @@ fn launch(
     // Removes the session's build cache seed on every return from this function, after every
     // command has ended.
     let _remove_build_cache_seed = staged.build_cache_seed.take();
+    // Whether `mur run` may remove this session's record after it succeeds, decided while
+    // `staged` still says whether it is a delegated child or a formation member.
+    let discard_records_on_success = crate::records_dir::discards_records_on_success(
+        staged.trace_records,
+        staged.spawner.is_some(),
+        staged.formation_member.is_some() || staged.formation_id.is_some(),
+    );
 
     // A lifeline winds the process down, so only a launch that owns the process may hold one, and
     // only an agent session — the one kind with a door, and so the one kind a formation has as a
@@ -6246,6 +6253,7 @@ fn launch(
             workdir: workdir_ret,
             records_dir: records_dir_ret,
             ending,
+            discard_records_on_success,
         });
     }
 
@@ -6670,6 +6678,7 @@ fn launch(
         workdir: staged.accessible_workdir,
         records_dir: staged.records_dir,
         ending: LaunchEnding::Completed,
+        discard_records_on_success,
     })
 }
 

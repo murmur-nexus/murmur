@@ -7,7 +7,7 @@ runtime writes for its own use.
 | Location | Path | Holds | The capsule's commands |
 |---|---|---|---|
 | [Work folder](#work-folder) | The directory passed to `mur run --workdir`, otherwise `<manifest-dir>/workdir/<session-id>/` | The capsule's current directory — everything it writes | Read and write |
-| [Records directory](#records-directory) | `~/.murmur/records/<workdir root>/<session-id>/` | `trace.jsonl`, `blobs/`, `logs/`, the agent's results in `out/`, the commands' `home/` and `tmp/`, delegated children's work folders in `children/`, a delegated child's `completion.json` and a scoring hook's `hooks/`. Kept after the session | Read only, where the host can enforce it, apart from `home/` and `tmp/`, which they read and write |
+| [Records directory](#records-directory) | `~/.murmur/records/<workdir root>/<session-id>/` | `trace.jsonl`, `blobs/`, `logs/`, the agent's results in `out/`, the commands' `home/` and `tmp/`, delegated children's work folders in `children/`, a delegated child's `completion.json` and a scoring hook's `hooks/`. Kept after the session, except after a `mur run` under [`trace.records: on_failure`](manifest.md#trace-records-on-failure) that succeeds | Read only, where the host can enforce it, apart from `home/` and `tmp/`, which they read and write |
 | [Runtime directory](#runtime-directory) | `~/.murmur/sessions/<session-id>/runtime` | `MURMUR.md`, `task.md`, the manifest copy, installed tools and submitted plans. Removed when the session ends | Read only, where the host can enforce it |
 
 In a [formation](roster.md#launch), the entry member's work folder is the roster's project
@@ -246,7 +246,8 @@ prints the same block for the project's declared containment.
 
 Every record the runtime writes about a session, and every file it writes for the session outside
 the runtime directory, lives in a per-session directory outside the work folder, kept after the
-session ends:
+session ends unless a `mur run` under
+[`trace.records: on_failure`](manifest.md#trace-records-on-failure) succeeds:
 
 ```
 ~/.murmur/records/                                0700
@@ -364,6 +365,7 @@ A records directory inside the work folder is judged as a runtime directory insi
 |---|---|
 | Staging, after every refusal that stops a launch | The directory is created, with `tmp/` and `home/` |
 | The session ends | Nothing: the directory is kept, with `out/`, `home/`, `tmp/` and `children/` |
+| A `mur run` under [`trace.records: on_failure`](manifest.md#trace-records-on-failure) ends `status: ok` | After its `--output` file is written, `mur run` removes the directory. Without `--workdir` the runtime-created work folder, `<manifest-dir>/workdir/<session-id>`, goes first. The records group stays. A delegated child and a formation member keep theirs |
 | A later launch of a capsule declaring [`trace.retain`](manifest.md#trace-retain) | Each session that policy does not keep loses its records directory. Without `--workdir` its runtime-created work folder, `<manifest-dir>/workdir/<session-id>`, goes with it; a `--workdir` folder is never touched. A read-only directory a command left in `tmp/` or `home/` does not stop the removal |
 | [`mur trace rm`](cli.md#mur-trace-rm) | The same removal, for one ended session the operator names |
 | An ended formation pruned by its entry member's `trace.retain` | The formation's whole records subtree goes with its formation directory |
