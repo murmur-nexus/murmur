@@ -1481,6 +1481,20 @@ impl HookRuntime {
         self.dispatch_uncounted(workdir, event).await;
     }
 
+    /// Whether any hook of this session, blocking or async, is bound to an event that
+    /// `on-task-start` dispatch reaches.
+    pub(crate) fn receives_task_start(&self) -> bool {
+        let receives =
+            |binding: &HookBinding| matches!(binding, HookBinding::OnTaskStart | HookBinding::All);
+        self.blocking_hooks
+            .iter()
+            .any(|hook| receives(&hook.config.binding))
+            || self
+                .async_hooks
+                .iter()
+                .any(|queue| receives(&queue.binding))
+    }
+
     /// Whether this session has a policy hook bound at all — a blocking hook declaring
     /// `commit_policy: deny` on `on-shell` or `on-tool-call`.
     ///

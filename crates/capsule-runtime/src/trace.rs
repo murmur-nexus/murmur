@@ -575,6 +575,12 @@ struct InferenceEvent {
     /// count under `process`.
     #[serde(skip_serializing_if = "Option::is_none")]
     output_tokens: Option<u64>,
+    /// Which kind of number `input_tokens` and `output_tokens` are, on an agent-loop turn under
+    /// `transport: http`: `estimate` for the runtime's own cl100k counts, `actual` for the
+    /// provider's counts, taken instead by a session with no spend ceiling and no hook. Absent on
+    /// every other line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens_basis: Option<TokensBasis>,
     decision: String,
     /// The provider's own stop reason for this turn, verbatim as the agent loop dispatched on
     /// it. Present on every agent-loop turn, including one whose driver reported nothing — an
@@ -1895,12 +1901,26 @@ pub(crate) struct FailedInference<'a> {
     pub(crate) gateway: Option<GatewayOffsets>,
 }
 
+/// Which kind of number an `http` agent-loop turn's `input_tokens` and `output_tokens` are,
+/// written as the `inference` line's `tokens_basis`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TokensBasis {
+    /// The runtime's cl100k count of the request and of the raw response.
+    Estimate,
+    /// The provider's counts: `input_tokens + cached_tokens + cache_write_tokens` and
+    /// `output_tokens` from its `usage`.
+    Actual,
+}
+
 /// One `inference` line, as the writers that share [`TraceWriter::write_inference_event`] hand
 /// it over.
 struct InferenceLine<'a> {
     turn: u32,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    /// `Some` only on an `http` agent-loop turn.
+    tokens_basis: Option<TokensBasis>,
     decision: String,
     stop_reason: Option<&'a str>,
     tool_name: Option<String>,
@@ -3451,6 +3471,7 @@ impl TraceWriter {
             turn,
             input_tokens,
             output_tokens,
+            tokens_basis: None,
             decision,
             stop_reason,
             tool_name,
@@ -3487,6 +3508,7 @@ impl TraceWriter {
             turn,
             input_tokens,
             output_tokens,
+            tokens_basis: None,
             decision,
             stop_reason: None,
             tool_name: None,
@@ -3513,6 +3535,7 @@ impl TraceWriter {
         turn: u32,
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
+        tokens_basis: TokensBasis,
         decision: String,
         stop_reason: Option<&str>,
         tool_name: Option<String>,
@@ -3531,6 +3554,7 @@ impl TraceWriter {
             turn,
             input_tokens,
             output_tokens,
+            tokens_basis: Some(tokens_basis),
             decision,
             stop_reason,
             tool_name,
@@ -3567,6 +3591,7 @@ impl TraceWriter {
             turn: failed.turn,
             input_tokens,
             output_tokens,
+            tokens_basis: None,
             decision: "error".to_string(),
             stop_reason: Some("error"),
             tool_name: failed.tool_name,
@@ -3589,6 +3614,7 @@ impl TraceWriter {
             turn,
             input_tokens,
             output_tokens,
+            tokens_basis,
             decision,
             stop_reason,
             tool_name,
@@ -3635,6 +3661,7 @@ impl TraceWriter {
             task_id: self.active_task_id.clone(),
             input_tokens,
             output_tokens,
+            tokens_basis,
             decision,
             stop_reason: stop_reason.map(str::to_string),
             tool_name,
@@ -8993,6 +9020,7 @@ mod tests {
             0,
             Some(10),
             Some(5),
+            crate::trace::TokensBasis::Estimate,
             "end_turn".to_string(),
             Some("end_turn"),
             None,
@@ -9010,6 +9038,7 @@ mod tests {
             1,
             Some(10),
             Some(5),
+            crate::trace::TokensBasis::Estimate,
             "end_turn".to_string(),
             Some("end_turn"),
             None,
@@ -9976,6 +10005,7 @@ mod tests {
                     u32::try_from(turn).unwrap(),
                     Some(10),
                     Some(5),
+                    crate::trace::TokensBasis::Estimate,
                     decision.to_string(),
                     Some(stop),
                     None,

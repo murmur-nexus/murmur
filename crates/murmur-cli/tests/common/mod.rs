@@ -88,6 +88,33 @@ pub fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// `<home>/.murmur/token_tables/cl100k-<digest16>.bin`, the shared token table every launch maps.
+pub fn token_table_path(home: &Path) -> PathBuf {
+    capsule_runtime::token_table::shared_table_path(&home.join(".murmur"))
+}
+
+/// Asserts the shared token table under `home` is what `mur install` and `mur precompile` write:
+/// a `0600` file in a `0700` `token_tables/`, whose sha256 is the digest built into `mur`.
+/// Returns its path.
+pub fn assert_verified_token_table(home: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = token_table_path(home);
+    let mode = |path: &Path| {
+        fs::metadata(path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&path), 0o600, "{}", path.display());
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(
+        murmur_artifact::sha256_hex(&fs::read(&path).unwrap()),
+        capsule_runtime::token_table::CL100K_TABLE_SHA256
+    );
+    path
+}
+
 /// `<home>/.murmur/records`, where every session's records directory is kept.
 pub fn records_root(home: &Path) -> PathBuf {
     home.join(".murmur").join("records")

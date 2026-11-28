@@ -130,6 +130,9 @@ pub(crate) struct AgentRunConfig {
     /// member — a standalone capsule, or a member's delegated child. Named in the `[Capsule]`
     /// block; see [`build_augmented_system_prompt`].
     pub formation_member: Option<String>,
+    /// Whether the manifest creates a reader of an exact count ([`crate::runtime::token_demand`]).
+    /// [`crate::runtime::TokenDemand::None`] counts a request only when the provider did not.
+    pub token_demand: crate::runtime::TokenDemand,
 }
 
 impl AgentRunConfig {
@@ -1552,9 +1555,12 @@ pub(crate) async fn run_agent_loop(
         // that count still applies, and counts the whole payload otherwise. The one number feeds
         // the spend admission, the trace, the `on-inference` hook and the span. Only a ceiling's
         // admission reads it before the send, so without one a whole-payload count runs alongside
-        // the call.
+        // the call; and a session with no hook either has no reader of it at all when the
+        // provider reports the call's counts, so it counts only a call the provider did not.
         let timing = if store_state.spend.measures_before_send() {
             EstimateTiming::BeforeSend
+        } else if run_config.token_demand == crate::runtime::TokenDemand::None {
+            EstimateTiming::OnDemand
         } else {
             EstimateTiming::AlongsideCall
         };
@@ -1835,10 +1841,6 @@ pub(crate) async fn run_agent_loop(
                 .await);
             }
         };
-        // The call has returned, so the count that ran alongside it is waited for here, before
-        // anything of this turn is settled, emitted or written. Every reader below takes this
-        // one value.
-        let input_tokens = estimate.get();
         let provider_status = outcome.and_then(UpstreamOutcome::status);
         let failed_call = |error_code: &'static str, error: String| FailedTurnCall {
             turn: turn_u32,
@@ -1927,12 +1929,10 @@ pub(crate) async fn run_agent_loop(
             return Err(RuntimeError::AgentLoopFailed(msg.to_string()));
         };
 
-        let output_tokens = count_tokens(raw);
-
         let response: Value = match serde_json::from_str(raw) {
             Ok(response) => response,
             Err(e) => {
-                admission.settle(u64::from(input_tokens), u64::from(output_tokens));
+                admission.settle(u64::from(estimate.get()), u64::from(count_tokens(raw)));
                 let msg = format!("failed to parse driver response: {e}");
                 failed_call(
                     INFERENCE_ERROR_MALFORMED_RESPONSE,
@@ -1949,6 +1949,23 @@ pub(crate) async fn run_agent_loop(
         // the spend meter is charged and what the compaction trigger compares.
         let driver_usage = parse_driver_usage(&response);
         let counts = driver_usage.as_ref().and_then(provider_counts);
+
+        // The call has returned, so the count that ran alongside it is waited for here, before
+        // anything of this turn is settled, emitted or written. Every reader below takes these
+        // two values. A session counting on demand takes the provider's counts when it reported
+        // them, and counts neither the request nor the response.
+        let (input_tokens, output_tokens, tokens_basis) = match counts {
+            Some(counts) if timing == EstimateTiming::OnDemand => (
+                saturating_u32(counts.request),
+                saturating_u32(counts.completion),
+                crate::trace::TokensBasis::Actual,
+            ),
+            _ => (
+                estimate.get(),
+                count_tokens(raw),
+                crate::trace::TokensBasis::Estimate,
+            ),
+        };
 
         let stop_reason = response
             .get("stop_reason")
@@ -2066,10 +2083,11 @@ pub(crate) async fn run_agent_loop(
         trace
             .write_turn_inference(
                 turn_u32,
-                // Always `Some` on this transport: the runtime counted the request itself, so
-                // there is no turn here it did not measure.
+                // Always `Some` on this transport: the runtime counted the request itself, or
+                // took the provider's counts of it, so there is no turn here it did not measure.
                 Some(u64::from(input_tokens)),
                 Some(u64::from(output_tokens)),
+                tokens_basis,
                 decision.to_string(),
                 Some(stop_reason),
                 hook_tool_name.clone(),
@@ -5411,8 +5429,12 @@ fn strip_message_identity(messages: &[Value]) -> Value {
 /// The tiktoken count of one message as the driver will receive it — identity fields
 /// stripped, so a seed is measured against its budget by what it actually occupies.
 fn message_tokens(message: &Value) -> u64 {
-    let wire = strip_message_identity(std::slice::from_ref(message));
-    u64::from(count_tokens(&wire.to_string()))
+    u64::from(count_tokens(&message_wire_text(message)))
+}
+
+/// The text [`message_tokens`] counts: the message's wire form, identity fields stripped.
+fn message_wire_text(message: &Value) -> String {
+    strip_message_identity(std::slice::from_ref(message)).to_string()
 }
 
 /// The tiktoken count of everything a turn puts in front of the model.
@@ -5616,8 +5638,14 @@ pub(crate) enum EstimateTiming {
     /// Counted before the request is sent, because a spend ceiling admits it by that number.
     BeforeSend,
     /// Counted on a `request-estimate` thread while the request is in flight. Only a session no
-    /// spend ceiling covers counts this way: nothing before the send reads the number.
+    /// spend ceiling covers and that declares a hook counts this way: nothing before the send
+    /// reads the number, and the hook may read it after.
     AlongsideCall,
+    /// Counted only if something asks for the number, on the thread that asks. A session with
+    /// no spend ceiling and no hook ([`crate::runtime::TokenDemand::None`]) counts this way:
+    /// when the provider reports the call's counts, the trace and the spend meter take those,
+    /// and the request is never counted.
+    OnDemand,
 }
 
 /// One request's input estimate, shared by every reader of it.
@@ -5637,10 +5665,16 @@ struct EstimateState {
     counting: Mutex<Option<PendingCount>>,
 }
 
-struct PendingCount {
-    text: Arc<str>,
-    /// `None` once joined, or when the thread never started.
-    thread: Option<std::thread::JoinHandle<u32>>,
+enum PendingCount {
+    /// Counting `text` on a `request-estimate` thread.
+    Thread {
+        text: Arc<str>,
+        /// `None` once joined, or when the thread never started.
+        thread: Option<std::thread::JoinHandle<u32>>,
+    },
+    /// Nothing counted yet: the value is `base` plus the count of each of `texts`, summed and
+    /// saturated as the eager estimate is.
+    OnDemand { base: u32, texts: Vec<Arc<str>> },
 }
 
 impl RequestEstimate {
@@ -5677,10 +5711,20 @@ impl RequestEstimate {
             .spawn(move || count(&counted));
         Self(Arc::new(EstimateState {
             value: std::sync::OnceLock::new(),
-            counting: Mutex::new(Some(PendingCount {
+            counting: Mutex::new(Some(PendingCount::Thread {
                 text,
                 thread: spawned.ok(),
             })),
+        }))
+    }
+
+    /// An estimate that counts nothing and starts no thread until [`Self::get`], which returns
+    /// `base` plus the [`count_tokens`] of each of `texts`, the sum saturated to `u32` and added
+    /// saturating: the value [`request_estimate`] computes eagerly from the same texts.
+    pub(crate) fn on_demand(base: u32, texts: Vec<Arc<str>>) -> Self {
+        Self(Arc::new(EstimateState {
+            value: std::sync::OnceLock::new(),
+            counting: Mutex::new(Some(PendingCount::OnDemand { base, texts })),
         }))
     }
 
@@ -5692,11 +5736,22 @@ impl RequestEstimate {
                 .counting
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let pending = counting
+            match counting
                 .as_mut()
-                .expect("an estimate without a value is counting");
-            let joined = pending.thread.take().and_then(|thread| thread.join().ok());
-            joined.unwrap_or_else(|| count_tokens(&pending.text))
+                .expect("an estimate without a value is counting")
+            {
+                PendingCount::Thread { text, thread } => {
+                    let joined = thread.take().and_then(|thread| thread.join().ok());
+                    joined.unwrap_or_else(|| count_tokens(text))
+                }
+                PendingCount::OnDemand { base, texts } => {
+                    let added = texts
+                        .iter()
+                        .map(|text| u64::from(count_tokens(text)))
+                        .fold(0, u64::saturating_add);
+                    base.saturating_add(saturating_u32(added))
+                }
+            }
         })
     }
 }
@@ -5717,7 +5772,10 @@ impl Drop for EstimateState {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
-            .and_then(|pending| pending.thread.take());
+            .and_then(|pending| match pending {
+                PendingCount::Thread { thread, .. } => thread.take(),
+                PendingCount::OnDemand { .. } => None,
+            });
         if let Some(thread) = thread {
             let _ = thread.join();
         }
@@ -5785,6 +5843,13 @@ pub(crate) fn request_estimate(
         .as_ref()
         .filter(|reported| reported.applies(messages, choice))
     {
+        Some(reported) if timing == EstimateTiming::OnDemand => RequestEstimate::on_demand(
+            reported.tokens,
+            messages[reported.covered..]
+                .iter()
+                .map(|message| Arc::from(message_wire_text(message)))
+                .collect(),
+        ),
         Some(reported) => {
             let added = messages[reported.covered..]
                 .iter()
@@ -5792,13 +5857,17 @@ pub(crate) fn request_estimate(
                 .fold(0, u64::saturating_add);
             RequestEstimate::ready(reported.tokens.saturating_add(saturating_u32(added)))
         }
-        None => match timing {
-            EstimateTiming::BeforeSend => RequestEstimate::ready(occupancy.count(messages)),
-            EstimateTiming::AlongsideCall => RequestEstimate::counting(match payload_json {
+        None => {
+            let payload_text = || match payload_json {
                 Some(payload_json) => Arc::from(payload_json),
                 None => Arc::from(occupancy.payload_text(messages)),
-            }),
-        },
+            };
+            match timing {
+                EstimateTiming::BeforeSend => RequestEstimate::ready(occupancy.count(messages)),
+                EstimateTiming::AlongsideCall => RequestEstimate::counting(payload_text()),
+                EstimateTiming::OnDemand => RequestEstimate::on_demand(0, vec![payload_text()]),
+            }
+        }
     }
 }
 
@@ -5969,27 +6038,88 @@ pub(crate) fn append_bootstrap_log(records_root: &WorkdirRoot, message: &str) {
     }
 }
 
-// Initialize cl100k_base once; concurrent calls during parallel tests are safe via LazyLock.
-static CL100K: LazyLock<Option<tiktoken_rs::CoreBPE>> =
-    LazyLock::new(|| tiktoken_rs::cl100k_base().ok());
+/// What [`count_tokens`] counts with: the shared table file mapped read-only, the
+/// `cl100k_base` tables built in this process, or neither.
+enum Counter {
+    Mapped(crate::token_table::MappedTable),
+    Built(tiktoken_rs::CoreBPE),
+    /// `cl100k_base()` failed; every count is `text.len() / 4`.
+    Unavailable,
+}
+
+/// The process's counter, made on the first [`count_tokens`] call or by
+/// [`build_token_tables_in_background`]. Concurrent first calls wait on the one initialisation.
+static CL100K: LazyLock<Counter> = LazyLock::new(load_counter);
+
+/// Maps the shared table when it verifies; otherwise builds `cl100k_base` here, exactly as
+/// tiktoken-rs does, and starts writing the shared file so the next process maps it.
+fn load_counter() -> Counter {
+    let path = crate::token_table::launch_table_path();
+    if let Some(table) = path
+        .as_deref()
+        .and_then(|path| crate::token_table::MappedTable::open(path).ok())
+    {
+        return Counter::Mapped(table);
+    }
+    match tiktoken_rs::cl100k_base() {
+        Ok(bpe) => {
+            if let Some(path) = path {
+                write_shared_table_in_background(path);
+            }
+            Counter::Built(bpe)
+        }
+        Err(_) => Counter::Unavailable,
+    }
+}
+
+static TOKEN_TABLE_WRITE: std::sync::Once = std::sync::Once::new();
+
+/// Writes the shared table at `path` from this process's built counter, on a `cl100k-write`
+/// thread, at most once per process. Called from inside [`CL100K`]'s initialiser, so the thread
+/// waits for it to finish before reading the counter. Writes nothing when a file that verifies
+/// has appeared at `path` since the initialiser looked, as when another process wrote it first.
+/// A failed write is dropped: the next process builds in process and tries again.
+fn write_shared_table_in_background(path: PathBuf) {
+    TOKEN_TABLE_WRITE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("cl100k-write".to_string())
+            .spawn(move || {
+                let Counter::Built(bpe) = &*CL100K else {
+                    return;
+                };
+                if crate::token_table::MappedTable::open(&path).is_ok() {
+                    return;
+                }
+                let _ = crate::token_table::write_shared_table(
+                    &path,
+                    &crate::token_table::table_bytes_from(bpe),
+                );
+            });
+    });
+}
 
 static TOKEN_TABLE_BUILD: std::sync::Once = std::sync::Once::new();
 
-#[cfg(test)]
+/// How many `cl100k-build` threads [`build_token_tables_in_background`] has started: `0` or `1`.
 static TOKEN_TABLE_BUILD_SPAWNS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Builds the `cl100k_base` tables behind [`count_tokens`] on a `cl100k-build` thread of their
-/// own, at most once per process. An agent session counts its first inference request's tokens,
-/// before sending it under a spend ceiling and alongside the call otherwise, and the build costs
-/// tens of milliseconds; started at staging, it overlaps artifact loading instead of delaying that
-/// count. A [`count_tokens`] call that arrives mid-build blocks on the `LazyLock` until the build
-/// completes, and a failed spawn leaves the build to the first [`count_tokens`] call. The tables
-/// are process-wide and carry no session's data, so a process that stages many sessions builds
-/// them once.
+/// own, at most once per process, unless the shared table file is present, which the first count
+/// maps in about a millisecond instead. Staging calls it only for a session whose manifest reads
+/// an exact count before the send or from a hook ([`crate::runtime::TokenDemand::Declared`]),
+/// where the build would otherwise delay the first count; started at staging, it overlaps
+/// artifact loading. A [`count_tokens`] call that arrives mid-build blocks on the `LazyLock`
+/// until the build completes, and a failed spawn leaves the build to the first [`count_tokens`]
+/// call. The presence check reads no bytes: a file that fails verification is refused by the
+/// first count, which then builds in process.
 pub(crate) fn build_token_tables_in_background() {
     TOKEN_TABLE_BUILD.call_once(|| {
-        #[cfg(test)]
+        if crate::token_table::launch_table_path()
+            .is_some_and(|path| crate::token_table::table_file_present(&path))
+        {
+            return;
+        }
         TOKEN_TABLE_BUILD_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = std::thread::Builder::new()
             .name("cl100k-build".to_string())
@@ -5999,16 +6129,39 @@ pub(crate) fn build_token_tables_in_background() {
     });
 }
 
+/// Whether a counter other than [`Counter::Unavailable`] exists in this process.
 #[cfg(test)]
 pub(crate) fn token_tables_built() -> bool {
-    matches!(LazyLock::get(&CL100K), Some(Some(_)))
+    matches!(
+        LazyLock::get(&CL100K),
+        Some(Counter::Mapped(_) | Counter::Built(_))
+    )
 }
 
+/// The counter this process holds, or `None` while nothing has made one.
+pub(crate) fn token_table_source() -> Option<crate::token_table::TableSource> {
+    use crate::token_table::TableSource;
+    LazyLock::get(&CL100K).map(|counter| match counter {
+        Counter::Mapped(_) => TableSource::Mapped,
+        Counter::Built(_) => TableSource::Built,
+        Counter::Unavailable => TableSource::Unavailable,
+    })
+}
+
+/// How many `cl100k-build` threads [`build_token_tables_in_background`] has started.
+pub(crate) fn token_table_build_spawns() -> usize {
+    TOKEN_TABLE_BUILD_SPAWNS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The `cl100k_base` token count of `text`, as
+/// `tiktoken_rs::cl100k_base()?.encode_with_special_tokens(text).len()` gives it, whichever
+/// [`Counter`] serves it; `text.len() / 4` when the tables could not be built.
 pub(crate) fn count_tokens(text: &str) -> u32 {
-    CL100K
-        .as_ref()
-        .map(|bpe| bpe.encode_with_special_tokens(text).len() as u32)
-        .unwrap_or_else(|| (text.len() / 4) as u32)
+    match &*CL100K {
+        Counter::Mapped(table) => table.count(text),
+        Counter::Built(bpe) => bpe.encode_with_special_tokens(text).len() as u32,
+        Counter::Unavailable => (text.len() / 4) as u32,
+    }
 }
 
 /// Fence the task payload when the task's own derived trust class is untrusted, naming the
@@ -9565,6 +9718,73 @@ mod tests {
         assert_eq!(estimate_seams::spawns(), spawns + 2);
     }
 
+    /// Counted on demand, the estimate is the number counted before the send, on the anchored
+    /// path and the whole-payload path alike, and it starts no thread.
+    #[test]
+    fn an_on_demand_estimate_equals_the_eager_one() {
+        let occupancy = occupancy_fixture(&[], "sys");
+        let messages = occupancy_messages();
+        let payload_json = occupancy.payload_text(&messages);
+        let spawns = estimate_seams::spawns();
+        let estimate = |reported: &mut Option<ReportedOccupancy>,
+                        timing: EstimateTiming,
+                        payload_json: Option<&str>| {
+            request_estimate(
+                reported,
+                &occupancy,
+                &messages,
+                CHOICE,
+                false,
+                timing,
+                payload_json,
+            )
+        };
+
+        let before = estimate(&mut None, EstimateTiming::BeforeSend, None).get();
+        for payload_json in [Some(payload_json.as_str()), None] {
+            let on_demand = estimate(&mut None, EstimateTiming::OnDemand, payload_json);
+            let clone = on_demand.clone();
+            assert_eq!(format!("{on_demand:?}"), "RequestEstimate(counting)");
+            assert_eq!(on_demand.get(), before, "whole payload");
+            assert_eq!(clone.get(), before);
+        }
+
+        for covered in [1, 2, messages.len()] {
+            let eager = estimate(&mut report(500, covered), EstimateTiming::BeforeSend, None).get();
+            let on_demand = estimate(&mut report(500, covered), EstimateTiming::OnDemand, None);
+            assert_eq!(on_demand.get(), eager, "anchored at {covered}");
+        }
+        let near_max = estimate(&mut report(u32::MAX - 1, 1), EstimateTiming::OnDemand, None);
+        assert_eq!(
+            near_max.get(),
+            estimate(
+                &mut report(u32::MAX - 1, 1),
+                EstimateTiming::BeforeSend,
+                None
+            )
+            .get(),
+            "saturates as the eager sum does"
+        );
+        assert_eq!(
+            estimate_seams::spawns(),
+            spawns,
+            "on demand starts no thread"
+        );
+    }
+
+    /// An on-demand estimate nobody reads counts nothing: dropping it joins no thread and calls
+    /// no counter.
+    #[test]
+    fn an_unread_on_demand_estimate_counts_nothing() {
+        let spawns = estimate_seams::spawns();
+        let estimate = RequestEstimate::on_demand(7, vec![Arc::from("never counted")]);
+        let clone = estimate.clone();
+        drop(estimate);
+        drop(clone);
+        assert_eq!(estimate_seams::spawns(), spawns);
+        assert_eq!(RequestEstimate::on_demand(7, Vec::new()).get(), 7);
+    }
+
     /// An anchored estimate is counted at once whatever the timing: it is a handful of new
     /// messages, not the whole payload.
     #[test]
@@ -9677,6 +9897,7 @@ mod tests {
                         1,
                         Some(u64::from(input_tokens)),
                         Some(u64::from(output_tokens)),
+                        crate::trace::TokensBasis::Estimate,
                         "end_turn".to_string(),
                         Some("end_turn"),
                         None,

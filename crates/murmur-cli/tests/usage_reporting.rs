@@ -149,8 +149,10 @@ fn exit_status(trace: &str) -> String {
         .to_string()
 }
 
-/// Happy path: the driver's numbers reach the trace verbatim, beside — never in place of —
-/// the runtime's own tiktoken estimates.
+/// Happy path: the driver's numbers reach the trace verbatim. The capsule declares no spend
+/// ceiling and no hook, so nothing reads the runtime's own count: the line's `input_tokens` and
+/// `output_tokens` are the provider's counts too, `tokens_basis` says so, and the session totals
+/// accumulate them.
 #[test]
 fn usage_block_is_recorded_verbatim() {
     let run = run_session(None);
@@ -165,30 +167,23 @@ fn usage_block_is_recorded_verbatim() {
         "a reported value is recorded even when it is zero-adjacent"
     );
 
-    // The estimate survives the actual: both numbers are on the line, and they are the two
-    // different measurements they claim to be — one a tiktoken count of a JSON string, the
-    // other the provider's own count.
-    let estimated_input = inference["input_tokens"]
-        .as_u64()
-        .expect("estimate present");
-    let estimated_output = inference["output_tokens"]
-        .as_u64()
-        .expect("estimate present");
-    assert!(estimated_input > 0, "line: {inference}");
-    assert_ne!(
-        estimated_input, REPORTED_INPUT_TOKENS,
-        "the actual must not have overwritten the estimate"
+    // The provider's count of the request is everything it put in front of the model: the
+    // uncached input plus the cache members beside it.
+    assert_eq!(inference["tokens_basis"], "actual", "line: {inference}");
+    assert_eq!(
+        inference["input_tokens"],
+        REPORTED_INPUT_TOKENS + REPORTED_CACHED_TOKENS + REPORTED_CACHE_WRITE_TOKENS,
+        "line: {inference}"
     );
-    assert_ne!(
-        estimated_output, REPORTED_OUTPUT_TOKENS,
-        "the actual must not have overwritten the estimate"
+    assert_eq!(
+        inference["output_tokens"], REPORTED_OUTPUT_TOKENS,
+        "line: {inference}"
     );
 
-    // The estimate, not the report, is what the session totals accumulate.
     let session_end = events(&run.trace, "session_end");
     let session_end = session_end.last().expect("session_end present");
-    assert_eq!(session_end["total_input_tokens"], estimated_input);
-    assert_eq!(session_end["total_output_tokens"], estimated_output);
+    assert_eq!(session_end["total_input_tokens"], inference["input_tokens"]);
+    assert_eq!(session_end["total_output_tokens"], REPORTED_OUTPUT_TOKENS);
 }
 
 /// A driver that reports nothing leaves the trace line carrying only the estimate: no key, no

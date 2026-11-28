@@ -130,6 +130,62 @@ fn inode_and_mtime(path: &Path) -> (u64, SystemTime) {
     (metadata.ino(), metadata.modified().unwrap())
 }
 
+/// `mur precompile` writes the shared token table once: a second run finds it valid and leaves
+/// the file as it was, and neither run prints anything about it.
+#[test]
+fn precompile_writes_the_shared_token_table() {
+    let files = Files::new();
+    assert!(!common::token_table_path(files.home.path()).exists());
+
+    let output = files.precompile(&[&files.echo], true);
+    assert!(output.status.success());
+    assert_eq!(json_report(&output)["artifacts"][0]["outcome"], "compiled");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("token table"), "{stderr}");
+    let table = common::assert_verified_token_table(files.home.path());
+    let first = inode_and_mtime(&table);
+
+    let output = files.precompile(&[&files.echo], false);
+    assert!(output.status.success());
+    assert_eq!(inode_and_mtime(&table), first);
+    common::assert_verified_token_table(files.home.path());
+}
+
+/// A home where the table cannot be written prints one line naming the path, and the run's
+/// report and exit code are what they would have been.
+#[test]
+fn an_unwritable_token_table_fails_nothing() {
+    let files = Files::new();
+    let murmur_home = files.home.path().join(".murmur");
+    fs::create_dir_all(&murmur_home).unwrap();
+    // A file where the directory belongs.
+    fs::write(murmur_home.join("token_tables"), b"in the way").unwrap();
+
+    let output = files.precompile(&[&files.echo], true);
+    assert!(output.status.success());
+    assert_eq!(json_report(&output)["artifacts"][0]["outcome"], "compiled");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("shared token table"))
+        .collect();
+    let [line] = &lines[..] else {
+        panic!("expected one token table line, got {stderr:?}");
+    };
+    let path = common::token_table_path(files.home.path());
+    assert!(
+        line.starts_with(&format!(
+            "could not write the shared token table at {}: ",
+            path.display()
+        )),
+        "{line}"
+    );
+    assert!(
+        line.ends_with("; each launch builds the tables in process instead"),
+        "{line}"
+    );
+}
+
 #[test]
 fn every_file_is_reported_in_order_and_only_the_wasm_tool_is_stored() {
     let files = Files::new();

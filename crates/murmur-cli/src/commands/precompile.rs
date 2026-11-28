@@ -123,12 +123,24 @@ pub(crate) fn precompile_files(files: &[PathBuf], workdir: Option<&Path>) -> Pre
     }
 }
 
-/// `mur precompile`. Prints the whole report, then exits 1 when any file is `failed`.
+/// Writes the shared cl100k token table every launch maps instead of building
+/// (`~/.murmur/token_tables/`), when no copy this `mur` trusts is there. Prints nothing on
+/// success. A failure prints one line to standard error and changes no exit code or report: each
+/// launch then builds the tables in process.
+pub(crate) fn keep_token_table() {
+    if let Err(line) = capsule_runtime::token_table::ensure_shared_table() {
+        capsule_runtime::report_eprintln!("{line}");
+    }
+}
+
+/// `mur precompile`. Prints the whole report, then exits 1 when any file is `failed`. Writes the
+/// shared token table first ([`keep_token_table`]).
 pub(crate) fn run_precompile(
     files: &[PathBuf],
     workdir: Option<&Path>,
     json: bool,
 ) -> Result<(), CliError> {
+    keep_token_table();
     let report = precompile_files(files, workdir);
     if json {
         let line = serde_json::to_string(&report)

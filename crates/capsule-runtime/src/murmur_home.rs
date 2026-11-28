@@ -400,13 +400,14 @@ pub enum HomeEntryKind {
     Programs,
     Keys,
     BuildCache,
+    TokenTables,
     /// A top-level name this build writes nothing under.
     Unrecognised(String),
 }
 
 impl HomeEntryKind {
     /// Every kind with a fixed name, in the order the audit reports them after the home itself.
-    const KNOWN: [HomeEntryKind; 18] = [
+    const KNOWN: [HomeEntryKind; 19] = [
         Self::Config,
         Self::DeployKeys,
         Self::DeployStaging,
@@ -425,6 +426,7 @@ impl HomeEntryKind {
         Self::Programs,
         Self::Keys,
         Self::BuildCache,
+        Self::TokenTables,
     ];
 
     /// The entry's name under `~/.murmur`, or `None` for the home itself.
@@ -449,6 +451,7 @@ impl HomeEntryKind {
             Self::Programs => crate::pinned_programs::PROGRAMS_DIR,
             Self::Keys => crate::record_seal::KEYS_DIR,
             Self::BuildCache => crate::build_cache::BUILD_CACHE_DIR,
+            Self::TokenTables => crate::token_table::TOKEN_TABLES_DIR,
             Self::Unrecognised(name) => name,
         })
     }
@@ -475,6 +478,7 @@ impl HomeEntryKind {
             Self::Programs => "pinned program downloads",
             Self::Keys => "the record-seal key",
             Self::BuildCache => "imported Cargo build caches",
+            Self::TokenTables => "the shared cl100k token table",
             Self::Unrecognised(_) => "something not recognised by this build",
         }
     }
@@ -503,7 +507,10 @@ impl HomeEntryKind {
     /// `formations/` is not: deleting an ended formation's directory stops nothing, but its peers'
     /// traces go with it and are never written again.
     pub fn safe_to_delete(&self) -> bool {
-        matches!(self, Self::CompiledForms | Self::HostFacts)
+        matches!(
+            self,
+            Self::CompiledForms | Self::HostFacts | Self::TokenTables
+        )
     }
 
     /// Whether the entry, and everything beneath it down to [`Self::private_depth`], is expected
@@ -1039,7 +1046,7 @@ mod tests {
 
         let reports = audit_murmur_home(&home);
 
-        assert_eq!(reports.len(), 19);
+        assert_eq!(reports.len(), 20);
         assert_eq!(reports[0].kind, HomeEntryKind::Home);
         assert_eq!(reports[1].kind, HomeEntryKind::Config);
         assert_eq!(reports[10].kind, HomeEntryKind::CompiledForms);
@@ -1055,9 +1062,30 @@ mod tests {
         assert_eq!(reports[17].path, home.join("keys"));
         assert_eq!(reports[18].kind, HomeEntryKind::BuildCache);
         assert_eq!(reports[18].path, home.join("build-cache"));
+        assert_eq!(reports[19].kind, HomeEntryKind::TokenTables);
+        assert_eq!(reports[19].path, home.join("token_tables"));
         assert!(reports
             .iter()
             .all(|report| report.state == HomeEntryState::Absent));
+    }
+
+    /// `token_tables/` holds the shared cl100k token table, is owner-only with `0600` files, and
+    /// is safe to delete: the next `mur install`, `mur precompile` or counting launch writes it.
+    #[test]
+    fn murmur_home_token_tables_entry_is_private_and_safe_to_delete() {
+        assert_eq!(HomeEntryKind::TokenTables.file_name(), Some("token_tables"));
+        assert_eq!(
+            HomeEntryKind::TokenTables.holds(),
+            "the shared cl100k token table"
+        );
+        assert_eq!(HomeEntryKind::TokenTables.kept(), None);
+        assert!(HomeEntryKind::TokenTables.expected_private());
+        assert!(HomeEntryKind::TokenTables.safe_to_delete());
+        assert_eq!(
+            HomeEntryKind::TokenTables.allowed_file_mode(),
+            PRIVATE_FILE_MODE
+        );
+        assert_eq!(HomeEntryKind::TokenTables.private_depth(), None);
     }
 
     /// `build-cache/` holds imported Cargo build caches, is kept until removed by hand, and an
@@ -1181,7 +1209,7 @@ mod tests {
     }
 
     /// Only `formations/`, `sessions/` and `records/` say how long they are kept, and only
-    /// `compiled/` and `host_facts/` are safe to delete: a formation directory and a session's
+    /// `compiled/`, `host_facts/` and `token_tables/` are safe to delete: a formation directory and a session's
     /// records are removed by retention, and what they hold is never written again; a session's
     /// runtime directory is removed when it ends.
     #[test]
@@ -1202,7 +1230,9 @@ mod tests {
                 kind.safe_to_delete(),
                 matches!(
                     kind,
-                    HomeEntryKind::CompiledForms | HomeEntryKind::HostFacts
+                    HomeEntryKind::CompiledForms
+                        | HomeEntryKind::HostFacts
+                        | HomeEntryKind::TokenTables
                 ),
                 "{kind:?}"
             );

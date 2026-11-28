@@ -150,6 +150,7 @@ pub(crate) mod stream_events;
 pub(crate) mod streaming;
 pub(crate) mod task_io_import;
 pub mod temp_dir;
+pub mod token_table;
 pub(crate) mod tokens_import;
 pub(crate) mod tool_annotations;
 pub(crate) mod tool_call_progress;

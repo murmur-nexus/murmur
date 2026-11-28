@@ -729,6 +729,13 @@ fn keep_host_facts(no_precompile: bool, project_root: Option<&Path>) {
     }
 }
 
+/// Writes the shared cl100k token table, as `mur precompile` does, unless `--no-precompile`.
+fn keep_token_table(no_precompile: bool) {
+    if !no_precompile {
+        super::precompile::keep_token_table();
+    }
+}
+
 // ─── spinner helpers (mirrors deploy.rs) ─────────────────────────────────────
 
 fn add_pending(
@@ -805,6 +812,7 @@ pub(crate) fn run_install(
             let mut pinned_failures = fetch_pinned_for(&stored);
             installed?;
             keep_host_facts(no_precompile, project_root_path);
+            keep_token_table(no_precompile);
             match pinned_failures.len() {
                 0 => Ok(()),
                 1 => Err(pinned_failures.remove(0).1),
@@ -846,6 +854,7 @@ fn install_several(
     let pinned_failures = fetch_pinned_for(&stored);
     if failures.len() < artifact_refs.len() {
         keep_host_facts(no_precompile, project_root);
+        keep_token_table(no_precompile);
     }
     if failures.is_empty() && pinned_failures.is_empty() {
         return Ok(());
@@ -1407,6 +1416,7 @@ fn install_manifest_deps(
         no_precompile,
         Some(&root),
     );
+    keep_token_table(no_precompile);
 
     // Each stored tool's pinned program downloads, after the lock is written, cached artifacts
     // included: a present store entry costs a verification and no request. A failed download is
