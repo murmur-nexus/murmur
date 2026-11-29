@@ -339,11 +339,11 @@ below passes, in this order; the first that fails is the reason:
 | S3 | Its directory is owned by `mur`'s effective uid | `mur's cgroup is not owned by this uid` |
 | S4 | Its `cgroup.controllers` lists `memory`, `pids` and `cpu`, and `io` when the capsule declares `cgroup_io_bytes_per_sec` | `mur's cgroup does not list <missing>` |
 | S6 | The systemd user manager confirms it | `the systemd user manager does not confirm mur's cgroup: <question>` |
-| S5 | Its `cgroup.procs` lists no process but `mur` and its guest workers | `mur's cgroup holds processes other than this launch (<n>), so it cannot hand controllers to cgroups below it` |
+| S5 | Its `cgroup.procs` lists no process but `mur` and its guest workers | `mur's cgroup holds processes other than this launch, so it cannot hand controllers to cgroups below it` |
 
 S6 comes before S5, so a terminal's or login's scope, which holds other processes and answers
-`Delegate=no`, is declined for its `Delegate` answer. `<n>` is the number of other processes; a
-`cgroup.procs` that cannot be read declines with `could not read mur's cgroup.procs`.
+`Delegate=no`, is declined for its `Delegate` answer. A `cgroup.procs` that cannot be read
+declines with `could not read mur's cgroup.procs`.
 
 ##### The questions { #delegated-scope-questions }
 

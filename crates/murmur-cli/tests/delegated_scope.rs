@@ -506,9 +506,27 @@ fn twelve_launches_adopt_a_delegated_user_scope_as_parent() {
     );
 }
 
-/// A launch from this test's own cgroup, a plain login or terminal session, is not adopted: it
-/// runs on the user-manager path, doctor names why neither candidate was adopted and prints the
-/// `systemd-run` hint, and the launch prints no new warning.
+/// `command` started the way a terminal or login session runs it: in a `Delegate=no` user scope
+/// that also holds another process (a `sleep` standing in for the shell), with the session bus
+/// kept. The `sleep`'s pid is written to `pid_file`.
+fn in_terminal_scope(command: &str, pid_file: &std::path::Path) -> Command {
+    let script = format!(
+        "sleep 30 & echo $! > '{}'; exec {command}",
+        pid_file.display()
+    );
+    in_user_scope("no", &["sh", "-c", &script])
+}
+
+/// Ends the `sleep` [`in_terminal_scope`] started.
+fn end_terminal(pid_file: &std::path::Path) {
+    if let Ok(pid) = fs::read_to_string(pid_file) {
+        let _ = Command::new("kill").arg(pid.trim()).status();
+    }
+}
+
+/// A launch from a plain login or terminal session, whose scope answers `Delegate=no` and holds
+/// other processes, is not adopted: it runs on the user-manager path, doctor names why neither
+/// candidate was adopted and prints the `systemd-run` hint, and the launch prints no new warning.
 #[test]
 fn a_plain_session_launch_is_not_adopted() {
     let test = "a_plain_session_launch_is_not_adopted";
@@ -516,36 +534,28 @@ fn a_plain_session_launch_is_not_adopted() {
         return;
     }
     let capsule = Capsule::new(2);
-    let mut doctor = Command::new(mur_path());
-    doctor.args(["doctor", "--json"]);
-    let doctor = capsule.prepared(doctor).output().unwrap();
+    let folder = TempDir::new().unwrap();
+    let doctor_sleep = folder.path().join("doctor.sleep");
+    let doctor = capsule
+        .prepared(in_terminal_scope("\"$MUR\" doctor --json", &doctor_sleep))
+        .output()
+        .unwrap();
+    end_terminal(&doctor_sleep);
     let (document, text) = doctor_report(&doctor);
     let host = &document["cgroup_host"];
-    if host["delegated_scope"]["systemd_answer"]["delegate"] == true
-        || host["delegated_parent"]["adopts"] == true
-    {
-        eprintln!("[SKIP-HOST] {test}: this test's own unit is delegated: {host}");
-        return;
-    }
     if host["scope_source"] != "user-manager" || host["ready"] != true {
         eprintln!("[SKIP-HOST] {test}: this host has no ready user-manager path: {host}");
         return;
     }
     assert_eq!(host["delegated_parent"]["adopts"], false, "{host}");
     assert_eq!(host["delegated_scope"]["adopts"], false, "{host}");
-    let reason = host["delegated_scope"]["reason"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        reason == "mur's cgroup is not in this user's systemd user manager"
-            || reason.ends_with("does not have Delegate=yes"),
-        "{host}"
+    let unit = last(host["cgroup"].as_str().unwrap_or_default()).to_string();
+    let reason = format!(
+        "the systemd user manager does not confirm mur's cgroup: unit {unit} does not have \
+         Delegate=yes"
     );
-    let hint = host["delegated_scope"]["hint"].as_str().unwrap_or_default();
-    assert!(
-        hint.contains("systemd-run --user --scope -p Delegate=yes"),
-        "{host}"
-    );
+    assert_eq!(host["delegated_scope"]["reason"], reason.as_str(), "{host}");
+    assert_eq!(host["delegated_scope"]["hint"], HINT, "{host}");
     let block = cgroup_scope_block(&text);
     assert!(
         block.contains(&format!(
@@ -554,9 +564,12 @@ fn a_plain_session_launch_is_not_adopted() {
         "{block}"
     );
 
-    let mut run = Command::new(mur_path());
-    run.args(&capsule.run_args()[1..]);
-    let (watched, output) = watch(capsule.prepared(run));
+    let run_sleep = folder.path().join("run.sleep");
+    let (watched, output) = watch(capsule.prepared(in_terminal_scope(
+        "\"$MUR\" run --manifest \"$MANIFEST\" --task \"do the thing\"",
+        &run_sleep,
+    )));
+    end_terminal(&run_sleep);
     assert_ok(&output);
     let pid = output_pid(&watched);
     assert!(
@@ -799,14 +812,15 @@ fn a_confirmed_scope_that_is_shared_warns() {
     let warned = warnings(&output.stderr);
     assert_eq!(warned.len(), 1, "{}", all(&output));
     assert!(warned[0].starts_with(WARNING), "{}", warned[0]);
-    // The `sleep` is the other process. Under heavy load a short-lived process of the launch
-    // itself can sit beside it, so the count is at least 1 rather than exactly 1.
-    let others: u32 = warned[0]
-        .split_once("holds processes other than this launch (")
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .and_then(|(count, _)| count.parse().ok())
-        .unwrap_or(0);
-    assert!(others >= 1, "{}", warned[0]);
+    // The `sleep` is the other process.
+    assert!(
+        warned[0].contains(
+            "; mur's own cgroup was not adopted either: mur's cgroup holds processes other than \
+             this launch, so it cannot hand controllers to cgroups below it), so it asks"
+        ),
+        "{}",
+        warned[0]
+    );
     assert!(
         warned[0]
             .ends_with("see https://docs.murmur.nexus/reference/resource-limits/#delegated-scope"),

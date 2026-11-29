@@ -3539,7 +3539,7 @@ mod tests {
         assert!(
             lines.contains(
                 &"delegated scope: not adopted \u{2014} mur's cgroup holds processes other than \
-                  this launch (1), so it cannot hand controllers to cgroups below it"
+                  this launch, so it cannot hand controllers to cgroups below it"
                     .to_string()
             ),
             "{lines:?}"

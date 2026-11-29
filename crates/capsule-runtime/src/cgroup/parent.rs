@@ -332,13 +332,15 @@ pub(super) fn own_cgroup_to_ask(facts: &ParentFacts) -> Option<String> {
 /// | S3 | its directory is owned by the euid | `mur's cgroup is not owned by this uid` |
 /// | S4 | its `cgroup.controllers` lists the controllers | `mur's cgroup does not list <missing>` |
 /// | S6 | the systemd user manager confirms it ([`ParentFacts::own_unit`]) | `the systemd user manager does not confirm mur's cgroup: <question>` |
-/// | S5 | its `cgroup.procs` lists no pid but `own_pid` and `companions` | `mur's cgroup holds processes other than this launch (<n>), so it cannot hand controllers to cgroups below it` |
+/// | S5 | its `cgroup.procs` lists no pid but `own_pid` and `companions` | `mur's cgroup holds processes other than this launch, so it cannot hand controllers to cgroups below it` |
 ///
 /// S6 is asked before S5, so a shared cgroup the user manager never delegated (a terminal's or
 /// login's scope) is named for what `systemd-run --user --scope -p Delegate=yes` fixes, and a
 /// delegated one that is shared for what that command cannot. An unreadable `cgroup.procs` fails S5
 /// with `could not read mur's cgroup.procs`; no answer in `own_unit` fails S6 as Q1 does. The
-/// controllers are [`required_controllers`]; `<n>` is how many other pids it lists.
+/// controllers are [`required_controllers`]. The reason names no count of the other processes:
+/// it is printed on every launch, and a count of whatever else shares the cgroup would make a
+/// launch's output differ from one run to the next.
 pub(super) fn decide_own_scope(
     facts: &ParentFacts,
     declares_io_limit: bool,
@@ -390,17 +392,15 @@ pub(super) fn decide_own_scope(
             "could not read mur's cgroup.procs".to_string(),
         );
     };
-    let others = procs
+    if procs
         .iter()
-        .filter(|pid| **pid != own_pid && !companions.contains(pid))
-        .count();
-    if others > 0 {
+        .any(|pid| *pid != own_pid && !companions.contains(pid))
+    {
         return decline(
             OwnScopeCheck::Shared,
-            format!(
-                "mur's cgroup holds processes other than this launch ({others}), so it cannot \
-                 hand controllers to cgroups below it"
-            ),
+            "mur's cgroup holds processes other than this launch, so it cannot hand controllers \
+             to cgroups below it"
+                .to_string(),
         );
     }
     Ok(under_mount(&facts.mount, unified_path))
@@ -1295,7 +1295,7 @@ mod tests {
                     ..base.clone()
                 },
                 OwnScopeCheck::Shared,
-                "mur's cgroup holds processes other than this launch (2), so it cannot hand \
+                "mur's cgroup holds processes other than this launch, so it cannot hand \
                  controllers to cgroups below it"
                     .into(),
             ),
@@ -1368,7 +1368,7 @@ mod tests {
         };
         assert_eq!(
             own_declined(&shared, false, &[]).1,
-            "mur's cgroup holds processes other than this launch (1), so it cannot hand \
+            "mur's cgroup holds processes other than this launch, so it cannot hand \
              controllers to cgroups below it"
         );
         assert_eq!(
@@ -1390,8 +1390,8 @@ mod tests {
             reason,
             format!(
                 "{NOT_CONFIRMED}unit app.slice does not have Delegate=yes; mur's own cgroup was \
-                 not adopted either: mur's cgroup holds processes other than this launch (1), so \
-                 it cannot hand controllers to cgroups below it"
+                 not adopted either: mur's cgroup holds processes other than this launch, so it \
+                 cannot hand controllers to cgroups below it"
             )
         );
         // A system unit's launcher: S1, so the parent's reason alone.
