@@ -98,9 +98,12 @@ driver or hook, each of which runs in a [guest worker](../concepts/guest-workers
 runtime first takes the [delegated parent](resource-limits.md#delegated-parent) it already sits
 in, when every check passes: it creates `<parent>/murmur-<pid>-p` (sweeping the parent's stale
 `murmur-<pid>-p` cgroups first only when that name already exists), moves itself and its guest
-workers in, and skips step 1 below. A
-declined parent leaves the process where it was, and a later refusal names why. Then the
-runtime:
+workers in, and skips step 1 below. Below `user@<uid>.service` the parent passes the
+delegation-boundary check (check 6) only when the systemd user manager confirms, over the session
+bus, that it is a unit of this user with `Delegate=yes`. When no parent is adopted, a `mur` that
+sits directly in such a confirmed unit, alone, takes that unit's cgroup as its
+[delegated scope](resource-limits.md#delegated-scope) and skips step 1 as well. When neither is
+adopted the process stays where it was, and a later refusal names why. Then the runtime:
 
 1. asks the systemd user session, over the session D-Bus bus, for a fresh transient scope carrying
    `Delegate=yes` and moves itself into it — the same mechanism rootless Podman and Docker use —
@@ -177,12 +180,19 @@ Leave out the `subtree_control` write and the launch refuses with `E-RUN-012`, i
 in `; no delegated parent was adopted: parent does not enable memory,pids,cpu`. In a system unit
 the same confirmation is `cat /proc/<pid>/cgroup` of a running `mur`, from any terminal.
 
-Wrapping `mur` itself in an outer delegated scope still works and is harmless — `mur` still asks
-for its own scope inside it — but is not required for the launch to succeed:
+A `mur` started directly in a [delegated user scope](resource-limits.md#delegated-scope), which
+the systemd user manager confirms, is checked with the session bus kept:
 
 ```bash
-systemd-run --user --scope --property=Delegate=yes -- mur run --manifest murmur.yaml
+systemd-run --user --scope -q -p Delegate=yes -- mur run --manifest murmur.yaml --task "Report and stop." & P=$!
+sleep 2; cat /proc/$P/cgroup; systemctl --user list-units --all --plain --no-legend "murmur-$P-*"; wait $P
+# expected: 0::/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/run-<id>.scope/murmur-supervisor
+#   while it runs, no unit listed, and the launch exits 0
 ```
+
+The same with `-p Delegate=no` runs in `…/murmur-<pid>-0.scope/murmur-supervisor`, the scope the
+launch asked the user manager for, and `mur doctor` started that way names the answer on its
+`delegated scope:` line: `unit run-<id>.scope does not have Delegate=yes`.
 
 The session's cgroup exists only while the session runs, and `mur` removes it when the session
 ends. It sits under the `murmur-<pid>-p` that `mur` created in the parent it adopted, or under the

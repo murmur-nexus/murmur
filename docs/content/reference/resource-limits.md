@@ -192,8 +192,9 @@ can spawn a subprocess when it declares `capabilities.shell.allow` or `capabilit
 or has any `runtime: tool`, `runtime: driver` or `runtime: hook` artifact or a non-empty
 `capabilities.install.tool`, each of which runs in a [guest worker](../concepts/guest-workers.md)
 process. On launch, `mur` first checks whether it already sits in a
-[delegated parent](#delegated-parent) cgroup its own uid owns, and takes it when every check
-passes, without asking systemd. Otherwise it asks the systemd user session for a fresh delegated
+[delegated parent](#delegated-parent) cgroup its own uid owns, or directly in a
+[delegated user scope](#delegated-scope) the systemd user manager confirms, and takes it when
+every check passes, without asking systemd for a scope. Otherwise it asks the systemd user session for a fresh delegated
 scope of its own — the same mechanism rootless Podman and Docker use — so it works from an
 ordinary shell without any setup. What happens next depends on how systemd answers:
 
@@ -207,8 +208,9 @@ ordinary shell without any setup. What happens next depends on how systemd answe
 An inherited cgroup must itself carry `Delegate=yes` for `memory pids cpu io` (for example, by
 running under a unit configured that way, or via `systemd-run --user --scope
 --property=Delegate=yes`); otherwise the launch refuses with `E-RUN-012`. A capsule with none of
-these, such as one made only of skills, is never blocked. A refusal after a declined
-[delegated parent](#delegated-parent) ends with `; no delegated parent was adopted: <reason>`. See
+these, such as one made only of skills, is never blocked. A refusal after nothing was adopted
+ends with `; no delegated parent was adopted: <reason>`, followed by
+[the `systemd-run` hint](#delegated-scope-hint) when it applies. See
 [Verification](containment.md#verification) for how these bounds are checked by hand.
 
 `mur` confirms it may create a child cgroup under the delegated base by asking the kernel for write
@@ -217,7 +219,7 @@ and search permission on it, without creating one.
 To learn which setup a host is in before launching, run `mur doctor` in the project: its
 [`Cgroup scope`](cli.md#doctor-cgroup-scope) block names the setup (systemd user manager, login
 session, system unit or another cgroup), where a launch takes its scope from, whether a delegated
-parent would be adopted, and the open-file limit. On a host where a launch gets no scope it also
+parent or a delegated scope would be adopted, and the open-file limit. On a host where a launch gets no scope it also
 prints the cause and the commands that fix it, which `E-RUN-012` repeats as `this host: <cause>`
 and its hint.
 
@@ -252,17 +254,28 @@ passes, in this order; the first that fails is the reason it is declined:
 | 3 | The parent is not the hierarchy's true root cgroup | `parent is the root cgroup` |
 | 4 | The parent directory is owned by `mur`'s effective uid | `parent not owned by this uid` |
 | 5 | The parent is not named `user@<n>.service` | `parent is a systemd user manager's own cgroup` |
-| 6 | The parent is the root of the visible cgroup mount, or its own parent is not owned by this uid | `parent is not a delegation boundary: its parent is also owned by this uid` |
+| 6 | The parent is the root of the visible cgroup mount, or its own parent is not owned by this uid, or the systemd user manager confirms it | `parent is not a delegation boundary: its parent is also owned by this uid` |
 | 7 | The parent's `cgroup.subtree_control` lists `memory`, `pids` and `cpu`, and `io` when the capsule declares `cgroup_io_bytes_per_sec` | `parent does not enable <missing>` |
 | 8 | `mur`'s own `cgroup.controllers` lists the same | `this process's cgroup does not list <missing>` |
 
 `<missing>` names the absent controllers comma-joined in the order `memory,pids,cpu,io`. Check 6
 keeps a launch from a desktop terminal on the systemd scope: under a systemd user manager every
-cgroup below `user@<uid>.service` is owned by the user, though the manager never delegated it. A
-system unit passes it because `system.slice` above the unit is owned by root, and so does a cgroup
-namespace whose root is a delegated cgroup. A launch nested inside another launch declines at
-check 6 too. Nothing a capsule can write takes part in the checks, and no setting forces or
-disables adoption.
+cgroup below `user@<uid>.service` is owned by the user, though the manager never delegated it. It
+passes in three ways:
+
+| Parent | Passes check 6 because |
+|---|---|
+| A system unit | `system.slice` above the unit is owned by root |
+| The root of a cgroup namespace rooted at a delegated cgroup | it is the root of the visible mount |
+| A unit strictly below `user@<uid>.service`, such as a `systemd-run --user --scope -p Delegate=yes` scope | the systemd user manager confirms it is a unit of this user with `Delegate=yes` and the needed controllers, asked over the session bus as in [Delegated scope](#delegated-scope-questions) |
+
+The user manager is asked only when the owner shows no boundary, the parent lies strictly below
+`user@<uid>.service`, and its name does not start with `murmur-`. When it was asked and does not
+confirm, the reason gains the failed question:
+`parent is not a delegation boundary: its parent is also owned by this uid, and the systemd user
+manager does not confirm it: <question>`. A launch nested inside another launch, whose parent is
+a `murmur-*` cgroup, is never asked about and declines at check 6. Nothing a capsule can write
+takes part in the checks, and no setting forces or disables adoption.
 
 Two more reasons decline a parent that passed the checks, after removing what was created:
 `could not create <path>: <error>` and `could not move into <path>: <error>`. A
@@ -301,6 +314,87 @@ Where an adopted parent differs from a systemd scope:
 The declared limits sit on the session cgroup and the guest-worker cgroup in both.
 
 The whole setup on a fresh server, with the script and the `systemd-run` command, is in [How to prepare a server to launch many capsules at once](../how-to/prepare-a-server-for-many-capsules.md#delegated-parent).
+
+#### Delegated scope { #delegated-scope }
+
+An operator without root can have `mur` build its cgroups in a scope the systemd user manager
+delegates, so no launch asks the user manager for a scope of its own:
+
+| Shape | Started with | Where `mur` sits | What is adopted |
+|---|---|---|---|
+| One launch | `systemd-run --user --scope -p Delegate=yes mur run …` | directly in `…/run-<id>.scope` | `mur`'s own cgroup: `mur` moves into `<scope>/murmur-supervisor` and builds the session's cgroups beside it, as in a scope it asked for |
+| Many launches | `systemd-run --user --scope -p Delegate=yes bash delegated-launch.sh <launcher>` | in a leaf the launcher moved into, `…/run-<id>.scope/launcher` | the scope as a [delegated parent](#delegated-parent): each launch creates `<scope>/murmur-<pid>-p` |
+
+A scope that holds the launcher cannot hand controllers to cgroups below it, so a burst of
+launches needs the second shape; the first serves one `mur` per scope. The whole setup is in
+[How to prepare a server to launch many capsules at once](../how-to/prepare-a-server-for-many-capsules.md#user-scope).
+
+`mur`'s own cgroup is adopted when the [delegated parent](#delegated-parent) is not and every check
+below passes, in this order; the first that fails is the reason:
+
+| # | Check | Decline reason |
+|---|---|---|
+| S1 | `mur`'s cgroup lies strictly below `user@<uid>.service` | `mur's cgroup is not in this user's systemd user manager` |
+| S2 | Its name does not start with `murmur-` | `mur's cgroup is one mur created for another launch` |
+| S3 | Its directory is owned by `mur`'s effective uid | `mur's cgroup is not owned by this uid` |
+| S4 | Its `cgroup.controllers` lists `memory`, `pids` and `cpu`, and `io` when the capsule declares `cgroup_io_bytes_per_sec` | `mur's cgroup does not list <missing>` |
+| S6 | The systemd user manager confirms it | `the systemd user manager does not confirm mur's cgroup: <question>` |
+| S5 | Its `cgroup.procs` lists no process but `mur` and its guest workers | `mur's cgroup holds processes other than this launch, so it cannot hand controllers to cgroups below it` |
+
+S6 comes before S5, so a terminal's or login's scope, which holds other processes and answers
+`Delegate=no`, is declined for its `Delegate` answer. A `cgroup.procs` that cannot be read
+declines with `could not read mur's cgroup.procs`.
+
+##### The questions { #delegated-scope-questions }
+
+`mur` asks the systemd user manager over the session bus (`$DBUS_SESSION_BUS_ADDRESS`, else
+`$XDG_RUNTIME_DIR/bus`), once per process, about the parent and its own cgroup together. The
+questions are reads: no unit is created, started, stopped or changed. Connecting and every call
+together are bounded at 2 s. Any error, timeout, missing property or property of another type
+fails the question.
+
+| # | Question | Asked with | Failed question text |
+|---|---|---|---|
+| Q1 | Is there a session bus? | the address lookup above | `no session bus to ask the systemd user manager` |
+| Q2 | Does it answer? | connecting and the calls below, within 2 s | `the systemd user manager did not answer within 2 s`, or `could not ask the systemd user manager: <error>` |
+| Q3 | Is `org.freedesktop.systemd1` on that bus this uid's user manager? | `org.freedesktop.DBus.GetConnectionUnixUser` | `org.freedesktop.systemd1 on the session bus is not owned by uid <uid>` |
+| Q4 | Does one of its units own this exact cgroup? | `GetUnit` on the cgroup's last component, then the unit's `ControlGroup` | `no unit of the systemd user manager owns <relative path>` |
+| Q5 | Does that unit have `Delegate=yes`? | the unit's `Delegate` | `unit <name> does not have Delegate=yes` |
+| Q6 | Does it delegate every controller the capsule needs? | the unit's `DelegateControllers` | `unit <name> does not delegate <missing>` |
+
+Q4 accepts `.scope`, `.service` and `.slice` units, and a `ControlGroup` equal to the cgroup's path
+in `/proc/self/cgroup`. A cgroup that is not strictly below `user@<uid>.service`, or whose name
+starts with `murmur-`, is never asked about, and a system unit or cgroup namespace passes check 6
+without any connection. A confirmed parent must still pass checks 7 and 8, and a confirmed own
+cgroup S4 and S5, which read the controllers the kernel actually provides. No setting forces or
+disables adoption.
+
+##### When nothing is adopted { #delegated-scope-hint }
+
+The decline reason is the parent's, followed by
+`; mur's own cgroup was not adopted either: <S reason>` when the own cgroup got past S1 and S2. A
+system unit, a cgroup namespace and a nested launch keep the parent's reason alone. The launch
+then asks the user manager for a scope of its own, as in [Platform behavior](#platform-behavior).
+
+`mur doctor`'s `delegated scope:` line and an `E-RUN-012` decline end with
+`; start mur with systemd-run --user --scope -p Delegate=yes <mur command> to have its scope adopted`
+when every one of these holds:
+
+1. Nothing was adopted.
+2. The own cgroup declined at S1, or at Q4 or Q5 of S6.
+3. A session bus is reachable.
+4. The user manager's cgroup lists `memory`, `pids` and `cpu`, and `io` when the capsule declares
+   `cgroup_io_bytes_per_sec`.
+
+When the user manager confirms the parent or `mur`'s own cgroup but the launch still does not
+adopt it, for example because the scope holds another process, the `mur` the operator started
+prints once on stderr:
+
+```text
+[capsule-runtime] warning: the systemd user manager confirms <unit> has Delegate=yes, but this launch did not adopt it (<reason>), so it asks the user manager for a scope of its own — see https://docs.murmur.nexus/reference/resource-limits/#delegated-scope
+```
+
+A launch from a desktop terminal or login, whose units answer `Delegate=no`, prints no warning.
 
 **macOS and other non-Linux hosts.** No cgroup can exist, so the launch proceeds with rlimits alone
 and [`W-SEC-010`](diagnostics.md#w-sec-010) names the residual gap: no aggregate bound across the

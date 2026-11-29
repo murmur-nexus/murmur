@@ -18,6 +18,9 @@ burst runs into, and how many launches in flight still raise throughput.
     - **The systemd user manager**: `mur` asks it for a scope over the session bus.
     - **A delegated parent**: `mur` already runs inside a cgroup its user owns, such as a system
       unit started with `Delegate=yes`, and builds under it without asking systemd.
+    - **A delegated user scope**: `mur` runs inside a `systemd-run --user --scope -p Delegate=yes`
+      scope, which the systemd user manager confirms is delegated, and builds in it without asking
+      for another.
 
 The host settings this guide changes are:
 
@@ -78,6 +81,7 @@ block, `mur doctor` warns about the open-file limit, and its tally counts the wa
 | `cgroup scope:` | Whether a launch from this shell gets its scope |
 | `host setup:` | Where `mur` runs, and where a launch takes its scope from |
 | `delegated parent:` | Whether a launch would build under the cgroup above `mur`'s, and the first check that declines it |
+| `delegated scope:` | Whether a launch would build in `mur`'s own cgroup as a [delegated user scope](#user-scope); printed when `mur` runs below the user manager or when starting it in such a scope would work |
 | `open files:` | The open-file limit of this shell, the subject of [Step 4](#open-files); below 65,536 it says so, and `mur doctor` warns with [`W-RUN-016`](../reference/diagnostics.md#w-run-016) |
 | `cause:` | Why a launch gets no scope here; printed only then |
 | `fix:` | The commands that fix that cause; `mur doctor` prints them and runs nothing |
@@ -170,11 +174,14 @@ Cgroup scope
   cgroup scope: delegated
   host setup: login session (session-36.scope) — a launch asks the systemd user manager for a scope; it delegates memory, pids, cpu, io
   delegated parent: not adopted — parent not owned by this uid
+  delegated scope: not adopted — mur's cgroup is not in this user's systemd user manager; start mur with systemd-run --user --scope -p Delegate=yes <mur command> to have its scope adopted
   open files: 1024 (hard 1048576) — below 65536, too few to launch many capsules at once
 ```
 
-`delegated parent: not adopted` is expected here: a login session's parent cgroup is not yours to
-build under, so a launch asks the user manager for its scope instead.
+`delegated parent: not adopted` and `delegated scope: not adopted` are expected here: a login
+session's cgroups are not yours to build under, so a launch asks the user manager for its scope
+instead. The `delegated scope:` line names the no-root way to skip that request,
+[a delegated user scope](#user-scope).
 
 Every launch then asks the user manager for a scope over the session bus. On the measurement host
 this path launched 1,500 capsules at 800 in flight with no refusal in six runs, at 139–156 launches
@@ -357,6 +364,82 @@ removed 2, running 50, left 0
 
 The sweep removes only empty cgroups of processes that are gone: the cgroups of running launches
 are counted and left alone. See [`mur cgroup sweep`](../reference/cli.md#mur-cgroup-sweep).
+
+### Without sudo at launch time: a delegated user scope { #user-scope }
+
+`systemd-run --user` asks your own systemd user manager for a scope, with no `sudo`. With
+`-p Delegate=yes`, `mur` asks the user manager whether that scope is one of your units with
+`Delegate=yes`, and on a yes builds its cgroups there, with no per-launch request for a scope of
+its own. The checks are in [Delegated scope](../reference/resource-limits.md#delegated-scope).
+
+It needs what [Step 2](#user-manager) sets up once:
+
+| Prerequisite | Why |
+|---|---|
+| The `user@.service` drop-in delegating `memory pids cpu io` | A user scope gets only the controllers the user manager has |
+| `loginctl enable-linger` | Keeps the user manager, and the session bus `mur` asks it over, running without a login |
+| A shell that reaches the session bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`) | `systemd-run --user` and `mur` both talk to the user manager over it; an ssh login has it, `su` and `sudo` do not |
+
+For many launches, start the launcher through the same `delegated-launch.sh` as above, so each
+`mur run` adopts the scope as its delegated parent:
+
+```bash
+systemd-run --user --scope -p Delegate=yes bash $HOME/delegated-launch.sh <launcher command>
+```
+
+For one launch, start `mur` itself in the scope:
+
+```bash
+systemd-run --user --scope -p Delegate=yes mur run --task task.md
+```
+
+| Started as | `mur` builds in | Serves |
+|---|---|---|
+| `… bash $HOME/delegated-launch.sh <launcher command>` | `<scope>/murmur-<pid>-p`, one per launch | any number of launches at once |
+| `… mur run …` | the scope itself, after moving into `<scope>/murmur-supervisor` | one launch per scope |
+
+A scope that holds the launcher cannot hand controllers to the cgroups below it, so a launcher
+that starts `mur run` without `delegated-launch.sh` is declined, and every launch asks the user
+manager for a scope of its own.
+
+Confirm adoption with `mur doctor` started the same way. Through `delegated-launch.sh`:
+
+```bash
+systemd-run --user --scope -p Delegate=yes bash $HOME/delegated-launch.sh mur doctor
+```
+
+The block names the scope as the parent and says the user manager confirmed it:
+
+```text
+Cgroup scope
+  cgroup scope: delegated
+  host setup: systemd user manager (user@1000.service) — a launch adopts the delegated parent /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1f962de85c524613adfac4678dd5c9f0.scope
+  delegated parent: would be adopted — /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1f962de85c524613adfac4678dd5c9f0.scope (the systemd user manager confirms run-r1f962de85c524613adfac4678dd5c9f0.scope has Delegate=yes)
+  open files: 1048576 (hard 1048576)
+```
+
+With `mur doctor` itself in the scope, the `delegated scope:` line says the scope would be adopted:
+
+```bash
+systemd-run --user --scope -p Delegate=yes mur doctor
+```
+
+```text
+Cgroup scope
+  cgroup scope: delegated
+  host setup: systemd user manager (user@1000.service) — a launch adopts mur's own delegated scope /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r3ce3cb33cc06455886cf5ea093cab7b1.scope
+  delegated parent: not adopted — parent is not a delegation boundary: its parent is also owned by this uid, and the systemd user manager does not confirm it: unit app.slice does not have Delegate=yes
+  delegated scope: would be adopted — /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r3ce3cb33cc06455886cf5ea093cab7b1.scope (the systemd user manager confirms run-r3ce3cb33cc06455886cf5ea093cab7b1.scope has Delegate=yes)
+  open files: 1048576 (hard 1048576)
+```
+
+The scope's name, `run-<id>.scope`, changes with every `systemd-run`; systemd 249 names it
+`run-u<n>.scope`. While a launch runs, its `/proc/<pid>/cgroup` ends in
+`run-<id>.scope/murmur-<pid>-p/murmur-supervisor` through `delegated-launch.sh`, and in
+`run-<id>.scope/murmur-supervisor` when `mur run` was started in the scope directly. A path with
+`murmur-<pid>-0.scope` in it means the launch asked the user manager for a scope after all; the
+`delegated parent:` and `delegated scope:` lines name why, and a scope the user manager confirmed
+but the launch could not use prints a warning on the launch's stderr.
 
 ## Step 4 — raise the launcher's open-file limit { #open-files }
 
