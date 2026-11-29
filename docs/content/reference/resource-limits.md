@@ -102,20 +102,45 @@ included, draws [`W-RUN-010`](diagnostics.md#w-run-010).
 
 ### What the cgroup limits bound { #cgroup-placement }
 
-On Linux, a launch that needs a cgroup scope builds three cgroups beside each other under the
-delegated base:
+On Linux, a launch that needs a cgroup scope builds two capsule cgroups under the delegated base.
+Where `mur` itself lives depends on the base:
+
+| Base | `mur`'s cgroup |
+|---|---|
+| A [delegated parent](#delegated-parent): `<parent>/murmur-<pid>-p`, which `mur` creates | The cgroup its launcher started it in, a sibling of `murmur-<pid>-p`. `mur` never enters `murmur-<pid>-p` |
+| A systemd scope, a [delegated scope](#delegated-scope) or an inherited cgroup | `<base>/murmur-supervisor`, beside the capsule cgroups |
 
 | cgroup | Holds | Declared limits |
 |---|---|---|
-| `murmur-supervisor` | `mur`, its scope watchers and the session's network-namespace holders | None |
-| `murmur-<session_id>-<pid>-<n>`, the session cgroup | Shell commands, `murmur:process` programs, a `transport: process` harness and every process they start | `memory.max` from `cgroup_memory_bytes`, `memory.swap.max` `0`, `pids.max` from `cgroup_pids_max`, `cpu.max` when `cgroup_cpu_percent` is declared, `io.max` from `cgroup_io_bytes_per_sec` ([best effort](#io-max-report)) |
-| `murmur-<session_id>-workers-<pid>-<n>`, the guest-worker cgroup | The [guest workers](../concepts/guest-workers.md) `driver`, `tools` and `hooks`, and the process each one is started through | The same `memory.max`, `memory.swap.max`, `pids.max` and `cpu.max`; no `io.max` |
+| The supervisor's cgroup (above) | `mur`, its scope watchers and the session's network-namespace holders | None |
+| `<base>/murmur-<session_id>-<pid>-<n>`, the session cgroup | Shell commands, `murmur:process` programs, a `transport: process` harness and every process they start | `memory.max` from `cgroup_memory_bytes`, `memory.swap.max` `0`, `pids.max` from `cgroup_pids_max`, `cpu.max` when `cgroup_cpu_percent` is declared, `io.max` from `cgroup_io_bytes_per_sec` ([best effort](#io-max-report)) |
+| `<base>/murmur-<session_id>-workers-<pid>-<n>`, the guest-worker cgroup | The [guest workers](../concepts/guest-workers.md) `driver`, `tools` and `hooks`, and the process each one is started through | The same `memory.max`, `memory.swap.max`, `pids.max` and `cpu.max`; no `io.max` |
 
 Each of the two capsule cgroups carries the declared values on its own: a capsule's commands may
 use up to `cgroup_memory_bytes`, and its guest workers up to `cgroup_memory_bytes` more, so the
 capsule as a whole stays under twice each declared value. A fork bomb or a memory hog among the
 shell commands therefore cannot stop the driver. `mur` itself runs outside every declared limit.
 `cgroup_io_bytes_per_sec` bounds the session cgroup only.
+
+Under a delegated parent, a limit an operator puts on the launcher's own cgroup also bounds every
+`mur` started from it, with their watchers and holders. It never reaches the capsule cgroups, which
+sit in `murmur-<pid>-p`, a sibling subtree:
+
+- `memory.max` and `pids.max` on the launcher's cgroup count only what is in it, and the page cache
+  `mur` writes is charged there, never to a capsule cgroup.
+- A process `mur` starts for a capsule counts against the launcher's cgroup until it moves itself
+  into its capsule cgroup, before it runs any capsule code. A full `pids.max` there makes that
+  start fail with an error; the process never runs outside its capsule cgroup.
+- Under CPU saturation the launcher's cgroup is one sibling among the launches' `murmur-<pid>-p`
+  for `cpu.weight`. At the default 100 every `mur` together gets one launch's share, and busy
+  capsules can slow their supervisors: a `mur stop`, a cancel or a child's deadline then takes
+  longer than asked. The launcher's cgroup belongs to the operator and `mur` never writes to it; a
+  higher weight there, such as `echo 10000 > "$U/launcher/cpu.weight"` after the controllers are
+  turned on in [the launcher script](../how-to/prepare-a-server-for-many-capsules.md#delegated-parent),
+  keeps the supervisors' share as launches grow.
+
+On every other base `mur` sits in `murmur-supervisor`, which carries no limit, inside the scope or
+cgroup that holds the capsule cgroups.
 
 A capsule with no way to run a subprocess gets neither capsule cgroup: a script capsule with no
 artifacts and no `capabilities.shell.allow` or `capabilities.spawn.allow` runs its component in a
@@ -236,13 +261,14 @@ The operator provides the parent once:
    `cgroup_io_bytes_per_sec`: write `+memory +pids +cpu +io` to the unit cgroup's
    `cgroup.subtree_control`.
 
-A `mur` started from the launcher then creates `<unit>/murmur-<pid>-p`, moves itself in, and
-builds the same [three cgroups](#cgroup-placement) a systemd scope holds:
-`murmur-<pid>-p/murmur-supervisor` for `mur`, `murmur-<pid>-p/murmur-<session_id>-<pid>-<n>` for
-the session's subprocesses and `murmur-<pid>-p/murmur-<session_id>-workers-<pid>-<n>` for its
-guest workers, the last two with the declared limits. Adoption is confirmed from a running launch's `/proc/<pid>/cgroup`, which ends in
-`murmur-<pid>-p/murmur-supervisor`. `mur run --explain-scope` prints `cgroup scope: delegated`,
-as it does for a systemd scope.
+A `mur` started from the launcher then creates `<unit>/murmur-<pid>-p` and builds the
+[two capsule cgroups](#cgroup-placement) inside it:
+`murmur-<pid>-p/murmur-<session_id>-<pid>-<n>` for the session's subprocesses and
+`murmur-<pid>-p/murmur-<session_id>-workers-<pid>-<n>` for its guest workers, both with the
+declared limits. `mur` never moves: it stays in the launcher's cgroup for the whole run, and no
+`murmur-supervisor` cgroup is created. Adoption is confirmed by `<unit>/murmur-<pid>-p` existing
+while a launch runs. `mur run --explain-scope` prints `cgroup scope: delegated`, as it does for a
+systemd scope.
 
 The parent is the cgroup above the one `mur` starts in. It is adopted only when every check
 passes, in this order; the first that fails is the reason it is declined:
@@ -273,18 +299,19 @@ The user manager is asked only when the owner shows no boundary, the parent lies
 `user@<uid>.service`, and its name does not start with `murmur-`. When it was asked and does not
 confirm, the reason gains the failed question:
 `parent is not a delegation boundary: its parent is also owned by this uid, and the systemd user
-manager does not confirm it: <question>`. A launch nested inside another launch, whose parent is
-a `murmur-*` cgroup, is never asked about and declines at check 6. Nothing a capsule can write
-takes part in the checks, and no setting forces or disables adoption.
+manager does not confirm it: <question>`. A `mur` started by another `mur` under an adopted parent
+starts in the launcher's cgroup too and adopts the parent with a `murmur-<pid>-p` of its own. One
+started from inside a capsule cgroup, whose parent is a `murmur-*` cgroup, is never asked about and
+declines at check 6. Nothing a capsule can write takes part in the checks, and no setting forces or
+disables adoption.
 
-Two more reasons decline a parent that passed the checks, after removing what was created:
-`could not create <path>: <error>` and `could not move into <path>: <error>`. A
+One more reason declines a parent that passed the checks: `could not create <path>: <error>`. A
 `murmur-<pid>-p` left by an earlier process with the same pid that cannot be removed declines with
 `<path> already exists and could not be removed: <error>`. A declined parent leaves the launch
 on the systemd path in the table above.
 
-`mur` removes its own `murmur-<pid>-p` at exit: it moves back to the cgroup it came from, kills
-what is left inside and removes the tree. A launch killed by a signal cannot, and its
+`mur` removes its own `murmur-<pid>-p` at exit: it kills what is left inside and removes the tree,
+moving nothing, since `mur` was never inside. A launch killed by a signal cannot, and its
 `murmur-<pid>-p` stays, unpopulated. A launch reads only its own name: it creates
 `<parent>/murmur-<pid>-p` without listing the parent. What removes the cgroups other launches
 left:
@@ -296,12 +323,19 @@ left:
 | The unit's stop | The unit ends | Everything left |
 
 Both sweeps use `rmdir` alone: a populated cgroup refuses with `EBUSY` and stays, a cgroup named
-for a live process is skipped, and no process is killed or moved. `mur doctor` names every stale
+for a live process is skipped, no other name is matched (the launcher's cgroup included), and no
+process is killed or moved. `mur doctor` names every stale
 `murmur-<pid>-p` under the parent on the `stale cgroups:` line of its `Cgroup scope` block and in
 [`cgroup_host.delegated_parent.stale_cgroups`](cli.md#doctor-cgroup-scope).
 
 Where an adopted parent differs from a systemd scope:
 
+- **Where `mur` lives.** In the launcher's cgroup, bounded by whatever limit the operator put on it,
+  at whatever `cpu.weight` the operator gave it, rather than in a `murmur-supervisor` leaf with no
+  limit.
+- **Cgroups the kernel keeps after a launch.** None: no launch removes a cgroup `mur` was in. A
+  systemd scope per launch leaves its scope and its `murmur-supervisor` leaf held by the kernel for
+  a while after each launch.
 - **`pids.max` above the session cgroup.** A systemd scope carries systemd's default `pids.max`;
   `murmur-<pid>-p` shows `max`, and the unit's own `TasksMax` applies one level up. Neither is a
   declared capsule limit.

@@ -279,17 +279,21 @@ Cgroup scope
 
 The unit name, `run-u<n>.service`, changes with every `systemd-run`.
 
-While a launch started through the unit runs, read its cgroup from another shell:
+While a launch started through the unit runs, list the launch cgroups in the unit from another
+shell:
 
 ```bash
-cat /proc/$(pgrep -o -x mur)/cgroup
+ls -d /sys/fs/cgroup/system.slice/run-u72.service/murmur-*-p
 ```
 
 ```text
-0::/system.slice/run-u72.service/murmur-8185-p/murmur-supervisor
+/sys/fs/cgroup/system.slice/run-u72.service/murmur-8185-p
 ```
 
-The path ends in `murmur-<pid>-p/murmur-supervisor`, where `<pid>` is that `mur`'s process id.
+Each running launch has a `murmur-<pid>-p`, where `<pid>` is that `mur`'s process id. It holds the
+launch's capsule cgroups; `mur` itself stays in the launcher's cgroup, so
+`cat /proc/8185/cgroup` prints the launcher's path, such as
+`0::/system.slice/run-u72.service/launcher`.
 
 !!! warning "Check adoption before a large run"
     A parent that fails a check is declined, and the reason is printed on the `delegated parent:`
@@ -395,7 +399,7 @@ systemd-run --user --scope -p Delegate=yes mur run --task task.md
 
 | Started as | `mur` builds in | Serves |
 |---|---|---|
-| `… bash $HOME/delegated-launch.sh <launcher command>` | `<scope>/murmur-<pid>-p`, one per launch | any number of launches at once |
+| `… bash $HOME/delegated-launch.sh <launcher command>` | `<scope>/murmur-<pid>-p`, one per launch, while `mur` stays in `<scope>/launcher` | any number of launches at once |
 | `… mur run …` | the scope itself, after moving into `<scope>/murmur-supervisor` | one launch per scope |
 
 A scope that holds the launcher cannot hand controllers to the cgroups below it, so a launcher
@@ -434,10 +438,10 @@ Cgroup scope
 ```
 
 The scope's name, `run-<id>.scope`, changes with every `systemd-run`; systemd 249 names it
-`run-u<n>.scope`. While a launch runs, its `/proc/<pid>/cgroup` ends in
-`run-<id>.scope/murmur-<pid>-p/murmur-supervisor` through `delegated-launch.sh`, and in
-`run-<id>.scope/murmur-supervisor` when `mur run` was started in the scope directly. A path with
-`murmur-<pid>-0.scope` in it means the launch asked the user manager for a scope after all; the
+`run-u<n>.scope`. While a launch runs through `delegated-launch.sh`, the scope holds a
+`murmur-<pid>-p` for it and its `/proc/<pid>/cgroup` ends in `run-<id>.scope/launcher`; when
+`mur run` was started in the scope directly, the path ends in `run-<id>.scope/murmur-supervisor`. A
+path with `murmur-<pid>-0.scope` in it means the launch asked the user manager for a scope after all; the
 `delegated parent:` and `delegated scope:` lines name why, and a scope the user manager confirmed
 but the launch could not use prints a warning on the launch's stderr.
 
@@ -479,8 +483,8 @@ Three things build up over tens of thousands of launches on one host:
 | Grows | Measured | How to read it |
 |---|---|---|
 | Conversation records under `~/.murmur/conversations/` | A one-task capsule that leaves [`lifecycle.conversation`](../reference/manifest.md#lifecycle-conversation) out adds one context directory per launch: about 15 KB per launch and 573 MB after about 37,000 launches, with an older `mur` on an AWS VM. One that declares `lifecycle.conversation: stateless` leaves nothing there — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) | `du -sh ~/.murmur/conversations` |
-| The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With this version of `mur` on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
-| Removed memory cgroups the kernel still keeps | 2 per launch on kernel 6.8; about 62,000 after 30,000 launches, when launches with 50 in flight were 16–20 % slower than on a fresh host | `grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat` |
+| The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With a `mur` that moved itself into a cgroup made for each launch, on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
+| Removed memory cgroups the kernel still keeps | Under 0.01 per launch through a [delegated parent](#delegated-parent). 2 per launch on the user manager path on kernel 6.8; an older `mur` left 2 per launch on both paths, about 62,000 after 30,000 launches, when launches with 50 in flight were 16–20 % slower than on a fresh host | `grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat` |
 
 Read the journal's size, and shrink it when it grows too large:
 
@@ -522,7 +526,7 @@ nr_dying_descendants 507
 On the measurement host, with an older `mur` that left about four removed cgroups per launch, 1,500
 launches took 17.3–17.5 s with 166,387 removed cgroups, 10.4–10.7 s after `drop_caches` left
 1,311 of them, and 9.3–9.5 s on a fresh host. `drop_caches` does not clear the count every time:
-after 30,000 launches with this version of `mur` it left between 15 and 1,821.
+after 30,000 launches with an older `mur`, which left 2 per launch, it left between 15 and 1,821.
 
 ## Launching many capsules at once { #many-at-once }
 
@@ -530,15 +534,22 @@ The figures in this section come from one AWS `m7i.16xlarge` (32 cores, 64 vCPU)
 Ubuntu 22.04 with kernel 6.8 and systemd 249, launching sealed capsules whose driver runs in a guest
 worker, against a stub model that does no inference.
 
-On that host, throughput had stopped rising by 800 launches in flight and stayed at 130 to 150
-launches per second up to 2,000: past 800, more in flight bought nothing. No launch refused at 800,
+Through a [delegated parent](#delegated-parent) at 800 in flight, `mur` launched
+213 to 218 launches per second (median 217) in three runs of 4,000, with 0 refused and under 0.01
+removed cgroups per launch: it creates no cgroup for itself and never moves, so the kernel's
+`cgroup_mutex` (below) has less to serialize.
+
+With an older `mur`, which moved itself into a cgroup made for each launch, throughput had stopped
+rising by 800 launches in flight and stayed at 130 to 150 launches per second up to 2,000: past
+800, more in flight bought nothing. No launch refused at 800,
 1,200, 1,600 or 2,000 in flight on either path; above 2,000 was not tested. The bound is the
 kernel's `cgroup_mutex`, one lock that serializes every cgroup create, remove and process move on
 the host: launching through a delegated parent at 800 in flight, it was held 86 to 93% of the time.
 Host CPU peaked at 79 to 88%, and splitting the launches across 1 to 8 launchers gave the same or a
 lower total.
 
-Bursts ran faster through a [delegated parent](#delegated-parent), and no launch through it refused:
+With that older `mur`, bursts ran faster through a [delegated parent](#delegated-parent), and no
+launch through it refused:
 
 | Measured | Delegated parent ([Step 3](#delegated-parent)) | User manager ([Step 2](#user-manager)) |
 |---|---|---|
@@ -548,8 +559,9 @@ Bursts ran faster through a [delegated parent](#delegated-parent), and no launch
 | CPU of the systemd user manager, 800 to 2,000 in flight | 0% | Peaks at 96 to 100% of one core, averages 41 to 48% |
 | The same wave of 12,348 run three times, page cache not dropped | Runs 2 and 3 took 5% and 30% longer than run 1, 0 refused | Runs 2 and 3 took 14% and 26% longer than run 1, with 19 and 389 refused; on a second VM 17% and 33% longer, 0 refused |
 
-Later bursts slow down because every launch leaves 2 removed cgroups that the kernel keeps, held by
-the page cache pages of what that launch's `mur` wrote: in the measured runs its records,
+Later bursts slow down when every launch leaves 2 removed cgroups that the kernel keeps, as every
+launch did with that older `mur` and a user manager launch still does. The kernel keeps them while
+the page cache holds pages of what that launch's `mur` wrote: in the measured runs its records,
 conversation log, `--output` file and filesystem metadata. 30 s of idle released none. On the
 user manager path they can also bring refusals back, when the user manager takes longer than the
 30 s a launch waits for its scope. Six identical waves of 12,348 at 2,000 in flight on that path ran:
@@ -597,7 +609,7 @@ terminal that starts a launcher before a large burst there as well.
 | `E-RUN-012` | Refuses a capsule that can start subprocesses when no delegated scope is available; carries the same cause and fix |
 | `user@.service` drop-in, `Delegate=memory pids cpu io` | The systemd user manager hands every scope it creates the controllers a launch needs |
 | System unit with `Delegate=yes` and `delegated-launch.sh` | Every `mur run` the launcher starts builds under the unit's cgroup, with no systemd request and no session bus |
-| `mur run --explain-scope`, `delegated parent:`, `/proc/<pid>/cgroup` | Confirm that launches adopt the unit's cgroup |
+| `mur run --explain-scope`, `delegated parent:`, `murmur-<pid>-p` | Confirm that launches adopt the unit's cgroup |
 | `LimitNOFILE=65536` or `ulimit -n 65536` | Lets the launcher hold the files of hundreds of launches in flight |
 | `journalctl --disk-usage`, `nr_dying_descendants` | Read what a long burst leaves behind; a fresh VM or `drop_caches` between waves recovers launch speed |
-| [Launches in flight](#many-at-once) | On a 32-core host, 130 to 150 launches per second from 800 to 2,000 in flight, bound by the kernel's `cgroup_mutex`; bursts through a delegated parent ran faster and never refused |
+| [Launches in flight](#many-at-once) | On a 32-core host, 217 launches per second at 800 in flight through a delegated parent; an older `mur` levelled off at 130 to 150 from 800 to 2,000 in flight, bound by the kernel's `cgroup_mutex` |
