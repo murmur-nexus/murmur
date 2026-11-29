@@ -362,7 +362,7 @@ Three things build up over tens of thousands of launches on one host:
 | Grows | Measured | How to read it |
 |---|---|---|
 | Conversation records under `~/.murmur/conversations/` | A one-task capsule that leaves [`lifecycle.conversation`](../reference/manifest.md#lifecycle-conversation) out adds one context directory per launch: about 15 KB per launch and 573 MB after about 37,000 launches, with an older `mur` on an AWS VM. One that declares `lifecycle.conversation: stateless` leaves nothing there — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) | `du -sh ~/.murmur/conversations` |
-| The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With the current `mur` on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
+| The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With this version of `mur` on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
 | Removed memory cgroups the kernel still keeps | 2 per launch on kernel 6.8; about 62,000 after 30,000 launches, when launches with 50 in flight were 16–20 % slower than on a fresh host | `grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat` |
 
 Read the journal's size, and shrink it when it grows too large:
@@ -405,7 +405,7 @@ nr_dying_descendants 507
 On the measurement host, with an older `mur` that left about four removed cgroups per launch, 1,500
 launches took 17.3–17.5 s with 166,387 removed cgroups, 10.4–10.7 s after `drop_caches` left
 1,311 of them, and 9.3–9.5 s on a fresh host. `drop_caches` does not clear the count every time:
-after 30,000 launches with the current `mur` it left between 15 and 1,821.
+after 30,000 launches with this version of `mur` it left between 15 and 1,821.
 
 ## Launching many capsules at once { #many-at-once }
 
@@ -428,14 +428,14 @@ Bursts ran faster through a [delegated parent](#delegated-parent), and no launch
 | 37,044 capsules, three waves of 12,348 at 2,000 in flight | 297 s, 0 refused | 361 s, 0 refused |
 | First wave of 12,348 | 96 s | 106 s |
 | Launches per second, 800 to 2,000 in flight | 132 to 149 | 151 at 800, about 135 at 2,000 |
-| CPU of the systemd user manager | 0% | Peaks at 96 to 100% of one core, averages 41 to 48% |
+| CPU of the systemd user manager, 800 to 2,000 in flight | 0% | Peaks at 96 to 100% of one core, averages 41 to 48% |
 | The same wave of 12,348 run three times, page cache not dropped | Runs 2 and 3 took 5% and 30% longer than run 1, 0 refused | Runs 2 and 3 took 14% and 26% longer than run 1, with 19 and 389 refused; on a second VM 17% and 33% longer, 0 refused |
 
 Later bursts slow down because every launch leaves 2 removed cgroups that the kernel keeps, held by
-the page cache pages that launch's `mur` wrote: its records, conversation log, `--output` file and
-filesystem metadata. 30 s of idle released none. On the user manager path they can also bring
-refusals back, when the user manager takes longer than the 30 s a launch waits for its scope. Six
-identical waves of 12,348 at 2,000 in flight on that path ran:
+the page cache pages of what that launch's `mur` wrote: in the measured runs its records,
+conversation log, `--output` file and filesystem metadata. 30 s of idle released none. On the
+user manager path they can also bring refusals back, when the user manager takes longer than the
+30 s a launch waits for its scope. Six identical waves of 12,348 at 2,000 in flight on that path ran:
 
 - waves 1 to 3 with no refusal;
 - waves 4, 5 and 6 with 709, 844 and 253 launches refused with `E-RUN-012`, the first after 37,044
