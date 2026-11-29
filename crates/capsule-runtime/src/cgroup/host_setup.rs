@@ -3388,12 +3388,10 @@ mod tests {
         let lines = render_launch_host(&report);
         assert_eq!(
             lines[2],
-            format!(
-                "delegated scope: not adopted \u{2014} the systemd user manager does not confirm \
-                 mur's cgroup: unit run-u42.scope does not have Delegate=yes; start mur with \
-                 systemd-run --user --scope -p Delegate=yes <mur command> to have its scope \
-                 adopted"
-            )
+            "delegated scope: not adopted \u{2014} the systemd user manager does not confirm \
+             mur's cgroup: unit run-u42.scope does not have Delegate=yes; start mur with \
+             systemd-run --user --scope -p Delegate=yes <mur command> to have its scope \
+             adopted"
         );
         let scope_report = report.delegated_scope.as_ref().expect("scope");
         assert_eq!(scope_report.hint.as_deref(), Some(HINT_DELEGATED_SCOPE));
