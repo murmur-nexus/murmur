@@ -271,10 +271,21 @@ Two more reasons decline a parent that passed the checks, after removing what wa
 on the systemd path in the table above.
 
 `mur` removes its own `murmur-<pid>-p` at exit: it moves back to the cgroup it came from, kills
-what is left inside and removes the tree. A launch killed by a signal cannot, so at every
-adoption, before creating its own cgroup, `mur` sweeps the parent: it removes, with `rmdir` only,
-every empty `murmur-<pid>-p` whose process is gone. A populated cgroup and one named for a live
-process are left alone. The unit's stop removes whatever is left when the unit ends.
+what is left inside and removes the tree. A launch killed by a signal cannot, and its
+`murmur-<pid>-p` stays, unpopulated. A launch reads only its own name: it creates
+`<parent>/murmur-<pid>-p` without listing the parent. What removes the cgroups other launches
+left:
+
+| Remover | When | Removes |
+|---|---|---|
+| The launch whose own `murmur-<pid>-p` already exists | A dead launch with the same pid left it: pids have wrapped | Every empty `murmur-<pid>-p` under the parent whose process is gone, its own stale name among them |
+| [`mur cgroup sweep`](cli.md#mur-cgroup-sweep) | An operator runs it | Every empty `murmur-<pid>-p` under the parent whose process is gone |
+| The unit's stop | The unit ends | Everything left |
+
+Both sweeps use `rmdir` alone: a populated cgroup refuses with `EBUSY` and stays, a cgroup named
+for a live process is skipped, and no process is killed or moved. `mur doctor` names every stale
+`murmur-<pid>-p` under the parent on the `stale cgroups:` line of its `Cgroup scope` block and in
+[`cgroup_host.delegated_parent.stale_cgroups`](cli.md#doctor-cgroup-scope).
 
 Where an adopted parent differs from a systemd scope:
 
@@ -284,8 +295,8 @@ Where an adopted parent differs from a systemd scope:
 - **A declined parent with the session bus visible.** The launch takes the systemd path, which
   moves it out of the unit into a user manager scope: contained, but no longer bounded by the
   unit's own limits.
-- **After `SIGKILL` of `mur`.** `murmur-<pid>-p` stays until the next launch's sweep or the
-  unit's stop.
+- **After `SIGKILL` of `mur`.** `murmur-<pid>-p` stays until `mur cgroup sweep`, the unit's
+  stop, or a later launch that gets the same pid; `mur doctor` names it meanwhile.
 
 The declared limits sit on the session cgroup and the guest-worker cgroup in both.
 

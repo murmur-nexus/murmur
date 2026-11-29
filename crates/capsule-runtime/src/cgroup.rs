@@ -2486,17 +2486,135 @@ fn launch_host_facts() -> &'static host_setup::HostFacts {
 /// capsule that does or does not declare `capabilities.resources.cgroup_io_bytes_per_sec`: the
 /// `host setup:` lines of `mur doctor`'s `Cgroup scope` block and its `cgroup_host` JSON key.
 /// Reads the process's facts without privilege, writes nothing and opens no D-Bus connection.
-/// Off Linux the setup is `not-linux` and the report is ready.
+/// The delegated parent's directory is listed once, for its stale `murmur-<pid>-p` cgroups; the
+/// launch path never lists it. Off Linux the setup is `not-linux` and the report is ready.
 #[must_use]
 pub fn launch_host_report(declares_io_limit: bool) -> LaunchHostReport {
     #[cfg(target_os = "linux")]
     {
-        host_setup::diagnose(launch_host_facts(), declares_io_limit)
+        let mut report = host_setup::diagnose(launch_host_facts(), declares_io_limit);
+        if let Some(parent) = report.delegated_parent.as_mut() {
+            if let Some(path) = parent.path.as_deref() {
+                parent.stale_cgroups = parent::stale_launch_cgroups(Path::new(path))
+                    .iter()
+                    .map(|stale| stale.to_string_lossy().into_owned())
+                    .collect();
+            }
+        }
+        report
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = declares_io_limit;
         LaunchHostReport::not_linux()
+    }
+}
+
+/// What [`sweep_delegated_parent`] did under a parent cgroup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentSweep {
+    /// The parent swept.
+    pub parent: PathBuf,
+    /// The `murmur-<pid>-p` directories of gone launches removed, sorted.
+    pub removed: Vec<PathBuf>,
+    /// How many `murmur-<pid>-p` directories are named for a live process and were skipped.
+    pub running: usize,
+    /// The `murmur-<pid>-p` directories of gone launches `rmdir` refused, sorted, with its error.
+    pub left: Vec<(PathBuf, String)>,
+}
+
+/// Why [`sweep_delegated_parent`] swept nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepRefusal {
+    /// The target does not exist or is not a directory.
+    Missing(PathBuf),
+    /// The target is owned by another uid, or its owner could not be read.
+    NotOwned {
+        /// The target.
+        path: PathBuf,
+        /// Its owner; `None` when it could not be read.
+        owner: Option<u32>,
+    },
+    /// No target was given and this process's cgroup has no parent, for this reason.
+    NoParent(String),
+    /// This host is not Linux.
+    NotLinux,
+}
+
+impl std::fmt::Display for SweepRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(path) => {
+                write!(f, "{} does not exist or is not a directory", path.display())
+            }
+            Self::NotOwned { path, owner } => {
+                write!(f, "{} is not owned by this uid (owner ", path.display())?;
+                match owner {
+                    Some(uid) => write!(f, "{uid})"),
+                    None => f.write_str("unknown)"),
+                }
+            }
+            Self::NoParent(reason) => {
+                write!(f, "this process's cgroup has no parent to sweep: {reason}")
+            }
+            Self::NotLinux => f.write_str("cgroups exist only on Linux"),
+        }
+    }
+}
+
+impl std::error::Error for SweepRefusal {}
+
+/// Removes, with `rmdir` only, every `murmur-<pid>-p` directly under `parent` whose pid has no
+/// process: the cgroups launches killed before their exit hook ran left behind. `None` sweeps the
+/// parent of this process's cgroup. The target must be a directory this process's euid owns.
+///
+/// A directory named for a live process is counted and skipped, and a populated cgroup refuses
+/// `rmdir` with `EBUSY` and is reported as left: no control file is written and no process is
+/// killed or moved. Off Linux, [`SweepRefusal::NotLinux`].
+pub fn sweep_delegated_parent(parent: Option<&Path>) -> Result<ParentSweep, SweepRefusal> {
+    #[cfg(target_os = "linux")]
+    {
+        let facts = &launch_host_facts().parent;
+        let target = match parent {
+            Some(path) => path.to_path_buf(),
+            None => {
+                let unified_path = facts.unified_path.as_deref().ok_or_else(|| {
+                    SweepRefusal::NoParent("no cgroup v2 unified hierarchy".to_string())
+                })?;
+                let relative = parent::parent_of(unified_path).ok_or_else(|| {
+                    SweepRefusal::NoParent(format!(
+                        "{unified_path} is the root of the visible cgroup hierarchy"
+                    ))
+                })?;
+                // The visible root is the mount itself, named without a trailing slash.
+                match relative.trim_start_matches('/') {
+                    "" => facts.mount.clone(),
+                    relative => facts.mount.join(relative),
+                }
+            }
+        };
+        if !std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(SweepRefusal::Missing(target));
+        }
+        let owner = parent::directory_owner(&target);
+        if owner != Some(facts.euid) {
+            return Err(SweepRefusal::NotOwned {
+                path: target,
+                owner,
+            });
+        }
+        let report = parent::sweep_stale(&target, None);
+        Ok(ParentSweep {
+            parent: target,
+            removed: report.removed,
+            running: report.running.len(),
+            left: report.left,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = parent;
+        Err(SweepRefusal::NotLinux)
     }
 }
 

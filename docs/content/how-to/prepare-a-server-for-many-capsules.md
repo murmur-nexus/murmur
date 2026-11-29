@@ -324,6 +324,40 @@ grep -c "status:  ok" burst.log; grep -c E-RUN-012 burst.log
 
 200 launches ended `status:  ok` and none refused. `grep -c` exits with status 1 when it counts 0.
 
+### Clear what killed launches leave { #killed-launch-leftovers }
+
+A launch removes its own `murmur-<pid>-p` when it exits. A launch killed with `SIGKILL`, by
+`kill -9`, the OOM killer or a supervisor's timeout, cannot, and its empty `murmur-<pid>-p` stays
+under the unit's cgroup until the unit stops. A launcher that runs for days gathers them. `mur
+doctor`, run through the unit as in [Confirm that launches adopt the unit's
+cgroup](#confirm-adoption), names them:
+
+```text
+Cgroup scope
+  cgroup scope: delegated
+  host setup: system unit (run-u72.service) — a launch adopts the delegated parent /sys/fs/cgroup/system.slice/run-u72.service
+  delegated parent: would be adopted — /sys/fs/cgroup/system.slice/run-u72.service
+  stale cgroups: 2 under /sys/fs/cgroup/system.slice/run-u72.service left by launches that are gone (murmur-8190-p, murmur-8214-p) — mur cgroup sweep removes them
+  open files: 65536 (hard 65536)
+```
+
+Remove them from any shell of the same user, naming the unit's cgroup, while the launcher keeps
+running:
+
+```bash
+mur cgroup sweep --parent /sys/fs/cgroup/system.slice/run-u72.service
+```
+
+```text
+swept /sys/fs/cgroup/system.slice/run-u72.service
+  removed  murmur-8190-p
+  removed  murmur-8214-p
+removed 2, running 50, left 0
+```
+
+The sweep removes only empty cgroups of processes that are gone: the cgroups of running launches
+are counted and left alone. See [`mur cgroup sweep`](../reference/cli.md#mur-cgroup-sweep).
+
 ## Step 4 — raise the launcher's open-file limit { #open-files }
 
 A launcher holds pipes and files for every launch in flight. An ssh login on Ubuntu 22.04 starts

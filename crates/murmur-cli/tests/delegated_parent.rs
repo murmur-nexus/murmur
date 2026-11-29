@@ -8,7 +8,9 @@
 //! into `/sys/fs/cgroup/launcher` and (unless a test leaves them off) enables `memory pids cpu`
 //! for the root's children, and the session bus is hidden from everything inside. Each test runs
 //! one shell script there, which starts `mur` and writes what it saw to files in an output folder.
-//! A host where the construction cannot be built prints `[SKIP-HOST]` and the case returns.
+//! One test adds a pid namespace with its own `/proc` ([`Construction::WithPids`]), so its script
+//! can hand a new launch the pid of one it killed. A host where the construction cannot be built
+//! prints `[SKIP-HOST]` and the case returns.
 
 mod common;
 
@@ -37,15 +39,43 @@ const SETUP: &str = "mount -t tmpfs tmpfs /sys/fs && mkdir /sys/fs/cgroup && \
      { [ -z \"$ENABLE\" ] || echo \"$ENABLE\" > /sys/fs/cgroup/cgroup.subtree_control; } && \
      exec \"$0\" \"$@\"";
 
+/// [`Construction::WithPids`]'s first setup: the cgroup2 mount as in [`SETUP`], then the wrapper
+/// moved into `outer`, so that the `unshare` it becomes, which stays behind as the pid namespace's
+/// parent, leaves the root free of processes; then that `unshare` enters a pid namespace with its
+/// own `/proc` and runs [`SETUP_IN_PIDS`] as its pid 1.
+const SETUP_WITH_PIDS: &str = "mount -t tmpfs tmpfs /sys/fs && mkdir /sys/fs/cgroup && \
+     mount -t cgroup2 cgroup2 /sys/fs/cgroup && mkdir /sys/fs/cgroup/outer && \
+     echo $$ > /sys/fs/cgroup/outer/cgroup.procs && \
+     exec unshare -p -f --mount-proc sh -c \"$SETUP_IN_PIDS\" \"$0\" \"$@\"";
+
+/// [`SETUP`] past the mount, run as pid 1 of [`Construction::WithPids`]'s pid namespace.
+const SETUP_IN_PIDS: &str = "mkdir /sys/fs/cgroup/launcher && \
+     echo $$ > /sys/fs/cgroup/launcher/cgroup.procs && \
+     { [ -z \"$ENABLE\" ] || echo \"$ENABLE\" > /sys/fs/cgroup/cgroup.subtree_control; } && \
+     exec \"$0\" \"$@\"";
+
 fn mur_path() -> PathBuf {
     assert_cmd::cargo::cargo_bin("mur")
 }
 
-/// `sh -c script` inside the construction, with `enable` written to the parent's
+/// Which construction a script runs in.
+#[derive(Debug, Clone, Copy)]
+enum Construction {
+    /// User (root mapped to this uid), mount and cgroup namespaces, set up by [`SETUP`].
+    Plain,
+    /// [`Construction::Plain`], then a pid namespace with its own `/proc`, set up by
+    /// [`SETUP_WITH_PIDS`]: the script's shell is pid 1, sees only the construction's processes,
+    /// and can choose the next pid through `/proc/sys/kernel/ns_last_pid`. Its parent sits in
+    /// `/sys/fs/cgroup/outer` beside `launcher`.
+    WithPids,
+}
+
+/// `sh -c script` inside `construction`, with `enable` written to the parent's
 /// `cgroup.subtree_control` (nothing when empty), `HOME`, `$MUR` and `vars` set, and the session
 /// bus hidden from everything inside: `systemd-run` itself still needs it to reach the user
 /// manager, so it is removed only past that point.
-fn in_parent(
+fn in_construction(
+    construction: Construction,
     enable: &str,
     home: &Path,
     cwd: &Path,
@@ -71,11 +101,15 @@ fn in_parent(
             "-C",
             "sh",
             "-c",
-            SETUP,
+            match construction {
+                Construction::Plain => SETUP,
+                Construction::WithPids => SETUP_WITH_PIDS,
+            },
             "sh",
             "-c",
             script,
         ])
+        .env("SETUP_IN_PIDS", SETUP_IN_PIDS)
         .env("ENABLE", enable)
         .env("HOME", home)
         .env("MUR", mur_path())
@@ -86,14 +120,15 @@ fn in_parent(
     command
 }
 
-/// `None` when the construction works here — inside it this process's cgroup is `/launcher`, its
+/// `None` when `construction` works here — inside it this process's cgroup is `/launcher`, its
 /// parent enables the controllers and no session bus is reachable — else why it does not.
-fn construction_unavailable() -> Option<String> {
+fn construction_unavailable(construction: Construction) -> Option<String> {
     if !cfg!(target_os = "linux") {
         return Some("cgroups are Linux-only".to_string());
     }
     let script = "sed -n 's/^0:://p' /proc/self/cgroup; cat /sys/fs/cgroup/cgroup.subtree_control";
-    let output = in_parent(
+    let output = in_construction(
+        construction,
         ENABLE_CPU_MEMORY_PIDS,
         Path::new("/"),
         Path::new("/"),
@@ -128,7 +163,12 @@ fn construction_unavailable() -> Option<String> {
 }
 
 fn skip(test: &str) -> bool {
-    if let Some(why) = construction_unavailable() {
+    skip_in(Construction::Plain, test)
+}
+
+/// [`skip`] for `construction`.
+fn skip_in(construction: Construction, test: &str) -> bool {
+    if let Some(why) = construction_unavailable(construction) {
         eprintln!("[SKIP-HOST] {test}: {why}");
         return true;
     }
@@ -194,8 +234,14 @@ impl Capsule {
     /// Runs `script` in the construction with `$MANIFEST` this capsule's manifest and `$OUT` a
     /// fresh output folder, which is returned once the script has finished.
     fn in_parent(&self, enable: &str, script: &str) -> Out {
+        self.in_construction(Construction::Plain, enable, script)
+    }
+
+    /// [`Capsule::in_parent`] in `construction`.
+    fn in_construction(&self, construction: Construction, enable: &str, script: &str) -> Out {
         let out = TempDir::new().unwrap();
-        let output = in_parent(
+        let output = in_construction(
+            construction,
             enable,
             self.home.path(),
             self.project.path(),
@@ -456,30 +502,73 @@ fn a_declared_io_limit_needs_io_enabled_on_the_parent() {
     assert_eq!(out.read("leftover.txt"), "", "left behind");
 }
 
-/// A launch killed with `SIGKILL` runs no exit hook: its processes die with it, its
-/// `murmur-<pid>-p` stays, unpopulated, and the next launch under the same parent sweeps it.
+/// Shell functions the killed-launch scripts add: `await_session NAME` waits up to a minute for
+/// launch `NAME`'s `murmur-<pid>-p` to hold a session cgroup; `kill_launch NAME` writes every pid
+/// in its tree to `$OUT/NAME.tree`, kills the launch with `SIGKILL` and reaps it; `alive NAME`
+/// appends every process of that tree but the launch that is still running and not a zombie to
+/// `$OUT/alive.txt`; `events NAME` copies its `murmur-<pid>-p`'s `cgroup.events` to
+/// `$OUT/NAME.events`.
+const KILLED: &str = r#"
+own() { echo "/sys/fs/cgroup/murmur-$(cat "$OUT/$1.pid")-p"; }
+await_session() {
+  n=0; until ls -d "$(own "$1")"/murmur-ses_* > /dev/null 2>&1 || [ $n -ge 1200 ]; do sleep 0.05; n=$((n+1)); done
+}
+kill_launch() {
+  cat "$(own "$1")"/cgroup.procs "$(own "$1")"/*/cgroup.procs > "$OUT/$1.tree" 2>/dev/null
+  kill -9 "$(cat "$OUT/$1.pid")"; wait "$(cat "$OUT/$1.pid")"
+}
+alive() {
+  for p in $(cat "$OUT/$1.tree"); do
+    [ "$p" = "$(cat "$OUT/$1.pid")" ] && continue
+    s=$(cut -d' ' -f3 "/proc/$p/stat" 2>/dev/null) && [ "$s" != Z ] && echo "$1 $p $s" >> "$OUT/alive.txt"
+  done
+}
+events() { cat "$(own "$1")/cgroup.events" > "$OUT/$1.events" 2>/dev/null; }
+"#;
+
+/// Whether launch `name`'s tree, written by `kill_launch`, held the launch itself: it reached its
+/// cgroups before it was killed.
+fn assert_reached_its_cgroups(out: &Out, name: &str) {
+    let launch = out.launch(name);
+    let tree = out.read(&format!("{name}.tree"));
+    assert!(
+        tree.lines().any(|pid| pid.trim() == launch.pid.to_string()),
+        "launch {name} never reached its cgroups: {tree:?}\n{}",
+        launch.all()
+    );
+}
+
+/// A launch killed with `SIGKILL` runs no exit hook: its processes die with it and its
+/// `murmur-<pid>-p` stays, unpopulated. The next launch, with a fresh pid, creates its own name
+/// without listing the parent and leaves the leftover alone; `mur doctor` names it, and
+/// `mur cgroup sweep` removes it while another launch keeps running untouched.
 #[test]
-fn a_killed_launch_is_swept_by_the_next() {
-    let test = "a_killed_launch_is_swept_by_the_next";
+fn a_killed_launch_is_left_by_the_next_and_removed_by_mur_cgroup_sweep() {
+    let test = "a_killed_launch_is_left_by_the_next_and_removed_by_mur_cgroup_sweep";
     if skip(test) {
         return;
     }
     let held = Capsule::new(60, "");
     let next = Capsule::new(1, "");
     let body = format!(
-        r#"
-launch held; P=$(cat "$OUT/held.pid"); own=/sys/fs/cgroup/murmur-$P-p
-n=0; until ls -d "$own"/murmur-ses_* > /dev/null 2>&1 || [ $n -ge 1200 ]; do sleep 0.05; n=$((n+1)); done
-cat "$own"/cgroup.procs "$own"/*/cgroup.procs > "$OUT/tree.txt" 2>/dev/null
-kill -9 "$P"; wait "$P"
+        r#"{KILLED}
+launch live; launch held
+await_session live; await_session held
+kill_launch held
 sleep 3
-for p in $(cat "$OUT/tree.txt"); do
-  [ "$p" = "$P" ] && continue
-  s=$(cut -d' ' -f3 "/proc/$p/stat" 2>/dev/null) && [ "$s" != Z ] && echo "$p $s" >> "$OUT/alive.txt"
-done
-[ -d "$own" ] && echo present > "$OUT/own.txt"
-cat "$own/cgroup.events" > "$OUT/own.events" 2>/dev/null
+alive held
+H=$(own held)
+[ -d "$H" ] && echo present > "$OUT/held.present"
+events held
 MANIFEST={next}; launch next; finish next
+[ -d "$H" ] && echo present > "$OUT/held.after-next"
+[ -d "$(own next)" ] && echo present > "$OUT/next.present"
+doctor
+"$MUR" cgroup sweep > "$OUT/sweep.out" 2> "$OUT/sweep.err"; echo $? > "$OUT/sweep.code"
+[ -d "$H" ] && echo present > "$OUT/held.after-sweep"
+[ -d "$(own live)" ] && echo present > "$OUT/live.after-sweep"
+events live
+finish live
 leftovers
 "#,
         next = next.manifest.display()
@@ -487,27 +576,177 @@ leftovers
     let out = held.in_parent(ENABLE_CPU_MEMORY_PIDS, &script(&body));
 
     let killed = out.launch("held");
-    let tree = out.read("tree.txt");
-    assert!(
-        tree.lines().any(|pid| pid.trim() == killed.pid.to_string()),
-        "the held launch never reached its session cgroup: {tree:?}\n{}",
-        killed.all()
-    );
+    assert_reached_its_cgroups(&out, "held");
     assert_eq!(
         out.read("alive.txt"),
         "",
         "descendants alive 3 s after SIGKILL"
     );
-    assert_eq!(out.read("own.txt").trim(), "present", "{}", killed.all());
+    assert_eq!(
+        out.read("held.present").trim(),
+        "present",
+        "{}",
+        killed.all()
+    );
     assert!(
-        out.read("own.events")
+        out.read("held.events")
             .lines()
             .any(|line| line == "populated 0"),
         "{}",
-        out.read("own.events")
+        out.read("held.events")
     );
+
     let second = out.launch("next");
     assert_eq!(second.code, Some(0), "{}", second.all());
+    assert_ne!(second.pid, killed.pid);
+    assert_eq!(
+        out.read("held.after-next").trim(),
+        "present",
+        "the next launch removed the leftover"
+    );
+    assert_eq!(out.read("next.present"), "", "{}", second.all());
+
+    let leftover = format!("/sys/fs/cgroup/murmur-{}-p", killed.pid);
+    let (_, document, text) = doctor_report(&out);
+    assert_eq!(
+        document["cgroup_host"]["delegated_parent"]["stale_cgroups"],
+        serde_json::json!([leftover]),
+        "{}",
+        document["cgroup_host"]
+    );
+    let block = cgroup_scope_block(&text);
+    assert!(
+        block.contains(&format!(
+            "\n  stale cgroups: 1 under /sys/fs/cgroup left by launches that are gone \
+             (murmur-{}-p) \u{2014} mur cgroup sweep removes them\n",
+            killed.pid
+        )),
+        "{block}"
+    );
+
+    let sweep = out.read("sweep.out");
+    assert_eq!(
+        out.read("sweep.code").trim(),
+        "0",
+        "{sweep}{}",
+        out.read("sweep.err")
+    );
+    let lines: Vec<&str> = sweep.lines().collect();
+    assert_eq!(lines.first(), Some(&"swept /sys/fs/cgroup"), "{sweep}");
+    assert!(
+        lines.contains(&format!("  removed  murmur-{}-p", killed.pid).as_str()),
+        "{sweep}"
+    );
+    let summary = lines.last().copied().unwrap_or_default();
+    let running: usize = summary
+        .strip_prefix("removed 1, running ")
+        .and_then(|rest| rest.strip_suffix(", left 0"))
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("summary {summary:?}:\n{sweep}"));
+    assert!(running >= 1, "{sweep}");
+    assert_eq!(out.read("held.after-sweep"), "", "{sweep}");
+    assert_eq!(out.read("live.after-sweep").trim(), "present", "{sweep}");
+    assert!(
+        out.read("live.events")
+            .lines()
+            .any(|line| line == "populated 1"),
+        "the running launch's cgroup emptied: {}",
+        out.read("live.events")
+    );
+
+    let live = out.launch("live");
+    assert_eq!(live.code, Some(0), "{}", live.all());
+    assert_eq!(out.read("leftover.txt"), "", "left behind");
+}
+
+/// In a pid namespace whose next pid the script chooses, a launch that gets the pid of a launch
+/// killed earlier finds its own name already taken and sweeps the parent: the leftover of a second
+/// killed launch goes with its own stale name, while the cgroup of a running launch and a
+/// directory named for the live shell (pid 1) stay.
+#[test]
+fn a_killed_launchs_leftover_is_swept_when_its_pid_comes_back() {
+    let test = "a_killed_launchs_leftover_is_swept_when_its_pid_comes_back";
+    if skip_in(Construction::WithPids, test) {
+        return;
+    }
+    let held = Capsule::new(60, "");
+    let next = Capsule::new(1, "");
+    let body = format!(
+        r#"{KILLED}
+launch live; launch a; launch b
+await_session live; await_session a; await_session b
+kill_launch a; kill_launch b
+sleep 3
+alive a; alive b
+mkdir "/sys/fs/cgroup/murmur-$$-p"; echo $$ > "$OUT/shell.pid"
+A=$(cat "$OUT/a.pid")
+MANIFEST={next}
+if echo $((A - 1)) 2> "$OUT/ns_last_pid.err" > /proc/sys/kernel/ns_last_pid; then
+  launch next
+else
+  echo failed >> "$OUT/ns_last_pid.err"
+fi
+finish next
+[ -d "$(own a)" ] && echo present > "$OUT/a.after-next"
+[ -d "$(own b)" ] && echo present > "$OUT/b.after-next"
+[ -d "$(own live)" ] && echo present > "$OUT/live.after-next"
+events live
+[ -d "/sys/fs/cgroup/murmur-$$-p" ] && echo present > "$OUT/shell.after-next"
+finish live
+rmdir "/sys/fs/cgroup/murmur-$$-p"
+leftovers
+"#,
+        next = next.manifest.display()
+    );
+    let out = held.in_construction(
+        Construction::WithPids,
+        ENABLE_CPU_MEMORY_PIDS,
+        &script(&body),
+    );
+
+    let written = out.read("ns_last_pid.err");
+    assert!(
+        !written.contains("failed"),
+        "writing /proc/sys/kernel/ns_last_pid failed: {written}"
+    );
+    assert_reached_its_cgroups(&out, "a");
+    assert_reached_its_cgroups(&out, "b");
+    assert_eq!(
+        out.read("alive.txt"),
+        "",
+        "descendants alive 3 s after SIGKILL"
+    );
+    let a = out.launch("a");
+    let second = out.launch("next");
+    assert_eq!(
+        second.pid, a.pid,
+        "pid reuse was not arranged: the next launch got pid {} instead of {}",
+        second.pid, a.pid
+    );
+    assert_eq!(second.code, Some(0), "{}", second.all());
+    assert_eq!(out.read("a.after-next"), "", "{}", second.all());
+    assert_eq!(
+        out.read("b.after-next"),
+        "",
+        "the sweep left the other killed launch's cgroup: {}",
+        second.all()
+    );
+    assert_eq!(out.read("live.after-next").trim(), "present");
+    assert!(
+        out.read("live.events")
+            .lines()
+            .any(|line| line == "populated 1"),
+        "the running launch's cgroup emptied: {}",
+        out.read("live.events")
+    );
+    assert_eq!(
+        out.read("shell.after-next").trim(),
+        "present",
+        "the sweep removed the directory named for the live shell (pid {})",
+        out.read("shell.pid").trim()
+    );
+    let live = out.launch("live");
+    assert_eq!(live.code, Some(0), "{}", live.all());
     assert_eq!(out.read("leftover.txt"), "", "left behind");
 }
 

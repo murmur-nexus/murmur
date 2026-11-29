@@ -13,6 +13,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur precompile` | Compile WASM artifact files for this machine, so their first launch skips compiling |
 | `mur build-cache add` | Import a Cargo target folder built on this host, so capsules on a matching `Cargo.lock` start warm |
 | `mur build-cache list` | List the imported Cargo target folders |
+| `mur cgroup sweep` | Remove the cgroups killed launches left under the delegated parent |
 | `mur list` | List installed artifacts in the project or global store |
 | `mur doctor` | Check every artifact declared in `murmur.yaml` against the project and global stores |
 | `mur version` | Print this `mur`'s version, the WIT level it serves and that level's package versions |
@@ -1002,6 +1003,68 @@ Each exits non-zero, names the path and the reason, and leaves the store unchang
 
 ---
 
+## `mur cgroup sweep` { #mur-cgroup-sweep }
+
+Remove the cgroups that launches killed before their exit hook ran left under a
+[delegated parent](resource-limits.md#delegated-parent): every `murmur-<pid>-p` directly under the
+parent whose process is gone, with its empty subdirectories. `mur doctor` names them on its
+[`stale cgroups:`](#doctor-cgroup-scope) line.
+
+```bash
+mur cgroup sweep [--parent <PATH>]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--parent` | The parent of `mur`'s own cgroup, from `/proc/self/cgroup` under the cgroup2 mount | The parent cgroup directory to sweep. Must be a directory owned by `mur`'s uid |
+
+For every directory directly under the parent named `murmur-<digits>-p`:
+
+| The directory | What the sweep does |
+|---|---|
+| Named for a pid that has a process | Skips it and counts it as running |
+| Named for a pid with no process | `rmdir` of its subdirectories, deepest first, then of it |
+
+The sweep uses `rmdir` alone. It never removes:
+
+- a cgroup that holds a process: `rmdir` refuses it with `EBUSY`, and it is reported as left;
+- a cgroup named for a live process, including a launch that has created its directory and not yet moved in;
+- any other name, file or symlink.
+
+It writes no control file and kills or moves no process, so it is safe to run while launches are running.
+
+### Output { #mur-cgroup-sweep-output }
+
+On stdout, `removed` lines first, then `left` lines, each sorted by name:
+
+```text
+swept /sys/fs/cgroup/system.slice/launch.service
+  removed  murmur-48213-p
+  left     murmur-50117-p: Device or resource busy (os error 16)
+removed 1, running 12, left 1
+```
+
+| Line | Reads |
+|---|---|
+| `swept <parent>` | The parent swept |
+| `removed  <name>` | A cgroup removed |
+| `left     <name>: <error>` | A cgroup of a gone process that `rmdir` refused, with its error |
+| `removed <n>, running <n>, left <n>` | The counts; running cgroups are only counted |
+
+The exit status is `0` whenever the sweep ran, cgroups left included.
+
+### Refusals { #mur-cgroup-sweep-refusals }
+
+Each exits non-zero and removes nothing.
+
+| Code | Refused when | Message |
+|---|---|---|
+| [`E-IO-001`](diagnostics.md#index) | The parent does not exist or is not a directory | `<path> does not exist or is not a directory` |
+| [`E-IO-002`](diagnostics.md#index) | The parent is owned by another uid | `<path> is not owned by this uid (owner <uid>)` |
+| [`E-IO-003`](diagnostics.md#index) | No `--parent` was given and `mur`'s cgroup has no parent; or the host is not Linux | `this process's cgroup has no parent to sweep: <reason>`; `cgroups exist only on Linux` |
+
+---
+
 ## `mur list`
 
 List installed artifacts by full name, `<scope>/<name>`, sorted by name. Which store is listed follows where you run the command.
@@ -1435,7 +1498,8 @@ refused document have no `cgroup_host` key.
       "owner": 0,
       "subtree_control": ["memory", "pids"],
       "adopts": false,
-      "reason": "parent not owned by this uid"
+      "reason": "parent not owned by this uid",
+      "stale_cgroups": []
     },
     "own_controllers": ["memory", "pids"],
     "session_bus": true,
@@ -1464,6 +1528,7 @@ refused document have no `cgroup_host` key.
 | `cgroup_host.delegated_parent.subtree_control` | array of strings | The parent's `cgroup.subtree_control` |
 | `cgroup_host.delegated_parent.adopts` | boolean | Whether a launch adopts the parent |
 | `cgroup_host.delegated_parent.reason` | string or `null` | Why not: the `delegated parent: not adopted` reason; `null` when `adopts` |
+| `cgroup_host.delegated_parent.stale_cgroups` | array of strings | Every `murmur-<pid>-p` directly under the parent whose process is gone, as absolute paths, sorted: what [`mur cgroup sweep`](#mur-cgroup-sweep) removes. `[]` when there are none or the parent cannot be read |
 | `cgroup_host.own_controllers` | array of strings | `mur`'s own `cgroup.controllers` |
 | `cgroup_host.session_bus` | boolean | Whether a session bus is reachable, by the check in the `<how>` table of [Cgroup scope](#doctor-cgroup-scope) |
 | `cgroup_host.user_manager` | object or `null` | The systemd user manager's cgroup; `null` when it does not exist |
@@ -1636,6 +1701,7 @@ Cgroup scope
 |---|---|---|
 | `host setup:` | always | `<setup> — <how>`, from the tables below |
 | `delegated parent:` | always | `would be adopted — <parent path>`, or `not adopted — <reason>`: the first check of [Delegated parent](resource-limits.md#delegated-parent) that fails |
+| `stale cgroups:` | when the parent holds a `murmur-<pid>-p` whose process is gone | `<n> under <parent path> left by launches that are gone (<names>) — mur cgroup sweep removes them`. `<names>` are the first five names, comma-separated, then ` and <m> more` when there are more. See [`mur cgroup sweep`](#mur-cgroup-sweep) |
 | `open files:` | always | `<soft> (hard <hard>)` of the open-file limit; `unlimited` for no limit. A finite soft limit below 65,536 adds ` — below 65536, too few to launch many capsules at once` and the warning [`W-RUN-016`](diagnostics.md#w-run-016) |
 | `cause:` | when a launch here gets no scope | Why, as found on this host; the same text `E-RUN-012` prints after `this host:` |
 | `fix:` | when a launch here gets no scope | The fix for that cause: a sentence, then each command on its own line. `mur doctor` prints it and runs nothing |

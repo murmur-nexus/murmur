@@ -15,10 +15,20 @@
 //! manager never delegated it, so the parent must also be where delegation to this uid begins
 //! (check 6).
 //!
-//! What a launch leaves behind is removed three ways: the exit hook [`adopt`] registers, for the
-//! process's own `murmur-<pid>-p`; [`sweep_stale`] at the next adoption under the same parent,
-//! for the directory of a launch that died without running the hook; and the unit's stop, for
-//! whatever is left when the unit ends.
+//! A launch never lists the parent on its way in: it creates its own name and moves in. What
+//! launches leave behind is removed four ways:
+//!
+//! | Remover | Removes |
+//! |---|---|
+//! | the exit hook [`adopt`] registers | the process's own `murmur-<pid>-p` |
+//! | [`sweep_stale`], run by an adoption whose own name already exists | every empty `murmur-<pid>-p` of a gone launch, the stale own name among them |
+//! | [`sweep_stale`], run by `mur cgroup sweep` | every empty `murmur-<pid>-p` of a gone launch |
+//! | the unit's stop | whatever is left when the unit ends |
+//!
+//! A launch killed with `SIGKILL` runs no exit hook, so its directory stays until one of the last
+//! three; `mur doctor` names such directories ([`stale_launch_cgroups`]) on its `stale cgroups:`
+//! line. An own name that already exists means a dead launch with the same pid left it behind:
+//! pids have wrapped, and the parent is likely to hold more leftovers.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -267,28 +277,79 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// What [`sweep_stale`] found under a parent: absolute paths of `murmur-<digits>-p` directories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SweepReport {
+    /// Stale directories removed, with every subdirectory.
+    pub removed: Vec<PathBuf>,
+    /// Directories named for a live pid, skipped.
+    pub running: Vec<PathBuf>,
+    /// Stale directories `rmdir` refused, with its error: a populated cgroup's `EBUSY`, or a
+    /// regular file anywhere else.
+    pub left: Vec<(PathBuf, String)>,
+}
+
+/// The `murmur-<digits>-p` directories directly under `parent`, with their pids; empty when
+/// `parent` cannot be read. Symlinks, files and every other name are not listed.
+fn launch_cgroups(parent: &Path) -> Vec<(PathBuf, u32)> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str().and_then(launch_pid)?;
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir())
+                .then(|| (entry.path(), pid))
+        })
+        .collect()
+}
+
+/// Whether `pid` has a `/proc/<pid>` entry.
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
 /// Removes, with `rmdir` only, every `murmur-<digits>-p` directly under `parent` whose pid has no
-/// `/proc/<pid>` entry, and the one named for `own_pid`, which is necessarily stale.
+/// `/proc/<pid>` entry, and the one named for `stale_own`, which the adoption that passes it knows
+/// is stale though its own process is alive.
 ///
 /// A directory named for a live pid is skipped, so a launch that has created its directory but not
 /// yet moved in is never touched. A populated cgroup refuses `rmdir` with `EBUSY` and is left: the
-/// sweep writes no control file, so it neither kills nor moves another launch's processes. Every
-/// error is ignored, including the `ENOENT` and `EBUSY` of two launches sweeping at once.
-pub(super) fn sweep_stale(parent: &Path, own_pid: u32) {
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(launch_pid) else {
-            continue;
-        };
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+/// sweep writes no control file, so it neither kills nor moves another launch's processes. A
+/// missing or unreadable parent gives an empty report; the `ENOENT` of two sweeps removing the
+/// same directory counts as removed.
+pub(super) fn sweep_stale(parent: &Path, stale_own: Option<u32>) -> SweepReport {
+    let mut report = SweepReport::default();
+    for (path, pid) in launch_cgroups(parent) {
+        if Some(pid) != stale_own && pid_alive(pid) {
+            report.running.push(path);
             continue;
         }
-        if pid == own_pid || !Path::new(&format!("/proc/{pid}")).exists() {
-            let _ = remove_tree(&entry.path());
+        match remove_tree(&path) {
+            Ok(()) => report.removed.push(path),
+            Err(error) => report.left.push((path, error.to_string())),
         }
     }
+    report.removed.sort();
+    report.running.sort();
+    report.left.sort();
+    report
+}
+
+/// The `murmur-<digits>-p` directories directly under `parent` whose pid has no `/proc/<pid>`
+/// entry, absolute and sorted: what [`sweep_stale`] would try to remove. Reads only; empty when
+/// `parent` cannot be read.
+pub(super) fn stale_launch_cgroups(parent: &Path) -> Vec<PathBuf> {
+    let mut stale: Vec<PathBuf> = launch_cgroups(parent)
+        .into_iter()
+        .filter(|(_, pid)| !pid_alive(*pid))
+        .map(|(path, _)| path)
+        .collect();
+    stale.sort();
+    stale
 }
 
 /// What the exit hook needs: which process adopted, the cgroup it came from and the one it made.
@@ -305,13 +366,23 @@ struct ExitRecord {
 /// The adoption the exit hook releases. Set once, by [`adopt`].
 static EXIT_RECORD: OnceLock<ExitRecord> = OnceLock::new();
 
-/// Sweeps `parent`, creates `<parent>/murmur-<own_pid>-p` and moves `own_pid`, then every live
-/// one of `companions`, into it. Returns the created directory, or the decline reason after
-/// removing what it created.
+/// Creates `<parent>/murmur-<own_pid>-p` and moves `own_pid`, then every live one of
+/// `companions`, into it. Returns the created directory, or the decline reason after removing what
+/// it created.
+///
+/// The parent is listed only when the own name already exists: a dead launch with the same pid
+/// left it, so the whole parent is swept ([`sweep_stale`], the own name treated as stale) before
+/// the one retry of the `mkdir`.
 fn take_parent(parent: &Path, own_pid: u32, companions: &[u32]) -> Result<PathBuf, String> {
-    sweep_stale(parent, own_pid);
     let own = parent.join(own_cgroup_name(own_pid));
-    if let Err(error) = std::fs::create_dir(&own) {
+    let created = match std::fs::create_dir(&own) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            sweep_stale(parent, Some(own_pid));
+            std::fs::create_dir(&own)
+        }
+        created => created,
+    };
+    if let Err(error) = created {
         if error.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(format!("could not create {}: {error}", own.display()));
         }
@@ -330,7 +401,7 @@ fn take_parent(parent: &Path, own_pid: u32, companions: &[u32]) -> Result<PathBu
         return Err(format!("could not move into {}: {error}", own.display()));
     }
     for pid in companions {
-        if Path::new(&format!("/proc/{pid}")).exists() {
+        if pid_alive(*pid) {
             // A companion that exited meanwhile has nothing to move.
             let _ = super::write_existing(&own.join("cgroup.procs"), &format!("{pid}\n"));
         }
@@ -339,7 +410,7 @@ fn take_parent(parent: &Path, own_pid: u32, companions: &[u32]) -> Result<PathBu
 }
 
 /// Adopts the delegated parent `facts` describe, or declines with the reason why: [`decide`],
-/// then the sweep, the `mkdir` of `murmur-<pid>-p` and the move of this process and the live
+/// then [`take_parent`]'s `mkdir` of `murmur-<pid>-p` and the move of this process and the live
 /// `companions` into it. On adoption the exit hook is registered.
 pub(super) fn adopt(
     facts: &ParentFacts,
@@ -371,7 +442,7 @@ pub(super) fn adopt(
 }
 
 /// Registers [`release_at_exit`] with `atexit`, so it runs on every `std::process::exit` and on
-/// return from `main`. A failed registration leaves the directory to the next launch's sweep.
+/// return from `main`. A failed registration leaves the directory to a sweep or the unit's stop.
 #[allow(unsafe_code)]
 fn register_exit_hook() {
     // SAFETY: `atexit` stores a pointer to a function with the C ABI that takes no arguments and
@@ -391,7 +462,7 @@ extern "C" fn release_at_exit() {
 ///
 /// Does nothing unless `current_pid` is the adopter, so a forked child that calls `exit` leaves
 /// the adopter's cgroups alone. When the origin is gone or the move back fails nothing is killed,
-/// since this process is still inside, and the directory is left for the next sweep.
+/// since this process is still inside, and the directory is left for a sweep or the unit's stop.
 fn release(record: &ExitRecord, current_pid: u32) {
     if current_pid != record.pid {
         return;
@@ -677,7 +748,7 @@ mod tests {
             mkdirs(root, untouched);
         }
 
-        sweep_stale(root, own);
+        sweep_stale(root, Some(own));
 
         assert!(!root.join(format!("murmur-{dead}-p")).exists());
         assert!(!root.join(format!("murmur-{own}-p")).exists());
@@ -692,9 +763,127 @@ mod tests {
 
     #[test]
     fn sweep_of_a_missing_parent_returns() {
-        sweep_stale(
+        let report = sweep_stale(
             Path::new("/nonexistent/murmur-sweep-parent"),
-            std::process::id(),
+            Some(std::process::id()),
+        );
+        assert_eq!(report, SweepReport::default());
+        assert!(stale_launch_cgroups(Path::new("/nonexistent/murmur-sweep-parent")).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_own_name_leaves_a_dead_neighbour_alone() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path();
+        let dead = dead_pid();
+        mkdirs(root, &format!("murmur-{dead}-p/murmur-supervisor"));
+
+        // A temp directory has no `cgroup.procs`, so the call declines at the move, after the
+        // point under test: the `mkdir` succeeded and nothing listed the parent.
+        let reason = take_parent(root, std::process::id(), &[]).expect_err("declined");
+
+        assert!(reason.starts_with("could not move into "), "{reason}");
+        assert!(root
+            .join(format!("murmur-{dead}-p/murmur-supervisor"))
+            .is_dir());
+    }
+
+    #[test]
+    fn an_existing_own_name_sweeps_the_parent() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path();
+        let own = std::process::id();
+        let dead = dead_pid();
+        let busy = dead_pid();
+        let file_named = dead_pid();
+        let live = std::os::unix::process::parent_id();
+        mkdirs(root, &format!("murmur-{own}-p/murmur-supervisor"));
+        mkdirs(root, &format!("murmur-{dead}-p/murmur-supervisor"));
+        mkdirs(root, &format!("murmur-{dead}-p/murmur-ses_x-0"));
+        mkdirs(root, &format!("murmur-{live}-p/murmur-supervisor"));
+        mkdirs(root, &format!("murmur-{busy}-p"));
+        std::fs::write(root.join(format!("murmur-{busy}-p/held")), "").unwrap();
+        mkdirs(root, "murmur-abc-p");
+        std::fs::write(root.join(format!("murmur-{file_named}-p")), "").unwrap();
+
+        // The retried `mkdir` succeeds and the move then declines on a temp directory, removing
+        // the directory it created.
+        let reason = take_parent(root, own, &[]).expect_err("declined");
+
+        assert!(reason.starts_with("could not move into "), "{reason}");
+        assert!(!root.join(format!("murmur-{dead}-p")).exists());
+        assert!(!root.join(format!("murmur-{own}-p")).exists());
+        assert!(root
+            .join(format!("murmur-{live}-p/murmur-supervisor"))
+            .is_dir());
+        assert!(root.join(format!("murmur-{busy}-p/held")).is_file());
+        assert!(root.join("murmur-abc-p").is_dir());
+        assert!(root.join(format!("murmur-{file_named}-p")).is_file());
+    }
+
+    #[test]
+    fn a_sweep_reports_removed_running_and_left() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path();
+        let dead = dead_pid();
+        let busy = dead_pid();
+        let live = std::os::unix::process::parent_id();
+        mkdirs(root, &format!("murmur-{dead}-p/murmur-supervisor"));
+        mkdirs(root, &format!("murmur-{live}-p"));
+        mkdirs(root, &format!("murmur-{busy}-p"));
+        std::fs::write(root.join(format!("murmur-{busy}-p/held")), "").unwrap();
+        mkdirs(root, "other");
+
+        let report = sweep_stale(root, None);
+
+        assert_eq!(report.removed, vec![root.join(format!("murmur-{dead}-p"))]);
+        assert_eq!(report.running, vec![root.join(format!("murmur-{live}-p"))]);
+        assert_eq!(report.left.len(), 1, "{report:?}");
+        assert_eq!(report.left[0].0, root.join(format!("murmur-{busy}-p")));
+        assert!(!report.left[0].1.is_empty());
+        assert!(root.join("other").is_dir());
+        assert!(root.join(format!("murmur-{live}-p")).is_dir());
+    }
+
+    #[test]
+    fn a_sweep_without_an_own_pid_skips_this_process() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path();
+        let own = std::process::id();
+        mkdirs(root, &format!("murmur-{own}-p"));
+
+        let report = sweep_stale(root, None);
+
+        assert_eq!(report.running, vec![root.join(format!("murmur-{own}-p"))]);
+        assert!(root.join(format!("murmur-{own}-p")).is_dir());
+    }
+
+    #[test]
+    fn stale_launch_cgroups_lists_only_dead_pid_directories_sorted() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let root = parent.path();
+        let mut dead = [dead_pid(), dead_pid(), dead_pid()];
+        let live = std::os::unix::process::parent_id();
+        mkdirs(root, &format!("murmur-{}-p/murmur-supervisor", dead[0]));
+        mkdirs(root, &format!("murmur-{}-p", dead[1]));
+        std::fs::write(root.join(format!("murmur-{}-p", dead[2])), "").unwrap();
+        mkdirs(root, &format!("murmur-{live}-p"));
+        mkdirs(root, "murmur-abc-p");
+        mkdirs(root, "launcher");
+
+        let stale = stale_launch_cgroups(root);
+
+        dead[..2].sort_by_key(|pid| format!("murmur-{pid}-p"));
+        assert_eq!(
+            stale,
+            vec![
+                root.join(format!("murmur-{}-p", dead[0])),
+                root.join(format!("murmur-{}-p", dead[1])),
+            ]
+        );
+        assert!(
+            root.join(format!("murmur-{}-p", dead[0])).is_dir(),
+            "reads only"
         );
     }
 

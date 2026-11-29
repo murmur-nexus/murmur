@@ -44,6 +44,7 @@ use commands::{
     build::run_build,
     build_cache::{run_build_cache, BuildCacheCommand},
     cancel::run_cancel,
+    cgroup::{run_cgroup, CgroupCommand},
     config_cmd::{run_config, ConfigCommand},
     control::{run_control, ControlCommand},
     conversation::{
@@ -282,6 +283,11 @@ enum Commands {
     BuildCache {
         #[command(subcommand)]
         command: BuildCacheCommand,
+    },
+    /// Remove the cgroups killed launches left under the delegated parent
+    Cgroup {
+        #[command(subcommand)]
+        command: CgroupCommand,
     },
     /// Run a capsule component with local lockfile-aware tool resolution
     Run {
@@ -832,6 +838,7 @@ fn main() {
             json,
         } => run_precompile(&files, workdir.as_deref(), json),
         Commands::BuildCache { command } => run_build_cache(command),
+        Commands::Cgroup { command } => run_cgroup(command),
         Commands::Run {
             roster: Some(roster),
             task,

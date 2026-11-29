@@ -122,6 +122,7 @@ default-filter = """
 | (binary_id(murmur-cli::bin/mur)
     & not test(/^(commands::doctor|commands::ps|error)::/))
 | binary_id(murmur-cli::build)
+| binary_id(murmur-cli::cgroup_sweep)
 | binary_id(murmur-cli::closed_output)
 | binary_id(murmur-cli::dev_version_script)
 | binary_id(murmur-cli::eval_cmd)
