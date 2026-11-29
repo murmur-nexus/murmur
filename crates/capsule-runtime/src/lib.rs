@@ -234,9 +234,10 @@ pub use sealed::{
 pub use streaming::STREAM_EXTENSION_URI;
 // `cgroup` is a private module, but the entry points below are consumed from `murmur-cli` — the
 // three test-support probes from its integration tests, the cgroup scope and `io.max` reporting
-// from `mur run --explain-scope` and `mur doctor`, the swap-bound reporting from `mur doctor`, and
-// the delegated parent sweep of `mur cgroup sweep`, each of which has to answer the question a launch does without staging a session. Re-exported
-// here rather than duplicating a probe once per crate that needs it.
+// from `mur run --explain-scope` and `mur doctor`, and the swap-bound reporting from `mur doctor`,
+// each of which has to answer the question a launch does without staging a session; and the
+// delegated parent sweep of `mur cgroup sweep`. Re-exported here rather than duplicating a probe
+// once per crate that needs it.
 pub use cgroup::{
     active_swap_areas, cgroup_delegation_available, declares_io_limit, explain_scope_probe,
     io_max_device_available, launch_host_report, launch_refusal_cause_and_fix, open_files_warning,
