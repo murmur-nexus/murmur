@@ -96,8 +96,9 @@ At launch, before any WASM is instantiated, if the capsule can spawn a subproces
 (`capabilities.shell.allow` or `capabilities.spawn.allow` is non-empty, or it has a WASM tool,
 driver or hook, each of which runs in a [guest worker](../concepts/guest-workers.md) process) the
 runtime first takes the [delegated parent](resource-limits.md#delegated-parent) it already sits
-in, when every check passes: it sweeps the parent's stale `murmur-<pid>-p` cgroups, creates
-`<parent>/murmur-<pid>-p`, moves itself and its guest workers in, and skips step 1 below. A
+in, when every check passes: it creates `<parent>/murmur-<pid>-p` (sweeping the parent's stale
+`murmur-<pid>-p` cgroups first only when that name already exists), moves itself and its guest
+workers in, and skips step 1 below. A
 declined parent leaves the process where it was, and a later refusal names why. Then the
 runtime:
 

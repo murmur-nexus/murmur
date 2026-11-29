@@ -133,6 +133,10 @@ pub struct DelegatedParentReport {
     pub adopts: bool,
     /// Why it does not; `null` when it does.
     pub reason: Option<String>,
+    /// The `murmur-<pid>-p` directories directly under the parent whose pid has no process: the
+    /// leftovers of launches killed before their exit hook ran, which `mur cgroup sweep` removes.
+    /// Absolute paths, sorted; empty when there are none or the parent cannot be read.
+    pub stale_cgroups: Vec<String>,
 }
 
 /// The systemd user manager's cgroup, when it exists.
@@ -322,6 +326,9 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
                 reason.as_deref().unwrap_or_default()
             ),
         });
+        if let Some(line) = render_stale_cgroups(parent) {
+            lines.push(line);
+        }
     }
     lines.push(render_open_files(&report.open_files));
     if let Some(cause) = &report.cause {
@@ -333,6 +340,37 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
         lines.extend(fix_lines.map(str::to_string));
     }
     lines
+}
+
+/// How many stale cgroup names the `stale cgroups:` line spells out before `and <m> more`.
+const STALE_NAMES_SHOWN: usize = 5;
+
+/// The `stale cgroups:` line for `parent`'s [`DelegatedParentReport::stale_cgroups`], `None` when
+/// there are none.
+fn render_stale_cgroups(parent: &DelegatedParentReport) -> Option<String> {
+    if parent.stale_cgroups.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = parent
+        .stale_cgroups
+        .iter()
+        .map(|path| path.rsplit('/').next().unwrap_or(path))
+        .collect();
+    let mut shown = names
+        .iter()
+        .take(STALE_NAMES_SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > STALE_NAMES_SHOWN {
+        shown.push_str(&format!(" and {} more", names.len() - STALE_NAMES_SHOWN));
+    }
+    Some(format!(
+        "stale cgroups: {} under {} left by launches that are gone ({shown}) \u{2014} mur cgroup \
+         sweep removes them",
+        names.len(),
+        parent.path.as_deref().unwrap_or_default()
+    ))
 }
 
 /// The `open files:` line, saying so when the limit [`OpenFiles::is_low`].
@@ -662,6 +700,7 @@ pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHost
         subtree_control: listed(&parent_facts.parent_subtree_control),
         adopts: decision.is_ok(),
         reason: decision.as_ref().err().map(|(_, reason)| reason.clone()),
+        stale_cgroups: Vec::new(),
     };
     let user_manager =
         facts
@@ -1334,6 +1373,72 @@ mod tests {
                     .to_string(),
             ]
         );
+    }
+
+    /// An adopted delegated parent's report with `count` stale cgroups `murmur-1-p` onwards.
+    fn with_stale_cgroups(root: &FakeRoot, count: u32) -> LaunchHostReport {
+        delegated_root(root, "memory pids cpu io\n", "memory pids cpu io\n");
+        let mut report = diagnose(&root.facts(Some("/launcher"), uid(), root.no_bus()), true);
+        let parent = report.delegated_parent.as_mut().expect("parent");
+        parent.stale_cgroups = (1..=count)
+            .map(|pid| format!("{}/murmur-{pid}-p", root.mount_text()))
+            .collect();
+        report
+    }
+
+    #[test]
+    fn stale_cgroups_render_a_line_after_the_delegated_parent_only_when_present() {
+        let root = FakeRoot::new();
+        let quiet = render_launch_host(&with_stale_cgroups(&root, 0));
+        assert_eq!(quiet.len(), 3, "{quiet:?}");
+        assert!(quiet.iter().all(|line| !line.starts_with("stale cgroups:")));
+
+        let two = render_launch_host(&with_stale_cgroups(&root, 2));
+        assert_eq!(two.len(), 4, "{two:?}");
+        assert!(two[1].starts_with("delegated parent: would be adopted"));
+        assert_eq!(
+            two[2],
+            format!(
+                "stale cgroups: 2 under {} left by launches that are gone (murmur-1-p, \
+                 murmur-2-p) \u{2014} mur cgroup sweep removes them",
+                root.mount_text()
+            )
+        );
+
+        let seven = render_launch_host(&with_stale_cgroups(&root, 7));
+        assert_eq!(
+            seven[2],
+            format!(
+                "stale cgroups: 7 under {} left by launches that are gone (murmur-1-p, \
+                 murmur-2-p, murmur-3-p, murmur-4-p, murmur-5-p and 2 more) \u{2014} mur cgroup \
+                 sweep removes them",
+                root.mount_text()
+            )
+        );
+        assert!(seven[3].starts_with("open files:"), "{seven:?}");
+    }
+
+    #[test]
+    fn the_delegated_parent_report_ends_with_its_stale_cgroups() {
+        let root = FakeRoot::new();
+        let report = with_stale_cgroups(&root, 1);
+        let parent = report.delegated_parent.as_ref().expect("parent");
+        let text = serde_json::to_string(parent).expect("json");
+        assert!(
+            text.ends_with(&format!(
+                ",\"stale_cgroups\":[\"{}/murmur-1-p\"]}}",
+                root.mount_text()
+            )),
+            "{text}"
+        );
+        let none = serde_json::to_string(
+            with_stale_cgroups(&FakeRoot::new(), 0)
+                .delegated_parent
+                .as_ref()
+                .expect("parent"),
+        )
+        .expect("json");
+        assert!(none.ends_with(",\"stale_cgroups\":[]}"), "{none}");
     }
 
     #[test]
