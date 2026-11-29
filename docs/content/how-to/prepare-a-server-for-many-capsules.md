@@ -5,8 +5,8 @@ hook, launches only inside a delegated cgroup v2 scope that bounds memory, proce
 its whole process tree. A desktop login gets that scope from the systemd user manager with no setup.
 A fresh cloud server often cannot give one, and its first sealed launch fails with `E-RUN-012`. This
 guide takes such a server to a host where hundreds of sealed capsules launch at once: it shows how
-to tell whether the host needs setup, the two ways to provide the scope, and the host limits a long
-burst runs into.
+to tell whether the host needs setup, the two ways to provide the scope, the host limits a long
+burst runs into, and how many launches in flight still raise throughput.
 
 ??? definition "What is a delegated cgroup?"
     A **delegated cgroup** is a cgroup v2 directory the kernel lets your own user manage, with the
@@ -29,10 +29,12 @@ The host settings this guide changes are:
 | `LimitNOFILE=` or `ulimit -n` | How many files the launcher may hold open |
 
 !!! note "What was measured, and on what"
-    The rates and thresholds in this guide come from one AWS `m7i.8xlarge` (32 vCPU, 16 cores)
+    The rates and thresholds in the steps come from one AWS `m7i.8xlarge` (32 vCPU, 16 cores)
     running a fresh Ubuntu 22.04 with kernel 6.8 and systemd 249, launching sealed capsules against
-    a stub model that does no inference, 1,500 launches per run. The example output comes from a
-    fresh Ubuntu 22.04 VM with 16 vCPU. Thresholds move on other hosts: treat each number as the
+    a stub model that does no inference, 1,500 launches per run. Those in
+    [Launching many capsules at once](#many-at-once) come from one AWS `m7i.16xlarge` (64 vCPU, 32
+    cores) with the same Ubuntu, kernel and systemd. The example output comes from a fresh Ubuntu
+    22.04 VM with 16 vCPU. Thresholds move on other hosts: treat each number as the
     order of magnitude to expect, and measure your own.
 
 You need `mur` installed (see [Install](../getting-started/install.md)), `sudo` on the server, and a
@@ -360,7 +362,7 @@ Three things build up over tens of thousands of launches on one host:
 | Grows | Measured | How to read it |
 |---|---|---|
 | Conversation records under `~/.murmur/conversations/` | A one-task capsule that leaves [`lifecycle.conversation`](../reference/manifest.md#lifecycle-conversation) out adds one context directory per launch: about 15 KB per launch and 573 MB after about 37,000 launches, with an older `mur` on an AWS VM. One that declares `lifecycle.conversation: stateless` leaves nothing there — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) | `du -sh ~/.murmur/conversations` |
-| The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With the current `mur` on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
+| The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With this version of `mur` on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
 | Removed memory cgroups the kernel still keeps | 2 per launch on kernel 6.8; about 62,000 after 30,000 launches, when launches with 50 in flight were 16–20 % slower than on a fresh host | `grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat` |
 
 Read the journal's size, and shrink it when it grows too large:
@@ -403,7 +405,53 @@ nr_dying_descendants 507
 On the measurement host, with an older `mur` that left about four removed cgroups per launch, 1,500
 launches took 17.3–17.5 s with 166,387 removed cgroups, 10.4–10.7 s after `drop_caches` left
 1,311 of them, and 9.3–9.5 s on a fresh host. `drop_caches` does not clear the count every time:
-after 30,000 launches with the current `mur` it left between 15 and 1,821.
+after 30,000 launches with this version of `mur` it left between 15 and 1,821.
+
+## Launching many capsules at once { #many-at-once }
+
+The figures in this section come from one AWS `m7i.16xlarge` (32 cores, 64 vCPU) running a fresh
+Ubuntu 22.04 with kernel 6.8 and systemd 249, launching sealed capsules whose driver runs in a guest
+worker, against a stub model that does no inference.
+
+On that host, throughput had stopped rising by 800 launches in flight and stayed at 130 to 150
+launches per second up to 2,000: past 800, more in flight bought nothing. No launch refused at 800,
+1,200, 1,600 or 2,000 in flight on either path; above 2,000 was not tested. The bound is the
+kernel's `cgroup_mutex`, one lock that serializes every cgroup create, remove and process move on
+the host: launching through a delegated parent at 800 in flight, it was held 86 to 93% of the time.
+Host CPU peaked at 79 to 88%, and splitting the launches across 1 to 8 launchers gave the same or a
+lower total.
+
+Bursts ran faster through a [delegated parent](#delegated-parent), and no launch through it refused:
+
+| Measured | Delegated parent ([Step 3](#delegated-parent)) | User manager ([Step 2](#user-manager)) |
+|---|---|---|
+| 37,044 capsules, three waves of 12,348 at 2,000 in flight | 297 s, 0 refused | 361 s, 0 refused |
+| First wave of 12,348 | 96 s | 106 s |
+| Launches per second, 800 to 2,000 in flight | 132 to 149 | 151 at 800, about 135 at 2,000 |
+| CPU of the systemd user manager, 800 to 2,000 in flight | 0% | Peaks at 96 to 100% of one core, averages 41 to 48% |
+| The same wave of 12,348 run three times, page cache not dropped | Runs 2 and 3 took 5% and 30% longer than run 1, 0 refused | Runs 2 and 3 took 14% and 26% longer than run 1, with 19 and 389 refused; on a second VM 17% and 33% longer, 0 refused |
+
+Later bursts slow down because every launch leaves 2 removed cgroups that the kernel keeps, held by
+the page cache pages of what that launch's `mur` wrote: in the measured runs its records,
+conversation log, `--output` file and filesystem metadata. 30 s of idle released none. On the
+user manager path they can also bring refusals back, when the user manager takes longer than the
+30 s a launch waits for its scope. Six identical waves of 12,348 at 2,000 in flight on that path ran:
+
+- waves 1 to 3 with no refusal;
+- waves 4, 5 and 6 with 709, 844 and 253 launches refused with `E-RUN-012`, the first after 37,044
+  launches with 71,760 removed cgroups on the host;
+- after a page cache drop left 46 removed cgroups, a seventh wave like the first: 0 refused, at
+  120.4 launches per second against 121.5.
+
+Drop the page cache between bursts with `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`, which
+needs root; [Step 5](#long-bursts) reads the count of removed cgroups before and after.
+
+A launcher with the 1,024 open-file soft limit of an ssh login crashed at 500 launches in flight on
+the 16-core `m7i.8xlarge`; [Step 4](#open-files) raises the limit.
+
+Every number here comes from one host type, one kernel (6.8) and one systemd (249), and will differ
+on others. Lock contention grows with the number of cores, so a larger host may level off at a
+different point.
 
 ## What a laptop already has { #laptop }
 
@@ -435,3 +483,4 @@ terminal that starts a launcher before a large burst there as well.
 | `mur run --explain-scope`, `delegated parent:`, `/proc/<pid>/cgroup` | Confirm that launches adopt the unit's cgroup |
 | `LimitNOFILE=65536` or `ulimit -n 65536` | Lets the launcher hold the files of hundreds of launches in flight |
 | `journalctl --disk-usage`, `nr_dying_descendants` | Read what a long burst leaves behind; a fresh VM or `drop_caches` between waves recovers launch speed |
+| [Launches in flight](#many-at-once) | On a 32-core host, 130 to 150 launches per second from 800 to 2,000 in flight, bound by the kernel's `cgroup_mutex`; bursts through a delegated parent ran faster and never refused |
