@@ -912,6 +912,9 @@ pub struct StagedSession {
     pub(crate) spawner_lifeline: Option<crate::lifeline::SpawnerLifeline>,
     /// [`StageRequest::session_deadline`], carried to the launch that enforces it.
     pub(crate) session_deadline: Option<crate::session_status::SessionDeadline>,
+    /// [`crate::runtime::token_demand`] of the request, for the agent loop's
+    /// [`crate::agent::AgentRunConfig::token_demand`].
+    pub(crate) token_demand: crate::runtime::TokenDemand,
 }
 
 impl StagedSession {

@@ -90,6 +90,17 @@ above or below the provider's own count. Where each number comes from:
 | Spend charged for a call | The provider's count when it reported one, the estimate otherwise |
 | Spend reserved before a call | The estimate, plus the call's output cap |
 
+A capsule with no spend ceiling (`inference.max_session_tokens` or `spend.machine_tokens_per_day`)
+and no hook has nothing that reads the estimate. It takes the provider's counts and counts only a
+call the provider did not count; that call's `inference` line says `"tokens_basis": "estimate"`
+and every other says `"actual"`. Every other capsule counts each request as the table above says.
+
+The `cl100k` tables the estimate counts with are written once per host to
+[`~/.murmur/token_tables/`](../reference/config.md#murmur-home-permissions) by `mur install` and
+`mur precompile`, and every launch that counts maps that file instead of building the tables in its
+own process. A launch that finds no file it trusts builds the tables itself and writes the file for
+the next one. Either way the count is the same.
+
 A switch to another choice measures its first request whole. Each choice has its own
 [output cap, context window and input ceiling](../reference/manifest.md#inference-max-tokens),
 resolved at launch, and the compaction trigger measures against the input budget of the choice that

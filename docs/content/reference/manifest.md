@@ -2151,9 +2151,10 @@ When an agent turn's request is measured depends on whether any spend ceiling co
 | In effect | The request is measured |
 |---|---|
 | `inference.max_session_tokens`, [`spend.machine_tokens_per_day`](config.md#spend), or both | Before it is sent, and admitted by that number |
-| Neither | Alongside the call, while the provider answers |
+| Neither, and the capsule declares a hook | Alongside the call, while the provider answers |
+| Neither, and no hook | Only when the provider's response reports no counts of the call; otherwise the turn takes the provider's counts and its `inference` line says `"tokens_basis": "actual"` |
 
-Either way the trace, the `on-inference` hook event and the spend meter carry the same
+In every case the trace, the `on-inference` hook event and the spend meter carry the same
 `input_tokens`.
 
 A call that does not fit is never sent. The refusal appears as:

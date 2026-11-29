@@ -1636,3 +1636,214 @@ fn process_ceiling_against_an_unreporting_driver_is_refused() {
         run.stderr
     );
 }
+
+// ── Token tables: who counts, and with what ───────────────────────────────────
+
+/// A queue capsule with no spend ceiling and no hook, whose manifest creates no reader of an
+/// exact count.
+fn no_demand_project(endpoint: &str) -> PathBuf {
+    let dir = TempDir::new().unwrap();
+    let manifest = dir.path().join("murmur.yaml");
+    fs::write(&manifest, http_manifest("no-demand-queue", endpoint, "")).unwrap();
+    dir.keep().join("murmur.yaml")
+}
+
+/// The agent loop's own `inference` lines, whole.
+fn agent_inference_lines(trace: &[Value]) -> Vec<&Value> {
+    events(trace, "inference")
+        .into_iter()
+        .filter(|event| event.get("origin").is_none())
+        .collect()
+}
+
+/// Launches a [`no_demand_project`] in this process against `server`, sends one task and returns
+/// the trace once the task has ended, with the counter state seen as each request arrived.
+fn run_no_demand_task(home: &TempDir, server: &common::ScriptedServer) -> Vec<Value> {
+    let staged = stage_queue_capsule(home, &no_demand_project(&server.endpoint));
+    let (url, trace_path) = launch(staged);
+    send_message(&url, "msg-1", "go");
+    let trace = wait_for_trace(&trace_path, "the task_end", |trace| {
+        !events(trace, "task_end").is_empty()
+    });
+    assert_eq!(exit_status(&trace, "task_end"), "ok");
+    trace
+}
+
+/// A capsule with no spend ceiling and no hook, whose provider reports every call's counts,
+/// takes those counts and never builds, maps or counts with the token tables.
+#[test]
+fn a_session_with_no_token_demand_never_touches_the_tables() {
+    scratch_home();
+    let home = home_with_driver();
+    let reported = [(1_234_u64, 56_u64), (1_301, 7)];
+    let server = common::ScriptedServer::start(vec![
+        with_usage(
+            tool_call("msg_1"),
+            json!({"input_tokens": reported[0].0, "output_tokens": reported[0].1}),
+        ),
+        with_usage(
+            end_turn("msg_2", "done"),
+            json!({"input_tokens": reported[1].0, "output_tokens": reported[1].1}),
+        ),
+    ]);
+
+    let trace = run_no_demand_task(&home, &server);
+
+    let lines = agent_inference_lines(&trace);
+    assert_eq!(lines.len(), 2, "{trace:?}");
+    for (line, (input, output)) in lines.iter().zip(reported) {
+        assert_eq!(line["tokens_basis"], "actual", "{line}");
+        assert_eq!(line["input_tokens"], json!(input), "{line}");
+        assert_eq!(line["input_tokens_actual"], json!(input), "{line}");
+        assert_eq!(line["output_tokens"], json!(output), "{line}");
+        assert_eq!(line["output_tokens_actual"], json!(output), "{line}");
+    }
+    let probe = capsule_runtime::token_table::counter_probe();
+    println!("counter after the task: {probe:?}");
+    assert_eq!(probe.build_spawns, 0, "staging started a cl100k build");
+    assert_eq!(
+        probe.source, None,
+        "something counted with the token tables"
+    );
+}
+
+/// The same capsule against a provider that reports nothing: nothing is counted before the first
+/// call returns, then the tables are loaded to count it, and the lines say `estimate`.
+#[test]
+fn an_uncounted_call_loads_the_tables_on_demand() {
+    scratch_home();
+    let home = home_with_driver();
+    let mut responses = two_turns().into_iter();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_by_server = Arc::clone(&seen);
+    let server = common::ScriptedServer::start_answering(2, move |_| {
+        seen_by_server
+            .lock()
+            .unwrap()
+            .push(capsule_runtime::token_table::counter_probe());
+        responses.next().unwrap()
+    });
+
+    let trace = run_no_demand_task(&home, &server);
+
+    let lines = agent_inference_lines(&trace);
+    assert_eq!(lines.len(), 2, "{trace:?}");
+    for line in &lines {
+        assert_eq!(line["tokens_basis"], "estimate", "{line}");
+        assert!(line["input_tokens"].as_u64().unwrap() > 0, "{line}");
+        assert!(line["output_tokens"].as_u64().unwrap() > 0, "{line}");
+        assert!(line.get("input_tokens_actual").is_none(), "{line}");
+    }
+    let seen = seen.lock().unwrap().clone();
+    println!("counter as each request arrived: {seen:?}");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].source, None,
+        "counted before the first call returned"
+    );
+    assert!(
+        seen[1].source.is_some(),
+        "the first, uncounted call was not counted"
+    );
+    let probe = capsule_runtime::token_table::counter_probe();
+    assert_eq!(probe.build_spawns, 0);
+    assert_eq!(
+        probe.source,
+        Some(capsule_runtime::token_table::TableSource::Built)
+    );
+}
+
+/// Counted on demand, a call the provider did not count records the numbers a ceiling capsule
+/// counts before the send, and both say `estimate`.
+#[test]
+fn on_demand_estimates_match_those_counted_before_the_send() {
+    let traces = estimate_runs(two_turns, "Say hello.", &[None, Some(1_000_000)]);
+    let (on_demand, before) = (&traces[0], &traces[1]);
+    assert_eq!(agent_turns(on_demand), agent_turns(before));
+    for trace in [on_demand, before] {
+        for line in agent_inference_lines(trace) {
+            assert_eq!(line["tokens_basis"], "estimate", "{line}");
+        }
+    }
+}
+
+/// A ceiling capsule counts the same with the shared table `mur precompile` wrote as with the
+/// tables built in process: the provider receives the same requests and every `inference` line
+/// the same counts. The run that built in process leaves a verified table behind.
+#[test]
+fn shared_table_counts_match_the_in_process_build() {
+    let server =
+        common::ScriptedServer::start(two_turns().into_iter().chain(two_turns()).collect());
+    let project = project(&http_manifest(
+        "table-capsule",
+        &server.endpoint,
+        &session_ceiling(1_000_000),
+    ));
+    let prepared = home_with_driver();
+    let driver_zip = common::find_file(
+        &prepared.path().join(".murmur/artifacts"),
+        "murmur-driver-anthropic-0.1.0.mur.zip",
+    )
+    .expect("the published driver");
+    let precompile = Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", prepared.path())
+        .args(["precompile", driver_zip.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(precompile.status.success());
+    common::assert_verified_token_table(prepared.path());
+    let unprepared = home_with_driver();
+    assert!(!common::token_table_path(unprepared.path()).exists());
+
+    let mut traces = Vec::new();
+    let mut requests_of_runs: Vec<Vec<String>> = Vec::new();
+    for home in [&prepared, &unprepared] {
+        let seen = server.requests().len();
+        let run = run_task_with(
+            home,
+            &project,
+            "Say hello.",
+            &["--context", ESTIMATE_CONTEXT],
+        );
+        let trace = run.trace();
+        assert_eq!(exit_status(&trace, "session_end"), "ok", "{}", run.stderr);
+        requests_of_runs.push(
+            server.requests()[seen..]
+                .iter()
+                .map(Value::to_string)
+                .collect(),
+        );
+        traces.push(trace);
+    }
+    assert_eq!(
+        requests_of_runs[0], requests_of_runs[1],
+        "the provider must receive the same requests in every run"
+    );
+    let counts = |trace: &[Value]| -> Vec<(Value, Value, Value)> {
+        events(trace, "inference")
+            .into_iter()
+            .map(|line| {
+                (
+                    line["input_tokens"].clone(),
+                    line["output_tokens"].clone(),
+                    line["tokens_basis"].clone(),
+                )
+            })
+            .collect()
+    };
+    let (mapped, built) = (counts(&traces[0]), counts(&traces[1]));
+    println!("inference counts (input, output, basis): {mapped:?}");
+    assert_eq!(mapped.len(), 2);
+    assert!(mapped.iter().all(|(_, _, basis)| basis == "estimate"));
+    assert_eq!(mapped, built);
+    assert_eq!(token_lines(&traces[0]), token_lines(&traces[1]));
+
+    // Written by the run that built in process, on its way out.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::metadata(common::token_table_path(unprepared.path())).is_err() {
+        assert!(Instant::now() < deadline, "the run wrote no shared table");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    common::assert_verified_token_table(unprepared.path());
+}

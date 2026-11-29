@@ -232,6 +232,58 @@ fn installing_a_file_into_a_project_files_and_locks_it_as_local() {
     );
 }
 
+/// `mur install` in a project writes the shared token table; installing again leaves the file as
+/// it was.
+#[test]
+fn install_writes_the_shared_token_table() {
+    use std::os::unix::fs::MetadataExt;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    fs::write(
+        project.path().join("murmur.yaml"),
+        "name: table-install\nversion: 0.1.0\nartifacts: []\n",
+    )
+    .unwrap();
+    let artifact = create_artifact_fixture(work.path(), "table-file", "0.1.0");
+
+    common::install_artifact_to_project_with_home(project.path(), &home, &artifact, &[])
+        .success()
+        .stderr(predicate::str::contains("token table").not());
+    let table = common::assert_verified_token_table(home.path());
+    let stamp = |path: &Path| {
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.ino(), metadata.modified().unwrap())
+    };
+    let first = stamp(&table);
+
+    common::install_artifact_to_project_with_home(project.path(), &home, &artifact, &[]).success();
+    assert_eq!(stamp(&table), first);
+}
+
+/// `mur install --no-precompile` writes no token table, as it compiles nothing.
+#[test]
+fn install_no_precompile_writes_no_token_table() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    fs::write(
+        project.path().join("murmur.yaml"),
+        "name: table-skip\nversion: 0.1.0\nartifacts: []\n",
+    )
+    .unwrap();
+    let artifact = create_artifact_fixture(work.path(), "table-skip-file", "0.1.0");
+
+    common::install_artifact_to_project_with_home(
+        project.path(),
+        &home,
+        &artifact,
+        &["--no-precompile"],
+    )
+    .success();
+    assert!(!home.path().join(".murmur/token_tables").exists());
+}
+
 /// `mur install -g ./x.mur.zip` files the artifact as `local/<packed name>` in the global store.
 #[test]
 fn installing_a_file_globally_files_it_as_local() {

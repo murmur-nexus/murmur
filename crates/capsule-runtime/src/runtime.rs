@@ -2186,6 +2186,41 @@ pub(crate) const SSE_BROADCAST_CAPACITY: usize = 128;
 /// expected task turn without eviction. Can be tuned independently of broadcast capacity.
 pub(crate) const SSE_REPLAY_CAPACITY: usize = 512;
 
+/// Whether a session's manifest creates a reader of an exact cl100k count, which decides whether
+/// staging prepares the token tables and whether the agent loop counts a call the provider
+/// already counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenDemand {
+    /// A spend ceiling admits each `transport: http` request by its count before the send, or a
+    /// hook can read a count (`on-inference`'s `input-tokens`, the seed budget, the prior
+    /// history, a compaction recount, `run-inference`, `tokens#count`).
+    Declared,
+    /// Nothing reads an exact count. The trace and the spend meter take the provider's counts,
+    /// and a call the provider did not count is counted when it returns.
+    None,
+}
+
+/// [`TokenDemand::Declared`] for a session with an `inference` block that either runs
+/// `transport: http` under `inference.max_session_tokens` or `spend.machine_tokens_per_day`, or
+/// declares a hook artifact of any binding; [`TokenDemand::None`] otherwise. A `process` capsule
+/// without hooks is `None` whatever its ceilings: its driver reports the counts it is metered by.
+pub fn token_demand(request: &StageRequest) -> TokenDemand {
+    let Some(inference) = request.inference.as_ref() else {
+        return TokenDemand::None;
+    };
+    let ceiling = inference.transport == "http"
+        && (inference.max_session_tokens.is_some() || request.machine_tokens_per_day.is_some());
+    let hook = request
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.runtime == ArtifactRuntime::Hook);
+    if ceiling || hook {
+        TokenDemand::Declared
+    } else {
+        TokenDemand::None
+    }
+}
+
 /// Whether any staged hook can receive the `on-compaction` lifecycle event. Mirrors the
 /// binding match the runtime uses when it actually dispatches compaction, so MURMUR.md's
 /// "compaction configured" status reflects the real dispatch path rather than an artifact name.
@@ -3108,7 +3143,8 @@ pub fn stage_session(
     // Past every pre-staging refusal, so a refused launch builds nothing, and past the host
     // probes' forks: a thread growing the heap across `fork()` makes each fork copy more page
     // tables and each later write take a copy-on-write fault.
-    if request.inference.is_some() {
+    let token_demand = token_demand(&request);
+    if token_demand == TokenDemand::Declared {
         agent::build_token_tables_in_background();
     }
     // Past the host probes' forks. A child forked between here and `prepare_scope` in `launch`
@@ -4238,6 +4274,7 @@ pub fn stage_session(
         spawner: SpawnerHandle::from_env()?,
         formation_id: request.formation_id,
         formation_member: request.formation_member,
+        token_demand,
         #[cfg(unix)]
         formation_lifeline: None,
         #[cfg(unix)]
@@ -4607,6 +4644,7 @@ fn launch(
                 .formation_member
                 .as_ref()
                 .map(|member| member.name().to_string()),
+            token_demand: staged.token_demand,
         };
 
         // --- Identity and HTTP server setup ---
@@ -5924,13 +5962,19 @@ fn launch(
                                 incoming.message_text.len() as u64,
                                 seed_budget_tokens,
                                 u64::from(context_window),
-                                agent::prior_history_tokens(
-                                    run_config.conversation_root.as_deref(),
-                                    &records_root,
-                                    &conversation_mode,
-                                    Some(&incoming.context_id),
-                                    run_config.resume.is_some(),
-                                ),
+                                // Counted only for a hook that can read it: with none, the
+                                // event goes nowhere and the history is never measured.
+                                if hooks.receives_task_start() {
+                                    agent::prior_history_tokens(
+                                        run_config.conversation_root.as_deref(),
+                                        &records_root,
+                                        &conversation_mode,
+                                        Some(&incoming.context_id),
+                                        run_config.resume.is_some(),
+                                    )
+                                } else {
+                                    0
+                                },
                             )
                             .await;
 
@@ -19484,7 +19528,7 @@ inference:
             return;
         }
         let project = tempfile::tempdir().unwrap();
-        let request = local_source_skill_agent_request(project.path());
+        let request = ceiling_agent_request(project.path());
 
         assert!(stage_session(Arc::new(LocalSourceOnlyRegistry), request).is_ok());
 
@@ -19497,6 +19541,297 @@ inference:
                 "the cl100k tables were not built within 30 s of staging an agent session"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// [`local_source_skill_agent_request`] under `inference.max_session_tokens`, so its
+    /// [`token_demand`] is [`TokenDemand::Declared`].
+    fn ceiling_agent_request(project: &Path) -> StageRequest {
+        let mut request = local_source_skill_agent_request(project);
+        if let Some(inference) = request.inference.as_mut() {
+            inference.max_session_tokens = Some(1_000_000);
+        }
+        assert_eq!(token_demand(&request), TokenDemand::Declared);
+        request
+    }
+
+    /// The tiktoken count `count_tokens` must equal, from a `cl100k_base` built here.
+    fn tiktoken_count(text: &str) -> u32 {
+        tiktoken_rs::cl100k_base()
+            .unwrap()
+            .encode_with_special_tokens(text)
+            .len() as u32
+    }
+
+    const TABLE_PROBE_TEXT: &str =
+        "Count me: <|endoftext|> it's 12345 tokens? 日本語 👋🏽 \r\n  trailing  ";
+
+    /// Waits up to 30 s for the shared table at `path` to verify.
+    fn wait_for_verified_table(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::token_table::MappedTable::open(path).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no verified shared table at {} within 30 s",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// With the shared table in place, staging a session that needs counts starts no
+    /// `cl100k-build` thread, and the first count maps the file.
+    #[test]
+    fn staging_with_the_shared_table_starts_no_build() {
+        let home = tempfile::tempdir().unwrap();
+        crate::murmur_home::run_with_home(
+            "runtime::tests::staging_with_the_shared_table_starts_no_build_inner",
+            home.path(),
+        );
+    }
+
+    #[test]
+    #[ignore = "run by staging_with_the_shared_table_starts_no_build under a scratch HOME"]
+    fn staging_with_the_shared_table_starts_no_build_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        assert_eq!(
+            crate::token_table::ensure_shared_table(),
+            Ok(crate::token_table::TableEnsured::Written)
+        );
+        let project = tempfile::tempdir().unwrap();
+        assert!(stage_session(
+            Arc::new(LocalSourceOnlyRegistry),
+            ceiling_agent_request(project.path())
+        )
+        .is_ok());
+        assert_eq!(agent::token_table_build_spawns(), 0);
+        assert_eq!(agent::token_table_source(), None);
+
+        assert_eq!(
+            agent::count_tokens(TABLE_PROBE_TEXT),
+            tiktoken_count(TABLE_PROBE_TEXT)
+        );
+        assert_eq!(
+            agent::token_table_source(),
+            Some(crate::token_table::TableSource::Mapped)
+        );
+    }
+
+    /// With no shared table, staging starts one build, which counts in process and writes the
+    /// file the next process maps.
+    #[test]
+    fn missing_shared_table_is_built_and_written() {
+        let home = tempfile::tempdir().unwrap();
+        crate::murmur_home::run_with_home(
+            "runtime::tests::missing_shared_table_is_built_and_written_inner",
+            home.path(),
+        );
+    }
+
+    #[test]
+    #[ignore = "run by missing_shared_table_is_built_and_written under a scratch HOME"]
+    fn missing_shared_table_is_built_and_written_inner() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let path = crate::token_table::launch_table_path().unwrap();
+        assert!(!path.exists());
+        let project = tempfile::tempdir().unwrap();
+        assert!(stage_session(
+            Arc::new(LocalSourceOnlyRegistry),
+            ceiling_agent_request(project.path())
+        )
+        .is_ok());
+        assert_eq!(agent::token_table_build_spawns(), 1);
+        assert_eq!(
+            agent::count_tokens(TABLE_PROBE_TEXT),
+            tiktoken_count(TABLE_PROBE_TEXT)
+        );
+        assert_eq!(
+            agent::token_table_source(),
+            Some(crate::token_table::TableSource::Built)
+        );
+
+        wait_for_verified_table(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            murmur_artifact::sha256_hex(&bytes),
+            crate::token_table::CL100K_TABLE_SHA256
+        );
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+    }
+
+    /// A shared table that fails verification is not counted with: the process builds in process,
+    /// counts exactly, and writes a file that verifies in its place.
+    #[test]
+    fn a_corrupt_shared_table_falls_back_and_is_rewritten() {
+        let home = tempfile::tempdir().unwrap();
+        crate::murmur_home::run_with_home(
+            "runtime::tests::a_corrupt_shared_table_falls_back_and_is_rewritten_inner",
+            home.path(),
+        );
+    }
+
+    #[test]
+    #[ignore = "run by a_corrupt_shared_table_falls_back_and_is_rewritten under a scratch HOME"]
+    fn a_corrupt_shared_table_falls_back_and_is_rewritten_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        crate::token_table::ensure_shared_table().unwrap();
+        let path = crate::token_table::launch_table_path().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(crate::token_table::MappedTable::open(&path).is_err());
+
+        assert_eq!(
+            agent::count_tokens(TABLE_PROBE_TEXT),
+            tiktoken_count(TABLE_PROBE_TEXT)
+        );
+        assert_eq!(
+            agent::token_table_source(),
+            Some(crate::token_table::TableSource::Built)
+        );
+        wait_for_verified_table(&path);
+        // A second `mur` process, as `ensure_shared_table` stands in for here, finds it valid.
+        assert_eq!(
+            crate::token_table::ensure_shared_table(),
+            Ok(crate::token_table::TableEnsured::AlreadyPresent)
+        );
+    }
+
+    /// A session with no reader of an exact count stages without starting any table work.
+    #[test]
+    fn staging_with_no_token_demand_starts_no_build() {
+        let home = tempfile::tempdir().unwrap();
+        crate::murmur_home::run_with_home(
+            "runtime::tests::staging_with_no_token_demand_starts_no_build_inner",
+            home.path(),
+        );
+    }
+
+    #[test]
+    #[ignore = "run by staging_with_no_token_demand_starts_no_build under a scratch HOME"]
+    fn staging_with_no_token_demand_starts_no_build_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        let request = local_source_skill_agent_request(project.path());
+        assert_eq!(token_demand(&request), TokenDemand::None);
+        let staged = stage_session(Arc::new(LocalSourceOnlyRegistry), request).unwrap();
+        assert_eq!(staged.token_demand, TokenDemand::None);
+        assert_eq!(agent::token_table_build_spawns(), 0);
+        assert_eq!(agent::token_table_source(), None);
+        assert!(!crate::token_table::launch_table_path().unwrap().exists());
+    }
+
+    /// One request per row of the demand rule: what the row sets on top of an `http` agent
+    /// request with no ceiling and no hook.
+    #[test]
+    fn token_demand_follows_every_row_of_the_rule() {
+        let project = tempfile::tempdir().unwrap();
+        let base = || local_source_skill_agent_request(project.path());
+        let with = |edit: &dyn Fn(&mut StageRequest)| {
+            let mut request = base();
+            edit(&mut request);
+            token_demand(&request)
+        };
+        let set_transport = |request: &mut StageRequest, transport: &str| {
+            request.inference.as_mut().unwrap().transport = transport.to_string();
+        };
+        let hook = |binding: &str| crate::types::ArtifactRequest {
+            name: format!("local/hook-{binding}"),
+            ..registry_artifact("local/hook", ArtifactRuntime::Hook)
+        };
+        type Edit = Box<dyn Fn(&mut StageRequest)>;
+        let rows: Vec<(&str, TokenDemand, Edit)> = vec![
+            (
+                "no inference block",
+                TokenDemand::None,
+                Box::new(|r| r.inference = None),
+            ),
+            (
+                "no inference block, a hook",
+                TokenDemand::None,
+                Box::new(move |r| {
+                    r.inference = None;
+                    r.artifacts.push(hook("a"));
+                }),
+            ),
+            ("http, nothing", TokenDemand::None, Box::new(|_| {})),
+            (
+                "http, a tool and a driver only",
+                TokenDemand::None,
+                Box::new(|r| {
+                    r.artifacts
+                        .push(registry_artifact("local/t", ArtifactRuntime::Tool));
+                    r.artifacts
+                        .push(registry_artifact("local/d", ArtifactRuntime::Driver));
+                }),
+            ),
+            (
+                "http, max_session_tokens",
+                TokenDemand::Declared,
+                Box::new(|r| r.inference.as_mut().unwrap().max_session_tokens = Some(10)),
+            ),
+            (
+                "http, machine_tokens_per_day",
+                TokenDemand::Declared,
+                Box::new(|r| r.machine_tokens_per_day = Some(10)),
+            ),
+            (
+                "http, both ceilings",
+                TokenDemand::Declared,
+                Box::new(|r| {
+                    r.inference.as_mut().unwrap().max_session_tokens = Some(10);
+                    r.machine_tokens_per_day = Some(10);
+                }),
+            ),
+            (
+                "http, a hook",
+                TokenDemand::Declared,
+                Box::new(move |r| r.artifacts.push(hook("b"))),
+            ),
+            (
+                "process, nothing",
+                TokenDemand::None,
+                Box::new(move |r| set_transport(r, "process")),
+            ),
+            (
+                "process, max_session_tokens",
+                TokenDemand::None,
+                Box::new(move |r| {
+                    set_transport(r, "process");
+                    r.inference.as_mut().unwrap().max_session_tokens = Some(10);
+                }),
+            ),
+            (
+                "process, machine_tokens_per_day",
+                TokenDemand::None,
+                Box::new(move |r| {
+                    set_transport(r, "process");
+                    r.machine_tokens_per_day = Some(10);
+                }),
+            ),
+            (
+                "process, a hook",
+                TokenDemand::Declared,
+                Box::new(move |r| {
+                    set_transport(r, "process");
+                    r.artifacts.push(hook("c"));
+                }),
+            ),
+        ];
+        for (row, expected, edit) in &rows {
+            assert_eq!(with(edit.as_ref()), *expected, "{row}");
         }
     }
 
@@ -21758,6 +22093,7 @@ inference:
                 harness_sessions: None,
                 resume: None,
                 formation_member: None,
+                token_demand: TokenDemand::Declared,
             };
             self.trace
                 .write_task_start(
@@ -21966,6 +22302,7 @@ inference:
             harness_sessions: None,
             resume: None,
             formation_member: None,
+            token_demand: TokenDemand::Declared,
         };
         let root = crate::workdir_fs::WorkdirRoot::open(&workdir).unwrap();
         agent::run_agent_loop(
@@ -26219,6 +26556,7 @@ inference:
             harness_sessions,
             resume: None,
             formation_member: None,
+            token_demand: TokenDemand::Declared,
         }
     }
 
@@ -26687,6 +27025,7 @@ inference:
             harness_sessions: None,
             resume: None,
             formation_member: None,
+            token_demand: TokenDemand::Declared,
         };
 
         trace

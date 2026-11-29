@@ -836,7 +836,7 @@ Behavior:
     Adopted ana/some-tool@1.2.3 as operator-declared (it was pulled at runtime by session ses_0190a1b2c3d4...)
     ```
 
-5. Compile each WASM tool, driver and hook for this machine into `~/.murmur/compiled/`, unless `--no-precompile` is given (see the table above). Everything one command installs is compiled together, as many artifacts at a time as there are CPUs available to `mur`
+5. Compile each WASM tool, driver and hook for this machine into `~/.murmur/compiled/`, unless `--no-precompile` is given (see the table above). Everything one command installs is compiled together, as many artifacts at a time as there are CPUs available to `mur`. Unless `--no-precompile` is given, it also writes the `cl100k` tokenizer tables to [`~/.murmur/token_tables/`](config.md#murmur-home-permissions) when no file this `mur` trusts is there, so no launch builds them in its own process; a write that fails prints one line, `could not write the shared token table at <path>: <cause>; each launch builds the tables in process instead`, and changes neither the output nor the exit status
 6. Keep the [host facts](containment.md#host-facts) of each `capabilities.shell.allow` binary in `~/.murmur/host_facts/`, worked out as a `mur run` of the project without `--workdir` would work them out, so the first launch keeps them instead of running each interpreter. Project installs only, and not with `--no-precompile`. When at least one binary's facts are kept, install prints one line after the lines reporting what it installed:
 
     ```text
@@ -888,7 +888,7 @@ With more than one reference, `mur install`:
 
 ## `mur precompile`
 
-Compile `.mur.zip` files for this machine into [`~/.murmur/compiled/`](config.md#murmur-home-permissions), so the first `mur run` that stages them loads the compiled form instead of compiling. It reads only the files it is given: it resolves nothing, installs nothing and writes no `murmur.lock`. [`mur deploy run`](#mur-deploy-run) runs it on the target.
+Compile `.mur.zip` files for this machine into [`~/.murmur/compiled/`](config.md#murmur-home-permissions), so the first `mur run` that stages them loads the compiled form instead of compiling. It reads only the files it is given: it resolves nothing, installs nothing and writes no `murmur.lock`. It also writes the `cl100k` tokenizer tables to [`~/.murmur/token_tables/`](config.md#murmur-home-permissions), as `mur install` does, without changing the report or the exit status. [`mur deploy run`](#mur-deploy-run) runs it on the target.
 
 ```bash
 mur precompile [--workdir <dir>] [--json] <ZIP>...
