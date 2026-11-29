@@ -6,14 +6,20 @@
 //! go directly. [`adopt`] creates `<parent>/murmur-<pid>-p`, moves this process and its live
 //! companions into it, and from there [`super::probe_delegation`] and
 //! [`super::enable_controllers`] find it as the delegated base exactly as they find a systemd
-//! scope. No D-Bus connection is opened.
+//! scope.
 //!
 //! [`decide`] is the whole fail-closed decision, over [`ParentFacts`] read by
-//! [`read_parent_facts_from`]: every check must pass, and the first that fails is the decline reason.
-//! Nothing a capsule can write takes part in it. Ownership alone is not enough: under a systemd
-//! user manager every cgroup below `user@<uid>.service` is owned by the user, though the user
-//! manager never delegated it, so the parent must also be where delegation to this uid begins
-//! (check 6).
+//! [`read_parent_facts_from`] and [`super::host_setup::read_host_facts`]: every check must pass,
+//! and the first that fails is the decline reason. Nothing a capsule can write takes part in it.
+//! Ownership alone is not enough: under a systemd user manager every cgroup below
+//! `user@<uid>.service` is owned by the user, though the user manager never delegated it, so the
+//! parent must also be where delegation to this uid begins (check 6). Below `user@<euid>.service`
+//! the owner cannot show that, so there the user manager's own answer
+//! ([`super::unit_delegation`]) can: a unit of this user with `Delegate=yes`.
+//!
+//! When `mur` sits directly in such a unit — `systemd-run --user --scope -p Delegate=yes mur …` —
+//! there is no parent to adopt, but its own cgroup is a delegated scope: [`decide_own_scope`]
+//! adopts it with no `mkdir` at all, and the base is found exactly as a joined transient scope is.
 //!
 //! A launch never lists the parent on its way in: it creates its own name and moves in. What
 //! launches leave behind is removed four ways:
@@ -33,6 +39,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+use super::unit_delegation::{self, Question, UnitAnswer};
 
 /// The controllers the parent must enable for its children and this process's cgroup must list,
 /// in the order a decline names the missing ones.
@@ -63,6 +71,16 @@ pub(super) struct ParentFacts {
     pub parent_subtree_control: String,
     /// This process's own `cgroup.controllers`; empty when it could not be read.
     pub own_controllers: String,
+    /// The uid owning this process's own cgroup directory; `None` when it could not be read.
+    pub own_owner: Option<u32>,
+    /// The pids this process's own `cgroup.procs` lists; `None` when it could not be read.
+    pub own_procs: Option<Vec<u32>>,
+    /// What the systemd user manager answered about the parent; `None` when it was not asked
+    /// ([`parent_to_ask`]).
+    pub parent_unit: Option<UnitAnswer>,
+    /// What the systemd user manager answered about this process's own cgroup; `None` when it was
+    /// not asked ([`own_cgroup_to_ask`]).
+    pub own_unit: Option<UnitAnswer>,
 }
 
 /// Whether a delegated parent was adopted. Decided at most once per process, by
@@ -72,7 +90,11 @@ pub(super) enum ParentAdoption {
     /// This process (and its live companions) moved into this `<parent>/murmur-<pid>-p`; the exit
     /// hook is registered.
     Adopted(PathBuf),
-    /// No parent was adopted, for this reason; the process is where it was.
+    /// No parent was adopted, but this process's own cgroup, at this absolute path, is a delegated
+    /// scope of this user's systemd user manager: the base is that cgroup, found by
+    /// [`super::probe_delegation`]. Nothing was created and no exit hook is registered.
+    OwnScope(PathBuf),
+    /// Nothing was adopted, for this reason; the process is where it was.
     Declined(String),
 }
 
@@ -120,12 +142,18 @@ pub(super) fn required_controllers(declares_io_limit: bool) -> Vec<&'static str>
 /// | 3 | the parent has a `cgroup.type` file | `parent is the root cgroup` |
 /// | 4 | the parent is owned by the euid | `parent not owned by this uid` |
 /// | 5 | the parent is not `user@<n>.service` | `parent is a systemd user manager's own cgroup` |
-/// | 6 | the parent is the visible root, or its parent is not owned by the euid | `parent is not a delegation boundary: its parent is also owned by this uid` |
+/// | 6 | the parent is the visible root, or its parent is not owned by the euid, or the systemd user manager confirms it | `parent is not a delegation boundary: its parent is also owned by this uid` |
 /// | 7 | the parent's `cgroup.subtree_control` lists the controllers | `parent does not enable <missing>` |
 /// | 8 | this process's `cgroup.controllers` lists them | `this process's cgroup does not list <missing>` |
 ///
 /// The controllers are memory, pids and cpu, and io when `declares_io_limit`; the missing ones are
 /// comma-joined in that order. An owner that could not be read fails its check.
+///
+/// Check 6's last way through applies only to a parent strictly below `user@<euid>.service` whose
+/// name does not start with `murmur-` ([`parent_to_ask`]), and only with an answer in
+/// [`ParentFacts::parent_unit`] that [`unit_delegation::confirms`]; when that answer does not
+/// confirm, the reason gains `, and the systemd user manager does not confirm it: <question>`.
+/// With no answer the reason is check 6's own.
 pub(super) fn decide(facts: &ParentFacts, declares_io_limit: bool) -> Result<PathBuf, String> {
     decide_with_check(facts, declares_io_limit).map_err(|(_, reason)| reason)
 }
@@ -147,33 +175,27 @@ pub(super) fn decide_with_check(
     declares_io_limit: bool,
 ) -> Result<PathBuf, (DeclineCheck, String)> {
     let not_delegated = |reason: &str| Err((DeclineCheck::NotDelegated, reason.to_string()));
-    let Some(unified_path) = facts.unified_path.as_deref() else {
-        return not_delegated("no cgroup v2 unified hierarchy");
-    };
-    let Some(parent_relative) = parent_of(unified_path) else {
-        return not_delegated("this process's cgroup has no parent");
-    };
-    if !facts.parent_has_cgroup_type {
-        return not_delegated("parent is the root cgroup");
-    }
-    if facts.parent_owner != Some(facts.euid) {
-        return not_delegated("parent not owned by this uid");
-    }
-    let parent = under_mount(&facts.mount, parent_relative);
-    if parent
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(is_user_manager)
-    {
-        return not_delegated("parent is a systemd user manager's own cgroup");
-    }
-    let parent_is_visible_root = parent_relative == "/";
-    if !parent_is_visible_root && facts.grandparent_owner.is_none_or(|uid| uid == facts.euid) {
-        return not_delegated(
-            "parent is not a delegation boundary: its parent is also owned by this uid",
-        );
-    }
+    let (parent_relative, parent) =
+        first_five_checks(facts).map_err(|reason| (DeclineCheck::NotDelegated, reason))?;
     let wanted = required_controllers(declares_io_limit);
+    if !owner_shows_boundary(facts, parent_relative) {
+        if !asks_about_parent(parent_relative, facts.euid) {
+            return not_delegated(NOT_A_BOUNDARY);
+        }
+        let Some(answer) = facts.parent_unit.as_ref() else {
+            return not_delegated(NOT_A_BOUNDARY);
+        };
+        if let Err(question) =
+            unit_delegation::confirms(answer, parent_relative, facts.euid, &wanted)
+        {
+            return Err((
+                DeclineCheck::NotDelegated,
+                format!(
+                    "{NOT_A_BOUNDARY}, and the systemd user manager does not confirm it: {question}"
+                ),
+            ));
+        }
+    }
     let not_enabled = super::missing_controllers(&facts.parent_subtree_control, &wanted);
     if !not_enabled.is_empty() {
         return Err((
@@ -194,6 +216,231 @@ pub(super) fn decide_with_check(
     Ok(parent)
 }
 
+/// Check 6's reason when the owner shows no delegation boundary.
+pub(super) const NOT_A_BOUNDARY: &str =
+    "parent is not a delegation boundary: its parent is also owned by this uid";
+
+/// Checks 1 to 5: the parent's relative path and absolute directory, or the first reason.
+fn first_five_checks(facts: &ParentFacts) -> Result<(&str, PathBuf), String> {
+    let Some(unified_path) = facts.unified_path.as_deref() else {
+        return Err("no cgroup v2 unified hierarchy".to_string());
+    };
+    let Some(parent_relative) = parent_of(unified_path) else {
+        return Err("this process's cgroup has no parent".to_string());
+    };
+    if !facts.parent_has_cgroup_type {
+        return Err("parent is the root cgroup".to_string());
+    }
+    if facts.parent_owner != Some(facts.euid) {
+        return Err("parent not owned by this uid".to_string());
+    }
+    let parent = under_mount(&facts.mount, parent_relative);
+    if parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_user_manager)
+    {
+        return Err("parent is a systemd user manager's own cgroup".to_string());
+    }
+    Ok((parent_relative, parent))
+}
+
+/// Check 6's owner test: the parent is the visible root, or its own parent is readable and owned
+/// by another uid.
+fn owner_shows_boundary(facts: &ParentFacts, parent_relative: &str) -> bool {
+    parent_relative == "/" || facts.grandparent_owner.is_some_and(|uid| uid != facts.euid)
+}
+
+/// The last component of a relative cgroup path.
+fn cgroup_name(relative: &str) -> &str {
+    relative
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+}
+
+/// Whether the systemd user manager may be asked about the parent at `parent_relative`: it lies
+/// strictly below `user@<euid>.service`, and its name does not start with `murmur-`, so a launch
+/// nested in another launch's cgroups is never asked about.
+fn asks_about_parent(parent_relative: &str, euid: u32) -> bool {
+    unit_delegation::below_user_manager(parent_relative, euid)
+        && !cgroup_name(parent_relative).starts_with("murmur-")
+}
+
+/// The parent's relative path when check 6 needs the systemd user manager's answer: checks 1 to 5
+/// pass, the owner test fails, and the parent may be asked about. `None` otherwise, which is
+/// every system unit, cgroup namespace and nested launch.
+pub(super) fn parent_to_ask(facts: &ParentFacts) -> Option<String> {
+    let (parent_relative, _) = first_five_checks(facts).ok()?;
+    (!owner_shows_boundary(facts, parent_relative)
+        && asks_about_parent(parent_relative, facts.euid))
+    .then(|| parent_relative.to_string())
+}
+
+/// The unit the systemd user manager confirms as the parent, when check 6 passed through that
+/// answer rather than the owner test: checks 1 to 5 pass, the owner test fails and the answer
+/// confirms. Says nothing of checks 7 and 8.
+pub(super) fn parent_confirmed_unit(
+    facts: &ParentFacts,
+    declares_io_limit: bool,
+) -> Option<String> {
+    let relative = parent_to_ask(facts)?;
+    let answer = facts.parent_unit.as_ref()?;
+    unit_delegation::confirms(
+        answer,
+        &relative,
+        facts.euid,
+        &required_controllers(declares_io_limit),
+    )
+    .ok()
+}
+
+/// Which check of [`decide_own_scope`] declined this process's own cgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnScopeCheck {
+    /// S1: not strictly below `user@<euid>.service`.
+    NotInUserManager,
+    /// S2: a `murmur-*` cgroup another launch created.
+    MurmurName,
+    /// S3: not owned by the euid, or unreadable.
+    NotOwned,
+    /// S4: does not list every needed controller.
+    Controllers,
+    /// S6: the systemd user manager does not confirm it, at this question.
+    NotConfirmed(Question),
+    /// S5: holds processes other than this launch, or its `cgroup.procs` could not be read.
+    Shared,
+}
+
+impl OwnScopeCheck {
+    /// Whether the decline came past S1 and S2: the own cgroup is a candidate worth naming in a
+    /// combined decline.
+    pub(super) fn past_candidate_checks(self) -> bool {
+        !matches!(self, Self::NotInUserManager | Self::MurmurName)
+    }
+}
+
+/// This process's own cgroup's relative path when the systemd user manager is asked about it:
+/// checks S1 to S3 pass. `None` otherwise.
+pub(super) fn own_cgroup_to_ask(facts: &ParentFacts) -> Option<String> {
+    let unified_path = facts.unified_path.as_deref()?;
+    (unit_delegation::below_user_manager(unified_path, facts.euid)
+        && !cgroup_name(unified_path).starts_with("murmur-")
+        && facts.own_owner == Some(facts.euid))
+    .then(|| unified_path.to_string())
+}
+
+/// This process's own cgroup as its delegated scope, or the reason it is not: the first of these
+/// checks that fails, in the order listed.
+///
+/// | # | Check | Decline reason |
+/// |---|---|---|
+/// | S1 | the cgroup lies strictly below `user@<euid>.service` | `mur's cgroup is not in this user's systemd user manager` |
+/// | S2 | its name does not start with `murmur-` | `mur's cgroup is one mur created for another launch` |
+/// | S3 | its directory is owned by the euid | `mur's cgroup is not owned by this uid` |
+/// | S4 | its `cgroup.controllers` lists the controllers | `mur's cgroup does not list <missing>` |
+/// | S6 | the systemd user manager confirms it ([`ParentFacts::own_unit`]) | `the systemd user manager does not confirm mur's cgroup: <question>` |
+/// | S5 | its `cgroup.procs` lists no pid but `own_pid` and `companions` | `mur's cgroup holds processes other than this launch (<n>), so it cannot hand controllers to cgroups below it` |
+///
+/// S6 is asked before S5, so a shared cgroup the user manager never delegated (a terminal's or
+/// login's scope) is named for what `systemd-run --user --scope -p Delegate=yes` fixes, and a
+/// delegated one that is shared for what that command cannot. An unreadable `cgroup.procs` fails S5
+/// with `could not read mur's cgroup.procs`; no answer in `own_unit` fails S6 as Q1 does. The
+/// controllers are [`required_controllers`]; `<n>` is how many other pids it lists.
+pub(super) fn decide_own_scope(
+    facts: &ParentFacts,
+    declares_io_limit: bool,
+    own_pid: u32,
+    companions: &[u32],
+) -> Result<PathBuf, (OwnScopeCheck, String)> {
+    let decline = |check: OwnScopeCheck, reason: String| Err((check, reason));
+    let unified_path = match facts.unified_path.as_deref() {
+        Some(path) if unit_delegation::below_user_manager(path, facts.euid) => path,
+        _ => {
+            return decline(
+                OwnScopeCheck::NotInUserManager,
+                "mur's cgroup is not in this user's systemd user manager".to_string(),
+            )
+        }
+    };
+    if cgroup_name(unified_path).starts_with("murmur-") {
+        return decline(
+            OwnScopeCheck::MurmurName,
+            "mur's cgroup is one mur created for another launch".to_string(),
+        );
+    }
+    if facts.own_owner != Some(facts.euid) {
+        return decline(
+            OwnScopeCheck::NotOwned,
+            "mur's cgroup is not owned by this uid".to_string(),
+        );
+    }
+    let wanted = required_controllers(declares_io_limit);
+    let not_listed = super::missing_controllers(&facts.own_controllers, &wanted);
+    if !not_listed.is_empty() {
+        return decline(
+            OwnScopeCheck::Controllers,
+            format!("mur's cgroup does not list {}", not_listed.join(",")),
+        );
+    }
+    let answer = facts.own_unit.clone().unwrap_or(UnitAnswer::NoBus);
+    if let Err((question, text)) =
+        unit_delegation::confirms_with_question(&answer, unified_path, facts.euid, &wanted)
+    {
+        return decline(
+            OwnScopeCheck::NotConfirmed(question),
+            format!("the systemd user manager does not confirm mur's cgroup: {text}"),
+        );
+    }
+    let Some(procs) = facts.own_procs.as_deref() else {
+        return decline(
+            OwnScopeCheck::Shared,
+            "could not read mur's cgroup.procs".to_string(),
+        );
+    };
+    let others = procs
+        .iter()
+        .filter(|pid| **pid != own_pid && !companions.contains(pid))
+        .count();
+    if others > 0 {
+        return decline(
+            OwnScopeCheck::Shared,
+            format!(
+                "mur's cgroup holds processes other than this launch ({others}), so it cannot \
+                 hand controllers to cgroups below it"
+            ),
+        );
+    }
+    Ok(under_mount(&facts.mount, unified_path))
+}
+
+/// The unit the systemd user manager confirms as this process's own cgroup, whatever the other
+/// own-scope checks say.
+pub(super) fn own_confirmed_unit(facts: &ParentFacts, declares_io_limit: bool) -> Option<String> {
+    let relative = own_cgroup_to_ask(facts)?;
+    let answer = facts.own_unit.as_ref()?;
+    unit_delegation::confirms(
+        answer,
+        &relative,
+        facts.euid,
+        &required_controllers(declares_io_limit),
+    )
+    .ok()
+}
+
+/// The reason nothing was adopted: the parent's, then the own cgroup's when it got past S1 and S2.
+pub(super) fn combined_decline(parent_reason: &str, own: &(OwnScopeCheck, String)) -> String {
+    if own.0.past_candidate_checks() {
+        format!(
+            "{parent_reason}; mur's own cgroup was not adopted either: {}",
+            own.1
+        )
+    } else {
+        parent_reason.to_string()
+    }
+}
+
 /// The uid owning `path`, when it is a directory whose metadata can be read.
 pub(super) fn directory_owner(path: &Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
@@ -204,10 +451,11 @@ pub(super) fn directory_owner(path: &Path) -> Option<u32> {
         .map(|metadata| metadata.uid())
 }
 
-/// The facts [`decide`] needs: `proc_self_cgroup` (the contents of `/proc/self/cgroup`, `None`
-/// when unreadable) parsed, and the cgroup directories of the cgroup2 hierarchy at `mount` read.
-/// Needs no privilege; whatever cannot be read is recorded as absent, which fails the check that
-/// needs it. The two `/proc` reads are [`super::host_setup::read_host_facts`]'s, which every
+/// The facts [`decide`] and [`decide_own_scope`] read from the filesystem: `proc_self_cgroup`
+/// (the contents of `/proc/self/cgroup`, `None` when unreadable) parsed, and the cgroup
+/// directories of the cgroup2 hierarchy at `mount` read. The systemd user manager's answers are
+/// left unasked (`None`); [`super::host_setup::read_host_facts`] fills them. Needs no privilege;
+/// whatever cannot be read is recorded as absent, which fails the check that needs it. The two `/proc` reads are [`super::host_setup::read_host_facts`]'s, which every
 /// caller in a process shares.
 pub(super) fn read_parent_facts_from(
     proc_self_cgroup: Option<&str>,
@@ -224,10 +472,24 @@ pub(super) fn read_parent_facts_from(
         grandparent_owner: None,
         parent_subtree_control: String::new(),
         own_controllers: String::new(),
+        own_owner: None,
+        own_procs: None,
+        parent_unit: None,
+        own_unit: None,
     };
     let Some(unified_path) = unified_path else {
         return facts;
     };
+    let own = under_mount(&facts.mount, &unified_path);
+    facts.own_owner = directory_owner(&own);
+    facts.own_procs = std::fs::read_to_string(own.join("cgroup.procs"))
+        .ok()
+        .map(|contents| {
+            contents
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect()
+        });
     let Some(parent_relative) = parent_of(&unified_path) else {
         return facts;
     };
@@ -409,35 +671,43 @@ fn take_parent(parent: &Path, own_pid: u32, companions: &[u32]) -> Result<PathBu
     Ok(own)
 }
 
-/// Adopts the delegated parent `facts` describe, or declines with the reason why: [`decide`],
-/// then [`take_parent`]'s `mkdir` of `murmur-<pid>-p` and the move of this process and the live
-/// `companions` into it. On adoption the exit hook is registered.
+/// Adopts the delegated parent `facts` describe, else this process's own cgroup as its delegated
+/// scope, else declines with the reason why.
+///
+/// The parent: [`decide`], then [`take_parent`]'s `mkdir` of `murmur-<pid>-p` and the move of this
+/// process and the live `companions` into it; on adoption the exit hook is registered. The own
+/// cgroup: [`decide_own_scope`], which creates and moves nothing. The decline is the parent's
+/// reason, joined with the own cgroup's ([`combined_decline`]).
 pub(super) fn adopt(
     facts: &ParentFacts,
     declares_io_limit: bool,
     companions: &[u32],
 ) -> ParentAdoption {
-    let parent = match decide(facts, declares_io_limit) {
-        Ok(parent) => parent,
-        Err(reason) => return ParentAdoption::Declined(reason),
-    };
-    let Some(unified_path) = facts.unified_path.as_deref() else {
-        return ParentAdoption::Declined("no cgroup v2 unified hierarchy".to_string());
-    };
     let pid = std::process::id();
-    match take_parent(&parent, pid, companions) {
-        Ok(own) => {
-            let record = ExitRecord {
-                pid,
-                origin: under_mount(&facts.mount, unified_path),
-                own: own.clone(),
-            };
-            if EXIT_RECORD.set(record).is_ok() {
-                register_exit_hook();
+    let parent_reason = match (
+        decide(facts, declares_io_limit),
+        facts.unified_path.as_deref(),
+    ) {
+        (Ok(parent), Some(unified_path)) => match take_parent(&parent, pid, companions) {
+            Ok(own) => {
+                let record = ExitRecord {
+                    pid,
+                    origin: under_mount(&facts.mount, unified_path),
+                    own: own.clone(),
+                };
+                if EXIT_RECORD.set(record).is_ok() {
+                    register_exit_hook();
+                }
+                return ParentAdoption::Adopted(own);
             }
-            ParentAdoption::Adopted(own)
-        }
-        Err(reason) => ParentAdoption::Declined(reason),
+            Err(reason) => reason,
+        },
+        (Ok(_), None) => "no cgroup v2 unified hierarchy".to_string(),
+        (Err(reason), _) => reason,
+    };
+    match decide_own_scope(facts, declares_io_limit, pid, companions) {
+        Ok(scope) => ParentAdoption::OwnScope(scope),
+        Err(own) => ParentAdoption::Declined(combined_decline(&parent_reason, &own)),
     }
 }
 
@@ -521,6 +791,10 @@ mod tests {
             grandparent_owner: Some(0),
             parent_subtree_control: "cpu io memory pids".to_string(),
             own_controllers: "cpu io memory pids".to_string(),
+            own_owner: Some(UID),
+            own_procs: Some(vec![std::process::id()]),
+            parent_unit: None,
+            own_unit: None,
         }
     }
 
@@ -615,9 +889,6 @@ mod tests {
         assert!(is_user_manager("user@0.service"));
     }
 
-    const NOT_A_BOUNDARY: &str =
-        "parent is not a delegation boundary: its parent is also owned by this uid";
-
     /// A desktop shape: a terminal's scope in `app.slice`, which the user owns as it owns
     /// `user@1000.service` above it, every controller enabled.
     #[test]
@@ -702,6 +973,476 @@ mod tests {
             };
             assert_eq!(declined(&facts, io), reason, "{listed:?} io={io}");
         }
+    }
+
+    const MANAGER: &str = "/user.slice/user-1000.slice/user@1000.service";
+
+    fn scope_path() -> String {
+        format!("{MANAGER}/app.slice/run-u42.scope")
+    }
+
+    /// The answer of a `systemd-run --user --scope -p Delegate=yes` scope at `relative`.
+    fn delegated_unit(relative: &str) -> UnitAnswer {
+        UnitAnswer::Unit(unit_delegation::UnitFacts {
+            name: relative.rsplit('/').next().unwrap().to_string(),
+            control_group: Some(relative.to_string()),
+            delegate: Some(true),
+            delegate_controllers: Some(
+                ["cpu", "cpuset", "io", "memory", "pids"]
+                    .iter()
+                    .map(|controller| (*controller).to_string())
+                    .collect(),
+            ),
+        })
+    }
+
+    /// The same unit answering `Delegate=no`, as `app.slice` and terminal scopes do.
+    fn undelegated_unit(relative: &str) -> UnitAnswer {
+        let UnitAnswer::Unit(unit) = delegated_unit(relative) else {
+            unreachable!()
+        };
+        UnitAnswer::Unit(unit_delegation::UnitFacts {
+            delegate: Some(false),
+            ..unit
+        })
+    }
+
+    /// The launcher shape: a wrapper in a delegated user scope moved itself into `launcher`, the
+    /// user manager confirms the scope.
+    fn launcher_in_user_scope() -> ParentFacts {
+        ParentFacts {
+            unified_path: Some(format!("{}/launcher", scope_path())),
+            grandparent_owner: Some(UID),
+            parent_unit: Some(delegated_unit(&scope_path())),
+            ..system_unit()
+        }
+    }
+
+    /// The own-scope shape: `mur` directly in a delegated user scope, alone; `app.slice` above it
+    /// answers `Delegate=no`.
+    fn mur_in_user_scope() -> ParentFacts {
+        ParentFacts {
+            unified_path: Some(scope_path()),
+            grandparent_owner: Some(UID),
+            parent_unit: Some(undelegated_unit(&format!("{MANAGER}/app.slice"))),
+            own_unit: Some(delegated_unit(&scope_path())),
+            ..system_unit()
+        }
+    }
+
+    const NOT_CONFIRMED: &str = "parent is not a delegation boundary: its parent is also owned \
+                                 by this uid, and the systemd user manager does not confirm it: ";
+
+    #[test]
+    fn a_parent_the_user_manager_confirms_is_adopted() {
+        let facts = launcher_in_user_scope();
+        assert_eq!(parent_to_ask(&facts), Some(scope_path()));
+        assert_eq!(
+            decide(&facts, true),
+            Ok(PathBuf::from(format!("/sys/fs/cgroup{}", scope_path())))
+        );
+        assert_eq!(
+            parent_confirmed_unit(&facts, true).as_deref(),
+            Some("run-u42.scope")
+        );
+    }
+
+    #[test]
+    fn the_owner_test_adopts_a_system_unit_without_asking() {
+        let facts = system_unit();
+        assert_eq!(parent_to_ask(&facts), None);
+        assert!(decide(&facts, true).is_ok());
+        assert_eq!(parent_confirmed_unit(&facts, true), None);
+        // A cgroup namespace's visible root is not asked about either.
+        let namespaced = ParentFacts {
+            unified_path: Some("/launcher".to_string()),
+            grandparent_owner: None,
+            ..system_unit()
+        };
+        assert_eq!(parent_to_ask(&namespaced), None);
+        assert_eq!(own_cgroup_to_ask(&namespaced), None);
+    }
+
+    #[test]
+    fn each_failed_question_ends_the_check_six_reason() {
+        let scope = scope_path();
+        let unit = |change: fn(&mut unit_delegation::UnitFacts)| {
+            let UnitAnswer::Unit(mut unit) = delegated_unit(&scope_path()) else {
+                unreachable!()
+            };
+            change(&mut unit);
+            UnitAnswer::Unit(unit)
+        };
+        let cases = [
+            (
+                UnitAnswer::NoBus,
+                "no session bus to ask the systemd user manager".to_string(),
+            ),
+            (
+                UnitAnswer::NoAnswer(
+                    "the systemd user manager did not answer within 2 s".to_string(),
+                ),
+                "the systemd user manager did not answer within 2 s".to_string(),
+            ),
+            (
+                UnitAnswer::NoAnswer(
+                    "could not ask the systemd user manager: Connection refused".to_string(),
+                ),
+                "could not ask the systemd user manager: Connection refused".to_string(),
+            ),
+            (
+                UnitAnswer::NotThisUsersManager(Some(0)),
+                "org.freedesktop.systemd1 on the session bus is not owned by uid 1000".to_string(),
+            ),
+            (
+                UnitAnswer::NoUnit,
+                format!("no unit of the systemd user manager owns {scope}"),
+            ),
+            (
+                unit(|unit| unit.control_group = Some("/elsewhere/run-u42.scope".to_string())),
+                format!("no unit of the systemd user manager owns {scope}"),
+            ),
+            (
+                unit(|unit| unit.delegate = Some(false)),
+                "unit run-u42.scope does not have Delegate=yes".to_string(),
+            ),
+            (
+                unit(|unit| unit.delegate_controllers = Some(vec!["memory".to_string()])),
+                "unit run-u42.scope does not delegate pids,cpu,io".to_string(),
+            ),
+        ];
+        for (answer, question) in cases {
+            let facts = ParentFacts {
+                parent_unit: Some(answer.clone()),
+                ..launcher_in_user_scope()
+            };
+            assert_eq!(
+                declined(&facts, true),
+                format!("{NOT_CONFIRMED}{question}"),
+                "{answer:?}"
+            );
+            assert_eq!(parent_confirmed_unit(&facts, true), None);
+        }
+    }
+
+    #[test]
+    fn a_parent_below_the_user_manager_with_no_answer_keeps_todays_reason() {
+        let facts = ParentFacts {
+            parent_unit: None,
+            ..launcher_in_user_scope()
+        };
+        assert_eq!(declined(&facts, false), NOT_A_BOUNDARY);
+    }
+
+    #[test]
+    fn a_nested_launch_is_never_asked_about_and_keeps_todays_reason() {
+        for parent in ["murmur-1-0.scope", "murmur-1-p"] {
+            let relative = format!("{MANAGER}/app.slice/{parent}");
+            let facts = ParentFacts {
+                unified_path: Some(format!("{relative}/murmur-supervisor")),
+                grandparent_owner: Some(UID),
+                parent_unit: Some(delegated_unit(&relative)),
+                ..system_unit()
+            };
+            assert_eq!(parent_to_ask(&facts), None, "{parent}");
+            assert_eq!(declined(&facts, false), NOT_A_BOUNDARY, "{parent}");
+            // The own cgroup is a supervisor leaf, also mur's: not asked about either.
+            assert_eq!(own_cgroup_to_ask(&facts), None, "{parent}");
+        }
+    }
+
+    #[test]
+    fn a_parent_outside_this_users_manager_is_never_asked_about() {
+        for unified_path in [
+            "/user.slice/user-1001.slice/user@1001.service/app.slice/run-u1.scope/launcher",
+            "/user.slice/user-1000.slice/session-3.scope/launcher",
+            "/system.slice/launch.service/launcher",
+            // The user manager's own cgroup is check 5's.
+            "/user.slice/user-1000.slice/user@1000.service/init.scope",
+        ] {
+            let parent = parent_of(unified_path).unwrap();
+            let facts = ParentFacts {
+                unified_path: Some(unified_path.to_string()),
+                grandparent_owner: Some(UID),
+                parent_unit: Some(delegated_unit(parent)),
+                ..system_unit()
+            };
+            assert_eq!(parent_to_ask(&facts), None, "{unified_path}");
+            assert!(decide(&facts, false).is_err(), "{unified_path}");
+            assert!(
+                !declined(&facts, false).contains("systemd user manager does not confirm"),
+                "{unified_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirmed_parent_still_needs_checks_seven_and_eight() {
+        let facts = ParentFacts {
+            parent_subtree_control: "memory pids".to_string(),
+            ..launcher_in_user_scope()
+        };
+        assert_eq!(declined(&facts, false), "parent does not enable cpu");
+        let facts = ParentFacts {
+            own_controllers: "memory".to_string(),
+            ..launcher_in_user_scope()
+        };
+        assert_eq!(
+            declined(&facts, false),
+            "this process's cgroup does not list pids,cpu"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_parent_of_another_uid_declines_at_check_four() {
+        for owner in [Some(0), Some(UID + 1), None] {
+            let facts = ParentFacts {
+                parent_owner: owner,
+                ..launcher_in_user_scope()
+            };
+            assert_eq!(
+                declined(&facts, false),
+                "parent not owned by this uid",
+                "{owner:?}"
+            );
+            assert_eq!(parent_to_ask(&facts), None);
+        }
+    }
+
+    fn own_declined(facts: &ParentFacts, io: bool, companions: &[u32]) -> (OwnScopeCheck, String) {
+        decide_own_scope(facts, io, std::process::id(), companions).expect_err("declined")
+    }
+
+    #[test]
+    fn mur_alone_in_a_confirmed_user_scope_is_adopted() {
+        let facts = mur_in_user_scope();
+        assert_eq!(own_cgroup_to_ask(&facts), Some(scope_path()));
+        assert_eq!(
+            decide_own_scope(&facts, true, std::process::id(), &[]),
+            Ok(PathBuf::from(format!("/sys/fs/cgroup{}", scope_path())))
+        );
+        assert_eq!(
+            own_confirmed_unit(&facts, true).as_deref(),
+            Some("run-u42.scope")
+        );
+        // The guest workers are part of the launch.
+        let with_workers = ParentFacts {
+            own_procs: Some(vec![std::process::id(), 7, 8]),
+            ..mur_in_user_scope()
+        };
+        assert!(decide_own_scope(&with_workers, false, std::process::id(), &[7, 8]).is_ok());
+        assert!(matches!(
+            adopt(&facts, true, &[]),
+            ParentAdoption::OwnScope(path) if path == Path::new(&format!("/sys/fs/cgroup{}", scope_path()))
+        ));
+    }
+
+    #[test]
+    fn each_own_scope_check_declines_with_its_text() {
+        let base = mur_in_user_scope();
+        let pid = std::process::id();
+        let cases: Vec<(ParentFacts, OwnScopeCheck, String)> = vec![
+            (
+                ParentFacts {
+                    unified_path: Some("/user.slice/user-1000.slice/session-3.scope".into()),
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotInUserManager,
+                "mur's cgroup is not in this user's systemd user manager".into(),
+            ),
+            (
+                ParentFacts {
+                    unified_path: Some(MANAGER.to_string()),
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotInUserManager,
+                "mur's cgroup is not in this user's systemd user manager".into(),
+            ),
+            (
+                ParentFacts {
+                    unified_path: None,
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotInUserManager,
+                "mur's cgroup is not in this user's systemd user manager".into(),
+            ),
+            (
+                ParentFacts {
+                    unified_path: Some(format!("{MANAGER}/app.slice/murmur-1-0.scope")),
+                    ..base.clone()
+                },
+                OwnScopeCheck::MurmurName,
+                "mur's cgroup is one mur created for another launch".into(),
+            ),
+            (
+                ParentFacts {
+                    own_owner: Some(UID + 1),
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotOwned,
+                "mur's cgroup is not owned by this uid".into(),
+            ),
+            (
+                ParentFacts {
+                    own_owner: None,
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotOwned,
+                "mur's cgroup is not owned by this uid".into(),
+            ),
+            (
+                ParentFacts {
+                    own_controllers: "cpu".into(),
+                    ..base.clone()
+                },
+                OwnScopeCheck::Controllers,
+                "mur's cgroup does not list memory,pids,io".into(),
+            ),
+            (
+                ParentFacts {
+                    own_procs: Some(vec![pid, 1, 2]),
+                    ..base.clone()
+                },
+                OwnScopeCheck::Shared,
+                "mur's cgroup holds processes other than this launch (2), so it cannot hand \
+                 controllers to cgroups below it"
+                    .into(),
+            ),
+            (
+                ParentFacts {
+                    own_procs: None,
+                    ..base.clone()
+                },
+                OwnScopeCheck::Shared,
+                "could not read mur's cgroup.procs".into(),
+            ),
+            (
+                ParentFacts {
+                    own_unit: Some(undelegated_unit(&scope_path())),
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotConfirmed(Question::NotDelegated),
+                "the systemd user manager does not confirm mur's cgroup: unit run-u42.scope does \
+                 not have Delegate=yes"
+                    .into(),
+            ),
+            (
+                ParentFacts {
+                    own_unit: Some(UnitAnswer::NoUnit),
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotConfirmed(Question::NoUnit),
+                format!(
+                    "the systemd user manager does not confirm mur's cgroup: no unit of the \
+                     systemd user manager owns {}",
+                    scope_path()
+                ),
+            ),
+            (
+                ParentFacts {
+                    own_unit: None,
+                    ..base.clone()
+                },
+                OwnScopeCheck::NotConfirmed(Question::NoBus),
+                "the systemd user manager does not confirm mur's cgroup: no session bus to ask \
+                 the systemd user manager"
+                    .into(),
+            ),
+        ];
+        for (facts, check, reason) in cases {
+            assert_eq!(
+                own_declined(&facts, true, &[]),
+                (check, reason.clone()),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_user_managers_answer_is_checked_before_the_cgroup_is_shared() {
+        // A terminal's scope: shared, and Delegate=no; named for the answer.
+        let terminal = ParentFacts {
+            own_procs: Some(vec![std::process::id(), 1, 2, 3]),
+            own_unit: Some(undelegated_unit(&scope_path())),
+            ..mur_in_user_scope()
+        };
+        assert_eq!(
+            own_declined(&terminal, false, &[]).0,
+            OwnScopeCheck::NotConfirmed(Question::NotDelegated)
+        );
+        // A delegated scope shared with another process: named for the sharing.
+        let shared = ParentFacts {
+            own_procs: Some(vec![std::process::id(), 1]),
+            ..mur_in_user_scope()
+        };
+        assert_eq!(
+            own_declined(&shared, false, &[]).1,
+            "mur's cgroup holds processes other than this launch (1), so it cannot hand \
+             controllers to cgroups below it"
+        );
+        assert_eq!(
+            own_confirmed_unit(&shared, false).as_deref(),
+            Some("run-u42.scope")
+        );
+    }
+
+    #[test]
+    fn the_decline_names_the_own_cgroup_only_past_s1_and_s2() {
+        let shared = ParentFacts {
+            own_procs: Some(vec![std::process::id(), 1]),
+            ..mur_in_user_scope()
+        };
+        let ParentAdoption::Declined(reason) = adopt(&shared, false, &[]) else {
+            panic!("declined");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "{NOT_CONFIRMED}unit app.slice does not have Delegate=yes; mur's own cgroup was \
+                 not adopted either: mur's cgroup holds processes other than this launch (1), so \
+                 it cannot hand controllers to cgroups below it"
+            )
+        );
+        // A system unit's launcher: S1, so today's text alone.
+        let system = ParentFacts {
+            grandparent_owner: Some(UID),
+            ..system_unit()
+        };
+        assert_eq!(
+            adopt(&system, false, &[]),
+            ParentAdoption::Declined(NOT_A_BOUNDARY.to_string())
+        );
+        // A nested launch in a user scope: S2, so today's text alone.
+        let nested = ParentFacts {
+            unified_path: Some(format!(
+                "{MANAGER}/app.slice/murmur-1-0.scope/murmur-supervisor"
+            )),
+            grandparent_owner: Some(UID),
+            ..system_unit()
+        };
+        assert_eq!(
+            adopt(&nested, false, &[]),
+            ParentAdoption::Declined(NOT_A_BOUNDARY.to_string())
+        );
+        assert!(OwnScopeCheck::NotOwned.past_candidate_checks());
+        assert!(!OwnScopeCheck::MurmurName.past_candidate_checks());
+    }
+
+    #[test]
+    fn own_facts_are_read_from_the_cgroup_directory() {
+        let root = tempfile::TempDir::new().unwrap();
+        mkdirs(root.path(), "a/b");
+        std::fs::write(root.path().join("a/b/cgroup.procs"), "12\n34\n").unwrap();
+        let facts = read_parent_facts_from(
+            Some("0::/a/b\n"),
+            root.path().to_path_buf(),
+            crate::murmur_home::current_euid(),
+        );
+        assert_eq!(facts.own_procs, Some(vec![12, 34]));
+        assert_eq!(facts.own_owner, Some(crate::murmur_home::current_euid()));
+        assert_eq!((facts.parent_unit, facts.own_unit), (None, None));
+        let unreadable = read_parent_facts_from(Some("0::/gone\n"), root.path().to_path_buf(), 0);
+        assert_eq!((unreadable.own_procs, unreadable.own_owner), (None, None));
     }
 
     #[test]

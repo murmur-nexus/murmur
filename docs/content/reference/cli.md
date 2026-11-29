@@ -1499,7 +1499,16 @@ refused document have no `cgroup_host` key.
       "subtree_control": ["memory", "pids"],
       "adopts": false,
       "reason": "parent not owned by this uid",
+      "systemd_answer": null,
       "stale_cgroups": []
+    },
+    "delegated_scope": {
+      "path": "/sys/fs/cgroup/user.slice/user-1000.slice/session-3.scope",
+      "owner": 1000,
+      "adopts": false,
+      "reason": "mur's cgroup is not in this user's systemd user manager",
+      "hint": null,
+      "systemd_answer": null
     },
     "own_controllers": ["memory", "pids"],
     "session_bus": true,
@@ -1520,7 +1529,7 @@ refused document have no `cgroup_host` key.
 | `cgroup_host.cgroup` | string or `null` | `mur`'s cgroup path from `/proc/self/cgroup`; `null` with no cgroup v2 hierarchy and off Linux |
 | `cgroup_host.unit` | string or `null` | The unit the setup names: `user@<n>.service`, `session-<x>.scope` or the system unit; `null` for `other`, `no-cgroup-v2` and `not-linux` |
 | `cgroup_host.euid` | integer or `null` | `mur`'s effective uid; `null` off Linux |
-| `cgroup_host.scope_source` | string | `delegated-parent`, `user-manager`, `own-cgroup` or `none` — the `host setup:` line's `<how>` |
+| `cgroup_host.scope_source` | string | `delegated-parent`, `delegated-scope`, `user-manager`, `own-cgroup` or `none` — the `host setup:` line's `<how>` |
 | `cgroup_host.ready` | boolean | Whether a launch gets its scope from `scope_source`. `true` off Linux |
 | `cgroup_host.delegated_parent` | object or `null` | The delegated parent check; `null` off Linux |
 | `cgroup_host.delegated_parent.path` | string or `null` | The parent cgroup's path under the cgroup2 mount; `null` when `mur`'s cgroup has no parent |
@@ -1528,7 +1537,20 @@ refused document have no `cgroup_host` key.
 | `cgroup_host.delegated_parent.subtree_control` | array of strings | The parent's `cgroup.subtree_control` |
 | `cgroup_host.delegated_parent.adopts` | boolean | Whether a launch adopts the parent |
 | `cgroup_host.delegated_parent.reason` | string or `null` | Why not: the `delegated parent: not adopted` reason; `null` when `adopts` |
+| `cgroup_host.delegated_parent.systemd_answer` | object or `null` | What the systemd user manager answered about the parent, as below; `null` when it was not asked: the owner passed check 6, an earlier check failed, or the parent is not strictly below `user@<uid>.service` or is named `murmur-*` |
 | `cgroup_host.delegated_parent.stale_cgroups` | array of strings | Every `murmur-<pid>-p` directly under the parent whose process is gone, as absolute paths, sorted: what [`mur cgroup sweep`](#mur-cgroup-sweep) removes. `[]` when there are none or the parent cannot be read |
+| `cgroup_host.delegated_scope` | object or `null` | The [delegated scope](resource-limits.md#delegated-scope) check of `mur`'s own cgroup; `null` off Linux, with no cgroup v2 hierarchy, and when the parent is adopted |
+| `cgroup_host.delegated_scope.path` | string or `null` | `mur`'s cgroup path under the cgroup2 mount |
+| `cgroup_host.delegated_scope.owner` | integer or `null` | The uid owning it; `null` when it cannot be read |
+| `cgroup_host.delegated_scope.adopts` | boolean | Whether a launch adopts it |
+| `cgroup_host.delegated_scope.reason` | string or `null` | Why not: the first check S1–S6 that fails; `null` when `adopts` |
+| `cgroup_host.delegated_scope.hint` | string or `null` | The `systemd-run` hint when [it applies](resource-limits.md#delegated-scope-hint); `null` otherwise |
+| `cgroup_host.delegated_scope.systemd_answer` | object or `null` | What the systemd user manager answered about `mur`'s cgroup, as below; `null` when it was not asked: S1, S2 or S3 failed |
+| `….systemd_answer.unit` | string or `null` | The unit of the cgroup's name the user manager has loaded; `null` when it has none or did not answer |
+| `….systemd_answer.delegate` | boolean or `null` | The unit's `Delegate`; `null` when there is no unit or it cannot be read |
+| `….systemd_answer.delegate_controllers` | array of strings | The unit's `DelegateControllers`; `[]` when there is no unit or it cannot be read |
+| `….systemd_answer.confirms` | boolean | Whether the answer confirms a unit of this uid's user manager with `Delegate=yes` and every controller the capsule needs |
+| `….systemd_answer.failed` | string or `null` | The [question](resource-limits.md#delegated-scope-questions) the answer fails; `null` when `confirms` |
 | `cgroup_host.own_controllers` | array of strings | `mur`'s own `cgroup.controllers` |
 | `cgroup_host.session_bus` | boolean | Whether a session bus is reachable, by the check in the `<how>` table of [Cgroup scope](#doctor-cgroup-scope) |
 | `cgroup_host.user_manager` | object or `null` | The systemd user manager's cgroup; `null` when it does not exist |
@@ -1682,8 +1704,10 @@ the way a launch does — see [Whether the launch gets its cgroup scope](contain
 
 Between the `cgroup scope:` line and the `refused:` or `runs no subprocess` line, the block names
 the host setup `mur` runs in and how a launch there gets its scope. These lines are read from
-`/proc/self/cgroup`, the cgroup directories, the environment and the open-file limit; nothing is
-written and no D-Bus call is made.
+`/proc/self/cgroup`, the cgroup directories, the environment, the open-file limit and, for a
+cgroup below `user@<uid>.service`, the systemd user manager's answers over the session bus:
+read-only [questions](resource-limits.md#delegated-scope-questions) bounded at 2 s. Nothing is
+written.
 
 ```text
 Cgroup scope
@@ -1700,8 +1724,9 @@ Cgroup scope
 | Line | Printed | Reads |
 |---|---|---|
 | `host setup:` | always | `<setup> — <how>`, from the tables below |
-| `delegated parent:` | always | `would be adopted — <parent path>`, or `not adopted — <reason>`: the first check of [Delegated parent](resource-limits.md#delegated-parent) that fails |
+| `delegated parent:` | always | `would be adopted — <parent path>`, followed by ` (the systemd user manager confirms <unit> has Delegate=yes)` when check 6 passed through its answer; or `not adopted — <reason>`: the first check of [Delegated parent](resource-limits.md#delegated-parent) that fails |
 | `stale cgroups:` | when the parent holds a `murmur-<pid>-p` whose process is gone | `<n> under <parent path> left by launches that are gone (<names>) — mur cgroup sweep removes them`. `<names>` are the first five names, comma-separated, then ` and <m> more` when there are more. See [`mur cgroup sweep`](#mur-cgroup-sweep) |
+| `delegated scope:` | when the parent is not adopted, and `mur`'s cgroup is below `user@<uid>.service` or [the hint](resource-limits.md#delegated-scope-hint) applies | `would be adopted — <path> (the systemd user manager confirms <unit> has Delegate=yes)`, or `not adopted — <reason>`: the first check of [Delegated scope](resource-limits.md#delegated-scope) that fails, followed by `; start mur with systemd-run --user --scope -p Delegate=yes <mur command> to have its scope adopted` when the hint applies |
 | `open files:` | always | `<soft> (hard <hard>)` of the open-file limit; `unlimited` for no limit. A finite soft limit below 65,536 adds ` — below 65536, too few to launch many capsules at once` and the warning [`W-RUN-016`](diagnostics.md#w-run-016) |
 | `cause:` | when a launch here gets no scope | Why, as found on this host; the same text `E-RUN-012` prints after `this host:` |
 | `fix:` | when a launch here gets no scope | The fix for that cause: a sentence, then each command on its own line. `mur doctor` prints it and runs nothing |
@@ -1719,6 +1744,7 @@ Cgroup scope
 | `<how>` | When |
 |---|---|
 | `a launch adopts the delegated parent <path>` | The [delegated parent](resource-limits.md#delegated-parent) passes every check |
+| `a launch adopts mur's own delegated scope <path>` | `mur`'s own cgroup passes every check of [Delegated scope](resource-limits.md#delegated-scope) |
 | `a launch asks the systemd user manager for a scope; it delegates <controllers>` | A session bus is reachable, by the session bus table below, and the user manager's cgroup exists. A launch gets its scope when `<controllers>` include memory, pids and cpu |
 | `a launch builds under mur's own cgroup, delegated to uid <uid>` | `mur`'s own cgroup is owned by its uid and lists memory, pids and cpu |
 | `no delegated cgroup is reachable` | None of the above |

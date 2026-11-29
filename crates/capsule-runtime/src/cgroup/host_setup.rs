@@ -2,8 +2,9 @@
 //!
 //! [`read_host_facts`] reads what a launch's scope depends on — this process's cgroup, the
 //! delegated parent above it ([`super::parent::ParentFacts`]), whether a session bus is reachable,
-//! the systemd user manager's delegated controllers and the open-file limit — with no privilege,
-//! no write, no D-Bus connection and no move. [`diagnose`] turns them into a [`LaunchHostReport`]:
+//! the systemd user manager's delegated controllers, its read-only answers about the candidate
+//! cgroups ([`super::unit_delegation`]) and the open-file limit — with no privilege, no write and
+//! no move. [`diagnose`] turns them into a [`LaunchHostReport`]:
 //! the setup, where a launch would take its scope from, whether that works, and when it does not,
 //! the cause found here and the commands that fix it. `mur doctor` prints the report
 //! ([`render_launch_host`]); a launch refused with `E-RUN-012` names the same cause and carries
@@ -18,13 +19,25 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-use super::parent::{self, DeclineCheck, ParentFacts};
+use super::parent::{self, DeclineCheck, OwnScopeCheck, ParentFacts};
+#[cfg(target_os = "linux")]
+use super::unit_delegation::{self, Question, UnitAnswer};
 #[cfg(target_os = "linux")]
 use super::{missing_controllers, REQUIRED_CONTROLLERS};
 
 /// The docs section the delegated-parent fixes cite.
 #[cfg(target_os = "linux")]
 const URL_PARENT: &str = murmur_artifact::docs_reference_url!("resource-limits/#delegated-parent");
+
+/// The docs section the delegated-scope warning cites.
+#[cfg(target_os = "linux")]
+pub(super) const URL_SCOPE: &str =
+    murmur_artifact::docs_reference_url!("resource-limits/#delegated-scope");
+
+/// What `mur doctor`'s `delegated scope:` line and `E-RUN-012`'s decline clause append when
+/// starting `mur` in a delegated user scope would get that scope adopted ([`scope_hint`]).
+pub const HINT_DELEGATED_SCOPE: &str = "start mur with systemd-run --user --scope -p Delegate=yes \
+     <mur command> to have its scope adopted";
 
 /// The controllers a report names, in the order it names them.
 const NAMED_CONTROLLERS: &[&str] = &["memory", "pids", "cpu", "io"];
@@ -111,6 +124,8 @@ pub enum HostSetup {
 pub enum ScopeSource {
     /// The delegated parent this process sits in is adopted.
     DelegatedParent,
+    /// This process's own cgroup, a delegated scope the systemd user manager confirms, is adopted.
+    DelegatedScope,
     /// The systemd user manager is asked for a transient scope over the session bus.
     UserManager,
     /// The scope is built under this process's own cgroup.
@@ -133,10 +148,53 @@ pub struct DelegatedParentReport {
     pub adopts: bool,
     /// Why it does not; `null` when it does.
     pub reason: Option<String>,
+    /// What the systemd user manager answered about the parent; `null` when it was not asked: the
+    /// owner showed a delegation boundary, an earlier check failed, or the parent is not strictly
+    /// below `user@<euid>.service` or is named `murmur-*`.
+    pub systemd_answer: Option<SystemdAnswerReport>,
     /// The `murmur-<pid>-p` directories directly under the parent whose pid has no process: the
     /// leftovers of launches killed before their exit hook ran, which `mur cgroup sweep` removes.
     /// Absolute paths, sorted; empty when there are none or the parent cannot be read.
     pub stale_cgroups: Vec<String>,
+}
+
+/// What the systemd user manager answered about a candidate cgroup.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SystemdAnswerReport {
+    /// The unit of that name the user manager has loaded; `null` when it has none or did not
+    /// answer.
+    pub unit: Option<String>,
+    /// The unit's `Delegate`; `null` when there is no unit or it could not be read.
+    pub delegate: Option<bool>,
+    /// The unit's `DelegateControllers`, as answered; empty when there is no unit or it could not
+    /// be read.
+    pub delegate_controllers: Vec<String>,
+    /// Whether the answer confirms the cgroup as a unit of this uid's user manager with
+    /// `Delegate=yes` and every controller the capsule needs.
+    pub confirms: bool,
+    /// The first question the answer fails; `null` when it confirms.
+    pub failed: Option<String>,
+}
+
+/// The delegated scope check: this process's own cgroup and whether a launch adopts it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DelegatedScopeReport {
+    /// The cgroup's absolute path under the cgroup2 mount, no trailing slash.
+    pub path: Option<String>,
+    /// The uid owning it; `null` when it could not be read.
+    pub owner: Option<u32>,
+    /// Whether a launch adopts it.
+    pub adopts: bool,
+    /// Why it does not; `null` when it does.
+    pub reason: Option<String>,
+    /// [`HINT_DELEGATED_SCOPE`] when it applies; `null` otherwise.
+    pub hint: Option<String>,
+    /// What the systemd user manager answered about it; `null` when it was not asked.
+    pub systemd_answer: Option<SystemdAnswerReport>,
+    /// Whether the cgroup lies strictly below `user@<euid>.service`, which with
+    /// [`Self::hint`] decides whether `mur doctor` prints the `delegated scope:` line.
+    #[serde(skip)]
+    pub in_user_manager: bool,
 }
 
 /// The systemd user manager's cgroup, when it exists.
@@ -228,6 +286,9 @@ pub struct LaunchHostReport {
     pub ready: bool,
     /// The delegated parent check; `null` off Linux.
     pub delegated_parent: Option<DelegatedParentReport>,
+    /// The delegated scope check; `null` off Linux, without a cgroup v2 hierarchy, and when the
+    /// delegated parent is adopted.
+    pub delegated_scope: Option<DelegatedScopeReport>,
     /// This process's own `cgroup.controllers`, as listed.
     pub own_controllers: Vec<String>,
     /// Whether a session bus is reachable, by the lookup a launch's systemd request makes.
@@ -258,6 +319,7 @@ impl LaunchHostReport {
             scope_source: ScopeSource::None,
             ready: true,
             delegated_parent: None,
+            delegated_scope: None,
             own_controllers: Vec::new(),
             session_bus: false,
             user_manager: None,
@@ -284,8 +346,9 @@ impl LaunchHostReport {
 
 /// The lines `mur doctor` prints for `report` inside its `Cgroup scope` block, after the
 /// `cgroup scope:` line, without the block's indentation: `host setup:`, `delegated parent:`,
-/// `open files:`, and when not ready `cause:` and `fix:`, the fix's command lines following it
-/// with their own four-space indentation. Off Linux only the `host setup:` line.
+/// `delegated scope:` when this process's cgroup is below `user@<euid>.service` or the hint
+/// applies, `open files:`, and when not ready `cause:` and `fix:`, the fix's command lines
+/// following it with their own four-space indentation. Off Linux only the `host setup:` line.
 #[must_use]
 pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
     if report.setup == HostSetup::NotLinux {
@@ -298,6 +361,14 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
                 .delegated_parent
                 .as_ref()
                 .and_then(|parent| parent.path.as_deref())
+                .unwrap_or_default()
+        ),
+        ScopeSource::DelegatedScope => format!(
+            "a launch adopts mur's own delegated scope {}",
+            report
+                .delegated_scope
+                .as_ref()
+                .and_then(|scope| scope.path.as_deref())
                 .unwrap_or_default()
         ),
         ScopeSource::UserManager => format!(
@@ -320,7 +391,10 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
     )];
     if let Some(parent) = &report.delegated_parent {
         lines.push(match (&parent.reason, &parent.path) {
-            (None, Some(path)) => format!("delegated parent: would be adopted \u{2014} {path}"),
+            (None, Some(path)) => format!(
+                "delegated parent: would be adopted \u{2014} {path}{}",
+                confirmation(parent.systemd_answer.as_ref())
+            ),
             (reason, _) => format!(
                 "delegated parent: not adopted \u{2014} {}",
                 reason.as_deref().unwrap_or_default()
@@ -329,6 +403,29 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
         if let Some(line) = render_stale_cgroups(parent) {
             lines.push(line);
         }
+    }
+    if let Some(scope) = report
+        .delegated_scope
+        .as_ref()
+        .filter(|scope| scope.in_user_manager || scope.hint.is_some())
+    {
+        lines.push(match (&scope.reason, &scope.path) {
+            (None, Some(path)) => format!(
+                "delegated scope: would be adopted \u{2014} {path}{}",
+                confirmation(scope.systemd_answer.as_ref())
+            ),
+            (reason, _) => {
+                let mut line = format!(
+                    "delegated scope: not adopted \u{2014} {}",
+                    reason.as_deref().unwrap_or_default()
+                );
+                if let Some(hint) = &scope.hint {
+                    line.push_str("; ");
+                    line.push_str(hint);
+                }
+                line
+            }
+        });
     }
     lines.push(render_open_files(&report.open_files));
     if let Some(cause) = &report.cause {
@@ -340,6 +437,19 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
         lines.extend(fix_lines.map(str::to_string));
     }
     lines
+}
+
+/// ` (the systemd user manager confirms <unit> has Delegate=yes)` for an answer that confirms,
+/// else nothing.
+fn confirmation(answer: Option<&SystemdAnswerReport>) -> String {
+    match answer {
+        Some(SystemdAnswerReport {
+            unit: Some(unit),
+            confirms: true,
+            ..
+        }) => format!(" (the systemd user manager confirms {unit} has Delegate=yes)"),
+        _ => String::new(),
+    }
 }
 
 /// How many stale cgroup names the `stale cgroups:` line spells out before `and <m> more`.
@@ -410,17 +520,16 @@ fn named_in(listed: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
-/// What [`diagnose`] reads: the delegated parent's facts and what a launch's other two routes
-/// depend on. Read once per process by [`read_host_facts`].
+/// What [`diagnose`] reads: the delegated parent's and own cgroup's facts and what a launch's
+/// other routes depend on. Read once per process by [`read_host_facts`].
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HostFacts {
-    /// The parent facts [`parent::decide`] reads.
+    /// The facts [`parent::decide`] and [`parent::decide_own_scope`] read, the systemd user
+    /// manager's answers among them.
     pub parent: ParentFacts,
     /// The session bus lookup ([`session_bus_at`]).
     pub session_bus: SessionBus,
-    /// The uid owning this process's own cgroup directory; `None` when it could not be read.
-    pub own_owner: Option<u32>,
     /// The systemd user manager's cgroup and its `cgroup.controllers`, `None` when that directory
     /// does not exist.
     pub user_manager: Option<(PathBuf, String)>,
@@ -429,8 +538,10 @@ pub(super) struct HostFacts {
 }
 
 /// This process's facts: `/proc/self/cgroup`, `/proc/mounts` (fallback `/sys/fs/cgroup`), the
-/// effective uid, the session bus lookup and `RLIMIT_NOFILE`, then [`read_host_facts_at`]. Writes
-/// nothing, needs no privilege and opens no D-Bus connection.
+/// effective uid, the session bus lookup and `RLIMIT_NOFILE`, then [`read_host_facts_at`], then
+/// the systemd user manager's answers ([`ask_about_candidates`]). Writes nothing and needs no
+/// privilege. Opens a session-bus connection only when a candidate needs the user manager's
+/// answer, and then only for reads bounded by [`unit_delegation::DELEGATION_QUERY_DEADLINE`].
 #[cfg(target_os = "linux")]
 pub(super) fn read_host_facts() -> HostFacts {
     let proc_self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
@@ -440,13 +551,44 @@ pub(super) fn read_host_facts() -> HostFacts {
             .unwrap_or_else(|_| super::DEFAULT_CGROUP2_MOUNT.to_string()),
     );
     let euid = crate::murmur_home::current_euid();
-    read_host_facts_at(
+    let mut facts = read_host_facts_at(
         proc_self_cgroup.as_deref(),
         mount,
         euid,
         read_session_bus(euid),
         read_open_files(),
-    )
+    );
+    ask_about_candidates(&mut facts, unit_delegation::ask_user_manager);
+    facts
+}
+
+/// Fills [`ParentFacts::parent_unit`] and [`ParentFacts::own_unit`] with `ask`'s answers, in one
+/// call for both: the parent only when check 6 needs the answer ([`parent::parent_to_ask`]), the
+/// own cgroup only when checks S1 to S3 pass ([`parent::own_cgroup_to_ask`]). `ask` is
+/// [`unit_delegation::ask_user_manager`]'s signature; it is not called when neither is asked
+/// about.
+#[cfg(target_os = "linux")]
+pub(super) fn ask_about_candidates(
+    facts: &mut HostFacts,
+    ask: impl FnOnce(&[&str], u32, bool) -> Vec<UnitAnswer>,
+) {
+    let parent = parent::parent_to_ask(&facts.parent);
+    let own = parent::own_cgroup_to_ask(&facts.parent);
+    let cgroups: Vec<&str> = parent
+        .iter()
+        .chain(own.iter())
+        .map(String::as_str)
+        .collect();
+    if cgroups.is_empty() {
+        return;
+    }
+    let mut answers = ask(&cgroups, facts.parent.euid, facts.session_bus.reachable).into_iter();
+    if parent.is_some() {
+        facts.parent.parent_unit = answers.next();
+    }
+    if own.is_some() {
+        facts.parent.own_unit = answers.next();
+    }
 }
 
 /// Whether a session bus is reachable, and what the lookup checked to say so.
@@ -576,8 +718,8 @@ fn read_open_files() -> OpenFiles {
 
 /// The facts for `proc_self_cgroup` (the contents of `/proc/self/cgroup`, `None` when unreadable)
 /// on the cgroup2 hierarchy at `mount`, for `euid`, with the session bus and open-file facts as
-/// given: the parent facts, the owner of this process's own cgroup and the user manager's
-/// controllers, read from the cgroup directories alone.
+/// given: the parent and own-cgroup facts and the user manager's controllers, read from the cgroup
+/// directories alone. The user manager is not asked anything ([`ask_about_candidates`]).
 #[cfg(target_os = "linux")]
 pub(super) fn read_host_facts_at(
     proc_self_cgroup: Option<&str>,
@@ -587,10 +729,6 @@ pub(super) fn read_host_facts_at(
     open_files: OpenFiles,
 ) -> HostFacts {
     let parent = parent::read_parent_facts_from(proc_self_cgroup, mount, euid);
-    let own_owner = parent
-        .unified_path
-        .as_deref()
-        .and_then(|path| parent::directory_owner(&parent::under_mount(&parent.mount, path)));
     let user_manager = parent.unified_path.as_deref().and_then(|path| {
         let directory = parent::under_mount(&parent.mount, &user_manager_path(path, euid));
         directory.is_dir().then(|| {
@@ -602,7 +740,6 @@ pub(super) fn read_host_facts_at(
     HostFacts {
         parent,
         session_bus,
-        own_owner,
         user_manager,
         open_files,
     }
@@ -681,11 +818,31 @@ fn listed(contents: &str) -> Vec<String> {
 /// parent must provide.
 ///
 /// The scope source is the first of a launch's routes that applies: the delegated parent when
-/// [`parent::decide`] passes; else the systemd user manager when a session bus is reachable and
-/// its cgroup exists, ready when that cgroup lists memory, pids and cpu; else this process's own
-/// cgroup when the euid owns it and it lists them; else none.
+/// [`parent::decide`] passes; else this process's own cgroup as a delegated scope when
+/// [`parent::decide_own_scope`] passes; else the systemd user manager when a session bus is
+/// reachable and its cgroup exists, ready when that cgroup lists memory, pids and cpu; else this
+/// process's own cgroup when the euid owns it and it lists them; else none.
+///
+/// The own-scope decision counts this process and its registered guest workers as the launch
+/// ([`super::companion_pids`]).
 #[cfg(target_os = "linux")]
 pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHostReport {
+    diagnose_with(
+        facts,
+        declares_io_limit,
+        std::process::id(),
+        &super::companion_pids(),
+    )
+}
+
+/// [`diagnose`] for a launch that is `own_pid` with `companions`.
+#[cfg(target_os = "linux")]
+pub(super) fn diagnose_with(
+    facts: &HostFacts,
+    declares_io_limit: bool,
+    own_pid: u32,
+    companions: &[u32],
+) -> LaunchHostReport {
     let parent_facts = &facts.parent;
     let euid = parent_facts.euid;
     let unified_path = parent_facts.unified_path.as_deref();
@@ -694,13 +851,41 @@ pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHost
         .and_then(parent::parent_of)
         .map(|relative| parent::under_mount(&parent_facts.mount, relative));
     let decision = parent::decide_with_check(parent_facts, declares_io_limit);
+    let wanted = parent::required_controllers(declares_io_limit);
     let delegated_parent = DelegatedParentReport {
         path: parent_path.as_deref().map(display_path),
         owner: parent_facts.parent_owner.filter(|_| parent_path.is_some()),
         subtree_control: listed(&parent_facts.parent_subtree_control),
         adopts: decision.is_ok(),
         reason: decision.as_ref().err().map(|(_, reason)| reason.clone()),
+        systemd_answer: parent::parent_to_ask(parent_facts).and_then(|relative| {
+            let answer = parent_facts.parent_unit.as_ref()?;
+            Some(systemd_answer(answer, &relative, euid, &wanted))
+        }),
         stale_cgroups: Vec::new(),
+    };
+    let own_decision =
+        parent::decide_own_scope(parent_facts, declares_io_limit, own_pid, companions);
+    let delegated_scope = match (unified_path, decision.is_ok()) {
+        (Some(relative), false) => Some(DelegatedScopeReport {
+            path: Some(display_path(&parent::under_mount(
+                &parent_facts.mount,
+                relative,
+            ))),
+            owner: parent_facts.own_owner,
+            adopts: own_decision.is_ok(),
+            reason: own_decision
+                .as_ref()
+                .err()
+                .map(|(_, reason)| reason.clone()),
+            hint: hint_for(facts, declares_io_limit, &decision, &own_decision).map(str::to_string),
+            systemd_answer: parent::own_cgroup_to_ask(parent_facts).and_then(|relative| {
+                let answer = parent_facts.own_unit.as_ref()?;
+                Some(systemd_answer(answer, &relative, euid, &wanted))
+            }),
+            in_user_manager: unit_delegation::below_user_manager(relative, euid),
+        }),
+        _ => None,
     };
     let user_manager =
         facts
@@ -717,9 +902,11 @@ pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHost
 
     let (scope_source, ready) = if decision.is_ok() {
         (ScopeSource::DelegatedParent, true)
+    } else if own_decision.is_ok() {
+        (ScopeSource::DelegatedScope, true)
     } else if let (true, Some(lacks)) = (facts.session_bus.reachable, &user_manager_lacks) {
         (ScopeSource::UserManager, lacks.is_empty())
-    } else if facts.own_owner == Some(euid)
+    } else if parent_facts.own_owner == Some(euid)
         && missing_controllers(&parent_facts.own_controllers, REQUIRED_CONTROLLERS).is_empty()
     {
         (ScopeSource::OwnCgroup, true)
@@ -735,6 +922,7 @@ pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHost
         scope_source,
         ready,
         delegated_parent: Some(delegated_parent),
+        delegated_scope,
         own_controllers: listed(&parent_facts.own_controllers),
         session_bus: facts.session_bus.reachable,
         user_manager,
@@ -750,6 +938,80 @@ pub(super) fn diagnose(facts: &HostFacts, declares_io_limit: bool) -> LaunchHost
         report.fix = Some(fix);
     }
     report
+}
+
+/// The report of `answer` about the cgroup at `relative`, judged for `wanted`.
+#[cfg(target_os = "linux")]
+fn systemd_answer(
+    answer: &UnitAnswer,
+    relative: &str,
+    euid: u32,
+    wanted: &[&str],
+) -> SystemdAnswerReport {
+    let verdict = unit_delegation::confirms(answer, relative, euid, wanted);
+    let unit = match answer {
+        UnitAnswer::Unit(unit) => Some(unit),
+        _ => None,
+    };
+    SystemdAnswerReport {
+        unit: unit.map(|unit| unit.name.clone()),
+        delegate: unit.and_then(|unit| unit.delegate),
+        delegate_controllers: unit
+            .and_then(|unit| unit.delegate_controllers.clone())
+            .unwrap_or_default(),
+        confirms: verdict.is_ok(),
+        failed: verdict.err(),
+    }
+}
+
+/// [`HINT_DELEGATED_SCOPE`] when it applies to a launch whose parent decision is `parent` and
+/// own-scope decision `own`: nothing was adopted, the own scope declined at S1 or at Q4 or Q5 of
+/// S6 (what `systemd-run --user --scope -p Delegate=yes` fixes), a session bus is reachable, and
+/// the systemd user manager's cgroup lists memory, pids and cpu, and io when declared.
+#[cfg(target_os = "linux")]
+fn hint_for(
+    facts: &HostFacts,
+    declares_io_limit: bool,
+    parent: &Result<PathBuf, (DeclineCheck, String)>,
+    own: &Result<PathBuf, (OwnScopeCheck, String)>,
+) -> Option<&'static str> {
+    let fixed_by_a_delegated_scope = matches!(
+        own,
+        Err((
+            OwnScopeCheck::NotInUserManager
+                | OwnScopeCheck::NotConfirmed(Question::NoUnit | Question::NotDelegated),
+            _
+        ))
+    );
+    let manager_delegates = facts.user_manager.as_ref().is_some_and(|(_, controllers)| {
+        missing_controllers(
+            controllers,
+            &parent::required_controllers(declares_io_limit),
+        )
+        .is_empty()
+    });
+    (parent.is_err()
+        && fixed_by_a_delegated_scope
+        && facts.session_bus.reachable
+        && manager_delegates)
+        .then_some(HINT_DELEGATED_SCOPE)
+}
+
+/// [`hint_for`] on `facts` for a launch that is `own_pid` with `companions`: what `E-RUN-012`'s
+/// decline clause appends.
+#[cfg(target_os = "linux")]
+pub(super) fn scope_hint(
+    facts: &HostFacts,
+    declares_io_limit: bool,
+    own_pid: u32,
+    companions: &[u32],
+) -> Option<&'static str> {
+    hint_for(
+        facts,
+        declares_io_limit,
+        &parent::decide_with_check(&facts.parent, declares_io_limit),
+        &parent::decide_own_scope(&facts.parent, declares_io_limit, own_pid, companions),
+    )
 }
 
 /// The missing controllers, cause and fix for a report that is not ready: the first of the
@@ -893,7 +1155,7 @@ fn own_cgroup(facts: &HostFacts) -> OwnCgroup {
         parent_facts.unified_path.as_deref().unwrap_or("/"),
     ));
     let lacks = missing_controllers(&parent_facts.own_controllers, REQUIRED_CONTROLLERS);
-    match facts.own_owner {
+    match parent_facts.own_owner {
         None => OwnCgroup {
             phrase: format!("({path}) is not owned by uid {euid}"),
             missing: Vec::new(),
@@ -1070,6 +1332,15 @@ pub(super) fn refusal_cause_and_fix(
                 .user_manager
                 .as_ref()
                 .map(|(directory, _)| unit_name(directory))
+                .unwrap_or_default()
+        ),
+        ScopeSource::DelegatedScope => format!(
+            "mur's own cgroup ({}) is a delegated scope the systemd user manager confirms, owned \
+             by uid {euid} and listing memory, pids, cpu, so the step named above is what failed",
+            report
+                .delegated_scope
+                .as_ref()
+                .and_then(|scope| scope.path.as_deref())
                 .unwrap_or_default()
         ),
         ScopeSource::OwnCgroup => format!(
@@ -1295,7 +1566,11 @@ mod tests {
         let own = format!("{manager}/app.slice/tmux-spawn-1.scope");
         root.file(&manager, "cgroup.controllers", "cpu io memory pids\n")
             .file(&own, "cgroup.controllers", "cpu io memory pids\n");
-        let report = diagnose(&root.facts(Some(&own), uid, root.bus()), true);
+        let facts = answered(
+            root.facts(Some(&own), uid, root.bus()),
+            &[(own.as_str(), unit_answer(&own, false))],
+        );
+        let report = diagnose(&facts, true);
         assert_eq!(report.setup, HostSetup::UserManager);
         assert_eq!(report.unit, Some(format!("user@{uid}.service")));
         assert_eq!(report.scope_source, ScopeSource::UserManager);
@@ -1319,10 +1594,18 @@ mod tests {
         );
         assert_eq!(
             lines[2],
+            format!(
+                "delegated scope: not adopted \u{2014} the systemd user manager does not confirm \
+                 mur's cgroup: unit tmux-spawn-1.scope does not have Delegate=yes; \
+                 {HINT_DELEGATED_SCOPE}"
+            )
+        );
+        assert_eq!(
+            lines[3],
             "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many \
              capsules at once"
         );
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
     }
 
     /// The visible root as the delegated parent, `/launcher` the process's cgroup.
@@ -2144,7 +2427,7 @@ mod tests {
                         assert_eq!(facts.parent.parent_owner, Some(euid), "{at}: {cause}");
                     }
                     if cause.contains(&format!("is owned by uid {euid} and lists")) {
-                        assert_eq!(facts.own_owner, Some(euid), "{at}: {cause}");
+                        assert_eq!(facts.parent.own_owner, Some(euid), "{at}: {cause}");
                         assert!(
                             missing_controllers(
                                 &facts.parent.own_controllers,
@@ -2710,6 +2993,7 @@ mod tests {
             "scope_source",
             "ready",
             "delegated_parent",
+            "delegated_scope",
             "own_controllers",
             "session_bus",
             "user_manager",
@@ -2906,9 +3190,439 @@ mod tests {
         }
     }
 
+    /// The answer of a unit at `relative` with `Delegate` as given and every controller delegated.
+    fn unit_answer(relative: &str, delegate: bool) -> UnitAnswer {
+        UnitAnswer::Unit(unit_delegation::UnitFacts {
+            name: relative.rsplit('/').next().expect("name").to_string(),
+            control_group: Some(relative.to_string()),
+            delegate: Some(delegate),
+            delegate_controllers: Some(strings(&["cpu", "cpuset", "io", "memory", "pids"])),
+        })
+    }
+
+    /// `facts` with the user manager's answers filled from `answers`, keyed by relative path; a
+    /// cgroup missing from it answers [`UnitAnswer::NoUnit`].
+    fn answered(mut facts: HostFacts, answers: &[(&str, UnitAnswer)]) -> HostFacts {
+        ask_about_candidates(&mut facts, |cgroups, _, session_bus| {
+            cgroups
+                .iter()
+                .map(|cgroup| {
+                    if !session_bus {
+                        return UnitAnswer::NoBus;
+                    }
+                    answers
+                        .iter()
+                        .find(|(path, _)| path == cgroup)
+                        .map_or(UnitAnswer::NoUnit, |(_, answer)| answer.clone())
+                })
+                .collect()
+        });
+        facts
+    }
+
+    /// A user manager delegating `delegates`, `app.slice` enabling every controller, and
+    /// `run-u42.scope` in it listing them with `procs` in its `cgroup.procs`: the manager's,
+    /// `app.slice`'s and the scope's relative paths.
+    fn user_scope(root: &FakeRoot, delegates: &str, procs: &[u32]) -> (String, String, String) {
+        let uid = uid();
+        let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+        let app = format!("{manager}/app.slice");
+        let scope = format!("{app}/run-u42.scope");
+        let procs: String = procs.iter().map(|pid| format!("{pid}\n")).collect();
+        root.file(&manager, "cgroup.controllers", delegates)
+            .file(&manager, "cgroup.type", "domain\n")
+            .file(&app, "cgroup.type", "domain\n")
+            .file(&app, "cgroup.subtree_control", "cpu io memory pids\n")
+            .file(&app, "cgroup.controllers", "cpu io memory pids\n")
+            .file(&scope, "cgroup.type", "domain\n")
+            .file(&scope, "cgroup.controllers", "cpu io memory pids\n")
+            .file(&scope, "cgroup.procs", &procs);
+        (manager, app, scope)
+    }
+
+    /// [`user_scope`] with a launcher leaf below the scope holding this process, the scope
+    /// enabling every controller for it: the scope's and the leaf's relative paths.
+    fn launcher_in_user_scope(root: &FakeRoot) -> (String, String) {
+        let (_, _, scope) = user_scope(root, "cpu io memory pids\n", &[]);
+        let launcher = format!("{scope}/launcher");
+        root.file(&scope, "cgroup.subtree_control", "cpu io memory pids\n")
+            .file(&launcher, "cgroup.controllers", "cpu io memory pids\n")
+            .file(
+                &launcher,
+                "cgroup.procs",
+                &format!("{}\n", std::process::id()),
+            );
+        (scope, launcher)
+    }
+
+    const OPEN_FILES_LINE: &str =
+        "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many capsules \
+         at once";
+
+    #[test]
+    fn mur_alone_in_a_delegated_user_scope_adopts_it() {
+        let root = FakeRoot::new();
+        let uid = uid();
+        let (_, app, scope) = user_scope(&root, "cpu io memory pids\n", &[std::process::id()]);
+        let facts = answered(
+            root.facts(Some(&scope), uid, root.bus()),
+            &[
+                (app.as_str(), unit_answer(&app, false)),
+                (scope.as_str(), unit_answer(&scope, true)),
+            ],
+        );
+        let report = diagnose(&facts, true);
+        let absolute = format!("{}{scope}", root.mount_text());
+        assert_eq!(report.scope_source, ScopeSource::DelegatedScope);
+        assert!(report.ready);
+        assert_eq!((report.cause, report.fix), (None, None));
+        assert_eq!(
+            render_launch_host(&diagnose(&facts, true)),
+            vec![
+                format!(
+                    "host setup: systemd user manager (user@{uid}.service) \u{2014} a launch \
+                     adopts mur's own delegated scope {absolute}"
+                ),
+                "delegated parent: not adopted \u{2014} parent is not a delegation boundary: its \
+                 parent is also owned by this uid, and the systemd user manager does not confirm \
+                 it: unit app.slice does not have Delegate=yes"
+                    .to_string(),
+                format!(
+                    "delegated scope: would be adopted \u{2014} {absolute} (the systemd user \
+                     manager confirms run-u42.scope has Delegate=yes)"
+                ),
+                OPEN_FILES_LINE.to_string(),
+            ]
+        );
+        let json = serde_json::to_value(diagnose(&facts, true)).expect("json");
+        assert_eq!(json["scope_source"], "delegated-scope");
+        assert_eq!(
+            json["delegated_scope"],
+            serde_json::json!({
+                "path": absolute,
+                "owner": uid,
+                "adopts": true,
+                "reason": null,
+                "hint": null,
+                "systemd_answer": {
+                    "unit": "run-u42.scope",
+                    "delegate": true,
+                    "delegate_controllers": ["cpu", "cpuset", "io", "memory", "pids"],
+                    "confirms": true,
+                    "failed": null,
+                },
+            })
+        );
+        assert_eq!(
+            json["delegated_parent"]["systemd_answer"],
+            serde_json::json!({
+                "unit": "app.slice",
+                "delegate": false,
+                "delegate_controllers": ["cpu", "cpuset", "io", "memory", "pids"],
+                "confirms": false,
+                "failed": "unit app.slice does not have Delegate=yes",
+            })
+        );
+        // A refusal after the adoption names the route that looked usable.
+        let (cause, _) = refusal_cause_and_fix(&facts, true, &UserManagerRequest::NotMade);
+        assert_eq!(
+            cause,
+            format!(
+                "mur's own cgroup ({absolute}) is a delegated scope the systemd user manager \
+                 confirms, owned by uid {uid} and listing memory, pids, cpu, so the step named \
+                 above is what failed"
+            )
+        );
+    }
+
+    #[test]
+    fn a_launcher_in_a_delegated_user_scope_adopts_it_as_parent() {
+        let root = FakeRoot::new();
+        let uid = uid();
+        let (scope, launcher) = launcher_in_user_scope(&root);
+        let facts = answered(
+            root.facts(Some(&launcher), uid, root.bus()),
+            &[(scope.as_str(), unit_answer(&scope, true))],
+        );
+        let report = diagnose(&facts, false);
+        let absolute = format!("{}{scope}", root.mount_text());
+        assert_eq!(report.scope_source, ScopeSource::DelegatedParent);
+        assert_eq!(report.delegated_scope, None);
+        assert_eq!(
+            render_launch_host(&report),
+            vec![
+                format!(
+                    "host setup: systemd user manager (user@{uid}.service) \u{2014} a launch \
+                     adopts the delegated parent {absolute}"
+                ),
+                format!(
+                    "delegated parent: would be adopted \u{2014} {absolute} (the systemd user \
+                     manager confirms run-u42.scope has Delegate=yes)"
+                ),
+                OPEN_FILES_LINE.to_string(),
+            ]
+        );
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["delegated_scope"], serde_json::Value::Null);
+        assert_eq!(json["delegated_parent"]["systemd_answer"]["confirms"], true);
+        assert_eq!(
+            json["delegated_parent"]["systemd_answer"]["failed"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn a_delegate_no_scope_names_the_answer_and_the_hint() {
+        let root = FakeRoot::new();
+        let uid = uid();
+        let (_, app, scope) = user_scope(&root, "cpu io memory pids\n", &[std::process::id()]);
+        let facts = answered(
+            root.facts(Some(&scope), uid, root.bus()),
+            &[
+                (app.as_str(), unit_answer(&app, false)),
+                (scope.as_str(), unit_answer(&scope, false)),
+            ],
+        );
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+        let lines = render_launch_host(&report);
+        assert_eq!(
+            lines[2],
+            format!(
+                "delegated scope: not adopted \u{2014} the systemd user manager does not confirm \
+                 mur's cgroup: unit run-u42.scope does not have Delegate=yes; start mur with \
+                 systemd-run --user --scope -p Delegate=yes <mur command> to have its scope \
+                 adopted"
+            )
+        );
+        let scope_report = report.delegated_scope.as_ref().expect("scope");
+        assert_eq!(scope_report.hint.as_deref(), Some(HINT_DELEGATED_SCOPE));
+        assert_eq!(
+            scope_hint(&facts, false, std::process::id(), &[]),
+            Some(HINT_DELEGATED_SCOPE)
+        );
+
+        // The wrapper in a Delegate=no scope.
+        let wrapper = FakeRoot::new();
+        let (scope, launcher) = launcher_in_user_scope(&wrapper);
+        let facts = answered(
+            wrapper.facts(Some(&launcher), uid, wrapper.bus()),
+            &[(scope.as_str(), unit_answer(&scope, false))],
+        );
+        let report = diagnose(&facts, false);
+        assert_eq!(
+            report
+                .delegated_parent
+                .as_ref()
+                .and_then(|p| p.reason.as_deref()),
+            Some(
+                "parent is not a delegation boundary: its parent is also owned by this uid, and \
+                 the systemd user manager does not confirm it: unit run-u42.scope does not have \
+                 Delegate=yes"
+            )
+        );
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+    }
+
+    /// Every branch of the hint rule: nothing adopted, the own scope declined at S1, Q4 or Q5, a
+    /// session bus, and a user manager delegating what the capsule needs.
+    #[test]
+    fn the_hint_applies_exactly_where_a_delegated_user_scope_would_be_adopted() {
+        let uid = uid();
+        let pid = std::process::id();
+        let hint = |facts: &HostFacts, io: bool| {
+            let report = diagnose(facts, io);
+            let from_report = report
+                .delegated_scope
+                .as_ref()
+                .and_then(|scope| scope.hint.clone());
+            assert_eq!(
+                from_report.as_deref(),
+                scope_hint(facts, io, pid, &[]),
+                "the refusal and the report agree"
+            );
+            (from_report.is_some(), render_launch_host(&report))
+        };
+
+        // S1: a login session, with and without a bus, with a manager delegating too little.
+        let login = FakeRoot::new();
+        let session = login_session(&login, Some("cpu io memory pids"));
+        let (with_bus, lines) = hint(
+            &answered(login.facts(Some(&session), uid, login.bus()), &[]),
+            true,
+        );
+        assert!(with_bus);
+        assert!(
+            lines.iter().any(|line| line
+                == &format!(
+                    "delegated scope: not adopted \u{2014} mur's cgroup is not in this user's \
+                     systemd user manager; {HINT_DELEGATED_SCOPE}"
+                )),
+            "{lines:?}"
+        );
+        let (without_bus, lines) = hint(
+            &answered(login.facts(Some(&session), uid, login.no_bus()), &[]),
+            true,
+        );
+        assert!(!without_bus);
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("delegated scope:")),
+            "{lines:?}"
+        );
+        let thin = FakeRoot::new();
+        let thin_session = login_session(&thin, Some("memory pids io"));
+        assert!(
+            !hint(
+                &answered(thin.facts(Some(&thin_session), uid, thin.bus()), &[]),
+                false
+            )
+            .0
+        );
+
+        // io counts only when declared.
+        let no_io = FakeRoot::new();
+        let (_, app, scope) = user_scope(&no_io, "cpu memory pids\n", &[pid]);
+        let facts = answered(
+            no_io.facts(Some(&scope), uid, no_io.bus()),
+            &[
+                (app.as_str(), unit_answer(&app, false)),
+                (scope.as_str(), unit_answer(&scope, false)),
+            ],
+        );
+        assert!(hint(&facts, false).0);
+        assert!(!hint(&facts, true).0);
+
+        // Q4 gives it; S5, Q6, Q3 and Q2 do not.
+        let root = FakeRoot::new();
+        let (_, app, scope) = user_scope(&root, "cpu io memory pids\n", &[pid]);
+        let with_answer = |answer: UnitAnswer| {
+            answered(
+                root.facts(Some(&scope), uid, root.bus()),
+                &[
+                    (app.as_str(), unit_answer(&app, false)),
+                    (scope.as_str(), answer),
+                ],
+            )
+        };
+        assert!(hint(&with_answer(UnitAnswer::NoUnit), false).0);
+        let UnitAnswer::Unit(thin_unit) = unit_answer(&scope, true) else {
+            unreachable!()
+        };
+        for answer in [
+            UnitAnswer::Unit(unit_delegation::UnitFacts {
+                delegate_controllers: Some(strings(&["memory"])),
+                ..thin_unit
+            }),
+            UnitAnswer::NotThisUsersManager(Some(0)),
+            UnitAnswer::NoAnswer("the systemd user manager did not answer within 2 s".into()),
+        ] {
+            let (applies, lines) = hint(&with_answer(answer.clone()), false);
+            assert!(!applies, "{answer:?}");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("delegated scope: not adopted")),
+                "printed below the user manager: {lines:?}"
+            );
+        }
+        let shared = FakeRoot::new();
+        let (_, app, scope) = user_scope(&shared, "cpu io memory pids\n", &[pid, 1]);
+        let facts = answered(
+            shared.facts(Some(&scope), uid, shared.bus()),
+            &[
+                (app.as_str(), unit_answer(&app, false)),
+                (scope.as_str(), unit_answer(&scope, true)),
+            ],
+        );
+        let (applies, lines) = hint(&facts, false);
+        assert!(!applies);
+        assert!(
+            lines.contains(
+                &"delegated scope: not adopted \u{2014} mur's cgroup holds processes other than \
+                  this launch (1), so it cannot hand controllers to cgroups below it"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+
+        // An adopted parent leaves no delegated scope to report.
+        let adopted = FakeRoot::new();
+        delegated_root(&adopted, "memory pids cpu io\n", "memory pids cpu io\n");
+        let report = diagnose(&adopted.facts(Some("/launcher"), uid, adopted.bus()), false);
+        assert_eq!(report.delegated_scope, None);
+        assert_eq!(
+            scope_hint(
+                &adopted.facts(Some("/launcher"), uid, adopted.bus()),
+                false,
+                pid,
+                &[]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_user_manager_is_asked_once_and_only_about_candidates() {
+        let uid = uid();
+        let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let ask = |facts: &mut HostFacts| {
+            ask_about_candidates(facts, |cgroups, euid, _| {
+                assert_eq!(euid, uid);
+                calls
+                    .borrow_mut()
+                    .push(cgroups.iter().map(|c| (*c).to_string()).collect());
+                vec![UnitAnswer::NoUnit; cgroups.len()]
+            });
+        };
+
+        // A system unit and a cgroup namespace's root: never.
+        let system = FakeRoot::new();
+        let own = system_unit(&system, "launch.service");
+        let mut facts = system.facts(Some(&format!("{own}/launcher")), uid, system.bus());
+        ask(&mut facts);
+        let namespaced = FakeRoot::new();
+        delegated_root(&namespaced, "memory pids cpu io\n", "memory pids cpu io\n");
+        let mut facts = namespaced.facts(Some("/launcher"), uid, namespaced.bus());
+        ask(&mut facts);
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        assert_eq!(
+            (facts.parent.parent_unit, facts.parent.own_unit),
+            (None, None)
+        );
+
+        // A launcher in a user scope: the parent and the leaf, in one call, in that order.
+        let root = FakeRoot::new();
+        let (scope, launcher) = launcher_in_user_scope(&root);
+        let mut facts = root.facts(Some(&launcher), uid, root.bus());
+        ask(&mut facts);
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[vec![scope.clone(), launcher.clone()]]
+        );
+        assert_eq!(facts.parent.parent_unit, Some(UnitAnswer::NoUnit));
+        assert_eq!(facts.parent.own_unit, Some(UnitAnswer::NoUnit));
+
+        // mur's own cgroup another uid owns: only the parent... which the fake owns, so the
+        // own cgroup is asked about only while S3 passes.
+        calls.borrow_mut().clear();
+        let mut facts = root.facts(Some(&launcher), uid + 1, root.bus());
+        ask(&mut facts);
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+    }
+
+    #[test]
+    fn without_cgroup_v2_there_is_no_delegated_scope() {
+        let root = FakeRoot::new();
+        let report = diagnose(&root.facts(None, uid(), root.bus()), false);
+        assert_eq!(report.delegated_scope, None);
+    }
+
     #[test]
     fn the_report_off_linux_is_ready_and_says_so() {
         let report = LaunchHostReport::not_linux();
+        assert_eq!(report.delegated_scope, None);
         assert!(report.ready);
         assert_eq!(
             render_launch_host(&report),

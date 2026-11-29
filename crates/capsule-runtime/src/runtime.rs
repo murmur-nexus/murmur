@@ -3750,6 +3750,13 @@ pub fn stage_session(
         let declares_io_limit = cgroup::declares_io_limit(&request.capability_policy);
         cgroup::await_delegated_base(declares_io_limit)
             .map_err(|reason| cgroup::delegation_unavailable(reason, declares_io_limit))?;
+        // A delegated cgroup the user manager confirms but this launch could not adopt costs a
+        // systemd request per launch; the process the operator started says so, once.
+        if !crate::host_warnings::host_warnings_reported() {
+            if let Some(warning) = cgroup::declined_delegation_warning() {
+                crate::runtime_err!("[capsule-runtime] warning: {warning}");
+            }
+        }
     }
 
     let accessible_workdir = if let Some(ref user_dir) = request.workdir {

@@ -101,10 +101,13 @@ use std::time::Duration;
 mod host_setup;
 #[cfg(target_os = "linux")]
 mod parent;
+#[cfg(target_os = "linux")]
+mod unit_delegation;
 
 pub use host_setup::{
-    open_files_warning, render_launch_host, DelegatedParentReport, HostSetup, LaunchHostReport,
-    OpenFiles, OpenFilesWarning, ScopeSource, UserManagerReport, OPEN_FILES_FLOOR,
+    open_files_warning, render_launch_host, DelegatedParentReport, DelegatedScopeReport, HostSetup,
+    LaunchHostReport, OpenFiles, OpenFilesWarning, ScopeSource, SystemdAnswerReport,
+    UserManagerReport, HINT_DELEGATED_SCOPE, OPEN_FILES_FLOOR,
 };
 
 use crate::resources::HostResourceLimits;
@@ -2402,12 +2405,14 @@ pub(crate) fn resolve_delegated_base_in_background_with(
 /// Only success is cached: a host that is not delegated must keep reporting so on every attempt.
 ///
 /// Before systemd is asked for a scope, [`adopt_delegated_parent`] takes the delegated parent
-/// cgroup this process may already sit in; when it does, the systemd request is never made and the
-/// probe finds `<parent>/murmur-<pid>-p` as the base. `declares_io_limit` (whether the capsule
+/// cgroup this process may already sit in, or its own cgroup when that is a delegated scope of this
+/// user's systemd user manager; either way the systemd request is never made, and the probe finds
+/// `<parent>/murmur-<pid>-p` or the own scope as the base. `declares_io_limit` (whether the capsule
 /// declares `capabilities.resources.cgroup_io_bytes_per_sec`) makes `io` one of the controllers
-/// that parent must provide; only the first resolution in a process reads it. A refusal after a
-/// declined parent carries the decline reason, appended as `; no delegated parent was adopted:
-/// <reason>`.
+/// they must provide; only the first resolution in a process reads it. A refusal after nothing was
+/// adopted carries the decline reason, appended as `; no delegated parent was adopted: <reason>`,
+/// then `; <hint>` when [`host_setup::scope_hint`] applies; a refusal after the own scope was
+/// adopted names it, appended as `; mur's own cgroup <path> was adopted as its delegated scope`.
 #[cfg(target_os = "linux")]
 fn delegated_base(declares_io_limit: bool) -> Result<PathBuf, CgroupError> {
     static BASE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
@@ -2419,11 +2424,26 @@ fn delegated_base(declares_io_limit: bool) -> Result<PathBuf, CgroupError> {
         return Ok(base.clone());
     }
 
-    let declined = match adopt_delegated_parent(declares_io_limit) {
-        parent::ParentAdoption::Adopted(_) => None,
-        parent::ParentAdoption::Declined(reason) => Some(reason.as_str()),
+    let (declined, own_scope) = match adopt_delegated_parent(declares_io_limit) {
+        parent::ParentAdoption::Adopted(_) => (None, None),
+        parent::ParentAdoption::OwnScope(scope) => (None, Some(scope)),
+        parent::ParentAdoption::Declined(reason) => {
+            let hint = host_setup::scope_hint(
+                launch_host_facts(),
+                declares_io_limit,
+                std::process::id(),
+                &companion_pids(),
+            );
+            (
+                Some(match hint {
+                    Some(hint) => format!("{reason}; {hint}"),
+                    None => reason.clone(),
+                }),
+                None,
+            )
+        }
     };
-    let give_up = match declined {
+    let give_up = match declined.as_deref() {
         None => None,
         Some(declined) => match base_decision(move_self_into_own_systemd_scope()) {
             BaseDecision::Refuse(reason) => {
@@ -2434,7 +2454,20 @@ fn delegated_base(declares_io_limit: bool) -> Result<PathBuf, CgroupError> {
     };
     let base = probe_delegation()
         .and_then(|base| enable_controllers(&base).map(|()| base))
-        .map_err(|error| with_decline(with_give_up(error, give_up), declined))?;
+        .map_err(|error| {
+            let error = with_decline(with_give_up(error, give_up), declined.as_deref());
+            match &own_scope {
+                Some(scope) => CgroupError {
+                    message: format!(
+                        "{}; mur's own cgroup {} was adopted as its delegated scope",
+                        error.message,
+                        scope.display()
+                    ),
+                    errno: error.errno,
+                },
+                None => error,
+            }
+        })?;
     *cached = Some(base.clone());
     Ok(base)
 }
@@ -2455,20 +2488,62 @@ fn with_decline(error: CgroupError, declined: Option<&str>) -> CgroupError {
     }
 }
 
-/// Adopt the delegated parent cgroup this process sits in ([`parent::adopt`]), or decline it with
-/// the reason why. Runs at most once per process, beside [`move_self_into_own_systemd_scope`]'s own
-/// guard and for the same reason: where the process lives is a property of the process, and
-/// [`delegated_base`] caches only success. The first caller's `declares_io_limit` decides.
+/// What [`adopt_delegated_parent`] decided, with the `declares_io_limit` it decided for.
+#[cfg(target_os = "linux")]
+static ADOPTION: std::sync::OnceLock<(parent::ParentAdoption, bool)> = std::sync::OnceLock::new();
+
+/// Adopt the delegated parent cgroup this process sits in, or its own cgroup as a delegated scope
+/// ([`parent::adopt`]), or decline both with the reason why. Runs at most once per process, beside
+/// [`move_self_into_own_systemd_scope`]'s own guard and for the same reason: where the process
+/// lives is a property of the process, and [`delegated_base`] caches only success. The first
+/// caller's `declares_io_limit` decides.
 #[cfg(target_os = "linux")]
 fn adopt_delegated_parent(declares_io_limit: bool) -> &'static parent::ParentAdoption {
-    static ADOPTION: std::sync::OnceLock<parent::ParentAdoption> = std::sync::OnceLock::new();
-    ADOPTION.get_or_init(|| {
-        parent::adopt(
-            &launch_host_facts().parent,
-            declares_io_limit,
-            &companion_pids(),
-        )
-    })
+    &ADOPTION
+        .get_or_init(|| {
+            (
+                parent::adopt(
+                    &launch_host_facts().parent,
+                    declares_io_limit,
+                    &companion_pids(),
+                ),
+                declares_io_limit,
+            )
+        })
+        .0
+}
+
+/// The launch warning for a delegated cgroup the systemd user manager confirms but this process
+/// did not adopt, without its `[capsule-runtime] warning: ` prefix; `None` when nothing was
+/// declined, when the user manager confirmed neither the parent nor the own cgroup, and after the
+/// first call in a process that returned one.
+///
+/// `the systemd user manager confirms <unit> has Delegate=yes, but this launch did not adopt it
+/// (<reason>), so it asks the user manager for a scope of its own — see <docs>`. The parent's unit
+/// is named when both were confirmed; `<reason>` is the whole decline. Staging prints it once
+/// [`await_delegated_base`] has returned `Ok`.
+pub(crate) fn declined_delegation_warning() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (parent::ParentAdoption::Declined(reason), declares_io_limit) = ADOPTION.get()? else {
+            return None;
+        };
+        let facts = &launch_host_facts().parent;
+        let unit = parent::parent_confirmed_unit(facts, *declares_io_limit)
+            .or_else(|| parent::own_confirmed_unit(facts, *declares_io_limit))?;
+        if WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        Some(format!(
+            "the systemd user manager confirms {unit} has Delegate=yes, but this launch did not \
+             adopt it ({reason}), so it asks the user manager for a scope of its own \u{2014} see \
+             {}",
+            host_setup::URL_SCOPE
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// What a launch's cgroup scope depends on here ([`host_setup::read_host_facts`]), read once per
@@ -2485,7 +2560,8 @@ fn launch_host_facts() -> &'static host_setup::HostFacts {
 /// Which host setup this process is in and how a launch here would get its cgroup scope, for a
 /// capsule that does or does not declare `capabilities.resources.cgroup_io_bytes_per_sec`: the
 /// `host setup:` lines of `mur doctor`'s `Cgroup scope` block and its `cgroup_host` JSON key.
-/// Reads the process's facts without privilege, writes nothing and opens no D-Bus connection.
+/// Reads the process's facts without privilege and writes nothing; the facts include the systemd
+/// user manager's read-only answers about the candidate cgroups, asked once per process.
 /// The delegated parent's directory is listed once, for its stale `murmur-<pid>-p` cgroups; the
 /// launch path never lists it. Off Linux the setup is `not-linux` and the report is ready.
 #[must_use]
