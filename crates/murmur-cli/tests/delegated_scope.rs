@@ -31,12 +31,18 @@ fn mur_path() -> PathBuf {
     assert_cmd::cargo::cargo_bin("mur")
 }
 
+/// This process's effective uid, field 2 of `Uid:` in `/proc/self/status`.
 fn euid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::geteuid()
-    }
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .and_then(|euid| euid.parse().ok())
+        })
+        .expect("the effective uid in /proc/self/status")
 }
 
 /// `systemd-run --user --scope --quiet --collect -p Delegate=<delegate> -- <command…>`, with the
@@ -794,7 +800,7 @@ fn a_confirmed_scope_that_is_shared_warns() {
     assert_eq!(warned.len(), 1, "{}", all(&output));
     assert!(warned[0].starts_with(WARNING), "{}", warned[0]);
     // The `sleep` is the other process. Under heavy load a short-lived process of the launch
-    // itself has been seen beside it once, so the count is at least 1 rather than exactly 1.
+    // itself can sit beside it, so the count is at least 1 rather than exactly 1.
     let others: u32 = warned[0]
         .split_once("holds processes other than this launch (")
         .and_then(|(_, rest)| rest.split_once(')'))

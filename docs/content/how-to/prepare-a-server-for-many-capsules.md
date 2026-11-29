@@ -408,8 +408,7 @@ Confirm adoption with `mur doctor` started the same way. Through `delegated-laun
 systemd-run --user --scope -p Delegate=yes bash $HOME/delegated-launch.sh mur doctor
 ```
 
-The block names the scope as the parent and says the user manager confirmed it; on a desktop with
-systemd 255:
+The block names the scope as the parent and says the user manager confirmed it:
 
 ```text
 Cgroup scope

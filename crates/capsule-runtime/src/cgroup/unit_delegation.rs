@@ -101,7 +101,7 @@ pub(super) fn unit_interface(name: &str) -> Option<&'static str> {
 }
 
 /// The last component of `relative`, the name of the unit that would own it.
-fn last_component(relative: &str) -> &str {
+pub(super) fn last_component(relative: &str) -> &str {
     relative
         .trim_end_matches('/')
         .rsplit('/')

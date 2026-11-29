@@ -3604,8 +3604,7 @@ mod tests {
         assert_eq!(facts.parent.parent_unit, Some(UnitAnswer::NoUnit));
         assert_eq!(facts.parent.own_unit, Some(UnitAnswer::NoUnit));
 
-        // mur's own cgroup another uid owns: only the parent... which the fake owns, so the
-        // own cgroup is asked about only while S3 passes.
+        // Under another euid nothing lies below that uid's user manager: nothing is asked.
         calls.borrow_mut().clear();
         let mut facts = root.facts(Some(&launcher), uid + 1, root.bus());
         ask(&mut facts);

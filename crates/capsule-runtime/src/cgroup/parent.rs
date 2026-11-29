@@ -251,21 +251,12 @@ fn owner_shows_boundary(facts: &ParentFacts, parent_relative: &str) -> bool {
     parent_relative == "/" || facts.grandparent_owner.is_some_and(|uid| uid != facts.euid)
 }
 
-/// The last component of a relative cgroup path.
-fn cgroup_name(relative: &str) -> &str {
-    relative
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-}
-
 /// Whether the systemd user manager may be asked about the parent at `parent_relative`: it lies
 /// strictly below `user@<euid>.service`, and its name does not start with `murmur-`, so a launch
 /// nested in another launch's cgroups is never asked about.
 fn asks_about_parent(parent_relative: &str, euid: u32) -> bool {
     unit_delegation::below_user_manager(parent_relative, euid)
-        && !cgroup_name(parent_relative).starts_with("murmur-")
+        && !unit_delegation::last_component(parent_relative).starts_with("murmur-")
 }
 
 /// The parent's relative path when check 6 needs the systemd user manager's answer: checks 1 to 5
@@ -326,7 +317,7 @@ impl OwnScopeCheck {
 pub(super) fn own_cgroup_to_ask(facts: &ParentFacts) -> Option<String> {
     let unified_path = facts.unified_path.as_deref()?;
     (unit_delegation::below_user_manager(unified_path, facts.euid)
-        && !cgroup_name(unified_path).starts_with("murmur-")
+        && !unit_delegation::last_component(unified_path).starts_with("murmur-")
         && facts.own_owner == Some(facts.euid))
     .then(|| unified_path.to_string())
 }
@@ -364,7 +355,7 @@ pub(super) fn decide_own_scope(
             )
         }
     };
-    if cgroup_name(unified_path).starts_with("murmur-") {
+    if unit_delegation::last_component(unified_path).starts_with("murmur-") {
         return decline(
             OwnScopeCheck::MurmurName,
             "mur's cgroup is one mur created for another launch".to_string(),
@@ -1403,7 +1394,7 @@ mod tests {
                  it cannot hand controllers to cgroups below it"
             )
         );
-        // A system unit's launcher: S1, so today's text alone.
+        // A system unit's launcher: S1, so the parent's reason alone.
         let system = ParentFacts {
             grandparent_owner: Some(UID),
             ..system_unit()
@@ -1412,7 +1403,7 @@ mod tests {
             adopt(&system, false, &[]),
             ParentAdoption::Declined(NOT_A_BOUNDARY.to_string())
         );
-        // A nested launch in a user scope: S2, so today's text alone.
+        // A nested launch in a user scope: S2, so the parent's reason alone.
         let nested = ParentFacts {
             unified_path: Some(format!(
                 "{MANAGER}/app.slice/murmur-1-0.scope/murmur-supervisor"

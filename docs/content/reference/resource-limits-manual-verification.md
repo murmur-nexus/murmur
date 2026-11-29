@@ -180,8 +180,8 @@ Leave out the `subtree_control` write and the launch refuses with `E-RUN-012`, i
 in `; no delegated parent was adopted: parent does not enable memory,pids,cpu`. In a system unit
 the same confirmation is `cat /proc/<pid>/cgroup` of a running `mur`, from any terminal.
 
-A delegated user scope, the parent confirmed by the systemd user manager rather than by its
-owner, is checked with the session bus kept:
+A `mur` started directly in a [delegated user scope](resource-limits.md#delegated-scope), which
+the systemd user manager confirms, is checked with the session bus kept:
 
 ```bash
 systemd-run --user --scope -q -p Delegate=yes -- mur run --manifest murmur.yaml --task "Report and stop." & P=$!

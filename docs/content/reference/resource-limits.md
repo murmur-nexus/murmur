@@ -365,12 +365,8 @@ fails the question.
 Q4 accepts `.scope`, `.service` and `.slice` units, and a `ControlGroup` equal to the cgroup's path
 in `/proc/self/cgroup`. A cgroup that is not strictly below `user@<uid>.service`, or whose name
 starts with `murmur-`, is never asked about, and a system unit or cgroup namespace passes check 6
-without any connection. The answer is required, never sufficient: the parent still passes checks
-7 and 8, and the own cgroup S4 and S5, which read what the kernel actually provides.
-
-systemd records no delegate marker an unprivileged process can read: `trusted.delegate` needs
-`CAP_SYS_ADMIN`, and `user.delegate` is writable by the cgroup's owner, so it proves nothing
-ownership does not. The user manager's answer is what `mur` relies on, and no setting forces or
+without any connection. A confirmed parent must still pass checks 7 and 8, and a confirmed own
+cgroup S4 and S5, which read the controllers the kernel actually provides. No setting forces or
 disables adoption.
 
 ##### When nothing is adopted { #delegated-scope-hint }
