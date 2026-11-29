@@ -1,12 +1,18 @@
 //! Linux cgroup v2 scoping for everything a capsule runs: its subprocess tree and its guest workers.
 //!
-//! ## The three cgroups under the delegated base
+//! ## Where a launch's processes live
 //!
 //! | cgroup | Holds | Declared `cgroup_*` limits |
 //! |---|---|---|
-//! | [`SUPERVISOR_LEAF`] | `mur`, its scope watchers, the session network-namespace holders | none |
-//! | `murmur-<session>-<pid>-<n>`, the session cgroup ([`prepare_scope`]) | shell commands, `murmur:process` programs and every process they start | `memory.max`, `memory.swap.max`, `pids.max`, `cpu.max`, `io.max` |
-//! | `murmur-<session>-workers-<pid>-<n>`, the guest-worker cgroup ([`prepare_worker_scope`]) | the `driver`, `tools` and `hooks` guest workers and their PID-namespace relays | `memory.max`, `memory.swap.max`, `pids.max`, `cpu.max` |
+//! | the supervisor's: the cgroup its launcher started it in under an adopted parent, otherwise `<base>/`[`SUPERVISOR_LEAF`] | `mur`, its scope watchers, the session network-namespace holders | none |
+//! | `murmur-<pid>-p`, the launch cgroup under an adopted parent ([`delegated_base`]), a sibling of the supervisor's; it is the base | nothing directly: the two capsule cgroups below | none |
+//! | `<base>/murmur-<session>-<pid>-<n>`, the session cgroup ([`prepare_scope`]) | shell commands, `murmur:process` programs and every process they start | `memory.max`, `memory.swap.max`, `pids.max`, `cpu.max`, `io.max` |
+//! | `<base>/murmur-<session>-workers-<pid>-<n>`, the guest-worker cgroup ([`prepare_worker_scope`]) | the `driver`, `tools` and `hooks` guest workers and their PID-namespace relays | `memory.max`, `memory.swap.max`, `pids.max`, `cpu.max` |
+//!
+//! Under an adopted parent `mur` never writes its own pid into a cgroup the launch creates, so the
+//! launch removes no cgroup it was ever in, and the exit hook kills `murmur-<pid>-p` without moving
+//! `mur` first. A limit on the launcher's cgroup bounds `mur` and a capsule child until the child's
+//! `pre_exec` moves it, and never the capsule cgroups, which are in a sibling subtree.
 //!
 //! The two capsule cgroups each carry the declared values on their own, so a capsule as a whole
 //! stays under twice each one. Kept apart, a shell fork bomb or memory hog cannot starve or
@@ -59,8 +65,9 @@
 //! Before that request, the `parent` module checks whether the process already sits in a cgroup
 //! whose parent is a delegated subtree this uid owns — a system unit with `Delegate=yes` and
 //! `User=`, or a cgroup namespace rooted at a delegated cgroup — and when every check passes takes
-//! it: `<parent>/murmur-<pid>-p` becomes the base, and systemd is never asked. Hundreds of
-//! launches at once then do not queue on the user manager, and no session bus is needed.
+//! it: `<parent>/murmur-<pid>-p` becomes the base, `mur` stays in the cgroup its launcher started
+//! it in, and systemd is never asked. Hundreds of launches at once then do not queue on the user
+//! manager, and no session bus is needed.
 //!
 //! ## Fail closed, but only where the threat exists
 //!
@@ -2304,18 +2311,18 @@ pub(crate) static DELEGATED_BASE_RESOLUTION_SPAWNS: std::sync::atomic::AtomicUsi
 /// again and reports the same reason; either way systemd is asked at most once per process. A
 /// failed spawn leaves the whole resolution to [`prepare_scope`]. Off Linux nothing is spawned.
 ///
-/// Callers start it after the last fork they make before [`prepare_scope`]. The resolution moves
-/// this process into its own scope and possibly into `<base>/murmur-supervisor`, and a child
-/// forked meanwhile stays in the cgroup the process held at the fork, where it can occupy the base
-/// whose `cgroup.subtree_control` the resolution writes.
+/// Callers start it after the last fork they make before [`prepare_scope`]. Unless a delegated
+/// parent is adopted, the resolution moves this process into its own scope and possibly into
+/// `<base>/murmur-supervisor`, and a child forked meanwhile stays in the cgroup the process held at
+/// the fork, where it can occupy the base whose `cgroup.subtree_control` the resolution writes.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn resolve_delegated_base_in_background() {
     resolve_delegated_base_in_background_with(&[], false);
 }
 
 /// The guest-worker processes that move with this process: into its transient scope and into
-/// `<base>/murmur-supervisor`. Registered before the resolution starts and removed once it has
-/// run.
+/// `<base>/murmur-supervisor`. Under an adopted parent nothing moves. Registered before the
+/// resolution starts and removed once it has run.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 static COMPANION_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
@@ -2330,7 +2337,7 @@ fn companion_pids() -> Vec<u32> {
 /// Waits for the delegated-base resolution [`resolve_delegated_base_in_background_with`] started,
 /// or runs it here, and returns its refusal: the reason [`prepare_scope`] would refuse the
 /// session's scope with, for `E-RUN-012`. Once this returns `Ok`, this process is in the cgroup it
-/// will stay in (its own transient scope, or the delegated root's supervisor leaf), so a child
+/// will stay in (its launcher's cgroup under an adopted parent, or a supervisor leaf), so a child
 /// forked after it is created there. Staging calls it for a capsule that needs a scope before it
 /// creates any session folder or forks a guest worker, whose spawn also forks the session
 /// namespace's holder processes. Off Linux there is nothing to wait for.
@@ -2406,8 +2413,11 @@ pub(crate) fn resolve_delegated_base_in_background_with(
 ///
 /// Before systemd is asked for a scope, [`adopt_delegated_parent`] takes the delegated parent
 /// cgroup this process may already sit in, or its own cgroup when that is a delegated scope of this
-/// user's systemd user manager; either way the systemd request is never made, and the probe finds
-/// `<parent>/murmur-<pid>-p` or the own scope as the base. `declares_io_limit` (whether the capsule
+/// user's systemd user manager; either way the systemd request is never made. An adopted parent's
+/// `<parent>/murmur-<pid>-p` is the base as created: this process is never inside it, so it is
+/// checked ([`check_delegated_base`]) and its controllers enabled at once
+/// ([`enable_controllers_unoccupied`]), with no probe of this process's own cgroup. The own scope
+/// is found by the probe, as a joined transient scope is. `declares_io_limit` (whether the capsule
 /// declares `capabilities.resources.cgroup_io_bytes_per_sec`) makes `io` one of the controllers
 /// they must provide; only the first resolution in a process reads it. A refusal after nothing was
 /// adopted carries the decline reason, appended as `; no delegated parent was adopted: <reason>`,
@@ -2425,7 +2435,11 @@ fn delegated_base(declares_io_limit: bool) -> Result<PathBuf, CgroupError> {
     }
 
     let (declined, own_scope) = match adopt_delegated_parent(declares_io_limit) {
-        parent::ParentAdoption::Adopted(_) => (None, None),
+        parent::ParentAdoption::Adopted(own) => {
+            check_delegated_base(own).and_then(|()| enable_controllers_unoccupied(own))?;
+            *cached = Some(own.clone());
+            return Ok(own.clone());
+        }
         parent::ParentAdoption::OwnScope(scope) => (None, Some(scope)),
         parent::ParentAdoption::Declined(reason) => {
             let hint = host_setup::scope_hint(
@@ -3194,6 +3208,14 @@ fn await_scope_membership(
 /// requirement rather than only the failed syscall.
 #[cfg(target_os = "linux")]
 fn probe_delegation() -> Result<PathBuf, CgroupError> {
+    let base = ascend_out_of_supervisor_leaves(own_cgroup_dir()?);
+    check_delegated_base(&base)?;
+    Ok(base)
+}
+
+/// This process's cgroup directory: the `0::` path of `/proc/self/cgroup` under the cgroup2 mount.
+#[cfg(target_os = "linux")]
+fn own_cgroup_dir() -> Result<PathBuf, CgroupError> {
     let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").map_err(|error| {
         CgroupError::io(format!("could not read /proc/self/cgroup: {error}"), &error)
     })?;
@@ -3207,9 +3229,15 @@ fn probe_delegation() -> Result<PathBuf, CgroupError> {
         .map(|contents| parse_cgroup2_mount(&contents))
         .unwrap_or_else(|_| DEFAULT_CGROUP2_MOUNT.to_string());
 
-    let base = ascend_out_of_supervisor_leaves(
-        PathBuf::from(mount).join(relative.trim_start_matches('/')),
-    );
+    Ok(PathBuf::from(mount).join(relative.trim_start_matches('/')))
+}
+
+/// Whether `base` can hold the runtime's cgroups: it exists, its `cgroup.controllers` lists memory,
+/// pids and cpu, and this process may create a child under it ([`check_child_creatable`]). Asked
+/// of the cgroup this process is in ([`probe_delegation`]) and of a `murmur-<pid>-p` it created and
+/// is not in ([`delegated_base`]).
+#[cfg(target_os = "linux")]
+fn check_delegated_base(base: &Path) -> Result<(), CgroupError> {
     if !base.is_dir() {
         return Err(format!(
             "delegated cgroup directory {} does not exist",
@@ -3240,9 +3268,7 @@ fn probe_delegation() -> Result<PathBuf, CgroupError> {
     }
 
     // A readable cgroup with no write permission is the exact shape of an undelegated host.
-    check_child_creatable(&base)?;
-
-    Ok(base)
+    check_child_creatable(base)
 }
 
 /// Whether this process may create a child cgroup under `base`, asked without creating one.
@@ -3274,6 +3300,65 @@ fn check_child_creatable(base: &Path) -> Result<(), CgroupError> {
     })
 }
 
+/// The `+controller` directive `base`'s `cgroup.subtree_control` still needs: memory, pids and cpu,
+/// plus io when `base` lists it, less what is already enabled. `None` when nothing is missing;
+/// otherwise the directive, the missing controllers and every wanted one.
+#[cfg(target_os = "linux")]
+fn controller_directive(base: &Path) -> Option<(String, Vec<String>, Vec<&'static str>)> {
+    let current = std::fs::read_to_string(base.join("cgroup.subtree_control")).unwrap_or_default();
+
+    // `io` is requested opportunistically: a host that delegates only the three required
+    // controllers still gets a fully-enforced scope, just without `io.max`.
+    let available = std::fs::read_to_string(base.join("cgroup.controllers")).unwrap_or_default();
+    let mut wanted: Vec<&'static str> = REQUIRED_CONTROLLERS.to_vec();
+    if available.split_whitespace().any(|c| c == "io") {
+        wanted.push("io");
+    }
+
+    let missing = missing_controllers(&current, &wanted);
+    if missing.is_empty() {
+        return None;
+    }
+    let directive = missing
+        .iter()
+        .map(|controller| format!("+{controller}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((format!("{directive}\n"), missing, wanted))
+}
+
+/// The refusal for controllers that could not be enabled in `subtree_control`.
+#[cfg(target_os = "linux")]
+fn enable_refusal(
+    missing: &[String],
+    subtree_control: &Path,
+    last_error: Option<std::io::Error>,
+) -> CgroupError {
+    CgroupError {
+        errno: last_error.as_ref().and_then(std::io::Error::raw_os_error),
+        message: format!(
+            "could not enable controllers [{}] in {} ({}); the unit `mur` runs under needs \
+             `Delegate=yes` for memory, pids, cpu and io",
+            missing.join(", "),
+            subtree_control.display(),
+            last_error.map_or_else(|| "still occupied".to_string(), |error| error.to_string()),
+        ),
+    }
+}
+
+/// Enable `memory`, `pids`, `cpu` (and `io`, best-effort) in the `cgroup.subtree_control` of a
+/// base no process is in, the `murmur-<pid>-p` an adopted parent's launch just created: one write,
+/// and never a step aside, so this process never enters the cgroup.
+#[cfg(target_os = "linux")]
+fn enable_controllers_unoccupied(base: &Path) -> Result<(), CgroupError> {
+    let Some((directive, missing, _)) = controller_directive(base) else {
+        return Ok(());
+    };
+    let subtree_control = base.join("cgroup.subtree_control");
+    std::fs::write(&subtree_control, directive)
+        .map_err(|error| enable_refusal(&missing, &subtree_control, Some(error)))
+}
+
 /// Enable `memory`, `pids`, `cpu` (and `io`, best-effort) in the delegated base's
 /// `cgroup.subtree_control` so a child cgroup can carry their limit files.
 ///
@@ -3282,28 +3367,12 @@ fn check_child_creatable(base: &Path) -> Result<(), CgroupError> {
 /// once more. That relocation stays entirely inside the delegated subtree.
 #[cfg(target_os = "linux")]
 fn enable_controllers(base: &Path) -> Result<(), CgroupError> {
-    let subtree_control = base.join("cgroup.subtree_control");
-    let current = std::fs::read_to_string(&subtree_control).unwrap_or_default();
-
-    // `io` is requested opportunistically: a host that delegates only the three required
-    // controllers still gets a fully-enforced scope, just without `io.max`.
-    let available = std::fs::read_to_string(base.join("cgroup.controllers")).unwrap_or_default();
-    let mut wanted: Vec<&str> = REQUIRED_CONTROLLERS.to_vec();
-    if available.split_whitespace().any(|c| c == "io") {
-        wanted.push("io");
-    }
-
-    let missing = missing_controllers(&current, &wanted);
-    if missing.is_empty() {
+    let Some((directive, missing, wanted)) = controller_directive(base) else {
         return Ok(());
-    }
-    let directive = missing
-        .iter()
-        .map(|controller| format!("+{controller}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    };
+    let subtree_control = base.join("cgroup.subtree_control");
 
-    if std::fs::write(&subtree_control, format!("{directive}\n")).is_ok() {
+    if std::fs::write(&subtree_control, &directive).is_ok() {
         return Ok(());
     }
 
@@ -3328,7 +3397,7 @@ fn enable_controllers(base: &Path) -> Result<(), CgroupError> {
         if missing_controllers(&current, &wanted).is_empty() {
             return Ok(());
         }
-        match std::fs::write(&subtree_control, format!("{directive}\n")) {
+        match std::fs::write(&subtree_control, &directive) {
             Ok(()) => return Ok(()),
             Err(error) => last_error = Some(error),
         }
@@ -3338,16 +3407,7 @@ fn enable_controllers(base: &Path) -> Result<(), CgroupError> {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    Err(CgroupError {
-        errno: last_error.as_ref().and_then(std::io::Error::raw_os_error),
-        message: format!(
-            "could not enable controllers [{}] in {} ({}); the unit `mur` runs under needs \
-             `Delegate=yes` for memory, pids, cpu and io",
-            missing.join(", "),
-            subtree_control.display(),
-            last_error.map_or_else(|| "still occupied".to_string(), |error| error.to_string()),
-        ),
-    })
+    Err(enable_refusal(&missing, &subtree_control, last_error))
 }
 
 /// Walk up out of any `murmur-supervisor` leaves the path ends in.

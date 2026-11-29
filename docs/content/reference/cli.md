@@ -1028,7 +1028,7 @@ For every directory directly under the parent named `murmur-<digits>-p`:
 The sweep uses `rmdir` alone. It never removes:
 
 - a cgroup that holds a process: `rmdir` refuses it with `EBUSY`, and it is reported as left;
-- a cgroup named for a live process, including a launch that has created its directory and not yet moved in;
+- a cgroup named for a live process, such as a running launch's own;
 - any other name, file or symlink.
 
 It writes no control file and kills or moves no process, so it is safe to run while launches are running.

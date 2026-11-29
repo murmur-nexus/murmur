@@ -421,8 +421,9 @@ const WRAPPER: &str = "C=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); 
      echo '+memory +pids +cpu' > \"$C/cgroup.subtree_control\" && echo \"$C\" > \"$OUT/scope\" && \
      exec sh -c \"$SCRIPT\"";
 
-/// Twelve launches from a wrapper in a `Delegate=yes` user scope, watching each one's cgroup and
-/// the user manager's units while they run, then doctor.
+/// Twelve launches from a wrapper in a `Delegate=yes` user scope, watching each one's cgroup, the
+/// scope's launch cgroups and supervisor leaves, and the user manager's units while they run, then
+/// doctor.
 const TWELVE: &str = r#"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
   "$MUR" run --manifest "$MANIFEST" --task "do the thing" > "$OUT/$i.out" 2> "$OUT/$i.err" &
@@ -434,6 +435,8 @@ done
       p=$(cat "$OUT/$i.pid"); c=$(sed -n 's/^0:://p' /proc/$p/cgroup 2>/dev/null)
       [ -n "$c" ] && echo "$p $c"
     done
+    find "$(cat "$OUT/scope")" -maxdepth 1 -name 'murmur-*-p' | sed 's/^/dir /'
+    find "$(cat "$OUT/scope")" -name murmur-supervisor | sed 's/^/supervisor /'
     systemctl --user list-units --all --plain --no-legend 'murmur-*' | sed 's/^/unit /'
     sleep 0.05
   done > "$OUT/snap.txt"
@@ -445,9 +448,10 @@ find "$(cat "$OUT/scope")" -name 'murmur-*-p' > "$OUT/leftover.txt"
 "#;
 
 /// Twelve launches from a launcher in a `Delegate=yes` user scope each adopt the scope as their
-/// parent: every launch succeeds in `<scope>/murmur-<pid>-p/murmur-supervisor`, the user manager
-/// lists no `murmur-<pid>-*` unit for them, nothing is left afterwards, and doctor says the parent
-/// would be adopted because the user manager confirms it.
+/// parent: every launch succeeds with its `<scope>/murmur-<pid>-p` while `mur` itself stays in
+/// `<scope>/launcher`, no `murmur-supervisor` appears under the scope, the user manager lists no
+/// `murmur-<pid>-*` unit for them, nothing is left afterwards, and doctor says the parent would be
+/// adopted because the user manager confirms it.
 #[test]
 fn twelve_launches_adopt_a_delegated_user_scope_as_parent() {
     let test = "twelve_launches_adopt_a_delegated_user_scope_as_parent";
@@ -479,12 +483,19 @@ fn twelve_launches_adopt_a_delegated_user_scope_as_parent() {
             read(&format!("{i}.out")),
             read(&format!("{i}.err"))
         );
-        let leaf = format!("{scope}/murmur-{pid}-p/murmur-supervisor");
+        let own = format!("{scope_path}/murmur-{pid}-p");
         assert!(
-            snapshots
-                .lines()
-                .any(|line| line.starts_with(&format!("{pid} ")) && line.ends_with(&leaf)),
-            "launch {i} (pid {pid}) never ran in .../{leaf}:\n{snapshots}"
+            snapshots.lines().any(|line| line == format!("dir {own}")),
+            "launch {i} (pid {pid}) never had {own}:\n{snapshots}"
+        );
+        let launcher = format!("{scope}/launcher");
+        let seen: Vec<&str> = snapshots
+            .lines()
+            .filter(|line| line.starts_with(&format!("{pid} ")))
+            .collect();
+        assert!(
+            !seen.is_empty() && seen.iter().all(|line| line.ends_with(&launcher)),
+            "launch {i} (pid {pid}) left .../{launcher}:\n{snapshots}"
         );
         assert!(
             !snapshots
@@ -494,6 +505,12 @@ fn twelve_launches_adopt_a_delegated_user_scope_as_parent() {
         );
     }
     assert_eq!(pids.len(), 12);
+    assert!(
+        !snapshots
+            .lines()
+            .any(|line| line.starts_with("supervisor ")),
+        "a supervisor leaf was created under an adopted parent:\n{snapshots}"
+    );
     assert_eq!(read("leftover.txt"), "", "left behind");
     let text = read("doctor.err");
     let block = cgroup_scope_block(&text);

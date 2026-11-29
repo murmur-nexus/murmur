@@ -3647,9 +3647,9 @@ impl ShellEnforcement {
     ///   join. The spawn writes the child's pid to it before the PID-namespace fork, so the relay
     ///   and the worker both land in it, and with it [`Self::nproc_bound`] leaves the task bound to
     ///   its `pids.max`. `mur`, its scope watchers and the session namespace's holders stay in
-    ///   `murmur-supervisor`; no worker ever joins the session cgroup. `None` (no scope required,
-    ///   or off Linux) joins nothing. No held-port observation, and no ownership of the runtime
-    ///   directory.
+    ///   the supervisor's cgroup (see [`crate::cgroup`]); no worker ever joins the session cgroup.
+    ///   `None` (no scope required, or off Linux) joins nothing. No held-port observation, and no
+    ///   ownership of the runtime directory.
     pub(crate) fn for_guest_worker(
         &self,
         closure: &WorkerGrantClosure,

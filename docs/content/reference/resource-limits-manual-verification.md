@@ -96,9 +96,10 @@ At launch, before any WASM is instantiated, if the capsule can spawn a subproces
 (`capabilities.shell.allow` or `capabilities.spawn.allow` is non-empty, or it has a WASM tool,
 driver or hook, each of which runs in a [guest worker](../concepts/guest-workers.md) process) the
 runtime first takes the [delegated parent](resource-limits.md#delegated-parent) it already sits
-in, when every check passes: it creates `<parent>/murmur-<pid>-p` (sweeping the parent's stale
-`murmur-<pid>-p` cgroups first only when that name already exists), moves itself and its guest
-workers in, and skips step 1 below. Below `user@<uid>.service` the parent passes the
+in, when every check passes: it creates `<parent>/murmur-<pid>-p` as its base without moving into
+it (sweeping the parent's stale `murmur-<pid>-p` cgroups first only when that name already
+exists), checks write and search permission on it, enables the controllers there, and skips steps 1
+to 3 below. Below `user@<uid>.service` the parent passes the
 delegation-boundary check (check 6) only when the systemd user manager confirms, over the session
 bus, that it is a unit of this user with `Delegate=yes`. When no parent is adopted, a `mur` that
 sits directly in such a confirmed unit, alone, takes that unit's cgroup as its
@@ -140,7 +141,7 @@ The resulting layout, with `mur` outside every declared limit (see
 
 | cgroup | Holds |
 |---|---|
-| `<base>/murmur-supervisor` | `mur`, its scope watchers, the session's network-namespace holders |
+| the launcher's cgroup under a delegated parent, otherwise `<base>/murmur-supervisor` | `mur`, its scope watchers, the session's network-namespace holders |
 | `<base>/murmur-<session_id>-<pid>-<n>` | shell commands, `murmur:process` programs and their descendants |
 | `<base>/murmur-<session_id>-workers-<pid>-<n>` | the `driver`, `tools` and `hooks` guest workers and their relays |
 
@@ -149,7 +150,8 @@ To check it on a running shell-granted capsule that declares `cgroup_memory_byte
 
 ```bash
 P=$(pgrep -n -x mur)
-cat /proc/$P/cgroup                    # expected: …/murmur-supervisor
+cat /proc/$P/cgroup                    # expected: …/murmur-supervisor, or the launcher's
+                                       #   cgroup under a delegated parent
 for w in $(pgrep -f "__guest-worker"); do cat /proc/$w/cgroup; done
 # expected: …/murmur-<session_id>-workers-<pid>-<n> for every worker
 W=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/$(pgrep -n -f "__guest-worker driver")/cgroup)
@@ -171,14 +173,14 @@ systemd-run --user --scope -q -p Delegate=yes -- \
     mur run --manifest murmur.yaml --task "Report and stop." & P=$!
     sleep 2; cat /proc/$P/cgroup; wait $P
     find /sys/fs/cgroup -name "murmur-*-p"'
-# expected: 0::/murmur-<pid>-p/murmur-supervisor while it runs (its guest workers in
-#   murmur-<pid>-p/murmur-<session_id>-workers-<pid>-<n>), the launch exits 0, and the
-#   final find prints nothing
+# expected: 0::/launcher while it runs (its guest workers in
+#   murmur-<pid>-p/murmur-<session_id>-workers-<pid>-<n>, and no murmur-supervisor anywhere),
+#   the launch exits 0, and the final find prints nothing
 ```
 
 Leave out the `subtree_control` write and the launch refuses with `E-RUN-012`, its reason ending
 in `; no delegated parent was adopted: parent does not enable memory,pids,cpu`. In a system unit
-the same confirmation is `cat /proc/<pid>/cgroup` of a running `mur`, from any terminal.
+the same confirmation is `ls -d <unit cgroup>/murmur-*-p` while a `mur` runs, from any terminal.
 
 A `mur` started directly in a [delegated user scope](resource-limits.md#delegated-scope), which
 the systemd user manager confirms, is checked with the session bus kept:

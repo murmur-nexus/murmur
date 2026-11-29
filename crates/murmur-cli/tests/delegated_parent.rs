@@ -324,22 +324,36 @@ impl Launch {
 /// Shell functions every script uses: `launch NAME` starts `mur run` of `$MANIFEST` in the
 /// background with its pid in `$OUT/NAME.pid`; `finish NAME` waits for it and writes its exit
 /// code; `snapshots` appends, every 50 ms until `$OUT/stop` exists, every `murmur-*` cgroup under
-/// the root, its children and `launcher` with its `populated` value to `$OUT/snap.txt`; `doctor`
+/// the root, its children and every child of `launcher` with its `populated` value, then
+/// `mur <pid> <cgroup>` for every launch still running, to `$OUT/snap.txt`; `doctor`
 /// runs `mur doctor --json` in the manifest's folder, its document in `$OUT/doctor.json`, its text
-/// in `$OUT/doctor.err` and its exit code in `$OUT/doctor.code`.
+/// in `$OUT/doctor.err` and its exit code in `$OUT/doctor.code`; `launcher_left` writes, a second
+/// after the launches, every process left in `launcher` but the script's shell tools to
+/// `$OUT/launcher-left.txt`.
 const FUNCTIONS: &str = r#"
 launch() { "$MUR" run --manifest "$MANIFEST" --task "do the thing" > "$OUT/$1.out" 2> "$OUT/$1.err" & echo $! > "$OUT/$1.pid"; }
 finish() { wait "$(cat "$OUT/$1.pid")"; echo $? > "$OUT/$1.code"; }
 snapshots() {
   while [ ! -e "$OUT/stop" ]; do
-    for d in /sys/fs/cgroup/murmur-* /sys/fs/cgroup/murmur-*/* /sys/fs/cgroup/launcher/murmur-*; do
+    for d in /sys/fs/cgroup/murmur-* /sys/fs/cgroup/murmur-*/* /sys/fs/cgroup/launcher/*; do
       [ -d "$d" ] && echo "$d $(grep populated "$d/cgroup.events")"
+    done
+    for f in "$OUT"/*.pid; do
+      [ -e "$f" ] && p=$(cat "$f") && c=$(sed -n 's/^0:://p' "/proc/$p/cgroup" 2>/dev/null) && [ -n "$c" ] && echo "mur $p $c"
     done
     echo ---
     sleep 0.05
   done >> "$OUT/snap.txt"
 }
 leftovers() { find /sys/fs/cgroup -name 'murmur-*' > "$OUT/leftover.txt"; }
+launcher_left() {
+  sleep 1
+  for p in $(cat /sys/fs/cgroup/launcher/cgroup.procs); do
+    [ "$p" = "$$" ] && continue
+    c=$(cat "/proc/$p/comm" 2>/dev/null) || continue
+    case "$c" in sh|cat|grep|sed|tr|cut|find|ls|sleep) ;; *) echo "$p $c" ;; esac
+  done > "$OUT/launcher-left.txt"
+}
 doctor() { (cd "$(dirname "$MANIFEST")" && "$MUR" doctor --json > "$OUT/doctor.json" 2> "$OUT/doctor.err"; echo $? > "$OUT/doctor.code"); }
 "#;
 
@@ -350,6 +364,7 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12; do launch $i; done
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do finish $i; done
 touch "$OUT/stop"; wait $SNAP
 leftovers
+launcher_left
 "#;
 
 fn script(body: &str) -> String {
@@ -367,10 +382,28 @@ fn adopted_pids(snapshots: &str) -> BTreeSet<u32> {
         .collect()
 }
 
+/// The cgroup of every `mur <pid> <cgroup>` line `snap.txt` saw, by pid.
+fn launch_cgroups(snapshots: &str) -> std::collections::BTreeMap<u32, BTreeSet<String>> {
+    let mut seen = std::collections::BTreeMap::<u32, BTreeSet<String>>::new();
+    for line in snapshots.lines() {
+        let mut fields = line.split(' ');
+        if fields.next() != Some("mur") {
+            continue;
+        }
+        if let (Some(pid), Some(cgroup)) =
+            (fields.next().and_then(|p| p.parse().ok()), fields.next())
+        {
+            seen.entry(pid).or_default().insert(cgroup.to_string());
+        }
+    }
+    seen
+}
+
 /// Twelve concurrent launches with no session bus, inside a parent that enables the controllers,
-/// each take the parent: every launch succeeds in a `murmur-<pid>-p` of its own, with its
-/// supervisor leaf and its session cgroup inside it, nothing is created in the wrapper's
-/// `launcher`, and nothing is left once they have exited.
+/// each take the parent: every launch succeeds with its session cgroup in a `murmur-<pid>-p` of
+/// its own, stays in the wrapper's `launcher` the whole run, no `murmur-supervisor` is created
+/// anywhere, nothing but processes is added to `launcher`, and nothing is left once they have
+/// exited.
 #[test]
 fn twelve_launches_adopt_the_parent_with_no_session_bus() {
     let test = "twelve_launches_adopt_the_parent_with_no_session_bus";
@@ -395,23 +428,41 @@ fn twelve_launches_adopt_the_parent_with_no_session_bus() {
     );
     let laid_out = pids.iter().any(|pid| {
         let own = format!("/sys/fs/cgroup/murmur-{pid}-p/");
-        snapshots
-            .lines()
-            .any(|line| line.starts_with(&format!("{own}murmur-supervisor ")))
-            && snapshots.lines().any(|line| {
-                line.starts_with(&format!("{own}murmur-ses_")) && line.ends_with("populated 1")
-            })
+        snapshots.lines().any(|line| {
+            line.starts_with(&format!("{own}murmur-ses_")) && line.ends_with("populated 1")
+        })
     });
     assert!(
         laid_out,
-        "no launch showed murmur-<pid>-p/murmur-supervisor beside a populated session cgroup:\n\
-         {snapshots}"
+        "no launch showed a populated session cgroup in its murmur-<pid>-p:\n{snapshots}"
     );
     assert!(
-        !snapshots.contains("/sys/fs/cgroup/launcher/murmur-"),
-        "a launch built its cgroups in the wrapper's launcher:\n{snapshots}"
+        !snapshots.contains("murmur-supervisor"),
+        "a launch created a supervisor leaf:\n{snapshots}"
     );
+    assert!(
+        !snapshots.contains("/sys/fs/cgroup/launcher/"),
+        "a launch built a cgroup in the wrapper's launcher:\n{snapshots}"
+    );
+    let cgroups = launch_cgroups(&snapshots);
+    assert_eq!(
+        cgroups.keys().copied().collect::<BTreeSet<_>>(),
+        pids,
+        "every launch was seen running:\n{snapshots}"
+    );
+    for (pid, seen) in &cgroups {
+        assert_eq!(
+            seen,
+            &BTreeSet::from(["/launcher".to_string()]),
+            "mur {pid} left the launcher's cgroup"
+        );
+    }
     assert_eq!(out.read("leftover.txt"), "", "left behind");
+    assert_eq!(
+        out.read("launcher-left.txt"),
+        "",
+        "processes left in launcher after every launch exited"
+    );
 }
 
 /// With the controllers left disabled for the parent's children every launch declines the parent,
@@ -503,15 +554,15 @@ fn a_declared_io_limit_needs_io_enabled_on_the_parent() {
 }
 
 /// Shell functions the killed-launch scripts add: `await_session NAME` waits up to a minute for
-/// launch `NAME`'s `murmur-<pid>-p` to hold a session cgroup; `kill_launch NAME` writes every pid
-/// in its tree to `$OUT/NAME.tree`, kills the launch with `SIGKILL` and reaps it; `alive NAME`
-/// appends every process of that tree but the launch that is still running and not a zombie to
-/// `$OUT/alive.txt`; `events NAME` copies its `murmur-<pid>-p`'s `cgroup.events` to
+/// launch `NAME`'s `murmur-<pid>-p` to hold a populated session cgroup; `kill_launch NAME` writes
+/// every pid in its tree to `$OUT/NAME.tree`, kills the launch with `SIGKILL` and reaps it;
+/// `alive NAME` appends every process of that tree but the launch that is still running and not a
+/// zombie to `$OUT/alive.txt`; `events NAME` copies its `murmur-<pid>-p`'s `cgroup.events` to
 /// `$OUT/NAME.events`.
 const KILLED: &str = r#"
 own() { echo "/sys/fs/cgroup/murmur-$(cat "$OUT/$1.pid")-p"; }
 await_session() {
-  n=0; until ls -d "$(own "$1")"/murmur-ses_* > /dev/null 2>&1 || [ $n -ge 1200 ]; do sleep 0.05; n=$((n+1)); done
+  n=0; until grep -qsx 'populated 1' "$(own "$1")"/murmur-ses_*/cgroup.events || [ $n -ge 1200 ]; do sleep 0.05; n=$((n+1)); done
 }
 kill_launch() {
   cat "$(own "$1")"/cgroup.procs "$(own "$1")"/*/cgroup.procs > "$OUT/$1.tree" 2>/dev/null
@@ -526,15 +577,20 @@ alive() {
 events() { cat "$(own "$1")/cgroup.events" > "$OUT/$1.events" 2>/dev/null; }
 "#;
 
-/// Whether launch `name`'s tree, written by `kill_launch`, held the launch itself: it reached its
-/// cgroups before it was killed.
+/// Whether launch `name`'s tree, written by `kill_launch`, held its capsule's processes and not
+/// the launch itself: the capsule reached its cgroups before the launch was killed, and `mur`
+/// stayed outside its own `murmur-<pid>-p`.
 fn assert_reached_its_cgroups(out: &Out, name: &str) {
     let launch = out.launch(name);
     let tree = out.read(&format!("{name}.tree"));
     assert!(
-        tree.lines().any(|pid| pid.trim() == launch.pid.to_string()),
-        "launch {name} never reached its cgroups: {tree:?}\n{}",
+        !tree.trim().is_empty(),
+        "launch {name} never populated its cgroups: {tree:?}\n{}",
         launch.all()
+    );
+    assert!(
+        !tree.lines().any(|pid| pid.trim() == launch.pid.to_string()),
+        "mur was inside its own murmur-<pid>-p: {tree:?}"
     );
 }
 
@@ -750,10 +806,122 @@ leftovers
     assert_eq!(out.read("leftover.txt"), "", "left behind");
 }
 
+/// Kills the held launch with `SIGKILL` once `$READY` (a shell condition over `$own`, its
+/// `murmur-<pid>-p`, polled with `$POLL` between tries) holds, after recording every pid in every
+/// `cgroup.procs` of the visible tree but the script's own shell in `$OUT/tree.txt`. Three seconds
+/// later it writes the recorded pids still alive and not zombies to `$OUT/alive.txt`, every
+/// process left in `launcher` that is not one of the script's shell tools to
+/// `$OUT/launcher-left.txt`, each capsule cgroup's `populated` line to `$OUT/capsule-events.txt`,
+/// then runs `$NEXT` to the end, records whether the killed launch's `murmur-<pid>-p` is still
+/// there in `$OUT/own-after-next.txt`, runs `mur cgroup sweep` and records the leftovers.
+const KILL_WHEN_READY: &str = r#"
+launch held; P=$(cat "$OUT/held.pid"); own=/sys/fs/cgroup/murmur-$P-p
+session_populated() {
+  for e in "$own"/murmur-ses_*/cgroup.events; do
+    case "$e" in *-workers-*) continue ;; esac
+    grep -qx 'populated 1' "$e" 2>/dev/null && return 0
+  done
+  return 1
+}
+until eval "$READY" || ! kill -0 "$P" 2>/dev/null; do $POLL; done
+for f in $(find /sys/fs/cgroup -name cgroup.procs); do cat "$f"; done 2>/dev/null | grep -vx "$$" > "$OUT/tree.txt"
+ls "$own" > "$OUT/own-at-kill.txt" 2>/dev/null
+kill -9 "$P"; wait "$P"
+sleep 3
+for p in $(cat "$OUT/tree.txt"); do
+  s=$(cut -d' ' -f3 "/proc/$p/stat" 2>/dev/null) && [ "$s" != Z ] && echo "$p $s $(tr '\0' ' ' < /proc/$p/cmdline)" >> "$OUT/alive.txt"
+done
+for p in $(cat /sys/fs/cgroup/launcher/cgroup.procs); do
+  [ "$p" = "$$" ] && continue
+  c=$(cat "/proc/$p/comm" 2>/dev/null) || continue
+  case "$c" in sh|cat|grep|sed|tr|cut|find|ls) ;; *) echo "$p $c" >> "$OUT/launcher-left.txt" ;; esac
+done
+for e in "$own"/*/cgroup.events; do [ -e "$e" ] && echo "$e $(grep populated "$e")"; done > "$OUT/capsule-events.txt"
+MANIFEST=$NEXT; launch next; finish next
+[ -d "$own" ] && echo present > "$OUT/own-after-next.txt"
+"$MUR" cgroup sweep > "$OUT/sweep.out" 2>&1
+leftovers
+"#;
+
+/// Runs [`KILL_WHEN_READY`] with `ready` and checks what it saw: the killed launch's recorded
+/// processes are gone, nothing of it stays in `launcher`, its capsule cgroups are empty, the next
+/// launch succeeds without touching the leftover (its own name is fresh), and `mur cgroup sweep`
+/// then removes it, leaving nothing behind.
+fn assert_a_killed_launch_leaves_no_process(ready: &str, poll: &str) -> Out {
+    let held = Capsule::new(60, "");
+    let next = Capsule::new(1, "");
+    let body = format!(
+        "READY='{ready}'\nPOLL='{poll}'\nNEXT={}\n{KILL_WHEN_READY}",
+        next.manifest.display()
+    );
+    let out = held.in_parent(ENABLE_CPU_MEMORY_PIDS, &script(&body));
+    let killed = out.launch("held");
+    assert!(
+        !out.read("tree.txt").trim().is_empty(),
+        "no process was recorded\n{}",
+        killed.all()
+    );
+    assert_eq!(
+        out.read("alive.txt"),
+        "",
+        "recorded processes alive 3 s after SIGKILL (at the kill murmur-{}-p held: {:?})",
+        killed.pid,
+        out.read("own-at-kill.txt")
+    );
+    assert_eq!(out.read("launcher-left.txt"), "", "left in launcher");
+    let events = out.read("capsule-events.txt");
+    assert!(
+        events.lines().all(|line| line.ends_with("populated 0")),
+        "{events}"
+    );
+    let second = out.launch("next");
+    assert_eq!(second.code, Some(0), "{}", second.all());
+    assert_eq!(
+        out.read("own-after-next.txt").trim(),
+        "present",
+        "the next launch listed the parent though its own name was fresh"
+    );
+    assert_eq!(
+        out.read("leftover.txt"),
+        "",
+        "left behind after mur cgroup sweep: {}",
+        out.read("sweep.out")
+    );
+    out
+}
+
+/// A launch killed with `SIGKILL` while its session cgroup holds the capsule's held command
+/// leaves no process behind: not in its capsule cgroups and not beside `mur` in `launcher`.
+#[test]
+fn a_launch_killed_mid_session_leaves_no_process() {
+    let test = "a_launch_killed_mid_session_leaves_no_process";
+    if skip(test) {
+        return;
+    }
+    let out = assert_a_killed_launch_leaves_no_process("session_populated", "sleep 0.05");
+    assert!(
+        out.read("own-at-kill.txt").contains("murmur-ses_"),
+        "killed before the session started: {:?}",
+        out.read("own-at-kill.txt")
+    );
+}
+
+/// A launch killed with `SIGKILL` as soon as its `murmur-<pid>-p` appears, while it is still
+/// staging, leaves no process behind either.
+#[test]
+fn a_launch_killed_while_staging_leaves_no_process() {
+    let test = "a_launch_killed_while_staging_leaves_no_process";
+    if skip(test) {
+        return;
+    }
+    // No sleep between tries: the kill lands within microseconds of the directory appearing.
+    assert_a_killed_launch_leaves_no_process("[ -d $own ]", ":");
+}
+
 /// Under an adopted parent the declared limits land on the session cgroup and the guest-worker
-/// cgroup exactly as under a systemd scope, `murmur-<pid>-p` itself carries none, the launch sits
-/// in `murmur-<pid>-p/murmur-supervisor` and its guest workers in
-/// `murmur-<pid>-p/murmur-<session>-workers-<pid>-<n>`.
+/// cgroup exactly as under a systemd scope, `murmur-<pid>-p` itself carries none, the launch stays
+/// in the wrapper's `launcher`, in neither capsule cgroup, and its guest workers sit in
+/// `murmur-<pid>-p/murmur-<session>-workers-<pid>-<n>`, none in `launcher`.
 #[test]
 fn declared_limits_land_on_the_session_cgroup_under_an_adopted_parent() {
     let test = "declared_limits_land_on_the_session_cgroup_under_an_adopted_parent";
@@ -776,9 +944,10 @@ for p in $(cat "$W/cgroup.procs"); do
 done
 cat "$own/memory.max" > "$OUT/own.memory.max"; cat "$own/pids.max" > "$OUT/own.pids.max"
 sed -n 's/^0:://p' "/proc/$P/cgroup" > "$OUT/held.cgroup"
-for p in $(cat "$own/murmur-supervisor/cgroup.procs"); do
-  echo "$p $(tr '\0' ' ' < /proc/$p/cmdline)" >> "$OUT/supervisor.txt"
+for p in $(cat /sys/fs/cgroup/launcher/cgroup.procs); do
+  echo "$p $(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" >> "$OUT/launcher.txt"
 done
+cat "$S/cgroup.procs" > "$OUT/ses.procs"
 finish held
 leftovers
 "#;
@@ -792,24 +961,29 @@ leftovers
     assert_eq!(out.read("workers.pids.max").trim(), "64");
     assert_eq!(out.read("own.memory.max").trim(), "max");
     assert_eq!(out.read("own.pids.max").trim(), "max");
-    assert_eq!(
-        out.read("held.cgroup").trim(),
-        format!("/murmur-{}-p/murmur-supervisor", launch.pid)
-    );
-    let supervisor = out.read("supervisor.txt");
-    let workers = supervisor
+    assert_eq!(out.read("held.cgroup").trim(), "/launcher");
+    let launcher = out.read("launcher.txt");
+    let workers = launcher
         .lines()
         .filter(|line| line.contains("__guest-worker"))
         .count();
     assert!(
-        supervisor
+        launcher
             .lines()
             .any(|line| line.starts_with(&format!("{} ", launch.pid))),
-        "{supervisor}"
+        "{launcher}"
     );
-    assert_eq!(
-        workers, 0,
-        "a guest worker in the supervisor leaf:\n{supervisor}"
+    assert_eq!(workers, 0, "a guest worker in the launcher:\n{launcher}");
+    let session = out.read("ses.procs");
+    assert!(
+        !session.trim().is_empty(),
+        "nothing ran in the session cgroup"
+    );
+    assert!(
+        !session
+            .lines()
+            .any(|pid| pid.trim() == launch.pid.to_string()),
+        "mur in the session cgroup:\n{session}"
     );
     let in_workers = out.read("workers.txt");
     assert!(

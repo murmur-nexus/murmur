@@ -3,10 +3,10 @@
 //! When `mur` already sits in a cgroup whose parent is a delegated subtree its own uid owns — a
 //! system unit with `Delegate=yes` and `User=` whose launcher moved itself into a leaf, or a
 //! cgroup namespace rooted at a delegated cgroup — the parent is where the runtime's cgroups can
-//! go directly. [`adopt`] creates `<parent>/murmur-<pid>-p`, moves this process and its live
-//! companions into it, and from there [`super::probe_delegation`] and
-//! [`super::enable_controllers`] find it as the delegated base exactly as they find a systemd
-//! scope.
+//! go directly. [`adopt`] creates `<parent>/murmur-<pid>-p` for the capsule's session and
+//! guest-worker cgroups and never moves this process: `mur` stays in the cgroup its launcher
+//! started it in, a sibling of `murmur-<pid>-p`, so nothing of it is ever in a cgroup the launch
+//! removes. [`super::delegated_base`] takes the created directory as the base.
 //!
 //! [`decide`] is the whole fail-closed decision, over [`ParentFacts`] read by
 //! [`read_parent_facts_from`] and [`super::host_setup::read_host_facts`]: every check must pass,
@@ -21,13 +21,13 @@
 //! there is no parent to adopt, but its own cgroup is a delegated scope: [`decide_own_scope`]
 //! adopts it with no `mkdir` at all, and the base is found exactly as a joined transient scope is.
 //!
-//! A launch never lists the parent on its way in: it creates its own name and moves in. What
-//! launches leave behind is removed four ways:
+//! A launch never lists the parent on its way in: it creates its own name and never enters it.
+//! What launches leave behind is removed four ways:
 //!
 //! | Remover | Removes |
 //! |---|---|
 //! | the exit hook [`adopt`] registers | the process's own `murmur-<pid>-p` |
-//! | [`sweep_stale`], run by an adoption whose own name already exists | every empty `murmur-<pid>-p` of a gone launch, the stale own name among them |
+//! | [`sweep_stale`], run by a launch whose own name already exists | every empty `murmur-<pid>-p` of a gone launch, the stale own name among them |
 //! | [`sweep_stale`], run by `mur cgroup sweep` | every empty `murmur-<pid>-p` of a gone launch |
 //! | the unit's stop | whatever is left when the unit ends |
 //!
@@ -87,8 +87,8 @@ pub(super) struct ParentFacts {
 /// [`super::delegated_base`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ParentAdoption {
-    /// This process (and its live companions) moved into this `<parent>/murmur-<pid>-p`; the exit
-    /// hook is registered.
+    /// This `<parent>/murmur-<pid>-p` was created for the capsule's cgroups and the exit hook is
+    /// registered. The process is where it was.
     Adopted(PathBuf),
     /// No parent was adopted, but this process's own cgroup, at this absolute path, is a delegated
     /// scope of this user's systemd user manager: the base is that cgroup, found by
@@ -569,11 +569,11 @@ fn pid_alive(pid: u32) -> bool {
 /// `/proc/<pid>` entry, and the one named for `stale_own`, which the adoption that passes it knows
 /// is stale though its own process is alive.
 ///
-/// A directory named for a live pid is skipped, so a launch that has created its directory but not
-/// yet moved in is never touched. A populated cgroup refuses `rmdir` with `EBUSY` and is left: the
-/// sweep writes no control file, so it neither kills nor moves another launch's processes. A
-/// missing or unreadable parent gives an empty report; the `ENOENT` of two sweeps removing the
-/// same directory counts as removed.
+/// A directory named for a live pid is skipped, so a running launch's directory is never touched,
+/// and no other name is ever matched: the launcher's cgroup and a `murmur-supervisor` leaf are left
+/// alone. A populated cgroup refuses `rmdir` with `EBUSY` and is left: the sweep writes no control
+/// file, so it neither kills nor moves another launch's processes. A missing or unreadable parent
+/// gives an empty report; the `ENOENT` of two sweeps removing the same directory counts as removed.
 pub(super) fn sweep_stale(parent: &Path, stale_own: Option<u32>) -> SweepReport {
     let mut report = SweepReport::default();
     for (path, pid) in launch_cgroups(parent) {
@@ -605,28 +605,26 @@ pub(super) fn stale_launch_cgroups(parent: &Path) -> Vec<PathBuf> {
     stale
 }
 
-/// What the exit hook needs: which process adopted, the cgroup it came from and the one it made.
+/// What the exit hook needs: which process created the launch cgroup, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExitRecord {
-    /// The adopting process; the hook does nothing in any other.
+    /// The process that created `own`; the hook does nothing in any other.
     pid: u32,
-    /// The cgroup the process left, which it moves back into before killing its own.
-    origin: PathBuf,
-    /// `<parent>/murmur-<pid>-p`.
+    /// `<parent>/murmur-<pid>-p`, which holds only capsule cgroups, never this process.
     own: PathBuf,
 }
 
-/// The adoption the exit hook releases. Set once, by [`adopt`].
+/// The launch cgroup the exit hook releases. Set once, by [`adopt`].
 static EXIT_RECORD: OnceLock<ExitRecord> = OnceLock::new();
 
-/// Creates `<parent>/murmur-<own_pid>-p` and moves `own_pid`, then every live one of
-/// `companions`, into it. Returns the created directory, or the decline reason after removing what
-/// it created.
+/// Creates `<parent>/murmur-<own_pid>-p`, writing no pid into it: the launch stays in the cgroup it
+/// started in, and only the capsule cgroups built inside receive processes. Returns the created
+/// directory, or the reason it could not be created.
 ///
 /// The parent is listed only when the own name already exists: a dead launch with the same pid
 /// left it, so the whole parent is swept ([`sweep_stale`], the own name treated as stale) before
 /// the one retry of the `mkdir`.
-fn take_parent(parent: &Path, own_pid: u32, companions: &[u32]) -> Result<PathBuf, String> {
+fn take_parent(parent: &Path, own_pid: u32) -> Result<PathBuf, String> {
     let own = parent.join(own_cgroup_name(own_pid));
     let created = match std::fs::create_dir(&own) {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -649,41 +647,28 @@ fn take_parent(parent: &Path, own_pid: u32, companions: &[u32]) -> Result<PathBu
         std::fs::create_dir(&own)
             .map_err(|error| format!("could not create {}: {error}", own.display()))?;
     }
-    if let Err(error) = super::write_existing(&own.join("cgroup.procs"), &format!("{own_pid}\n")) {
-        let _ = std::fs::remove_dir(&own);
-        return Err(format!("could not move into {}: {error}", own.display()));
-    }
-    for pid in companions {
-        if pid_alive(*pid) {
-            // A companion that exited meanwhile has nothing to move.
-            let _ = super::write_existing(&own.join("cgroup.procs"), &format!("{pid}\n"));
-        }
-    }
     Ok(own)
 }
 
 /// Adopts the delegated parent `facts` describe, else this process's own cgroup as its delegated
 /// scope, else declines with the reason why.
 ///
-/// The parent: [`decide`], then [`take_parent`]'s `mkdir` of `murmur-<pid>-p` and the move of this
-/// process and the live `companions` into it; on adoption the exit hook is registered. The own
-/// cgroup: [`decide_own_scope`], which creates and moves nothing. The decline is the parent's
-/// reason, joined with the own cgroup's ([`combined_decline`]).
+/// The parent: [`decide`], then [`take_parent`]'s `mkdir` of `murmur-<pid>-p`; on adoption the exit
+/// hook is registered, and this process is never moved. The own cgroup: [`decide_own_scope`],
+/// which creates and moves nothing; `companions` are the guest-worker processes it may hold beside
+/// this process. The decline is the parent's reason, joined with the own cgroup's
+/// ([`combined_decline`]).
 pub(super) fn adopt(
     facts: &ParentFacts,
     declares_io_limit: bool,
     companions: &[u32],
 ) -> ParentAdoption {
     let pid = std::process::id();
-    let parent_reason = match (
-        decide(facts, declares_io_limit),
-        facts.unified_path.as_deref(),
-    ) {
-        (Ok(parent), Some(unified_path)) => match take_parent(&parent, pid, companions) {
+    let parent_reason = match decide(facts, declares_io_limit) {
+        Ok(parent) => match take_parent(&parent, pid) {
             Ok(own) => {
                 let record = ExitRecord {
                     pid,
-                    origin: under_mount(&facts.mount, unified_path),
                     own: own.clone(),
                 };
                 if EXIT_RECORD.set(record).is_ok() {
@@ -693,8 +678,7 @@ pub(super) fn adopt(
             }
             Err(reason) => reason,
         },
-        (Ok(_), None) => "no cgroup v2 unified hierarchy".to_string(),
-        (Err(reason), _) => reason,
+        Err(reason) => reason,
     };
     match decide_own_scope(facts, declares_io_limit, pid, companions) {
         Ok(scope) => ParentAdoption::OwnScope(scope),
@@ -711,29 +695,21 @@ fn register_exit_hook() {
     let _ = unsafe { libc::atexit(release_at_exit) };
 }
 
-/// The exit hook: releases the adoption [`EXIT_RECORD`] holds, in the process that adopted only.
+/// The exit hook: releases the launch cgroup [`EXIT_RECORD`] holds, in the process that created it
+/// only.
 extern "C" fn release_at_exit() {
     if let Some(record) = EXIT_RECORD.get() {
         release(record, std::process::id());
     }
 }
 
-/// Moves `current_pid` back into the cgroup it came from, kills what is left in its
-/// `murmur-<pid>-p`, waits up to [`RELEASE_DEADLINE`] for it to empty and removes it depth first.
+/// Kills what is left in `murmur-<pid>-p`, waits up to [`RELEASE_DEADLINE`] for it to empty and
+/// removes it depth first. Writes no `cgroup.procs`: this process was never inside.
 ///
-/// Does nothing unless `current_pid` is the adopter, so a forked child that calls `exit` leaves
-/// the adopter's cgroups alone. When the origin is gone or the move back fails nothing is killed,
-/// since this process is still inside, and the directory is left for a sweep or the unit's stop.
+/// Does nothing unless `current_pid` created the directory, so a forked child that calls `exit`
+/// leaves the launch's cgroups alone.
 fn release(record: &ExitRecord, current_pid: u32) {
     if current_pid != record.pid {
-        return;
-    }
-    if super::write_existing(
-        &record.origin.join("cgroup.procs"),
-        &format!("{current_pid}\n"),
-    )
-    .is_err()
-    {
         return;
     }
     match super::write_existing(&record.own.join("cgroup.kill"), "1") {
@@ -897,7 +873,7 @@ mod tests {
 
     #[test]
     fn a_launch_nested_in_an_adopted_launch_is_not_a_delegation_boundary() {
-        for leaf in ["murmur-supervisor", "murmur-ses_abc-0"] {
+        for leaf in ["murmur-ses_abc-0", "murmur-ses_abc-workers-0"] {
             let facts = ParentFacts {
                 unified_path: Some(format!("/system.slice/launch.service/murmur-4242-p/{leaf}")),
                 grandparent_owner: Some(UID),
@@ -1462,6 +1438,17 @@ mod tests {
         std::fs::create_dir_all(root.join(relative)).unwrap();
     }
 
+    /// Names beside the launch cgroups that no sweep touches: the launcher's cgroup, a supervisor
+    /// leaf, and near misses of `murmur-<digits>-p`.
+    const UNTOUCHED: [&str; 6] = [
+        "launcher",
+        "murmur-supervisor",
+        "murmur-x-p",
+        "murmur-12-q",
+        "murmur-12",
+        "murmur--p",
+    ];
+
     #[test]
     fn sweep_removes_only_empty_trees_of_gone_launches_and_its_own() {
         let parent = tempfile::TempDir::new().unwrap();
@@ -1470,13 +1457,13 @@ mod tests {
         let live = std::os::unix::process::parent_id();
         let own = std::process::id();
         let busy = dead_pid();
-        mkdirs(root, &format!("murmur-{dead}-p/murmur-supervisor"));
+        mkdirs(root, &format!("murmur-{dead}-p/murmur-ses_y-0"));
         mkdirs(root, &format!("murmur-{dead}-p/murmur-ses_x-0"));
-        mkdirs(root, &format!("murmur-{live}-p/murmur-supervisor"));
-        mkdirs(root, &format!("murmur-{own}-p/murmur-supervisor"));
+        mkdirs(root, &format!("murmur-{live}-p/murmur-ses_y-0"));
+        mkdirs(root, &format!("murmur-{own}-p/murmur-ses_y-0"));
         mkdirs(root, &format!("murmur-{busy}-p"));
         std::fs::write(root.join(format!("murmur-{busy}-p/cgroup.procs")), "1\n").unwrap();
-        for untouched in ["launcher", "murmur-x-p", "murmur-12-q", "murmur-12"] {
+        for untouched in UNTOUCHED {
             mkdirs(root, untouched);
         }
 
@@ -1485,10 +1472,10 @@ mod tests {
         assert!(!root.join(format!("murmur-{dead}-p")).exists());
         assert!(!root.join(format!("murmur-{own}-p")).exists());
         assert!(root
-            .join(format!("murmur-{live}-p/murmur-supervisor"))
+            .join(format!("murmur-{live}-p/murmur-ses_y-0"))
             .is_dir());
         assert!(root.join(format!("murmur-{busy}-p/cgroup.procs")).is_file());
-        for untouched in ["launcher", "murmur-x-p", "murmur-12-q", "murmur-12"] {
+        for untouched in UNTOUCHED {
             assert!(root.join(untouched).is_dir(), "{untouched}");
         }
     }
@@ -1510,11 +1497,9 @@ mod tests {
         let dead = dead_pid();
         mkdirs(root, &format!("murmur-{dead}-p/murmur-supervisor"));
 
-        // A temp directory has no `cgroup.procs`, so the call declines at the move, after the
-        // point under test: the `mkdir` succeeded and nothing listed the parent.
-        let reason = take_parent(root, std::process::id(), &[]).expect_err("declined");
+        let own = take_parent(root, std::process::id()).expect("created");
 
-        assert!(reason.starts_with("could not move into "), "{reason}");
+        assert!(own.is_dir());
         assert!(root
             .join(format!("murmur-{dead}-p/murmur-supervisor"))
             .is_dir());
@@ -1538,13 +1523,15 @@ mod tests {
         mkdirs(root, "murmur-abc-p");
         std::fs::write(root.join(format!("murmur-{file_named}-p")), "").unwrap();
 
-        // The retried `mkdir` succeeds and the move then declines on a temp directory, removing
-        // the directory it created.
-        let reason = take_parent(root, own, &[]).expect_err("declined");
+        let created = take_parent(root, own).expect("created");
 
-        assert!(reason.starts_with("could not move into "), "{reason}");
+        assert_eq!(created, root.join(format!("murmur-{own}-p")));
+        assert_eq!(
+            std::fs::read_dir(&created).unwrap().count(),
+            0,
+            "a fresh own cgroup"
+        );
         assert!(!root.join(format!("murmur-{dead}-p")).exists());
-        assert!(!root.join(format!("murmur-{own}-p")).exists());
         assert!(root
             .join(format!("murmur-{live}-p/murmur-supervisor"))
             .is_dir());
@@ -1619,16 +1606,17 @@ mod tests {
         );
     }
 
-    /// A tree with an origin cgroup whose `cgroup.procs` and an own cgroup whose `cgroup.kill`
-    /// are plain files, so what the hook wrote can be read back.
+    /// A launcher cgroup and an own cgroup whose `cgroup.procs` and `cgroup.kill` are plain files,
+    /// so what the hook wrote can be read back.
     fn release_tree(root: &Path) -> ExitRecord {
         mkdirs(root, "launcher");
-        mkdirs(root, "murmur-1-p/murmur-supervisor");
+        mkdirs(root, "murmur-1-p/murmur-ses_x-0");
+        mkdirs(root, "murmur-1-p/murmur-ses_x-workers-0");
         std::fs::write(root.join("launcher/cgroup.procs"), "").unwrap();
+        std::fs::write(root.join("murmur-1-p/cgroup.procs"), "").unwrap();
         std::fs::write(root.join("murmur-1-p/cgroup.kill"), "").unwrap();
         ExitRecord {
             pid: std::process::id(),
-            origin: root.join("launcher"),
             own: root.join("murmur-1-p"),
         }
     }
@@ -1641,64 +1629,81 @@ mod tests {
         release(&record, record.pid + 1);
 
         assert_eq!(
-            std::fs::read_to_string(record.origin.join("cgroup.procs")).unwrap(),
-            ""
-        );
-        assert_eq!(
             std::fs::read_to_string(record.own.join("cgroup.kill")).unwrap(),
             ""
         );
-        assert!(record.own.join("murmur-supervisor").is_dir());
+        assert!(record.own.join("murmur-ses_x-0").is_dir());
+        assert!(record.own.join("murmur-ses_x-workers-0").is_dir());
     }
 
+    /// The hook kills the launch cgroup unconditionally and moves nothing: no `cgroup.procs`
+    /// anywhere is written, the launcher's included.
     #[test]
-    fn release_leaves_the_tree_when_the_origin_is_gone() {
-        let parent = tempfile::TempDir::new().unwrap();
-        let record = release_tree(parent.path());
-        std::fs::remove_file(record.origin.join("cgroup.procs")).unwrap();
-        std::fs::remove_dir(&record.origin).unwrap();
-
-        release(&record, record.pid);
-
-        assert_eq!(
-            std::fs::read_to_string(record.own.join("cgroup.kill")).unwrap(),
-            "",
-            "nothing is killed while this process may still be inside"
-        );
-        assert!(record.own.join("murmur-supervisor").is_dir());
-    }
-
-    #[test]
-    fn release_moves_back_kills_and_removes_what_it_can() {
+    fn release_kills_and_removes_without_moving() {
         let parent = tempfile::TempDir::new().unwrap();
         let record = release_tree(parent.path());
 
         release(&record, record.pid);
 
-        assert_eq!(
-            std::fs::read_to_string(record.origin.join("cgroup.procs")).unwrap(),
-            format!("{}\n", record.pid)
-        );
         assert_eq!(
             std::fs::read_to_string(record.own.join("cgroup.kill")).unwrap(),
             "1"
         );
-        // On cgroupfs the control files go with the directory; here the plain file keeps it, and
-        // the empty child is gone.
-        assert!(!record.own.join("murmur-supervisor").exists());
+        for procs in ["launcher/cgroup.procs", "murmur-1-p/cgroup.procs"] {
+            assert_eq!(
+                std::fs::read_to_string(parent.path().join(procs)).unwrap(),
+                "",
+                "{procs} was written"
+            );
+        }
+        // On cgroupfs the control files go with the directory; here the plain files keep it, and
+        // the empty children are gone.
+        assert!(!record.own.join("murmur-ses_x-0").exists());
+        assert!(!record.own.join("murmur-ses_x-workers-0").exists());
     }
 
+    /// Without `cgroup.kill` the hook freezes and kills instead, and still removes the tree.
     #[test]
-    fn a_failed_move_removes_the_directory_it_created() {
+    fn release_without_cgroup_kill_removes_the_tree() {
         let parent = tempfile::TempDir::new().unwrap();
-        // No `cgroup.procs` appears in a plain directory, so the move fails with ENOENT.
-        let reason = take_parent(parent.path(), std::process::id(), &[]).expect_err("declined");
-        let own = parent.path().join(own_cgroup_name(std::process::id()));
-        assert!(
-            reason.starts_with(&format!("could not move into {}: ", own.display())),
-            "{reason}"
+        let root = parent.path();
+        mkdirs(root, "murmur-1-p/murmur-ses_x-0");
+        let record = ExitRecord {
+            pid: std::process::id(),
+            own: root.join("murmur-1-p"),
+        };
+
+        release(&record, record.pid);
+
+        assert!(!record.own.exists());
+    }
+
+    /// The launch cgroup is created and nothing is written into it: in a plain directory a write
+    /// to `cgroup.procs` would leave a file behind.
+    #[test]
+    fn take_parent_creates_the_launch_cgroup_and_moves_nothing_into_it() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let own_pid = std::process::id();
+        let own = take_parent(parent.path(), own_pid).expect("created");
+        assert_eq!(own, parent.path().join(format!("murmur-{own_pid}-p")));
+        assert!(own.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&own).unwrap().count(),
+            0,
+            "no file was written into {}",
+            own.display()
         );
-        assert!(!own.exists());
+        assert!(!own.join("murmur-supervisor").exists());
+    }
+
+    /// A stale directory of this pid left by an earlier launch is replaced by an empty one.
+    #[test]
+    fn take_parent_replaces_a_stale_directory_of_its_own_pid() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let own_pid = std::process::id();
+        mkdirs(parent.path(), &format!("murmur-{own_pid}-p/murmur-ses_x-0"));
+        let own = take_parent(parent.path(), own_pid).expect("created");
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
     }
 
     #[test]
@@ -1707,7 +1712,7 @@ mod tests {
         let own = parent.path().join(own_cgroup_name(std::process::id()));
         std::fs::create_dir(&own).unwrap();
         std::fs::write(own.join("held"), "").unwrap();
-        let reason = take_parent(parent.path(), std::process::id(), &[]).expect_err("declined");
+        let reason = take_parent(parent.path(), std::process::id()).expect_err("declined");
         assert!(
             reason.starts_with(&format!(
                 "{} already exists and could not be removed: ",
@@ -1720,12 +1725,8 @@ mod tests {
 
     #[test]
     fn a_failed_create_names_the_path() {
-        let reason = take_parent(
-            Path::new("/nonexistent/murmur-parent"),
-            std::process::id(),
-            &[],
-        )
-        .expect_err("declined");
+        let reason = take_parent(Path::new("/nonexistent/murmur-parent"), std::process::id())
+            .expect_err("declined");
         assert!(
             reason.starts_with(&format!(
                 "could not create /nonexistent/murmur-parent/murmur-{}-p: ",
