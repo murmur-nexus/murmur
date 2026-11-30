@@ -1263,9 +1263,40 @@ fn trace_records_on_failure_refuses_observability_eval() {
     drop(f.project);
 }
 
-/// A run that succeeds under `on_failure` leaves its `--output` file and nothing else: no records
-/// directory (the group stays), the `--workdir` folder untouched, and without `--workdir` no
-/// created work folder (the folder holding it stays).
+/// The records root, `$HOME/.murmur/records`, of a test's scratch home.
+fn records_root(home: &Path) -> PathBuf {
+    home.join(".murmur/records")
+}
+
+/// Files and directories strictly beneath `home`'s records root, counted without following a
+/// link. The root itself must exist.
+fn below_records_root(home: &Path) -> (u64, u64) {
+    let root = records_root(home);
+    assert!(root.is_dir(), "{} stays", root.display());
+    let size = records_size(&root);
+    (size.files, size.dirs)
+}
+
+/// Every directory from `records`, a session's records directory, up to and including the
+/// records root, is a directory and not a link.
+fn assert_chain_kept(home: &Path, records: &Path) {
+    let root = records_root(home);
+    assert!(records.starts_with(&root), "{}", records.display());
+    let mut level = records.to_path_buf();
+    loop {
+        let meta =
+            fs::symlink_metadata(&level).unwrap_or_else(|err| panic!("{}: {err}", level.display()));
+        assert!(meta.is_dir(), "{} is a directory", level.display());
+        if level == root {
+            break;
+        }
+        level.pop();
+    }
+}
+
+/// A run that succeeds under `on_failure` leaves its `--output` file and nothing else: nothing
+/// beneath the records root, the `--workdir` folder untouched, and without `--workdir` no created
+/// work folder (the folder holding it stays).
 #[test]
 fn trace_records_on_failure_success_leaves_only_the_output_file() {
     // With --workdir.
@@ -1277,7 +1308,11 @@ fn trace_records_on_failure_success_leaves_only_the_output_file() {
     assert!(stdout.contains("status:  ok"), "{stdout}");
     assert_eq!(fs::read_to_string(&answer).unwrap().trim_end(), "reply 0");
     assert!(sessions(&f.sessions_root()).is_empty());
-    assert!(f.sessions_root().is_dir(), "the records group stays");
+    assert_eq!(
+        below_records_root(f.home.path()),
+        (0, 0),
+        "nothing below the records root"
+    );
     assert_eq!(f.work_folder_entries(), ["operator.txt"]);
     assert_eq!(
         fs::read_to_string(f.workdir.path().join("operator.txt")).unwrap(),
@@ -1299,7 +1334,7 @@ fn trace_records_on_failure_success_leaves_only_the_output_file() {
         "{ready}"
     );
     assert!(sessions(&f.sessions_root()).is_empty());
-    assert!(f.sessions_root().is_dir());
+    assert_eq!(below_records_root(f.home.path()), (0, 0));
     drop(f.project);
 
     // Without --workdir: the runtime creates `<manifest-dir>/workdir/<id>` and the run removes it.
@@ -1334,8 +1369,68 @@ fn trace_records_on_failure_success_leaves_only_the_output_file() {
     );
     let group = common::records_group(f.home.path(), &workdirs);
     assert!(sessions(&group).is_empty(), "{:?}", sessions(&group));
-    assert!(group.is_dir(), "the records group stays");
+    assert!(!group.exists(), "the emptied records group goes");
+    assert_eq!(below_records_root(f.home.path()), (0, 0));
     assert!(runtime_sessions(&f).is_empty());
+    drop(f.project);
+}
+
+/// Five successful `on_failure` launches in one `$HOME` — two sharing a `--workdir`, two with a
+/// `--workdir` each, one with none — leave no file and no directory beneath the records root
+/// after each launch, while every `--output` holds its answer.
+#[test]
+fn trace_records_on_failure_success_leaves_nothing_in_the_records_tree() {
+    let f = Fixture::new(responses(5), ON_FAILURE);
+    let second = tempfile::tempdir().unwrap();
+    let third = tempfile::tempdir().unwrap();
+    let workdirs: [Option<&Path>; 5] = [
+        Some(f.workdir.path()),
+        Some(f.workdir.path()),
+        Some(second.path()),
+        Some(third.path()),
+        None,
+    ];
+    for (launch, workdir) in workdirs.into_iter().enumerate() {
+        let answer = f.project.path().join(format!("answer-{launch}.txt"));
+        let assert = match workdir {
+            Some(workdir) => run_manifest(
+                &f.home,
+                &f.manifest,
+                workdir,
+                &["--output", answer.to_str().unwrap()],
+            ),
+            None => {
+                let mut cmd = Command::cargo_bin("mur").unwrap();
+                cmd.env("HOME", f.home.path());
+                cmd.args([
+                    "run",
+                    "--manifest",
+                    f.manifest.to_str().unwrap(),
+                    "--task",
+                    TASK_TEXT,
+                    "--output",
+                    answer.to_str().unwrap(),
+                ])
+                .assert()
+            }
+        };
+        let stdout = stdout_of(assert.success());
+        assert!(stdout.contains("status:  ok"), "launch {launch}: {stdout}");
+        assert_eq!(
+            fs::read_to_string(&answer).unwrap().trim_end(),
+            format!("reply {launch}"),
+            "launch {launch}"
+        );
+        assert_eq!(
+            below_records_root(f.home.path()),
+            (0, 0),
+            "launch {launch}: {:?}",
+            records_size(&records_root(f.home.path())).entries
+        );
+    }
+    let created = f.project.path().join("workdir");
+    assert!(created.is_dir(), "<manifest-dir>/workdir stays");
+    assert!(sessions(&created).is_empty(), "{:?}", sessions(&created));
     drop(f.project);
 }
 
@@ -1438,6 +1533,7 @@ fn trace_records_on_failure_failure_keeps_the_full_record() {
         );
         assert_sealed_and_verified(&f, &kept);
         assert_sealed_and_verified(&f, &full);
+        assert_chain_kept(f.home.path(), &kept);
 
         let shown = trace_show(&f, &kept);
         let line = shown
@@ -1496,6 +1592,7 @@ fn trace_records_on_failure_killed_keeps_the_record_so_far() {
     child.wait().unwrap();
 
     assert!(records.is_dir(), "the killed session keeps its record");
+    assert_chain_kept(f.home.path(), &records);
     let events: Vec<Value> = fs::read_to_string(records.join("trace.jsonl"))
         .unwrap()
         .lines()
@@ -1559,6 +1656,14 @@ fn trace_records_bytes_per_launch() {
             added.len(),
             removed.len()
         );
+        if level == "on_failure" {
+            assert_eq!(
+                (after.files, after.dirs),
+                (0, 0),
+                "on_failure leaves nothing beneath the records root: {:?}",
+                after.entries
+            );
+        }
         growth.push((level, apparent, files, dirs));
         drop(f.project);
     }
@@ -1577,4 +1682,203 @@ fn trace_records_bytes_per_launch() {
         (0, 0, 0),
         "on_failure adds nothing to the records tree"
     );
+}
+
+/// A scratch `$HOME` with the fixture driver published, and an `on_failure` capsule manifest per
+/// server in a project directory of its own.
+struct SharedHome {
+    home: TempDir,
+    _artifacts: TempDir,
+    projects: TempDir,
+    workdir: TempDir,
+}
+
+impl SharedHome {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let artifacts = tempfile::tempdir().unwrap();
+        let driver = common::create_driver_artifact(
+            artifacts.path(),
+            DRIVER_NAME,
+            DRIVER_VERSION,
+            &common::fixture_path("drivers/anthropic/driver/murmur-driver-anthropic.wasm"),
+        );
+        common::publish_local(&home, &driver).success();
+        Self {
+            home,
+            _artifacts: artifacts,
+            projects: tempfile::tempdir().unwrap(),
+            workdir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// An `on_failure` manifest against `server` in the project directory `name`.
+    fn manifest(&self, name: &str, server: &common::ScriptedServer) -> PathBuf {
+        let dir = self.projects.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        write_manifest(&dir, CAPSULE_NAME, &server.endpoint, ON_FAILURE)
+    }
+
+    /// `mur run` of `manifest` with the shared `--workdir`, spawned.
+    fn spawn(&self, manifest: &Path) -> std::process::Child {
+        std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+            .env("HOME", self.home.path())
+            .args([
+                "run",
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--task",
+                TASK_TEXT,
+                "--workdir",
+                self.workdir.path().to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn group(&self) -> PathBuf {
+        common::records_group(self.home.path(), self.workdir.path())
+    }
+
+    /// One succeeding launch of its own manifest and server, so the driver's compiled form is
+    /// cached before the launches under test; it leaves nothing beneath the records root.
+    fn warm_up(&self) {
+        let server = common::ScriptedServer::start(responses(1));
+        let manifest = self.manifest("warm-up", &server);
+        let out = self.spawn(&manifest).wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(below_records_root(self.home.path()), (0, 0));
+    }
+
+    /// The records group holds exactly one entry, the failed session's records directory, whose
+    /// trace says `on_failure` and `failed` and verifies; beneath the records root there is that
+    /// directory, its contents and the chain above it, and nothing else.
+    fn assert_only_the_failed_record(&self, ordering: &str) {
+        let group = self.group();
+        let entries: Vec<String> = fs::read_dir(&group)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 1, "{ordering}: {entries:?}");
+        assert!(entries[0].starts_with("ses_"), "{ordering}: {entries:?}");
+        let records = group.join(&entries[0]);
+        let events = trace_events(&records);
+        assert_eq!(
+            event_of(&events, "session_start")["trace_records"],
+            "on_failure",
+            "{ordering}"
+        );
+        assert_eq!(
+            event_of(&events, "session_end")["exit_status"],
+            "failed",
+            "{ordering}"
+        );
+        let mut cmd = Command::cargo_bin("mur").unwrap();
+        cmd.env("HOME", self.home.path());
+        let report: Value = serde_json::from_str(&stdout_of(
+            cmd.args(["trace", "verify", records.to_str().unwrap(), "--json"])
+                .assert()
+                .success(),
+        ))
+        .unwrap();
+        assert_eq!(report["verdict"], "verified", "{ordering}: {report}");
+
+        let root = records_root(self.home.path());
+        let session_rel = records.strip_prefix(&root).unwrap();
+        for entry in records_size(&root).entries {
+            let rel = Path::new(entry.trim_end_matches('/'));
+            assert!(
+                session_rel.starts_with(rel) || rel.starts_with(session_rel),
+                "{ordering}: {entry} is neither the failed record nor above it"
+            );
+        }
+        assert_chain_kept(self.home.path(), &records);
+    }
+}
+
+/// Two `on_failure` launches of one `--workdir` in one `$HOME`, one failing and one succeeding,
+/// leave exactly the failed session's record, whichever ends first: the success's discard and
+/// climb stop at the group the failed session holds.
+#[test]
+fn trace_records_on_failure_concurrent_launches_keep_exactly_the_failed_record() {
+    use std::sync::mpsc;
+
+    // (a) The failing session is held at its provider request while the other launch runs to
+    // `status: ok`, then released to fail.
+    {
+        let shared = SharedHome::new();
+        shared.warm_up();
+        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let failing = common::ScriptedServer::start_answering(2, move |_| {
+            let _ = arrived_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(120));
+            FAILING_BODY.to_string()
+        });
+        let succeeding = common::ScriptedServer::start(responses(1));
+        let failing_manifest = shared.manifest("failing", &failing);
+        let succeeding_manifest = shared.manifest("succeeding", &succeeding);
+
+        let child = shared.spawn(&failing_manifest);
+        arrived_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the failing launch reaches its provider");
+        let traced = sessions(&shared.group())
+            .iter()
+            .any(|name| shared.group().join(name).join("trace.jsonl").is_file());
+        assert!(traced, "the held session's trace.jsonl exists");
+
+        let out = shared
+            .spawn(&succeeding_manifest)
+            .wait_with_output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("status:  ok"), "{stdout}");
+
+        release_tx.send(()).unwrap();
+        let _ = release_tx.send(());
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "the held launch fails");
+        shared.assert_only_the_failed_record("held failure");
+    }
+
+    // (b) Both launches in flight: neither provider answers until both requests have arrived.
+    {
+        let shared = SharedHome::new();
+        shared.warm_up();
+        let gate = common::RequestGate::new(2);
+        let failing =
+            common::ScriptedServer::start_gated(vec![FAILING_BODY.to_string(); 2], gate.clone());
+        let succeeding = common::ScriptedServer::start_gated(responses(1), gate.clone());
+        let failing_child = shared.spawn(&shared.manifest("failing", &failing));
+        let succeeding_child = shared.spawn(&shared.manifest("succeeding", &succeeding));
+
+        let out = succeeding_child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("status:  ok"), "{stdout}");
+        let out = failing_child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "the failing launch fails");
+        assert!(gate.arrived() >= 2, "both launches were in flight together");
+        shared.assert_only_the_failed_record("both in flight");
+    }
 }

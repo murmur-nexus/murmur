@@ -37,6 +37,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur trace report` | Aggregate statistics across a set of sessions |
 | `mur trace list` | List the sessions of one workdir root, newest first |
 | `mur trace rm` | Remove one ended session's records directory, the work folder the runtime created for it, and its stale running record |
+| `mur trace sweep` | Remove every empty directory under `~/.murmur/records` |
 | `mur trace verify` | Check a session's sealed records with the host's public key alone, naming the first line that changed |
 | `mur trace attach` | Attach an outside party's judgment to a session's sealed record, as a separate file |
 | `mur trace export` | Pack one ended session's sealed record into a bundle that verifies anywhere with the host's public key |
@@ -1915,6 +1916,8 @@ Murmur home (/home/alice/.murmur)
   host_facts: 0700  facts about allowlisted host binaries, safe to delete, expected owner-only
   bin: absent  cached mur binaries
   formations: 0700  formation members' working directories, each kept until its formation has ended and the entry member's trace.retain expires it, expected owner-only
+  records: 0700  every session's trace, logs, eval scores and delegation outcome, each kept after its session ends, until its capsule's trace.retain expires it, expected owner-only
+    empty directories: 3 hold no session and no file — mur trace sweep removes them
   build-cache: 0700  imported Cargo build caches, expected owner-only
   nexus-config.json: 0644  something not recognised by this build
 ```
@@ -1924,10 +1927,11 @@ Murmur home (/home/alice/.murmur)
 | `<name>: <mode>` | The entry's permission bits. `.` is `~/.murmur` itself |
 | `<name>: absent` | Nothing exists at that name |
 | `<name>: unreadable (<error>)` | The entry exists and its metadata could not be read |
-| `each kept until …` | How long `mur` keeps what the entry holds. Only `formations` has one: see [Removing formation directories](roster.md#formation-retention) |
+| `each kept until …`, `each kept after …` | How long `mur` keeps what the entry holds. Only `formations` and `records` have one: see [Removing formation directories](roster.md#formation-retention) and [Retention](manifest.md#retention) |
 | `safe to delete` | Deleting the entry loses nothing, because `mur` writes it again when it needs it. Only `compiled` and `host_facts` are |
 | `expected owner-only` | The entry is held at the mode in [`~/.murmur` modes](config.md#murmur-home-permissions), and so is everything beneath it. Under `formations`, only the `<frm_id>/` and `<member>/` levels are held: what a member's sessions write inside its owner-only member directory is not reported |
 | `wider than <mode>: <path> is <mode>` | A directory beneath an owner-only entry wider than `0700`, or a file wider than `0600`. At most 20 are listed per entry, then `and N more wider than expected` |
+| `empty directories: <n> hold no session and no file — mur trace sweep removes them` | Under `records`, when it holds any: the number of directories [`mur trace sweep`](#mur-trace-sweep) would remove. Not printed when there are none |
 
 Each owner-only entry wider than expected, and each path listed beneath one, also prints
 [`W-SEC-028`](diagnostics.md#w-sec-028) on stderr. The block changes no mode and does not affect the
@@ -3570,7 +3574,8 @@ result and drops the tool call it answers — is refused with
 Read, analyze and [verify](#mur-trace-verify) `trace.jsonl` files produced by `mur run`,
 [attach](#mur-trace-attach) judgments to them, [export](#mur-trace-export) them as bundles, and
 remove ended sessions. Every command but [`mur trace rm`](#mur-trace-rm),
-[`mur trace attach`](#mur-trace-attach) and [`mur trace export`](#mur-trace-export) is read-only:
+[`mur trace sweep`](#mur-trace-sweep), [`mur trace attach`](#mur-trace-attach) and
+[`mur trace export`](#mur-trace-export) is read-only:
 it modifies no file and launches no capsule. `mur trace export` writes only the bundle.
 
 See [Session trace (`trace.jsonl`)](observability-schemas.md#session-trace-tracejsonl) for the file format.
@@ -4396,7 +4401,8 @@ refused with [`E-RUN-024`](diagnostics.md#e-run-024) and nothing is removed. End
 
 Nothing else is removed:
 
-- the records group
+- the records group, even when the removal leaves it empty; [`mur trace sweep`](#mur-trace-sweep)
+  removes empty groups
 - anything in a `--workdir` folder
 - the session of any capsule this one delegated to, apart from its work folder in `children/`
 - the [conversation record](workdir.md#the-conversation-record). A conversation spans every session
@@ -4442,6 +4448,57 @@ a consumer ignores keys it does not know.
 | `1` | `E-IO-003`: a removal failed for another reason, or the root cannot be made absolute |
 
 A failure prints nothing on stdout.
+
+### `mur trace sweep` { #mur-trace-sweep }
+
+Remove every empty directory under `~/.murmur/records`: the records groups and mirrored path
+components that hold no session, no file and no link. They are left behind by
+[`trace.retain`](manifest.md#trace-retain), by formation pruning, by `mur trace rm` and by a
+[`trace.records: on_failure`](manifest.md#trace-records-on-failure) removal that was interrupted.
+[`mur doctor`](#doctor-murmur-home) counts them on its `empty directories:` line.
+
+```bash
+mur trace sweep
+```
+
+It takes no arguments and no flags.
+
+| A directory under `~/.murmur/records` | What the sweep does |
+|---|---|
+| Holds only directories the sweep removes, or nothing | Removed with `rmdir`, deepest first |
+| Named `ses_…` | Kept, and never entered |
+| Holds a file or a link, or a directory the sweep keeps | Kept |
+| A link | Kept, and never followed: what it points at is untouched |
+| `~/.murmur/records` itself | Kept |
+
+The sweep removes with `rmdir` alone, which removes only an empty directory, so it is safe to run
+while capsules run: a running session's directory is named `ses_…`, so it and every directory above
+it are kept. A directory that gains an entry before its `rmdir` is kept and not reported.
+
+#### Output { #mur-trace-sweep-output }
+
+On stdout:
+
+```text
+swept /home/me/.murmur/records
+  left     /home/me/.murmur/records/home/me/old: Permission denied (os error 13)
+removed 4, left 1
+```
+
+| Line | Reads |
+|---|---|
+| `swept <records root>` | The directory swept |
+| `left     <path>: <error>` | An empty directory, or one the sweep could not read, that was not removed, with its error. Sorted by path |
+| `removed <n>, left <m>` | The counts |
+
+With no `~/.murmur/records`, it prints `removed 0, left 0` after the `swept` line and creates
+nothing.
+
+| Exit | When |
+|---|---|
+| `0` | The sweep ran, directories left included |
+| `1` | [`E-IO-004`](diagnostics.md#e-io-004): `HOME` cannot hold `~/.murmur` |
+| `1` | `E-IO-003`: `~/.murmur/records` exists and cannot be opened or listed |
 
 ### `mur trace verify` { #mur-trace-verify }
 

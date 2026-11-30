@@ -365,7 +365,7 @@ A records directory inside the work folder is judged as a runtime directory insi
 |---|---|
 | Staging, after every refusal that stops a launch | The directory is created, with `tmp/` and `home/` |
 | The session ends | Nothing: the directory is kept, with `out/`, `home/`, `tmp/` and `children/` |
-| A `mur run` under [`trace.records: on_failure`](manifest.md#trace-records-on-failure) ends `status: ok` | After its `--output` file is written, `mur run` removes the directory. Without `--workdir` the runtime-created work folder, `<manifest-dir>/workdir/<session-id>`, goes first. The records group stays. A delegated child and a formation member keep theirs |
+| A `mur run` under [`trace.records: on_failure`](manifest.md#trace-records-on-failure) ends `status: ok` | After its `--output` file is written, `mur run` removes the directory. Without `--workdir` the runtime-created work folder, `<manifest-dir>/workdir/<session-id>`, goes first. Then every directory above it left empty goes, up to but not including `~/.murmur/records`. A delegated child and a formation member keep theirs |
 | A later launch of a capsule declaring [`trace.retain`](manifest.md#trace-retain) | Each session that policy does not keep loses its records directory. Without `--workdir` its runtime-created work folder, `<manifest-dir>/workdir/<session-id>`, goes with it; a `--workdir` folder is never touched. A read-only directory a command left in `tmp/` or `home/` does not stop the removal |
 | [`mur trace rm`](cli.md#mur-trace-rm) | The same removal, for one ended session the operator names |
 | An ended formation pruned by its entry member's `trace.retain` | The formation's whole records subtree goes with its formation directory |

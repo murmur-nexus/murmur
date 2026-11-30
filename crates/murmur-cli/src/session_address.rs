@@ -125,15 +125,25 @@ pub(crate) fn ses_entries(group: &Path) -> Result<Vec<String>, CliError> {
     entries(group, &SESSION)
 }
 
-/// The ids of every candidate of `kind` in `group`, unsorted; none when `group` does not exist.
+/// The ids of every candidate of `kind` in `group`, unsorted; none when `group` does not exist,
+/// including when a sibling `trace.records: on_failure` launch removes the emptied group between
+/// the check and the listing.
 fn entries(group: &Path, kind: &RecordKind) -> Result<Vec<String>, CliError> {
     if !group.exists() || !group.is_dir() {
         return Ok(Vec::new());
     }
+    let listing = match fs::read_dir(group) {
+        Ok(listing) => listing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CliError::new(
+                E_IO_003,
+                format!("failed to read {}: {e}", group.display()),
+            ))
+        }
+    };
     let mut entries = Vec::new();
-    for entry_res in fs::read_dir(group)
-        .map_err(|e| CliError::new(E_IO_003, format!("failed to read {}: {e}", group.display())))?
-    {
+    for entry_res in listing {
         let entry = entry_res.map_err(|e| {
             CliError::new(
                 E_IO_003,

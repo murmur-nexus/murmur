@@ -2603,3 +2603,148 @@ fn doctor_reports_the_formations_directory_as_owner_only() {
         "{stderr}"
     );
 }
+
+// ── Empty records directories: mur doctor reports, mur trace sweep removes ───
+
+/// A valid uuid-v7 session id.
+const SWEEP_SESSION: &str = "ses_0192aaaa00007000800000000000cafe";
+
+fn mur_trace_sweep(home: &TempDir) -> Assert {
+    Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", home.path())
+        .args(["trace", "sweep"])
+        .assert()
+}
+
+/// The line `doctor` prints right after the `records:` entry of its Murmur home block.
+fn line_after_records(stdout: &str) -> Option<&str> {
+    let mut lines = stdout.lines();
+    lines.find(|line| line.starts_with("  records: "))?;
+    lines.next()
+}
+
+/// Every entry beneath `root`, relative, directories with a trailing `/`, not following links.
+fn tree_of(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .display()
+                .to_string();
+            if entry.file_type().unwrap().is_dir() {
+                found.push(format!("{rel}/"));
+                stack.push(entry.path());
+            } else {
+                found.push(rel);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `mur doctor` counts the empty directories under `~/.murmur/records` and removes nothing;
+/// `mur trace sweep` removes exactly those, keeping session directories, files, links and what
+/// links reach; both then report nothing left to remove.
+#[test]
+fn records_sweep_doctor_reports_and_sweep_removes_only_empty_directories() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    create_project(project.path(), "  []\n");
+    fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+
+    let root = home.path().join(".murmur/records");
+    for dir in ["x1/x2/x3", "y1", "z1", "v", "l"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::create_dir_all(root.join("g").join(SWEEP_SESSION)).unwrap();
+    fs::write(
+        root.join("g").join(SWEEP_SESSION).join("trace.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("e").join(SWEEP_SESSION)).unwrap();
+    fs::write(
+        root.join("v/evr_0192aaaa00007000800000000000beef.json"),
+        "{}",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("l/link")).unwrap();
+    let kept = [
+        "e/".to_string(),
+        format!("e/{SWEEP_SESSION}/"),
+        "g/".to_string(),
+        format!("g/{SWEEP_SESSION}/"),
+        format!("g/{SWEEP_SESSION}/trace.jsonl"),
+        "l/".to_string(),
+        "l/link".to_string(),
+        "v/".to_string(),
+        "v/evr_0192aaaa00007000800000000000beef.json".to_string(),
+    ];
+    let before = tree_of(&root);
+
+    // 1. doctor counts them, removes nothing, and keeps its exit status.
+    let output = mur_doctor(&home, project.path())
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(
+        line_after_records(&stdout),
+        Some(
+            "    empty directories: 5 hold no session and no file \u{2014} mur trace sweep \
+             removes them"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(tree_of(&root), before);
+
+    // 2. the sweep removes the five and nothing else.
+    let output = mur_trace_sweep(&home).success().get_output().clone();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            format!("swept {}", root.display()).as_str(),
+            "removed 5, left 0"
+        ],
+        "{stdout}"
+    );
+    assert_eq!(tree_of(&root), kept);
+    assert_eq!(
+        fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+        "keep"
+    );
+    assert!(root.is_dir());
+
+    // 3. nothing left to report or remove.
+    let output = mur_doctor(&home, project.path())
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!stdout.contains("empty directories:"), "{stdout}");
+    assert!(line_after_records(&stdout).is_some(), "{stdout}");
+    mur_trace_sweep(&home)
+        .success()
+        .stdout(predicate::str::ends_with("removed 0, left 0\n"));
+    assert_eq!(tree_of(&root), kept);
+}
+
+/// With no records root at all, the sweep removes nothing, creates nothing and exits 0.
+#[test]
+fn records_sweep_without_a_records_root_removes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".murmur/records");
+    mur_trace_sweep(&home)
+        .success()
+        .stdout(format!("swept {}\nremoved 0, left 0\n", root.display()));
+    assert!(!root.exists());
+}

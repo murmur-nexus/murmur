@@ -126,8 +126,9 @@ pub const W_RUN_015: &str = "W-RUN-015";
 pub const W_RUN_016: &str = "W-RUN-016";
 
 /// `trace.records: on_failure` could not remove the records of a session that succeeded. The
-/// warning names the path left behind and the error; what is left is a partial or whole record
-/// whose trace says `trace_records: "on_failure"`.
+/// warning names the path left behind and the error. What is left is either a partial or whole
+/// record whose trace says `trace_records: "on_failure"`, or, once the record is gone, an empty
+/// directory above it under `~/.murmur/records` that `mur trace sweep` removes.
 ///
 /// Never fails the run: the exit status and stdout are those of the run that succeeded. Printed
 /// by `mur run`, once per launch.

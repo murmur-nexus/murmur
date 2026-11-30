@@ -1674,11 +1674,16 @@ mur run --manifest murmur.yaml --explain-scope --json | head -c -1 | sha256sum
 writes its full record while it runs. When a top-level `mur run` ends `status: ok`, `mur run`
 removes the record, so a launch that succeeds leaves nothing on disk except its `--output` file.
 
-| `trace.records` | After a `mur run` that succeeds | After a `mur run` that fails |
-|---|---|---|
-| `full` | The full record | The full record |
-| `light` | The light record: the grant set as its digest, empty `home/` and `tmp/` removed | The light record |
-| `on_failure` | No records directory; the records group stays. For a launch without `--workdir`, no work folder either | The full record, plus `session_start.trace_records: "on_failure"` |
+What a `mur run` leaves on disk under each level, directories included:
+
+| On disk | `full`, either outcome | `light`, either outcome | `on_failure`, succeeds | `on_failure`, fails |
+|---|---|---|---|---|
+| The records group: one `0700` directory per component of the workdir root under `~/.murmur/records`, shared by every session of that root | Kept | Kept | Each directory left empty is removed, up to but not including `~/.murmur/records` | Kept |
+| `<session-id>/` with `trace.jsonl`, `trace.jsonl.seal`, `logs/`, `out/`, and `blobs/`, `hooks/`, `children/`, `completion.json`, `attachments/` when written | Kept | Kept, with the grant set as its digest | Removed | Kept, with `session_start.trace_records: "on_failure"` |
+| `<session-id>/home/` and `<session-id>/tmp/` | Kept | Removed when empty | Removed | Kept |
+| Without `--workdir`, the work folder `<manifest-dir>/workdir/<session-id>/` | Kept | Kept | Removed; `<manifest-dir>/workdir` stays | Kept |
+
+A `mur run` that succeeds under `on_failure` leaves nothing under `~/.murmur/records`.
 
 A run succeeds when all of these hold:
 
@@ -1715,15 +1720,24 @@ What a kill leaves:
 3. `trace.jsonl.seal`.
 4. `trace.jsonl`.
 5. The records directory itself.
+6. Every directory above it left empty, up to but not including `~/.murmur/records`.
 
 The work folder goes first, as under [`mur trace rm`](cli.md#mur-trace-rm), so whatever a kill
 leaves is still a session `trace.retain` can prune. A removal that fails prints
 [`W-RUN-017`](diagnostics.md#w-run-017) naming what is left; the run's exit status and stdout are
 unchanged.
 
-The records group, `~/.murmur/records/<workdir root>/`, is never removed: a sibling launch may have
-created it and not yet its own session directory. A launcher that gives every launch its own
-`--workdir` therefore leaves one empty group directory chain per workdir root.
+Step 6 removes each directory with `rmdir`, which removes only an empty directory, and stops:
+
+- at the first directory that holds anything, such as a sibling launch's session directory or a
+  [`mur eval run`](cli.md#mur-eval-run) result file;
+- at a directory named `ses_…`;
+- at `~/.murmur/records`, which is never removed.
+
+A sibling launch creating its session directory while step 6 removes the directories above it
+creates them again and does not fail. Empty directories left by `trace.retain`, by formation
+pruning or by an interrupted removal are counted by [`mur doctor`](cli.md#doctor-murmur-home) and
+removed by [`mur trace sweep`](cli.md#mur-trace-sweep).
 
 | Setting | With `on_failure` |
 |---|---|

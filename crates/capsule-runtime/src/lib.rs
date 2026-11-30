@@ -201,8 +201,9 @@ pub use network_namespace::{
     CreationStep, EgressNamespaceBlocker, EgressNamespaceFailure, NamespaceAttemptError,
 };
 pub use records_dir::{
-    records_dir_root, records_group, records_group_under, RecordsDir, HOME_SUBDIR, HOOKS_SUBDIR,
-    RECORDS_DIR_ENV, RECORDS_DIR_NAME, RESULTS_SUBDIR, RESULT_FILE,
+    empty_records_dirs, records_dir_root, records_group, records_group_under,
+    remove_empty_group_chain, sweep_empty_records_dirs, RecordsDir, RecordsSweep, HOME_SUBDIR,
+    HOOKS_SUBDIR, RECORDS_DIR_ENV, RECORDS_DIR_NAME, RESULTS_SUBDIR, RESULT_FILE,
 };
 pub use runtime_dir::{
     runtime_dir_inside_warning, runtime_dir_placement, RuntimeDirPlacement, RUNTIME_DIR_ENV,

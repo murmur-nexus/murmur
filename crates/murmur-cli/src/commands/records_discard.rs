@@ -16,11 +16,15 @@
 //! | 3 | `trace.jsonl.seal` |
 //! | 4 | `trace.jsonl` |
 //! | 5 | the records directory itself |
+//! | 6 | every directory above it left empty, up to `~/.murmur/records` |
 //!
 //! The work folder goes first, as under `mur trace rm`: retention never considers a work folder
 //! without a records directory, so a kill between the steps leaves nothing `trace.retain` cannot
-//! prune. The records group directory stays: a sibling launch may have created it and not yet its
-//! own session directory. Everything goes by descriptor; no link is followed.
+//! prune. Step 6 is [`capsule_runtime::remove_empty_group_chain`]: one `rmdir` per directory,
+//! stopping at the first that holds anything — a sibling launch's session directory, an eval
+//! run's `evr_…` file — and at a `ses_…` directory. A sibling creating its session directory in a
+//! chain being removed walks again from `~/.murmur/records`. Everything goes by descriptor; no
+//! link is followed.
 
 use std::path::{Path, PathBuf};
 
@@ -38,9 +42,12 @@ const SEAL_FILE: &str = "trace.jsonl.seal";
 pub(crate) struct Discarded {
     pub(crate) work_folder: Option<PathBuf>,
     pub(crate) records_dir: Option<PathBuf>,
+    /// The empty directories above the records directory that step 6 removed, deepest first.
+    pub(crate) groups_removed: Vec<PathBuf>,
 }
 
-/// A removal that stopped part way: `left` is the path still on disk and `error` why.
+/// A removal that stopped part way: `left` is the path still on disk — the work folder, the
+/// records directory, or an empty directory above it — and `error` why.
 #[derive(Debug)]
 pub(crate) struct DiscardError {
     pub(crate) left: PathBuf,
@@ -66,19 +73,24 @@ pub(crate) fn discard_records(
     if !launched.discard_records_on_success {
         return Ok(None);
     }
+    // An unusable `HOME` leaves no records root to climb to; the session directory still goes.
+    let records_root = capsule_runtime::records_dir_root().ok();
     discard_session(
         &launched.records_dir,
         &launched.session_id,
         created_workdirs,
+        records_root.as_deref(),
     )
     .map(Some)
 }
 
-/// [`discard_records`] for the session `session_id` whose records directory is `records_dir`.
+/// [`discard_records`] for the session `session_id` whose records directory is `records_dir`,
+/// climbing from its group up to `records_root`, or removing nothing above it when `None`.
 fn discard_session(
     records_dir: &Path,
     session_id: &str,
     created_workdirs: Option<&Path>,
+    records_root: Option<&Path>,
 ) -> Result<Discarded, DiscardError> {
     let mut discarded = Discarded::default();
     if let Some(workdirs) = created_workdirs {
@@ -102,7 +114,7 @@ fn discard_session(
         left: records_dir.to_path_buf(),
         error,
     };
-    let Some(group) = records_dir.parent() else {
+    let Some(group_path) = records_dir.parent() else {
         return Ok(discarded);
     };
     let Some(name) = records_dir
@@ -111,7 +123,7 @@ fn discard_session(
     else {
         return Ok(discarded);
     };
-    let group = match WorkdirRoot::open(group) {
+    let group = match WorkdirRoot::open(group_path) {
         Ok(group) => group,
         Err(error) if error.is_not_found() => return Ok(discarded),
         Err(error) => return Err(left(error)),
@@ -123,7 +135,25 @@ fn discard_session(
     remove_trace(&session).map_err(left)?;
     group.remove_empty_dir(&name).map_err(left)?;
     discarded.records_dir = Some(records_dir.to_path_buf());
+    if let Some(records_root) = records_root {
+        discarded.groups_removed =
+            capsule_runtime::remove_empty_group_chain(records_root, group_path).map_err(
+                |error| DiscardError {
+                    left: chain_error_path(records_root, &error),
+                    error,
+                },
+            )?;
+    }
     Ok(discarded)
+}
+
+/// The directory a failed step 6 left: the one its error names, relative to `records_root`.
+fn chain_error_path(records_root: &Path, error: &WorkdirError) -> PathBuf {
+    let rel = match error {
+        WorkdirError::Io { path, .. } => path.as_str(),
+        WorkdirError::Refused(refusal) => refusal.path.as_str(),
+    };
+    records_root.join(rel)
 }
 
 /// Step 2: removes every entry of `session` except [`TRACE_FILE`] and [`SEAL_FILE`] — a directory
@@ -166,6 +196,7 @@ mod tests {
     /// directory its `home/` links to.
     struct Layout {
         _temp: tempfile::TempDir,
+        root: PathBuf,
         group: PathBuf,
         session: PathBuf,
         outside: PathBuf,
@@ -175,7 +206,8 @@ mod tests {
 
     fn layout() -> Layout {
         let temp = tempfile::tempdir().unwrap();
-        let group = temp.path().join("records/proj/workdir");
+        let root = temp.path().join("records");
+        let group = root.join("proj/workdir");
         let session = group.join(SESSION_ID);
         let outside = temp.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
@@ -192,6 +224,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("keep.txt"), session.join("logs/link")).unwrap();
         Layout {
             _temp: temp,
+            root,
             group,
             session,
             outside,
@@ -230,28 +263,62 @@ mod tests {
         assert!(names(&layout.session).is_empty());
     }
 
-    /// The whole discard removes the session directory, keeps the group, leaves the directory
-    /// behind a `home/` link untouched, and a repeat is `Ok` with nothing removed.
+    /// The whole discard removes the session directory and every directory above it left empty,
+    /// keeps the records root, leaves the directory behind a `home/` link untouched, and a repeat
+    /// is `Ok` with nothing removed.
     #[test]
-    fn records_discard_removes_the_session_and_keeps_the_group() {
+    fn records_discard_removes_the_session_and_every_empty_directory_above_it() {
         let layout = layout();
-        let discarded = discard_records(&launched(&layout.session, true), None)
-            .unwrap()
-            .unwrap();
+        let discarded =
+            discard_session(&layout.session, SESSION_ID, None, Some(&layout.root)).unwrap();
         assert_eq!(
             discarded.records_dir.as_deref(),
             Some(layout.session.as_path())
         );
         assert_eq!(discarded.work_folder, None);
-        assert!(!layout.session.exists());
-        assert!(layout.group.is_dir());
+        assert_eq!(
+            discarded.groups_removed,
+            [layout.group.clone(), layout.root.join("proj")]
+        );
+        assert!(layout.root.is_dir());
+        assert!(names(&layout.root).is_empty());
         assert_eq!(names(&layout.outside), ["keep.txt"]);
 
-        let again = discard_records(&launched(&layout.session, true), None)
-            .unwrap()
-            .unwrap();
+        let again = discard_session(&layout.session, SESSION_ID, None, Some(&layout.root)).unwrap();
         assert_eq!(again, Discarded::default());
-        assert!(layout.group.is_dir());
+        assert!(layout.root.is_dir());
+    }
+
+    /// A sibling session in the group keeps the group and every directory above it.
+    #[test]
+    fn records_discard_keeps_a_group_holding_a_sibling_session() {
+        let layout = layout();
+        let sibling = layout.group.join("ses_1111111111111111");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let discarded =
+            discard_session(&layout.session, SESSION_ID, None, Some(&layout.root)).unwrap();
+        assert_eq!(
+            discarded.records_dir.as_deref(),
+            Some(layout.session.as_path())
+        );
+        assert!(discarded.groups_removed.is_empty());
+        assert!(sibling.is_dir());
+        assert_eq!(names(&layout.group), ["ses_1111111111111111"]);
+    }
+
+    /// A directory above the records directory that cannot be removed is named as left behind.
+    #[test]
+    fn records_discard_names_an_empty_parent_it_could_not_remove() {
+        let layout = layout();
+        // `proj` swapped for a link: the climb from the group refuses to walk through it.
+        let moved = layout.root.join("moved");
+        std::fs::rename(layout.root.join("proj"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, layout.root.join("proj")).unwrap();
+        let error =
+            discard_session(&layout.session, SESSION_ID, None, Some(&layout.root)).unwrap_err();
+        assert!(error.left.starts_with(&layout.root), "{error}");
+        assert!(error.to_string().contains("is left behind"), "{error}");
+        assert!(moved.join("workdir").is_dir());
     }
 
     /// Without the runtime's go-ahead nothing is removed.
@@ -288,7 +355,8 @@ mod tests {
         let layout = layout();
         let linked = layout.group.join("ses_2222222222222222");
         std::os::unix::fs::symlink(&layout.outside, &linked).unwrap();
-        let error = discard_session(&linked, "ses_2222222222222222", None).unwrap_err();
+        let error =
+            discard_session(&linked, "ses_2222222222222222", None, Some(&layout.root)).unwrap_err();
         assert_eq!(error.left, linked);
         assert!(error.to_string().contains("is left behind"), "{error}");
         assert_eq!(names(&layout.outside), ["keep.txt"]);
