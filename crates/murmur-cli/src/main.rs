@@ -69,7 +69,7 @@ use commands::{
     token::run_token,
     trace::{
         run_trace_diff, run_trace_list, run_trace_report, run_trace_rm, run_trace_show,
-        run_trace_steps, run_trace_verify, TraceCommand,
+        run_trace_steps, run_trace_sweep, run_trace_verify, TraceCommand,
     },
     trace_attach::{run_trace_attach, AttachRequest},
     trace_export::run_trace_export,
@@ -1012,6 +1012,7 @@ fn main() {
                 workdir,
                 json,
             } => run_trace_rm(session, workdir, json),
+            TraceCommand::Sweep => run_trace_sweep(),
         },
         Commands::Eval { command } => match command {
             EvalCommand::Show {

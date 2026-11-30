@@ -750,14 +750,21 @@ impl WorkdirRoot {
     /// anything, so nothing beneath it is ever deleted. `Ok(())` when `rel` is absent. A link at
     /// `rel` is neither followed nor removed (`ENOTDIR`); a link at a parent is refused.
     pub fn remove_empty_dir(&self, rel: impl AsRef<Path>) -> Result<(), WorkdirError> {
+        self.remove_empty_dir_if_present(rel).map(|_| ())
+    }
+
+    /// [`Self::remove_empty_dir`], saying whether this call removed the directory: `false` when
+    /// `rel` or a parent was already absent.
+    pub fn remove_empty_dir_if_present(&self, rel: impl AsRef<Path>) -> Result<bool, WorkdirError> {
         let rel = rel.as_ref().to_string_lossy();
         let op = WorkdirOperation::Remove;
         let (parent, name) = self.parent_of(&rel, op, false)?;
         let Some(parent) = parent else {
-            return Ok(());
+            return Ok(false);
         };
         match rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR) {
-            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
             Err(errno) => Err(self.io(&rel, errno.into())),
         }
     }

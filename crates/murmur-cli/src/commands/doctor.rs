@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use capsule_runtime::murmur_home::{audit_murmur_home, wide_entry_warning, HomeEntryState};
+use capsule_runtime::murmur_home::{
+    audit_murmur_home, wide_entry_warning, HomeEntryKind, HomeEntryState,
+};
 use capsule_runtime::program_probe::ProgramsReport;
 use capsule_runtime::{
     applied_mechanism, burst_warning, caller_overflow_fix, caller_overflow_warning,
@@ -683,10 +685,13 @@ fn report_artifact_stores(project: &LocalRegistry, global: &LocalRegistry) {
 }
 
 /// Prints the mode of `~/.murmur` and of every entry in it, and a `W-SEC-028` line on stderr for
-/// each owner-only entry, or path beneath one, that is wider than expected.
+/// each owner-only entry, or path beneath one, that is wider than expected. Under `records`, the
+/// count of empty directories `mur trace sweep` would remove
+/// ([`capsule_runtime::empty_records_dirs`]), when there are any.
 ///
-/// Reads metadata only through [`audit_murmur_home`]: it changes no mode, records nothing in
-/// [`Findings`] and cannot change doctor's exit status.
+/// Reads metadata only through [`audit_murmur_home`] and that count's descriptor walk: it changes
+/// no mode, removes nothing, records nothing in [`Findings`] and cannot change doctor's exit
+/// status.
 fn report_murmur_home() {
     let home = match crate::config::mur_config_path() {
         Ok(config) => config
@@ -744,6 +749,15 @@ fn report_murmur_home() {
                 capsule_runtime::report_println!(
                     "  {name}: {mode:04o}  {holds}{kept}{deletable}{expected}"
                 );
+                if report.kind == HomeEntryKind::Records {
+                    let empty = capsule_runtime::empty_records_dirs(&report.path);
+                    if empty > 0 {
+                        capsule_runtime::report_println!(
+                            "    empty directories: {empty} hold no session and no file \u{2014} \
+                             mur trace sweep removes them"
+                        );
+                    }
+                }
                 if *wide {
                     warnings.push(wide_entry_warning(
                         &report.path,

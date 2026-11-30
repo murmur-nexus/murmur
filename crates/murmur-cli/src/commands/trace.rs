@@ -236,6 +236,10 @@ pub(crate) enum TraceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Remove every empty directory under ~/.murmur/records: one holding no session, no file and
+    /// no link. A session's directory (`ses_…`) is never entered or removed, and no link is
+    /// followed
+    Sweep,
 }
 
 // ── Event model ───────────────────────────────────────────────────────────────
@@ -7141,6 +7145,42 @@ impl Doomed {
     }
 }
 
+/// Remove every empty directory under `~/.murmur/records`
+/// ([`capsule_runtime::sweep_empty_records_dirs`]) and print [`render_records_sweep`]'s report.
+/// Exits `0` whatever was left; `E-IO-004` when `HOME` cannot hold `~/.murmur`, `E-IO-003` when
+/// the records root exists and cannot be opened or listed.
+pub(crate) fn run_trace_sweep() -> Result<(), CliError> {
+    let root = capsule_runtime::records_dir_root().map_err(CliError::from)?;
+    let sweep = capsule_runtime::sweep_empty_records_dirs(&root).map_err(|error| {
+        CliError::new(
+            E_IO_003,
+            format!("failed to sweep {}: {error}", root.display()),
+        )
+    })?;
+    for line in render_records_sweep(&sweep) {
+        capsule_runtime::report_println!("{line}");
+    }
+    Ok(())
+}
+
+/// `mur trace sweep`'s report: `swept <root>`, a `left` line per directory that could not be
+/// removed, sorted by path, and the `removed <n>, left <m>` tally.
+fn render_records_sweep(sweep: &capsule_runtime::RecordsSweep) -> Vec<String> {
+    let mut lines = vec![format!("swept {}", sweep.root.display())];
+    lines.extend(
+        sweep
+            .left
+            .iter()
+            .map(|(path, error)| format!("  left     {}: {error}", path.display())),
+    );
+    lines.push(format!(
+        "removed {}, left {}",
+        sweep.removed,
+        sweep.left.len()
+    ));
+    lines
+}
+
 /// Remove everything `mur` keeps for one ended session of the workdir root `workdir` (default
 /// `./workdir`): the work folder the runtime created for it, its records directory, and a running
 /// record whose process is gone, in that order, so a partial failure leaves the session listed and
@@ -7153,8 +7193,8 @@ impl Doomed {
 /// with it the session's `out/`, `home/`, `tmp/` and delegated children's `children/`. Both
 /// directories are removed by descriptor and no link is followed; a link or a wrong file type on
 /// the way is `E-RUN-050`, and a session whose record names a live process is `E-RUN-024`. Nothing
-/// else is touched: not the records group, not the conversation record. Every failure prints
-/// nothing on stdout.
+/// else is touched: not the records group, which `mur trace sweep` removes once empty, not the
+/// conversation record. Every failure prints nothing on stdout.
 pub(crate) fn run_trace_rm(
     session: String,
     workdir: Option<PathBuf>,
