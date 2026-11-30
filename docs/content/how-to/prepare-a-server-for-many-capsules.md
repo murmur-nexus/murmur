@@ -82,6 +82,7 @@ block, `mur doctor` warns about the open-file limit, and its tally counts the wa
 | `host setup:` | Where `mur` runs, and where a launch takes its scope from |
 | `delegated parent:` | Whether a launch would build under the cgroup above `mur`'s, and the first check that declines it |
 | `delegated scope:` | Whether a launch would build in `mur`'s own cgroup as a [delegated user scope](#user-scope); printed when `mur` runs below the user manager or when starting it in such a scope would work |
+| `bursts:` | Whether the route a launch from this shell takes suits a burst, and when it does not, the one line that starts a launcher for bursts; printed when a launch gets its scope. See [Routes for a user without root](#burst-routes) |
 | `open files:` | The open-file limit of this shell, the subject of [Step 4](#open-files); below 65,536 it says so, and `mur doctor` warns with [`W-RUN-016`](../reference/diagnostics.md#w-run-016) |
 | `cause:` | Why a launch gets no scope here; printed only then |
 | `fix:` | The commands that fix that cause; `mur doctor` prints them and runs nothing |
@@ -175,13 +176,17 @@ Cgroup scope
   host setup: login session (session-36.scope) — a launch asks the systemd user manager for a scope; it delegates memory, pids, cpu, io
   delegated parent: not adopted — parent not owned by this uid
   delegated scope: not adopted — mur's cgroup is not in this user's systemd user manager; start mur with systemd-run --user --scope -p Delegate=yes <mur command> to have its scope adopted
+  bursts: slower — every launch asks the systemd user manager for a scope of its own; for bursts, start the launcher once in one delegated user scope, so every launch adopts it as its delegated parent:
+      systemd-run --user --scope -p Delegate=yes sh -c 'U=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "+memory +pids +cpu +io" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command>
   open files: 1024 (hard 1048576) — below 65536, too few to launch many capsules at once
 ```
 
 `delegated parent: not adopted` and `delegated scope: not adopted` are expected here: a login
 session's cgroups are not yours to build under, so a launch asks the user manager for its scope
-instead. The `delegated scope:` line names the no-root way to skip that request,
-[a delegated user scope](#user-scope).
+instead. The `delegated scope:` line names the no-root way to skip that request for one launch,
+[a delegated user scope](#user-scope). The `bursts:` line names the one for many: its
+`systemd-run` line starts a launcher in one delegated user scope, the faster route in
+[Routes for a user without root](#burst-routes).
 
 Every launch then asks the user manager for a scope over the session bus. On the measurement host
 this path launched 1,500 capsules at 800 in flight with no refusal in six runs, at 139–156 launches
@@ -274,6 +279,7 @@ Cgroup scope
   cgroup scope: delegated
   host setup: system unit (run-u71.service) — a launch adopts the delegated parent /sys/fs/cgroup/system.slice/run-u71.service
   delegated parent: would be adopted — /sys/fs/cgroup/system.slice/run-u71.service
+  bursts: suited — every launch started here builds under the delegated parent, with no request to the systemd user manager
   open files: 65536 (hard 65536)
 ```
 
@@ -349,6 +355,7 @@ Cgroup scope
   host setup: system unit (run-u72.service) — a launch adopts the delegated parent /sys/fs/cgroup/system.slice/run-u72.service
   delegated parent: would be adopted — /sys/fs/cgroup/system.slice/run-u72.service
   stale cgroups: 2 under /sys/fs/cgroup/system.slice/run-u72.service left by launches that are gone (murmur-8190-p, murmur-8214-p) — mur cgroup sweep removes them
+  bursts: suited — every launch started here builds under the delegated parent, with no request to the systemd user manager
   open files: 65536 (hard 65536)
 ```
 
@@ -391,7 +398,16 @@ For many launches, start the launcher through the same `delegated-launch.sh` as 
 systemd-run --user --scope -p Delegate=yes bash $HOME/delegated-launch.sh <launcher command>
 ```
 
-For one launch, start `mur` itself in the scope:
+`mur doctor`'s `bursts:` line prints the same setup as one `systemd-run … sh -c '…'` line, which
+needs no `delegated-launch.sh`: with `--scope`, `systemd-run` runs the command itself and leaves its
+`$` signs alone. systemd 254 and later print
+`Scope command line contains environment variable, which is not expanded by default for now, …` on
+stderr, and the line runs all the same. A `systemd-run` that expands them, by default or with
+`--expand-environment=yes`, breaks the line as a system unit does; start the launcher through
+`delegated-launch.sh` there.
+
+For one launch, start `mur` itself in the scope. This form serves that one launch; a burst of such
+scopes fails in `systemd-run` itself, as [Routes for a user without root](#burst-routes) measures:
 
 ```bash
 systemd-run --user --scope -p Delegate=yes mur run --task task.md
@@ -400,7 +416,7 @@ systemd-run --user --scope -p Delegate=yes mur run --task task.md
 | Started as | `mur` builds in | Serves |
 |---|---|---|
 | `… bash $HOME/delegated-launch.sh <launcher command>` | `<scope>/murmur-<pid>-p`, one per launch, while `mur` stays in `<scope>/launcher` | any number of launches at once |
-| `… mur run …` | the scope itself, after moving into `<scope>/murmur-supervisor` | one launch per scope |
+| `… mur run …` | the scope itself, after moving into `<scope>/murmur-supervisor` | one launch per scope; a burst of such scopes fails ([measured](#burst-routes)) |
 
 A scope that holds the launcher cannot hand controllers to the cgroups below it, so a launcher
 that starts `mur run` without `delegated-launch.sh` is declined, and every launch asks the user
@@ -419,10 +435,12 @@ Cgroup scope
   cgroup scope: delegated
   host setup: systemd user manager (user@1000.service) — a launch adopts the delegated parent /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1f962de85c524613adfac4678dd5c9f0.scope
   delegated parent: would be adopted — /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1f962de85c524613adfac4678dd5c9f0.scope (the systemd user manager confirms run-r1f962de85c524613adfac4678dd5c9f0.scope has Delegate=yes)
+  bursts: suited — every launch started here builds under the delegated parent, with no request to the systemd user manager
   open files: 1048576 (hard 1048576)
 ```
 
-With `mur doctor` itself in the scope, the `delegated scope:` line says the scope would be adopted:
+With `mur doctor` itself in the scope, the `delegated scope:` line says the scope would be adopted,
+and the `bursts:` line says that form does not suit a burst:
 
 ```bash
 systemd-run --user --scope -p Delegate=yes mur doctor
@@ -434,7 +452,16 @@ Cgroup scope
   host setup: systemd user manager (user@1000.service) — a launch adopts mur's own delegated scope /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r3ce3cb33cc06455886cf5ea093cab7b1.scope
   delegated parent: not adopted — parent is not a delegation boundary: its parent is also owned by this uid, and the systemd user manager does not confirm it: unit app.slice does not have Delegate=yes
   delegated scope: would be adopted — /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-r3ce3cb33cc06455886cf5ea093cab7b1.scope (the systemd user manager confirms run-r3ce3cb33cc06455886cf5ea093cab7b1.scope has Delegate=yes)
+  bursts: not suited — this mur runs alone in a delegated user scope, one scope per launch, and a burst of such scopes fails in systemd-run itself; for bursts, start the launcher once in one delegated user scope:
+      systemd-run --user --scope -p Delegate=yes sh -c 'U=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "+memory +pids +cpu +io" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command>
   open files: 1048576 (hard 1048576)
+```
+
+Below the block, `mur doctor` warns with
+[`W-RUN-018`](../reference/diagnostics.md#w-run-018), and its tally counts the warning:
+
+```text
+[mur doctor] warning[W-RUN-018]: mur doctor runs alone in a delegated user scope: one systemd-run --user --scope per launch serves one launch, and a burst of them fails in systemd-run itself
 ```
 
 The scope's name, `run-<id>.scope`, changes with every `systemd-run`; systemd 249 names it
@@ -484,7 +511,7 @@ Three things build up over tens of thousands of launches on one host:
 |---|---|---|
 | Conversation records under `~/.murmur/conversations/` | A one-task capsule that leaves [`lifecycle.conversation`](../reference/manifest.md#lifecycle-conversation) out adds one context directory per launch: about 15 KB per launch and 573 MB after about 37,000 launches, with an older `mur` on an AWS VM. One that declares `lifecycle.conversation: stateless` leaves nothing there — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) | `du -sh ~/.murmur/conversations` |
 | The system journal | 4,801 lines per 1,500 launches and 328 MB after about 60,000 launches, with an older `mur` on the user manager path. With a `mur` that moved itself into a cgroup made for each launch, on a 16 vCPU VM, 200 launches added 207 lines from an ssh login (option one) and 6 through the unit of option two | `journalctl --disk-usage` |
-| Removed memory cgroups the kernel still keeps | Under 0.01 per launch through a [delegated parent](#delegated-parent). 2 per launch on the user manager path on kernel 6.8; an older `mur` left 2 per launch on both paths, about 62,000 after 30,000 launches, when launches with 50 in flight were 16–20 % slower than on a fresh host | `grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat` |
+| Removed memory cgroups the kernel still keeps | Under 0.01 per launch through a [delegated parent](#delegated-parent). 2 per launch on the user manager path on kernel 6.8; an older `mur` left 2 per launch on both paths, about 62,000 after 30,000 launches | `grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat` |
 
 Read the journal's size, and shrink it when it grows too large:
 
@@ -510,8 +537,10 @@ grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat
 nr_dying_descendants 889
 ```
 
-For a big run, start on a fresh VM, or drop the kernel's caches between waves of launches: the
-kernel then frees the removed cgroups that only cached pages were keeping.
+For a big run, start on a fresh VM. An operator with root can see how many of the removed cgroups
+only cached pages were keeping by dropping the kernel's caches and reading the count again. The drop
+throws away the page cache, dentries and inodes of the whole host, so it is not for a production
+host:
 
 ```bash
 sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
@@ -523,16 +552,42 @@ grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat
 nr_dying_descendants 507
 ```
 
-On the measurement host, with an older `mur` that left about four removed cgroups per launch, 1,500
-launches took 17.3–17.5 s with 166,387 removed cgroups, 10.4–10.7 s after `drop_caches` left
-1,311 of them, and 9.3–9.5 s on a fresh host. `drop_caches` does not clear the count every time:
-after 30,000 launches with an older `mur`, which left 2 per launch, it left between 15 and 1,821.
+How fast later waves of launches run does not follow this count: see
+[Why identical bursts slow down](#wave-drift).
 
 ## Launching many capsules at once { #many-at-once }
 
 The figures in this section come from one AWS `m7i.16xlarge` (32 cores, 64 vCPU) running a fresh
 Ubuntu 22.04 with kernel 6.8 and systemd 249, launching sealed capsules whose driver runs in a guest
-worker, against a stub model that does no inference.
+worker, against a stub model that does no inference. Every number here comes from one host type,
+one kernel (6.8) and one systemd (249), and will differ on others. Lock contention grows with the
+number of cores, so a larger host may level off at a different point.
+
+### Routes for a user without root { #burst-routes }
+
+A user without root has three routes to a scope for each launch. On the AWS `m7i.16xlarge` (64
+vCPU, kernel 6.8, systemd 249), 4,000 launches per route with 800 in flight ran:
+
+| Route | Launches per second | Failed | Removed cgroups per launch | User manager CPU per launch |
+|---|---|---|---|---|
+| A launcher in one `systemd-run --user --scope -p Delegate=yes` scope, through `delegated-launch.sh` ([delegated user scope](#user-scope)) | 223.3 | 0 | 0.003 | 0.11 ms |
+| The plain user path: every launch asks the user manager for a scope ([Step 2](#user-manager)) | 177.5 | 0 | 2.0 | 3.0 ms |
+| `systemd-run --user --scope -p Delegate=yes mur …`, one scope per launch | about 20 | 481 of 4,000 | 1.76 | 41.2 ms |
+
+For bursts, start one scope around a launcher: not one scope per launch, and not the plain path.
+The 481 launches of the third route failed in `systemd-run` itself, before `mur` started:
+
+```text
+Failed to request invocation ID for scope: Connection timed out
+```
+
+`mur doctor`'s `bursts:` line names the route a launch from that shell takes: `suited` for a
+delegated parent, `slower` for the plain path, `not suited` for one scope per launch. Under the two
+that do not suit a burst it prints the `systemd-run` line that starts a launcher in one scope, and
+for one scope per launch it also warns with
+[`W-RUN-018`](../reference/diagnostics.md#w-run-018).
+
+### How many launches to keep in flight { #in-flight }
 
 Through a [delegated parent](#delegated-parent) at 800 in flight, `mur` launched
 213 to 218 launches per second (median 217) in three runs of 4,000, with 0 refused and under 0.01
@@ -559,28 +614,44 @@ launch through it refused:
 | CPU of the systemd user manager, 800 to 2,000 in flight | 0% | Peaks at 96 to 100% of one core, averages 41 to 48% |
 | The same wave of 12,348 run three times, page cache not dropped | Runs 2 and 3 took 5% and 30% longer than run 1, 0 refused | Runs 2 and 3 took 14% and 26% longer than run 1, with 19 and 389 refused; on a second VM 17% and 33% longer, 0 refused |
 
-Later bursts slow down when every launch leaves 2 removed cgroups that the kernel keeps, as every
-launch did with that older `mur` and a user manager launch still does. The kernel keeps them while
-the page cache holds pages of what that launch's `mur` wrote: in the measured runs its records,
-conversation log, `--output` file and filesystem metadata. 30 s of idle released none. On the
-user manager path they can also bring refusals back, when the user manager takes longer than the
-30 s a launch waits for its scope. Six identical waves of 12,348 at 2,000 in flight on that path ran:
+On the user manager path a launch waits 30 s for its scope, and when the user manager takes longer
+the launch refuses with `E-RUN-012`. Six identical waves of 12,348 at 2,000 in flight on that path
+ran:
 
 - waves 1 to 3 with no refusal;
-- waves 4, 5 and 6 with 709, 844 and 253 launches refused with `E-RUN-012`, the first after 37,044
-  launches with 71,760 removed cgroups on the host;
-- after a page cache drop left 46 removed cgroups, a seventh wave like the first: 0 refused, at
-  120.4 launches per second against 121.5.
-
-Drop the page cache between bursts with `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`, which
-needs root; [Step 5](#long-bursts) reads the count of removed cgroups before and after.
+- waves 4, 5 and 6 with 709, 844 and 253 launches refused with `E-RUN-012`;
+- after a page cache drop, a seventh wave like the first: 0 refused, at 120.4 launches per second
+  against 121.5.
 
 A launcher with the 1,024 open-file soft limit of an ssh login crashed at 500 launches in flight on
 the 16-core `m7i.8xlarge`; [Step 4](#open-files) raises the limit.
 
-Every number here comes from one host type, one kernel (6.8) and one systemd (249), and will differ
-on others. Lock contention grows with the number of cores, so a larger host may level off at a
-different point.
+### Why identical bursts slow down { #wave-drift }
+
+The same wave launched again right after the last one runs slower. On the AWS `m7i.16xlarge` (64
+vCPU, kernel 6.8, systemd 249), three waves of 12,348 launches each, 2,000 in flight, through a
+launcher in one delegated user scope ([the first route](#burst-routes)) ran:
+
+| Waves | Wave 1 | Wave 2 | Wave 3 |
+|---|---|---|---|
+| `trace.records: on_failure`, back to back | 41.4 s (298 / s) | 48.6 s (254 / s) | 50.0 s (247 / s) |
+| `trace.records: light`, back to back | 64.1 s (193 / s) | 72.6 s (170 / s) | 72.9 s (169 / s) |
+| `trace.records: on_failure`, with `sync`, a cache drop and 10 s of idle before each wave | 40.8 s (302 / s) | 41.1 s (300 / s) | 40.6 s (304 / s) |
+
+All nine waves had 0 refusals and 0 failures. The host held 29 to 97 removed cgroups during the
+`on_failure` waves run back to back, and 41 to 44 before each wave of the last row.
+
+- **Cause**: the page cache, dentries and inodes the previous wave left. With them dropped before
+  each wave, the rate held at 300 to 304 per second; without the drop it fell 17% under
+  `on_failure` and 12% under `light`.
+- **Not known**: which kernel path pays for that cache state; it has not been measured.
+- **What helps**: fewer files written per launch.
+  [trace.records: on_failure](../reference/manifest.md#trace-records-on-failure) keeps no records
+  for a launch that succeeds, and ran the first wave at 298 launches per second against 193 under
+  `light`.
+- **Root only, not for production**: `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches` throws
+  away the page cache, dentries and inodes of the whole host between waves. It is an operator
+  action, and it is not recommended on a production host.
 
 ## What a laptop already has { #laptop }
 
@@ -611,5 +682,7 @@ terminal that starts a launcher before a large burst there as well.
 | System unit with `Delegate=yes` and `delegated-launch.sh` | Every `mur run` the launcher starts builds under the unit's cgroup, with no systemd request and no session bus |
 | `mur run --explain-scope`, `delegated parent:`, `murmur-<pid>-p` | Confirm that launches adopt the unit's cgroup |
 | `LimitNOFILE=65536` or `ulimit -n 65536` | Lets the launcher hold the files of hundreds of launches in flight |
-| `journalctl --disk-usage`, `nr_dying_descendants` | Read what a long burst leaves behind; a fresh VM or `drop_caches` between waves recovers launch speed |
+| `journalctl --disk-usage`, `nr_dying_descendants` | Read what a long burst leaves behind; start a big run on a fresh VM |
+| `mur doctor`'s `bursts:` line, `W-RUN-018` | Names whether the route a launch from this shell takes suits a burst, and prints the `systemd-run` line that starts a launcher in one delegated user scope; `W-RUN-018` warns when `mur` runs in one scope per launch |
+| [Wave drift](#wave-drift) | Identical waves run slower after the first, from the cache state the previous wave left; `trace.records: on_failure` writes fewer files per launch |
 | [Launches in flight](#many-at-once) | On a 32-core host, 217 launches per second at 800 in flight through a delegated parent; an older `mur` levelled off at 130 to 150 from 800 to 2,000 in flight, bound by the kernel's `cgroup_mutex` |

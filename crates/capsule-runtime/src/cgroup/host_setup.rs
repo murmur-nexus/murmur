@@ -134,6 +134,22 @@ pub enum ScopeSource {
     None,
 }
 
+/// Whether the route a launch here takes suits a burst of launches, by the scope source of a
+/// ready report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BurstRoute {
+    /// Every launch builds under the delegated parent, with no request to the systemd user
+    /// manager: suits a burst.
+    DelegatedParent,
+    /// `mur` alone in its own delegated user scope ([`ScopeSource::DelegatedScope`]): one
+    /// `systemd-run --user --scope` per launch, which a burst makes fail in `systemd-run` itself.
+    PerLaunchScope,
+    /// Every launch asks the systemd user manager for a transient scope of its own: slower in a
+    /// burst than a delegated parent.
+    UserManager,
+}
+
 /// The delegated parent check: the cgroup above this process's and whether a launch adopts it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DelegatedParentReport {
@@ -261,6 +277,36 @@ pub fn open_files_warning(open_files: &OpenFiles) -> Option<OpenFilesWarning> {
     Some(OpenFilesWarning { message, fix })
 }
 
+/// `mur doctor`'s `W-RUN-018` for `mur` alone in a delegated user scope of its own: the
+/// warning's one-line message and its `Fix:` text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BurstWarning {
+    /// The warning's headline.
+    pub message: String,
+    /// The `systemd-run` line that starts a launcher in one delegated user scope.
+    pub fix: String,
+}
+
+/// The `W-RUN-018` warning for `report`, `None` unless its [`LaunchHostReport::burst_route`] is
+/// [`BurstRoute::PerLaunchScope`].
+#[must_use]
+pub fn burst_warning(report: &LaunchHostReport) -> Option<BurstWarning> {
+    if report.burst_route != Some(BurstRoute::PerLaunchScope) {
+        return None;
+    }
+    let command = report.burst_command.as_deref().unwrap_or_default();
+    let link = murmur_artifact::diagnostic_link(murmur_artifact::W_RUN_018);
+    Some(BurstWarning {
+        message: "mur doctor runs alone in a delegated user scope: one systemd-run --user --scope \
+                  per launch serves one launch, and a burst of them fails in systemd-run itself"
+            .to_string(),
+        fix: format!(
+            "start the launcher once in one delegated user scope, so every launch adopts it as \
+             its delegated parent: {command} \u{2014} see {link}"
+        ),
+    })
+}
+
 /// A limit as the reports show it: the number, or `unlimited` for `RLIM_INFINITY`.
 fn show_limit(limit: Option<u64>) -> String {
     limit.map_or_else(|| "unlimited".to_string(), |n| n.to_string())
@@ -284,6 +330,14 @@ pub struct LaunchHostReport {
     pub scope_source: ScopeSource,
     /// Whether a launch would get its scope from there.
     pub ready: bool,
+    /// Whether the route a launch here takes suits a burst; `null` when not ready, for the
+    /// own-cgroup and no-cgroup sources, and off Linux.
+    pub burst_route: Option<BurstRoute>,
+    /// The one `systemd-run` line that starts a launcher in one delegated user scope, which every
+    /// launch it starts adopts as its delegated parent; `Some` for [`BurstRoute::PerLaunchScope`]
+    /// and [`BurstRoute::UserManager`].
+    #[serde(skip)]
+    pub burst_command: Option<String>,
     /// The delegated parent check; `null` off Linux.
     pub delegated_parent: Option<DelegatedParentReport>,
     /// The delegated scope check; `null` off Linux, without a cgroup v2 hierarchy, and when the
@@ -318,6 +372,8 @@ impl LaunchHostReport {
             euid: None,
             scope_source: ScopeSource::None,
             ready: true,
+            burst_route: None,
+            burst_command: None,
             delegated_parent: None,
             delegated_scope: None,
             own_controllers: Vec::new(),
@@ -346,9 +402,12 @@ impl LaunchHostReport {
 
 /// The lines `mur doctor` prints for `report` inside its `Cgroup scope` block, after the
 /// `cgroup scope:` line, without the block's indentation: `host setup:`, `delegated parent:`,
-/// `delegated scope:` when this process's cgroup is below `user@<euid>.service` or the hint
-/// applies, `open files:`, and when not ready `cause:` and `fix:`, the fix's command lines
-/// following it with their own four-space indentation. Off Linux only the `host setup:` line.
+/// `stale cgroups:` when there are any, `delegated scope:` when this process's cgroup is below
+/// `user@<euid>.service` or the hint applies, `bursts:` when the report has a
+/// [`LaunchHostReport::burst_route`] (its [`LaunchHostReport::burst_command`] on the next line,
+/// indented four spaces, for the routes that do not suit a burst), `open files:`, and when not
+/// ready `cause:` and `fix:`, the fix's command lines following it with their own four-space
+/// indentation. Off Linux only the `host setup:` line.
 #[must_use]
 pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
     if report.setup == HostSetup::NotLinux {
@@ -427,6 +486,7 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
             }
         });
     }
+    lines.extend(render_bursts(report));
     lines.push(render_open_files(&report.open_files));
     if let Some(cause) = &report.cause {
         lines.push(format!("cause: {cause}"));
@@ -437,6 +497,35 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
         lines.extend(fix_lines.map(str::to_string));
     }
     lines
+}
+
+/// The `bursts:` line for `report`'s [`LaunchHostReport::burst_route`], followed for the routes
+/// that do not suit a burst by its [`LaunchHostReport::burst_command`] indented four spaces;
+/// nothing without a route.
+fn render_bursts(report: &LaunchHostReport) -> Vec<String> {
+    let command = report.burst_command.as_deref().unwrap_or_default();
+    match report.burst_route {
+        None => Vec::new(),
+        Some(BurstRoute::DelegatedParent) => vec![
+            "bursts: suited \u{2014} every launch started here builds under the delegated parent, \
+             with no request to the systemd user manager"
+                .to_string(),
+        ],
+        Some(BurstRoute::PerLaunchScope) => vec![
+            "bursts: not suited \u{2014} this mur runs alone in a delegated user scope, one scope \
+             per launch, and a burst of such scopes fails in systemd-run itself; for bursts, start \
+             the launcher once in one delegated user scope:"
+                .to_string(),
+            format!("    {command}"),
+        ],
+        Some(BurstRoute::UserManager) => vec![
+            "bursts: slower \u{2014} every launch asks the systemd user manager for a scope of its \
+             own; for bursts, start the launcher once in one delegated user scope, so every \
+             launch adopts it as its delegated parent:"
+                .to_string(),
+            format!("    {command}"),
+        ],
+    }
 }
 
 /// ` (the systemd user manager confirms <unit> has Delegate=yes)` for an answer that confirms,
@@ -914,6 +1003,18 @@ pub(super) fn diagnose_with(
         (ScopeSource::None, false)
     };
 
+    let burst_route = match (scope_source, ready) {
+        (ScopeSource::DelegatedParent, true) => Some(BurstRoute::DelegatedParent),
+        (ScopeSource::DelegatedScope, true) => Some(BurstRoute::PerLaunchScope),
+        (ScopeSource::UserManager, true) => Some(BurstRoute::UserManager),
+        _ => None,
+    };
+    let burst_command = matches!(
+        burst_route,
+        Some(BurstRoute::PerLaunchScope | BurstRoute::UserManager)
+    )
+    .then(|| burst_command_for(&display_path(&parent_facts.mount)));
+
     let mut report = LaunchHostReport {
         setup,
         cgroup: unified_path.map(str::to_string),
@@ -921,6 +1022,8 @@ pub(super) fn diagnose_with(
         euid: Some(euid),
         scope_source,
         ready,
+        burst_route,
+        burst_command,
         delegated_parent: Some(delegated_parent),
         delegated_scope,
         own_controllers: listed(&parent_facts.own_controllers),
@@ -1223,6 +1326,21 @@ fn fix_system_unit(mount: &str) -> String {
          the controllers enabled for its children (see {URL_PARENT}):\n    sudo systemd-run \
          --uid=$(id -u) --gid=$(id -g) -p Delegate=yes -p LimitNOFILE=65536 --wait --collect \
          --pipe --setenv=HOME=$HOME --setenv=PATH=$PATH sh -c 'U={mount}$(cut -d: -f3 \
+         /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \"$U/launcher/cgroup.procs\" \
+         && echo \"+memory +pids +cpu +io\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
+         <launcher command>"
+    )
+}
+
+/// The `systemd-run` line that starts a launcher in one delegated user scope of this user's
+/// systemd user manager, for the cgroup2 hierarchy at `mount`: the launcher moves into a
+/// `launcher` leaf of the scope, the scope enables the controllers for its children, and every
+/// launch the launcher starts adopts the scope as its delegated parent. `systemd-run --scope`
+/// runs the command itself, so `$$` reaches `sh` unchanged.
+#[cfg(target_os = "linux")]
+fn burst_command_for(mount: &str) -> String {
+    format!(
+        "systemd-run --user --scope -p Delegate=yes sh -c 'U={mount}$(cut -d: -f3 \
          /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \"$U/launcher/cgroup.procs\" \
          && echo \"+memory +pids +cpu +io\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
          <launcher command>"
@@ -1600,12 +1718,46 @@ mod tests {
                  {HINT_DELEGATED_SCOPE}"
             )
         );
+        assert_eq!(lines[3], BURSTS_SLOWER_LINE);
         assert_eq!(
-            lines[3],
+            lines[4],
+            format!("    {}", burst_command_text(&root.mount_text()))
+        );
+        assert_eq!(
+            lines[5],
             "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many \
              capsules at once"
         );
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(report.burst_route, Some(BurstRoute::UserManager));
+        assert_eq!(burst_warning(&report), None);
+    }
+
+    /// The `bursts:` line of a launch that adopts a delegated parent.
+    const BURSTS_SUITED_LINE: &str =
+        "bursts: suited \u{2014} every launch started here builds under the delegated parent, with \
+         no request to the systemd user manager";
+
+    /// The `bursts:` line of mur alone in a delegated user scope, before its command line.
+    const BURSTS_NOT_SUITED_LINE: &str =
+        "bursts: not suited \u{2014} this mur runs alone in a delegated user scope, one scope per \
+         launch, and a burst of such scopes fails in systemd-run itself; for bursts, start the \
+         launcher once in one delegated user scope:";
+
+    /// The `bursts:` line of a launch that asks the systemd user manager, before its command line.
+    const BURSTS_SLOWER_LINE: &str =
+        "bursts: slower \u{2014} every launch asks the systemd user manager for a scope of its own; \
+         for bursts, start the launcher once in one delegated user scope, so every launch adopts \
+         it as its delegated parent:";
+
+    /// The `bursts:` command line for the cgroup2 hierarchy at `mount`, spelled out.
+    fn burst_command_text(mount: &str) -> String {
+        format!(
+            "systemd-run --user --scope -p Delegate=yes sh -c 'U={mount}$(cut -d: -f3 \
+             /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \"$U/launcher/cgroup.procs\" \
+             && echo \"+memory +pids +cpu +io\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
+             <launcher command>"
+        )
     }
 
     /// The visible root as the delegated parent, `/launcher` the process's cgroup.
@@ -1651,11 +1803,15 @@ mod tests {
                     "delegated parent: would be adopted \u{2014} {}",
                     root.mount_text()
                 ),
+                BURSTS_SUITED_LINE.to_string(),
                 "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many \
                  capsules at once"
                     .to_string(),
             ]
         );
+        assert_eq!(report.burst_route, Some(BurstRoute::DelegatedParent));
+        assert_eq!(report.burst_command, None);
+        assert_eq!(burst_warning(&report), None);
     }
 
     /// An adopted delegated parent's report with `count` stale cgroups `murmur-1-p` onwards.
@@ -1673,11 +1829,11 @@ mod tests {
     fn stale_cgroups_render_a_line_after_the_delegated_parent_only_when_present() {
         let root = FakeRoot::new();
         let quiet = render_launch_host(&with_stale_cgroups(&root, 0));
-        assert_eq!(quiet.len(), 3, "{quiet:?}");
+        assert_eq!(quiet.len(), 4, "{quiet:?}");
         assert!(quiet.iter().all(|line| !line.starts_with("stale cgroups:")));
 
         let two = render_launch_host(&with_stale_cgroups(&root, 2));
-        assert_eq!(two.len(), 4, "{two:?}");
+        assert_eq!(two.len(), 5, "{two:?}");
         assert!(two[1].starts_with("delegated parent: would be adopted"));
         assert_eq!(
             two[2],
@@ -1698,7 +1854,8 @@ mod tests {
                 root.mount_text()
             )
         );
-        assert!(seven[3].starts_with("open files:"), "{seven:?}");
+        assert_eq!(seven[3], BURSTS_SUITED_LINE, "{seven:?}");
+        assert!(seven[4].starts_with("open files:"), "{seven:?}");
     }
 
     #[test]
@@ -2396,6 +2553,63 @@ mod tests {
         fixtures
     }
 
+    /// Over every fixture and io limit, a report that is not ready, or ready on its own cgroup,
+    /// has no burst route, no `bursts:` line and no `W-RUN-018`; a ready report's route follows
+    /// its scope source, and its `bursts:` line, with the command line under it, comes right
+    /// before `open files:`. Only the per-launch scope warns.
+    #[test]
+    fn the_bursts_line_follows_the_route_and_sits_before_open_files() {
+        for (name, root, facts) in &every_fixture() {
+            for declares_io_limit in [false, true] {
+                let report = diagnose(facts, declares_io_limit);
+                let at = format!("{name}, io {declares_io_limit}");
+                let lines = render_launch_host(&report);
+                let expected = match (report.scope_source, report.ready) {
+                    (ScopeSource::DelegatedParent, true) => Some(BurstRoute::DelegatedParent),
+                    (ScopeSource::DelegatedScope, true) => Some(BurstRoute::PerLaunchScope),
+                    (ScopeSource::UserManager, true) => Some(BurstRoute::UserManager),
+                    _ => None,
+                };
+                assert_eq!(report.burst_route, expected, "{at}");
+                assert_eq!(
+                    burst_warning(&report).is_some(),
+                    expected == Some(BurstRoute::PerLaunchScope),
+                    "{at}"
+                );
+                let open_files = lines
+                    .iter()
+                    .position(|line| line.starts_with("open files:"))
+                    .expect("open files line");
+                let bursts = lines.iter().position(|line| line.starts_with("bursts:"));
+                let command = format!("    {}", burst_command_text(&root.mount_text()));
+                match expected {
+                    None => {
+                        assert_eq!(bursts, None, "{at}: {lines:?}");
+                        assert_eq!(report.burst_command, None, "{at}");
+                    }
+                    Some(BurstRoute::DelegatedParent) => {
+                        assert_eq!(bursts, Some(open_files - 1), "{at}: {lines:?}");
+                        assert_eq!(lines[open_files - 1], BURSTS_SUITED_LINE, "{at}");
+                        assert_eq!(report.burst_command, None, "{at}");
+                    }
+                    Some(route) => {
+                        assert_eq!(bursts, Some(open_files - 2), "{at}: {lines:?}");
+                        let line = if route == BurstRoute::UserManager {
+                            BURSTS_SLOWER_LINE
+                        } else {
+                            BURSTS_NOT_SUITED_LINE
+                        };
+                        assert_eq!(lines[open_files - 2], line, "{at}");
+                        assert_eq!(lines[open_files - 1], command, "{at}");
+                    }
+                }
+                if !report.ready {
+                    assert_eq!(report.burst_route, None, "{at}");
+                }
+            }
+        }
+    }
+
     /// Over every fixture, io limit and user-manager request, no refusal says a cgroup looks
     /// or is delegated unless the facts show it, and the systemd user unit fix is named only for
     /// a process in a user manager's tree. The three ready causes and the setup-neutral fix,
@@ -2608,7 +2822,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            render_launch_host(&report)[2],
+            render_launch_host(&report)[3],
             format!("open files: 1024 (hard 1048576){low}")
         );
     }
@@ -2992,6 +3206,7 @@ mod tests {
             "euid",
             "scope_source",
             "ready",
+            "burst_route",
             "delegated_parent",
             "delegated_scope",
             "own_controllers",
@@ -3011,6 +3226,9 @@ mod tests {
         assert_eq!(value["setup"], "login-session");
         assert_eq!(value["session_bus"], true);
         assert_eq!(value["scope_source"], "user-manager");
+        assert_eq!(value["ready"], false);
+        assert_eq!(value["burst_route"], serde_json::Value::Null);
+        assert!(value.get("burst_command").is_none(), "{text}");
         assert_eq!(value["missing"], serde_json::json!(["cpu"]));
         assert_eq!(
             value["open_files"],
@@ -3275,7 +3493,7 @@ mod tests {
         let absolute = format!("{}{scope}", root.mount_text());
         assert_eq!(report.scope_source, ScopeSource::DelegatedScope);
         assert!(report.ready);
-        assert_eq!((report.cause, report.fix), (None, None));
+        assert_eq!((&report.cause, &report.fix), (&None, &None));
         assert_eq!(
             render_launch_host(&diagnose(&facts, true)),
             vec![
@@ -3291,11 +3509,31 @@ mod tests {
                     "delegated scope: would be adopted \u{2014} {absolute} (the systemd user \
                      manager confirms run-u42.scope has Delegate=yes)"
                 ),
+                BURSTS_NOT_SUITED_LINE.to_string(),
+                format!("    {}", burst_command_text(&root.mount_text())),
                 OPEN_FILES_LINE.to_string(),
             ]
         );
+        assert_eq!(report.burst_route, Some(BurstRoute::PerLaunchScope));
+        let warning = burst_warning(&report).expect("W-RUN-018");
+        assert_eq!(
+            warning.message,
+            "mur doctor runs alone in a delegated user scope: one systemd-run --user --scope per \
+             launch serves one launch, and a burst of them fails in systemd-run itself"
+        );
+        assert_eq!(
+            warning.fix,
+            format!(
+                "start the launcher once in one delegated user scope, so every launch adopts it as \
+                 its delegated parent: {} \u{2014} see \
+                 https://docs.murmur.nexus/reference/diagnostics/#w-run-018",
+                burst_command_text(&root.mount_text())
+            )
+        );
         let json = serde_json::to_value(diagnose(&facts, true)).expect("json");
         assert_eq!(json["scope_source"], "delegated-scope");
+        assert_eq!(json["burst_route"], "per-launch-scope");
+        assert!(json.get("burst_command").is_none(), "{json}");
         assert_eq!(
             json["delegated_scope"],
             serde_json::json!({
@@ -3359,10 +3597,15 @@ mod tests {
                     "delegated parent: would be adopted \u{2014} {absolute} (the systemd user \
                      manager confirms run-u42.scope has Delegate=yes)"
                 ),
+                BURSTS_SUITED_LINE.to_string(),
                 OPEN_FILES_LINE.to_string(),
             ]
         );
+        assert_eq!(report.burst_route, Some(BurstRoute::DelegatedParent));
+        assert_eq!(report.burst_command, None);
+        assert_eq!(burst_warning(&report), None);
         let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["burst_route"], "delegated-parent");
         assert_eq!(json["delegated_scope"], serde_json::Value::Null);
         assert_eq!(json["delegated_parent"]["systemd_answer"]["confirms"], true);
         assert_eq!(
@@ -3627,5 +3870,14 @@ mod tests {
         );
         assert_eq!(fix_for_setup(&report, ""), FIX_ANY);
         assert_eq!(open_files_warning(&report.open_files), None);
+        assert_eq!(
+            (report.burst_route, report.burst_command.as_deref()),
+            (None, None)
+        );
+        assert_eq!(burst_warning(&report), None);
+        assert_eq!(
+            serde_json::to_value(&report).expect("json")["burst_route"],
+            serde_json::Value::Null
+        );
     }
 }

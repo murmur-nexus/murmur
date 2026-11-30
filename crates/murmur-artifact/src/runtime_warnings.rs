@@ -133,6 +133,15 @@ pub const W_RUN_016: &str = "W-RUN-016";
 /// by `mur run`, once per launch.
 pub const W_RUN_017: &str = "W-RUN-017";
 
+/// `mur doctor` runs alone in a delegated user scope of its own, the `delegated-scope` source the
+/// systemd user manager confirmed: one `systemd-run --user --scope` per launch serves one launch,
+/// and a burst of them fails in `systemd-run` itself. The fix starts the launcher once in one
+/// delegated user scope, so every launch adopts that scope as its delegated parent.
+///
+/// Counted in the doctor tally, and nothing is refused: the verdict stays `ready` and the exit
+/// status `0`. Printed by `mur doctor`, once per project; `mur run` does not print it.
+pub const W_RUN_018: &str = "W-RUN-018";
+
 /// Builds the doc link for a `W-RUN-*` code, e.g. `.../diagnostics/#w-run-001`.
 pub fn runtime_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -148,7 +157,7 @@ mod tests {
     fn every_code_is_unique_and_well_formed() {
         let codes = [
             W_RUN_001, W_RUN_002, W_RUN_003, W_RUN_004, W_RUN_007, W_RUN_008, W_RUN_009, W_RUN_010,
-            W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016, W_RUN_017,
+            W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016, W_RUN_017, W_RUN_018,
         ];
         for code in codes {
             assert!(code.starts_with("W-RUN-"), "malformed code: {code}");

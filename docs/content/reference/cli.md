@@ -1419,7 +1419,7 @@ lines: errors in print order, then warnings in print order. When `verdict` is `r
 | `harness` | [`Process harness`](#doctor-process-harness) |
 | `resources` | [`W-RUN-010`](diagnostics.md#w-run-010) |
 | `wit-level` | [`WIT level`](#doctor-interface-versions): [`W-REG-003`](diagnostics.md#w-reg-003) |
-| `cgroup-scope` | [`Cgroup scope`](#doctor-cgroup-scope): `E-RUN-012`, [`W-RUN-016`](diagnostics.md#w-run-016) |
+| `cgroup-scope` | [`Cgroup scope`](#doctor-cgroup-scope): `E-RUN-012`, [`W-RUN-016`](diagnostics.md#w-run-016), [`W-RUN-018`](diagnostics.md#w-run-018) |
 | `runtime-directory` | [`Runtime directory`](#doctor-runtime-directory): [`E-IO-004`](diagnostics.md#e-io-004) |
 | `host-paths` | [`Host paths`](#doctor-host-paths): [`E-CFG-004`](diagnostics.md#e-cfg-004) |
 | `programs` | [`Programs`](#doctor-programs): [`W-RUN-015`](diagnostics.md#w-run-015) |
@@ -1493,6 +1493,7 @@ refused document have no `cgroup_host` key.
     "euid": 1000,
     "scope_source": "user-manager",
     "ready": false,
+    "burst_route": null,
     "delegated_parent": {
       "path": "/sys/fs/cgroup/user.slice/user-1000.slice",
       "owner": 0,
@@ -1531,6 +1532,7 @@ refused document have no `cgroup_host` key.
 | `cgroup_host.euid` | integer or `null` | `mur`'s effective uid; `null` off Linux |
 | `cgroup_host.scope_source` | string | `delegated-parent`, `delegated-scope`, `user-manager`, `own-cgroup` or `none` — the `host setup:` line's `<how>` |
 | `cgroup_host.ready` | boolean | Whether a launch gets its scope from `scope_source`. `true` off Linux |
+| `cgroup_host.burst_route` | string or `null` | `delegated-parent`, `per-launch-scope` or `user-manager` — the [`bursts:`](#doctor-cgroup-scope) line's route; `null` when a launch here gets no scope, for `own-cgroup`, and off Linux |
 | `cgroup_host.delegated_parent` | object or `null` | The delegated parent check; `null` off Linux |
 | `cgroup_host.delegated_parent.path` | string or `null` | The parent cgroup's path under the cgroup2 mount; `null` when `mur`'s cgroup has no parent |
 | `cgroup_host.delegated_parent.owner` | integer or `null` | The uid owning the parent; `null` when there is no parent or it cannot be read |
@@ -1727,9 +1729,23 @@ Cgroup scope
 | `delegated parent:` | always | `would be adopted — <parent path>`, followed by ` (the systemd user manager confirms <unit> has Delegate=yes)` when check 6 passed through its answer; or `not adopted — <reason>`: the first check of [Delegated parent](resource-limits.md#delegated-parent) that fails |
 | `stale cgroups:` | when the parent holds a `murmur-<pid>-p` whose process is gone | `<n> under <parent path> left by launches that are gone (<names>) — mur cgroup sweep removes them`. `<names>` are the first five names, comma-separated, then ` and <m> more` when there are more. See [`mur cgroup sweep`](#mur-cgroup-sweep) |
 | `delegated scope:` | when the parent is not adopted, and `mur`'s cgroup is below `user@<uid>.service` or [the hint](resource-limits.md#delegated-scope-hint) applies | `would be adopted — <path> (the systemd user manager confirms <unit> has Delegate=yes)`, or `not adopted — <reason>`: the first check of [Delegated scope](resource-limits.md#delegated-scope) that fails, followed by `; start mur with systemd-run --user --scope -p Delegate=yes <mur command> to have its scope adopted` when the hint applies |
+| `bursts:` | when a launch here gets its scope from a delegated parent, `mur`'s own delegated scope or the systemd user manager | Whether that route suits a burst of launches, from the `bursts:` table below; for the two that do not, the `systemd-run` line that starts a launcher in one delegated user scope follows, indented four spaces. See [Routes for a user without root](../how-to/prepare-a-server-for-many-capsules.md#burst-routes) |
 | `open files:` | always | `<soft> (hard <hard>)` of the open-file limit; `unlimited` for no limit. A finite soft limit below 65,536 adds ` — below 65536, too few to launch many capsules at once` and the warning [`W-RUN-016`](diagnostics.md#w-run-016) |
 | `cause:` | when a launch here gets no scope | Why, as found on this host; the same text `E-RUN-012` prints after `this host:` |
 | `fix:` | when a launch here gets no scope | The fix for that cause: a sentence, then each command on its own line. `mur doctor` prints it and runs nothing |
+
+| `<how>` starts with | `bursts:` line |
+|---|---|
+| `a launch adopts the delegated parent` | `bursts: suited — every launch started here builds under the delegated parent, with no request to the systemd user manager` |
+| `a launch adopts mur's own delegated scope` | `bursts: not suited — this mur runs alone in a delegated user scope, one scope per launch, and a burst of such scopes fails in systemd-run itself; for bursts, start the launcher once in one delegated user scope:`, then the command line, and the warning [`W-RUN-018`](diagnostics.md#w-run-018) |
+| `a launch asks the systemd user manager for a scope` | `bursts: slower — every launch asks the systemd user manager for a scope of its own; for bursts, start the launcher once in one delegated user scope, so every launch adopts it as its delegated parent:`, then the command line |
+
+The command line, with `<mount>` the cgroup2 mount (`/sys/fs/cgroup` on a stock host) and
+`<launcher command>` left for you to fill in:
+
+```text
+systemd-run --user --scope -p Delegate=yes sh -c 'U=<mount>$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "+memory +pids +cpu +io" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command>
+```
 
 | `<setup>` | `mur`'s cgroup |
 |---|---|

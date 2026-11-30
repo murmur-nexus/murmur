@@ -360,7 +360,9 @@ delegates, so no launch asks the user manager for a scope of its own:
 | Many launches | `systemd-run --user --scope -p Delegate=yes bash delegated-launch.sh <launcher>` | in a leaf the launcher moved into, `…/run-<id>.scope/launcher` | the scope as a [delegated parent](#delegated-parent): each launch creates `<scope>/murmur-<pid>-p` |
 
 A scope that holds the launcher cannot hand controllers to cgroups below it, so a burst of
-launches needs the second shape; the first serves one `mur` per scope. The whole setup is in
+launches needs the second shape; the first serves one `mur` per scope. `mur doctor` started in the
+first shape says so on its `bursts:` line and warns with [`W-RUN-018`](diagnostics.md#w-run-018).
+The whole setup is in
 [How to prepare a server to launch many capsules at once](../how-to/prepare-a-server-for-many-capsules.md#user-scope).
 
 `mur`'s own cgroup is adopted when the [delegated parent](#delegated-parent) is not and every check
