@@ -3107,4 +3107,56 @@ mod tests {
         assert_eq!(pruned[0].reason, crate::trace::RETENTION_REASON_MAX_AGE);
         assert!(!old_dir.exists());
     }
+
+    /// An empty record and one cut short mid-write — what a crash can leave of an unsynced record —
+    /// name no live member, even when the whole record would have named this formation and a live
+    /// process.
+    #[test]
+    fn prune_formations_reads_empty_and_cut_short_running_records_as_no_live_member() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let formations = home.path().join(FORMATIONS_DIR);
+        let old = FormationId::parse(&format!("frm_{:012x}{:020x}", 1_000_000u64, 2)).unwrap();
+        let old_dir = formations.join(old.as_str());
+        std::fs::create_dir_all(old_dir.join("worker")).unwrap();
+        let marker = FormationMarker {
+            project_dir: std::fs::canonicalize(project.path()).unwrap(),
+            ..marker_of(reaped_pid(), "1")
+        };
+        std::fs::write(
+            old_dir.join(FORMATION_MARKER_FILE),
+            serde_json::to_string(&marker).unwrap(),
+        )
+        .unwrap();
+        let running = home.path().join("running");
+        std::fs::create_dir_all(&running).unwrap();
+        let whole =
+            serde_json::to_vec_pretty(&running_record(std::process::id(), Some(&old))).unwrap();
+        let policy = murmur_artifact::TraceRetainConfig {
+            max_sessions: Some(1),
+            max_age_secs: Some(1),
+        };
+        let current = FormationId::mint();
+
+        // The whole record keeps the formation: it names a live member.
+        std::fs::write(running.join("ses_cut.json"), &whole).unwrap();
+        assert!(prune_ended_formations_in(
+            &formations,
+            &running,
+            &current,
+            project.path(),
+            &policy
+        )
+        .is_empty());
+        assert!(old_dir.is_dir());
+
+        std::fs::write(running.join("ses_empty.json"), b"").unwrap();
+        std::fs::write(running.join("ses_cut.json"), &whole[..whole.len() / 2]).unwrap();
+        let pruned =
+            prune_ended_formations_in(&formations, &running, &current, project.path(), &policy);
+
+        assert_eq!(pruned.len(), 1, "{pruned:?}");
+        assert_eq!(pruned[0].formation_id, old);
+        assert!(!old_dir.exists());
+    }
 }

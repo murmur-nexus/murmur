@@ -23,6 +23,11 @@
 //! too: it names a process that is alive, perhaps suspended, and unlinking it would throw away the
 //! only handle to a running capsule because it was slow to answer.
 //!
+//! A record is renamed into place, so a reader sees no record or the whole record, and it is not
+//! synced to disk. A power loss or kernel crash can therefore leave a record empty, cut short,
+//! zero-filled or missing. That record names a process the crash ended anyway: it reads as
+//! unreadable, [`scan`] reports it, and the next [`list`] removes it like any other.
+//!
 //! The record names the process and stores nothing from the environment. A session declaring
 //! `network.authentication` also records every door token it minted: the operator token, which is
 //! how the host tools call its door, and one per declared credential, which `mur token` hands out.
@@ -651,6 +656,7 @@ impl ControlTokenGuard {
             &path,
             token.as_bytes(),
             Some(RECORD_FILE_MODE),
+            crate::retention::Durability::Synced,
         )
         .and_then(crate::retention::StagedRewrite::commit)
         .map_err(|reason| format!("failed to write {}: {reason}", path.display()))?;
@@ -687,10 +693,18 @@ impl RunningGuard {
 
         // Staged beside the record and renamed onto it, because a reader prunes what it cannot
         // parse: a reader landing between the create and the write would otherwise unlink a
-        // record that was about to be complete.
-        crate::retention::StagedRewrite::stage_with_mode(&path, &body, Some(RECORD_FILE_MODE))
-            .and_then(crate::retention::StagedRewrite::commit)
-            .map_err(|reason| format!("failed to write {}: {reason}", path.display()))?;
+        // record that was about to be complete. Not synced: a power loss or kernel crash ends the
+        // process the record names, so a record it leaves empty or cut short has nothing to
+        // address, reads as unreadable and is removed by the next `list`. A sync here would make
+        // every launch wait on a journal commit for a file its exit deletes.
+        crate::retention::StagedRewrite::stage_with_mode(
+            &path,
+            &body,
+            Some(RECORD_FILE_MODE),
+            crate::retention::Durability::Unsynced,
+        )
+        .and_then(crate::retention::StagedRewrite::commit)
+        .map_err(|reason| format!("failed to write {}: {reason}", path.display()))?;
         Ok(Self { path })
     }
 }
@@ -1919,6 +1933,111 @@ mod home_tests {
         assert_eq!(listing.removed_unreadable, expected_removed);
         assert_eq!(std::fs::read(&older_mur).unwrap(), before);
         assert!(unreadable.iter().all(|path| !path.exists()));
+    }
+
+    /// The files a power loss or kernel crash can leave of an unsynced record: empty, cut short
+    /// mid-write, or zero-filled to its length.
+    fn crash_left_records(dir: &Path, valid: &RunningRecord) -> [PathBuf; 3] {
+        let body = serde_json::to_vec_pretty(valid).unwrap();
+        let empty = dir.join(format!("{}_empty.json", valid.session_id));
+        std::fs::write(&empty, b"").unwrap();
+        let cut = dir.join(format!("{}_cut.json", valid.session_id));
+        std::fs::write(&cut, &body[..body.len() / 2]).unwrap();
+        let zeros = dir.join(format!("{}_zeros.json", valid.session_id));
+        std::fs::write(&zeros, [0u8; 64]).unwrap();
+        [empty, cut, zeros]
+    }
+
+    #[test]
+    fn empty_cut_short_and_zero_filled_records_are_unreadable_and_only_listing_removes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = record("ses_0199c4e2f1b7712a9d3e4f5061728391");
+        std::fs::write(
+            record_path(dir.path(), &valid.session_id),
+            serde_json::to_vec_pretty(&valid).unwrap(),
+        )
+        .unwrap();
+        let mut crashed = crash_left_records(dir.path(), &valid).to_vec();
+        crashed.sort();
+
+        let mut scan = scan(dir.path()).unwrap();
+        scan.unreadable.sort();
+        assert_eq!(scan.records, vec![valid.clone()]);
+        assert_eq!(scan.unreadable, crashed);
+        assert!(scan.older_mur.is_empty());
+        assert!(crashed.iter().all(|path| path.exists()));
+
+        let mut listing = list_pruning(dir.path()).unwrap();
+        listing.removed_unreadable.sort();
+        assert_eq!(listing.records, vec![valid.clone()]);
+        assert_eq!(listing.removed_unreadable, crashed);
+        assert!(listing.older_mur.is_empty());
+        assert!(crashed.iter().all(|path| !path.exists()));
+        assert!(record_path(dir.path(), &valid.session_id).exists());
+    }
+
+    #[test]
+    fn the_running_record_is_renamed_into_place_unsynced() {
+        let home = tempfile::tempdir().unwrap();
+        crate::murmur_home::run_with_home(
+            "running::home_tests::inner_the_running_record_is_renamed_into_place_unsynced",
+            home.path(),
+        );
+    }
+
+    #[test]
+    #[ignore = "run by the_running_record_is_renamed_into_place_unsynced"]
+    fn inner_the_running_record_is_renamed_into_place_unsynced() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let record = record("ses_0199c4e2f1b7712a9d3e4f50617283a0");
+        let dir = running_dir().unwrap();
+        let path = record_path(&dir, &record.session_id);
+        crate::retention::take_staged_rewrite_journal();
+
+        let guard = RunningGuard::write(&record).unwrap();
+
+        let journal = crate::retention::take_staged_rewrite_journal();
+        assert_eq!(journal.committed, vec![path.clone()]);
+        assert!(journal.synced.is_empty(), "{:?}", journal.synced);
+        let read: RunningRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read, record);
+        assert_eq!(crate::murmur_home::mode_of(&path), RECORD_FILE_MODE);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![format!("{}.json", record.session_id)]);
+
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_control_token_is_synced_before_its_rename() {
+        let home = tempfile::tempdir().unwrap();
+        crate::murmur_home::run_with_home(
+            "running::home_tests::inner_the_control_token_is_synced_before_its_rename",
+            home.path(),
+        );
+    }
+
+    #[test]
+    #[ignore = "run by the_control_token_is_synced_before_its_rename"]
+    fn inner_the_control_token_is_synced_before_its_rename() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let session_id = "ses_0199c4e2f1b7712a9d3e4f50617283a1";
+        let path = control_token_path(session_id).unwrap();
+        crate::retention::take_staged_rewrite_journal();
+
+        let _token = ControlTokenGuard::write(session_id, "ctl1.token.mac").unwrap();
+
+        let journal = crate::retention::take_staged_rewrite_journal();
+        assert_eq!(journal.synced, vec![path.clone()]);
+        assert_eq!(journal.committed, vec![path]);
     }
 
     #[test]

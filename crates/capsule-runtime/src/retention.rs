@@ -652,6 +652,7 @@ pub(crate) fn stage_truncation(
         path,
         contents.as_bytes(),
         Some(crate::conversation::RECORD_FILE_MODE),
+        Durability::Synced,
     )?;
     Ok(Some((
         staged,
@@ -663,6 +664,52 @@ pub(crate) fn stage_truncation(
             blobs_removed: 0,
         },
     )))
+}
+
+/// Whether a staged rewrite's bytes are forced to disk before the rename that commits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// `sync_all` on the staged file before it can be committed: after a crash the target
+    /// holds the old contents or the new, never a short file.
+    Synced,
+    /// No sync. A reader still sees the old contents or the new — the rename is atomic in the
+    /// page cache — but after a power loss or kernel crash the target may be missing or empty.
+    Unsynced,
+}
+
+/// What this thread's staged rewrites forced to disk and committed, by target path.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct StagedRewriteJournal {
+    /// Targets whose staged file `sync_all` returned `Ok` for.
+    pub(crate) synced: Vec<PathBuf>,
+    /// Targets a staged file was renamed onto.
+    pub(crate) committed: Vec<PathBuf>,
+}
+
+/// Drain this thread's journal of staged rewrites.
+#[cfg(test)]
+pub(crate) fn take_staged_rewrite_journal() -> StagedRewriteJournal {
+    journal::JOURNAL.with(|journal| std::mem::take(&mut *journal.borrow_mut()))
+}
+
+#[cfg(test)]
+mod journal {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    thread_local! {
+        pub(super) static JOURNAL: RefCell<super::StagedRewriteJournal> =
+            RefCell::new(super::StagedRewriteJournal::default());
+    }
+
+    pub(super) fn record_synced(target: &Path) {
+        JOURNAL.with(|journal| journal.borrow_mut().synced.push(target.to_path_buf()));
+    }
+
+    pub(super) fn record_committed(target: &Path) {
+        JOURNAL.with(|journal| journal.borrow_mut().committed.push(target.to_path_buf()));
+    }
 }
 
 /// A rewrite that exists on disk but has not replaced anything yet.
@@ -683,6 +730,7 @@ impl StagedRewrite {
         target: &Path,
         contents: &[u8],
         mode: Option<u32>,
+        durability: Durability,
     ) -> Result<Self, String> {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -707,11 +755,18 @@ impl StagedRewrite {
         let mut file = options
             .open(&temp)
             .map_err(|err| format!("{}: {err}", temp.display()))?;
-        // The fsync is the point: a rename is only atomic with respect to a file whose bytes are
-        // already durable. Without it a crash can leave the new name pointing at a short file.
         file.write_all(contents)
-            .and_then(|()| file.sync_all())
             .map_err(|err| format!("{}: {err}", temp.display()))?;
+        // The rename that commits the staged file is atomic for every reader of the page cache
+        // either way. Across a power loss or kernel crash it is atomic only for bytes already on
+        // disk: an unsynced staged file can leave the target name pointing at an empty or short
+        // file, or at nothing.
+        if durability == Durability::Synced {
+            file.sync_all()
+                .map_err(|err| format!("{}: {err}", temp.display()))?;
+            #[cfg(test)]
+            journal::record_synced(target);
+        }
         // Re-asserted after the write: `mode` on the open only applies when this call created the
         // file, and a mode that is part of the target's contract must hold for a staged file an
         // earlier run left behind too.
@@ -734,6 +789,8 @@ impl StagedRewrite {
     pub(crate) fn commit(mut self) -> Result<(), String> {
         std::fs::rename(&self.temp, &self.target)
             .map_err(|err| format!("{}: {err}", self.target.display()))?;
+        #[cfg(test)]
+        journal::record_committed(&self.target);
         self.committed = true;
         Ok(())
     }
@@ -1654,6 +1711,67 @@ mod tests {
         assert!(!temp.exists());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(count_messages(&path), 10);
+    }
+
+    #[test]
+    fn a_committed_truncation_is_synced_then_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_record(dir.path(), Some("capsule"), 10);
+        take_staged_rewrite_journal();
+
+        let (staged, _) = stage_truncation(&path, 3, "capsule", NOW).unwrap().unwrap();
+        staged.commit().unwrap();
+
+        let journal = take_staged_rewrite_journal();
+        assert_eq!(journal.synced, vec![path.clone()]);
+        assert_eq!(journal.committed, vec![path.clone()]);
+        assert_eq!(count_messages(&path), 3);
+    }
+
+    #[test]
+    fn an_unsynced_rewrite_is_whole_at_its_temp_until_the_rename_and_never_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ses_x.json");
+        let body = b"{\"session_id\": \"ses_x\"}\n";
+        take_staged_rewrite_journal();
+
+        let staged =
+            StagedRewrite::stage_with_mode(&target, body, Some(0o600), Durability::Unsynced)
+                .unwrap();
+        let temp = staged.temp_path().to_path_buf();
+        assert_eq!(temp.parent(), target.parent());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&temp).unwrap(), body);
+        assert_eq!(crate::murmur_home::mode_of(&temp), 0o600);
+
+        staged.commit().unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+        assert_eq!(crate::murmur_home::mode_of(&target), 0o600);
+        assert!(!temp.exists());
+        let journal = take_staged_rewrite_journal();
+        assert_eq!(journal.committed, vec![target.clone()]);
+        assert!(journal.synced.is_empty(), "{:?}", journal.synced);
+    }
+
+    #[test]
+    fn dropping_an_uncommitted_unsynced_rewrite_removes_its_temp_and_leaves_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ses_x.json");
+        std::fs::write(&target, b"old").unwrap();
+        take_staged_rewrite_journal();
+
+        let staged =
+            StagedRewrite::stage_with_mode(&target, b"new", Some(0o600), Durability::Unsynced)
+                .unwrap();
+        let temp = staged.temp_path().to_path_buf();
+        assert!(temp.exists());
+        drop(staged);
+
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        let journal = take_staged_rewrite_journal();
+        assert!(journal.synced.is_empty() && journal.committed.is_empty());
     }
 
     // ── Record pruning ───────────────────────────────────────────────────────

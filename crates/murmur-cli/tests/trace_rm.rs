@@ -431,6 +431,36 @@ fn rm_refuses_a_running_session_and_prunes_a_stale_record() {
     assert!(!records.exists());
 }
 
+/// An empty record and one cut short mid-write — what a crash can leave of a record that was never
+/// synced — name no running session: the session is removed, not refused.
+#[test]
+fn rm_reads_an_empty_or_cut_short_running_record_as_no_running_session() {
+    let f = fixture(vec![end_turn("one"), end_turn("two")]);
+    let root = f.root("D");
+    let empty_records = f.run("t1", Some(&root));
+    let cut_records = f.run("t2", Some(&root));
+
+    // Whole, either record would name a live process and refuse the removal.
+    let mut stray = Stray::sleeping();
+    let empty_id = name_of(&empty_records);
+    let empty = write_record(f.home.path(), &empty_id, stray.pid(), &stray.token());
+    fs::write(&empty, b"").unwrap();
+    let cut_id = name_of(&cut_records);
+    let cut = write_record(f.home.path(), &cut_id, stray.pid(), &stray.token());
+    let whole = fs::read(&cut).unwrap();
+    fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+
+    for (id, records) in [(&empty_id, &empty_records), (&cut_id, &cut_records)] {
+        let removed = rm_json(f.home.path(), id, &root);
+        println!("mur trace rm --json:\n{removed:#}");
+        assert_eq!(removed["records_dir"], records.to_str().unwrap());
+        assert!(removed["running_record"].is_null(), "{removed:#}");
+        assert!(!records.exists(), "{}", records.display());
+    }
+    assert!(listed_ids(f.home.path(), &root).is_empty());
+    assert!(stray.is_alive(), "mur trace rm signals nothing");
+}
+
 // ── What an address may name, and what is never followed ─────────────────────
 
 #[test]

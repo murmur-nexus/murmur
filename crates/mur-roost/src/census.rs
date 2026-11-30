@@ -237,6 +237,27 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_cut_short_records_are_unreadable_and_left_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        write_record(dir.path(), "ses_a", ALIVE);
+        let whole = std::fs::read(dir.path().join("ses_a.json")).unwrap();
+        let empty = dir.path().join("ses_b.json");
+        std::fs::write(&empty, b"").unwrap();
+        let cut = dir.path().join("ses_c.json");
+        std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+
+        let (inherited, report) = inherit_with(dir.path(), by_pid).unwrap();
+
+        assert_eq!(report.records_read, 3);
+        assert_eq!(report.counted, 1);
+        assert_eq!(report.stale, 0);
+        assert_eq!(report.unreadable, 2);
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+        assert_eq!(std::fs::read(&cut).unwrap(), &whole[..whole.len() / 2]);
+    }
+
+    #[test]
     fn a_held_record_counts_until_its_process_reads_as_gone() {
         let dir = tempfile::tempdir().unwrap();
         write_record(dir.path(), "ses_a", ALIVE);

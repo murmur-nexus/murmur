@@ -992,6 +992,48 @@ fn s6_unusable_bundles_are_refused() {
     }
 }
 
+/// An empty running record and one cut short mid-write — what a crash can leave of a record that
+/// was never synced — are no running session: the export goes ahead, even where the whole record
+/// would have named a live process.
+#[test]
+fn export_reads_an_empty_or_cut_short_running_record_as_no_running_session() {
+    if skip("export_reads_an_empty_or_cut_short_running_record_as_no_running_session") {
+        return;
+    }
+    let (p, records, _server) = full_session("ctx-crash-record");
+    let session_id = records.file_name().unwrap().to_str().unwrap().to_string();
+    let running = p.murmur_home().join("running");
+    fs::create_dir_all(&running).unwrap();
+    let record = running.join(format!("{session_id}.json"));
+    let pid = std::process::id();
+    let whole = serde_json::to_vec_pretty(&json!({
+        "session_id": session_id,
+        "url": "127.0.0.1:1",
+        "pid": pid,
+        "process_start": capsule_runtime::running::process_start_token(pid).unwrap(),
+        "capsule_name": CAPSULE_NAME,
+        "capsule_version": "0.1.0",
+        "workdir": p.workdir.path(),
+        "records_dir": records,
+        "outlives_launcher": true,
+        "started_at": "2026-01-01T00:00:00Z",
+    }))
+    .unwrap();
+    let outs = p.project.path().join("outs");
+    fs::create_dir(&outs).unwrap();
+
+    for (name, body) in [("empty", &whole[..0]), ("cut", &whole[..whole.len() / 2])] {
+        fs::write(&record, body).unwrap();
+        let out = outs.join(format!("{name}.zip"));
+        let assert = p.export(&records, &["--out", out.to_str().unwrap()]);
+        let error = stderr_of(&assert);
+        assert!(!error.contains("E-RUN-024"), "{name}: {error}");
+        assert.code(0);
+        assert!(out.is_file(), "{name}: {}", out.display());
+        assert!(!zip_entries(&out).is_empty(), "{name}");
+    }
+}
+
 /// Export refuses an existing destination, a running session, an unknown address, a link
 /// among the blobs and an unwritable destination, each leaving everything as it was.
 #[test]

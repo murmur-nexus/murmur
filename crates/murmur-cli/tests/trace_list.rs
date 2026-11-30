@@ -518,6 +518,47 @@ fn running_is_judged_by_the_process_a_record_names_and_nothing_is_pruned() {
     assert!(stray.is_alive(), "the listing signals nothing");
 }
 
+/// An empty record and one cut short mid-write — what a crash can leave of a record that was never
+/// synced — are no running session, even where the whole record would have named a live process.
+#[test]
+fn an_empty_or_cut_short_record_is_not_running() {
+    let home = tempfile::tempdir().unwrap();
+    let w = home.path().join("W");
+    let group = common::records_group(home.path(), &w);
+    let empty = "ses_019f0193c7d871a5b2e30ff41a7c0ce3";
+    let cut = "ses_019f0193c8a071a5b2e30ff41a7c0ce4";
+    for id in [empty, cut] {
+        write_session(&group, id, Some(&format!("{}\n", session_start_line(id))));
+    }
+    let mut stray = Stray::sleeping();
+    fs::write(
+        write_record(home.path(), empty, stray.pid(), &stray.token()),
+        b"",
+    )
+    .unwrap();
+    let cut_record = write_record(home.path(), cut, stray.pid(), &stray.token());
+    let whole = fs::read(&cut_record).unwrap();
+    fs::write(&cut_record, &whole[..whole.len() / 2]).unwrap();
+
+    let listing = list_json(home.path(), &w);
+
+    let running: Vec<(String, bool)> = sessions(&listing)
+        .iter()
+        .map(|session| {
+            (
+                session["session_id"].as_str().unwrap().to_string(),
+                session["running"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        running,
+        [(cut.to_string(), false), (empty.to_string(), false)],
+        "{listing:#}"
+    );
+    assert!(stray.is_alive(), "the listing signals nothing");
+}
+
 // ── S6. A running directory that cannot be listed fails the listing ──────────
 
 #[test]

@@ -306,6 +306,7 @@ impl HostKey {
                 &pub_path,
                 want.as_bytes(),
                 Some(PUBLIC_KEY_MODE),
+                crate::retention::Durability::Synced,
             )?
             .commit()?;
         }

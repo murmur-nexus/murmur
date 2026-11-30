@@ -555,3 +555,33 @@ fn record_seal_another_hosts_conversation_of_the_same_name_is_not_this_records()
     assert!(conversation.detail.contains("not here"), "{report:#?}");
     assert_eq!(report.verdict, Verdict::Verified, "{report:#?}");
 }
+
+#[test]
+fn an_empty_or_cut_short_running_record_is_no_live_session() {
+    let home = tempfile::tempdir().unwrap();
+    crate::murmur_home::run_with_home(
+        "record_seal::tests::inner_an_empty_or_cut_short_running_record_is_no_live_session",
+        home.path(),
+    );
+}
+
+#[test]
+#[ignore = "run by an_empty_or_cut_short_running_record_is_no_live_session"]
+fn inner_an_empty_or_cut_short_running_record_is_no_live_session() {
+    if !crate::murmur_home::in_scratch_home() {
+        return;
+    }
+    let session_id = "ses_0199c4e2f1b7712a9d3e4f50617283b0";
+    let path = crate::running::running_dir()
+        .unwrap()
+        .join(format!("{session_id}.json"));
+    let whole = format!(
+        "{{\n  \"session_id\": \"{session_id}\",\n  \"pid\": {},\n  \"records_dir\": \"/tmp\"\n}}",
+        std::process::id()
+    );
+    for body in [&b""[..], &whole.as_bytes()[..whole.len() / 2]] {
+        std::fs::write(&path, body).unwrap();
+        assert!(!session_is_live(session_id), "{body:?}");
+        assert!(!path.exists(), "the listing removes an unreadable record");
+    }
+}
