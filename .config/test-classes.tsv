@@ -4781,6 +4781,7 @@ murmur-cli::bin/mur	commands::eval::run::tests::check_evaluator_escapes_control_
 murmur-cli::bin/mur	commands::eval::run::tests::check_evaluator_names_the_command	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::eval::run::tests::the_digest_follows_the_documented_algorithm	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::eval::run::tests::the_digest_sees_content_mode_and_name	capsule	unit	beta-all	false
+murmur-cli::bin/mur	commands::eval::run::tests::write_record_survives_a_sibling_removing_the_empty_group	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::install::tests::each_lock_check_refuses_only_what_it_holds_the_entry_to	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::new::tests::a_file_index_reaches_the_tool_as_its_work_folder_copy	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::new::tests::a_local_index_is_refused_naming_mur_search	capsule	unit	beta-all	false

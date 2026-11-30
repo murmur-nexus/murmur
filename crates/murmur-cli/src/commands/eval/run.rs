@@ -319,9 +319,36 @@ impl RunRecord {
     }
 }
 
+/// How many times [`write_record`] creates the records group and writes when the group is gone
+/// again after a failed attempt.
+const WRITE_RECORD_ATTEMPTS: usize = 8;
+
 /// Writes `record` to `path` at `0600`, replacing what is there in one rename.
+///
+/// The group may be empty when the run starts, and a sibling `trace.records: on_failure` launch
+/// or `mur trace sweep` removes an empty group with `rmdir` at any moment, so a failure after
+/// which the group is no longer a directory creates it and writes again.
 fn write_record(path: &Path, record: &EvalRunRecord) -> Result<(), CliError> {
     let group = path.parent().unwrap_or(path);
+    let mut json = serde_json::to_vec_pretty(record).map_err(|e| {
+        CliError::new(
+            E_IO_003,
+            format!("failed to encode the eval-run record: {e}"),
+        )
+    })?;
+    json.push(b'\n');
+    let mut attempt = 1;
+    loop {
+        match write_record_once(group, path, &json) {
+            Err(_) if attempt < WRITE_RECORD_ATTEMPTS && !group.is_dir() => attempt += 1,
+            written => return written,
+        }
+    }
+}
+
+/// One attempt of [`write_record`]: creates `group` at `0700` when it is not a directory, then
+/// writes `json` to `path`.
+fn write_record_once(group: &Path, path: &Path, json: &[u8]) -> Result<(), CliError> {
     if !group.is_dir() {
         fs::create_dir_all(group).map_err(|e| {
             CliError::new(
@@ -332,14 +359,7 @@ fn write_record(path: &Path, record: &EvalRunRecord) -> Result<(), CliError> {
         capsule_runtime::murmur_home::hold_private_dir(group)
             .map_err(|reason| CliError::new(E_IO_003, reason))?;
     }
-    let mut json = serde_json::to_vec_pretty(record).map_err(|e| {
-        CliError::new(
-            E_IO_003,
-            format!("failed to encode the eval-run record: {e}"),
-        )
-    })?;
-    json.push(b'\n');
-    capsule_runtime::murmur_home::write_private_file(path, &json).map_err(|reason| {
+    capsule_runtime::murmur_home::write_private_file(path, json).map_err(|reason| {
         CliError::new(
             E_IO_003,
             format!("failed to write {}: {reason}", path.display()),
@@ -1207,6 +1227,55 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    /// An eval-run record written into an empty group while a sibling removes that group with
+    /// `rmdir`, as an `on_failure` launch's climb or `mur trace sweep` does, is always written.
+    #[test]
+    fn write_record_survives_a_sibling_removing_the_empty_group() {
+        use std::sync::{Arc, Barrier};
+
+        const ITERATIONS: usize = 2_000;
+        let temp = tempfile::tempdir().unwrap();
+        let group = temp.path().join("records/proj/workdir");
+        let record = EvalRunRecord {
+            record_version: RECORD_VERSION,
+            run_id: "evr_0".to_string(),
+            started_at_ms: 0,
+            ended_at_ms: None,
+            complete: false,
+            dataset: "eval.jsonl".to_string(),
+            repeat: 1,
+            arms: Vec::new(),
+            cases: Vec::new(),
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        // Each iteration the sibling removes the group once, at a moment that moves across the
+        // writer's create-then-write window.
+        let sibling = {
+            let (barrier, group) = (barrier.clone(), group.clone());
+            std::thread::spawn(move || {
+                for iteration in 0..ITERATIONS {
+                    barrier.wait();
+                    for _ in 0..(iteration % 64) * 50 {
+                        std::hint::spin_loop();
+                    }
+                    let _ = fs::remove_dir(&group);
+                    barrier.wait();
+                }
+            })
+        };
+        for iteration in 0..ITERATIONS {
+            let path = group.join(format!("evr_{iteration}.json"));
+            barrier.wait();
+            let written = write_record(&path, &record);
+            barrier.wait();
+            written.unwrap_or_else(|error| panic!("{iteration}: {error}"));
+            assert!(path.is_file(), "{iteration}");
+            fs::remove_file(&path).unwrap();
+            let _ = fs::remove_dir(&group);
+        }
+        sibling.join().unwrap();
+    }
 
     #[test]
     fn an_old_dataset_line_parses_unchanged() {
