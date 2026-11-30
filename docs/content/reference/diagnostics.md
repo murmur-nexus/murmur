@@ -4007,7 +4007,9 @@ delegated parent, ran 223.3 launches per second on the same host with none faile
 [Routes for a user without root](../how-to/prepare-a-server-for-many-capsules.md#burst-routes).
 
 **Fix:** start the launcher once in one delegated user scope, with `<launcher command>` the program
-that starts your `mur run` commands:
+that starts your `mur run` commands. The line's `echo` enables the controllers the systemd user
+manager delegates ([`bursts:`](cli.md#doctor-cgroup-scope)); this one is from a host whose user
+manager delegates io:
 
 ```text
 Fix: start the launcher once in one delegated user scope, so every launch adopts it as its delegated parent: systemd-run --user --scope -p Delegate=yes sh -c 'U=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "+memory +pids +cpu +io" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command> — see https://docs.murmur.nexus/reference/diagnostics/#w-run-018

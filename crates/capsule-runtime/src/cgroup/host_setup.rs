@@ -1013,7 +1013,20 @@ pub(super) fn diagnose_with(
         burst_route,
         Some(BurstRoute::PerLaunchScope | BurstRoute::UserManager)
     )
-    .then(|| burst_command_for(&display_path(&parent_facts.mount)));
+    .then(|| {
+        // A new user scope gets the controllers the user manager delegates; the scope this
+        // process already runs in stands in when the user manager's cgroup was not read.
+        let delegated = facts
+            .user_manager
+            .as_ref()
+            .map_or(&parent_facts.own_controllers, |(_, controllers)| {
+                controllers
+            });
+        burst_command_for(
+            &display_path(&parent_facts.mount),
+            &named_in(&listed(delegated)),
+        )
+    });
 
     let mut report = LaunchHostReport {
         setup,
@@ -1321,29 +1334,45 @@ fn fix_parent(parent_path: &str) -> String {
 /// a new transient unit with `Delegate=yes`.
 #[cfg(target_os = "linux")]
 fn fix_system_unit(mount: &str) -> String {
+    let leaf = launcher_leaf_sh(mount, NAMED_CONTROLLERS);
     format!(
         "run the launcher in a system unit with Delegate=yes as this user, moved into a leaf with \
          the controllers enabled for its children (see {URL_PARENT}):\n    sudo systemd-run \
          --uid=$(id -u) --gid=$(id -g) -p Delegate=yes -p LimitNOFILE=65536 --wait --collect \
-         --pipe --setenv=HOME=$HOME --setenv=PATH=$PATH sh -c 'U={mount}$(cut -d: -f3 \
-         /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \"$U/launcher/cgroup.procs\" \
-         && echo \"+memory +pids +cpu +io\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
-         <launcher command>"
+         --pipe --setenv=HOME=$HOME --setenv=PATH=$PATH {leaf}"
+    )
+}
+
+/// The `sh -c '…' sh <launcher command>` tail both launcher setups end with, for the cgroup2
+/// hierarchy at `mount`: `sh` moves itself into a `launcher` leaf of its own cgroup, enables
+/// `controllers` for that cgroup's children, then execs the launcher. A `cgroup.subtree_control`
+/// write naming a controller the cgroup does not have fails as a whole, so `controllers` must
+/// list only controllers the cgroup will have.
+#[cfg(target_os = "linux")]
+fn launcher_leaf_sh(mount: &str, controllers: &[&str]) -> String {
+    let enable = controllers
+        .iter()
+        .map(|controller| format!("+{controller}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "sh -c 'U={mount}$(cut -d: -f3 /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \
+         \"$U/launcher/cgroup.procs\" && echo \"{enable}\" > \"$U/cgroup.subtree_control\" && exec \
+         \"$@\"' sh <launcher command>"
     )
 }
 
 /// The `systemd-run` line that starts a launcher in one delegated user scope of this user's
 /// systemd user manager, for the cgroup2 hierarchy at `mount`: the launcher moves into a
-/// `launcher` leaf of the scope, the scope enables the controllers for its children, and every
-/// launch the launcher starts adopts the scope as its delegated parent. `systemd-run --scope`
-/// runs the command itself, so `$$` reaches `sh` unchanged.
+/// `launcher` leaf of the scope, the scope enables `controllers` for its children, and every
+/// launch the launcher starts adopts the scope as its delegated parent. `controllers` are the
+/// ones a new user scope gets, the named controllers the user manager delegates. `systemd-run
+/// --scope` runs the command itself, so `$$` reaches `sh` unchanged.
 #[cfg(target_os = "linux")]
-fn burst_command_for(mount: &str) -> String {
+fn burst_command_for(mount: &str, controllers: &[&str]) -> String {
     format!(
-        "systemd-run --user --scope -p Delegate=yes sh -c 'U={mount}$(cut -d: -f3 \
-         /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \"$U/launcher/cgroup.procs\" \
-         && echo \"+memory +pids +cpu +io\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
-         <launcher command>"
+        "systemd-run --user --scope -p Delegate=yes {}",
+        launcher_leaf_sh(mount, controllers)
     )
 }
 
@@ -1721,7 +1750,7 @@ mod tests {
         assert_eq!(lines[3], BURSTS_SLOWER_LINE);
         assert_eq!(
             lines[4],
-            format!("    {}", burst_command_text(&root.mount_text()))
+            format!("    {}", burst_command_text(&root.mount_text(), ENABLE_ALL))
         );
         assert_eq!(
             lines[5],
@@ -1731,6 +1760,36 @@ mod tests {
         assert_eq!(lines.len(), 6, "{lines:?}");
         assert_eq!(report.burst_route, Some(BurstRoute::UserManager));
         assert_eq!(burst_warning(&report), None);
+    }
+
+    #[test]
+    fn a_user_manager_without_io_prints_a_burst_command_enabling_no_io() {
+        let root = FakeRoot::new();
+        let uid = uid();
+        let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+        let own = format!("{manager}/app.slice/tmux-spawn-1.scope");
+        root.file(&manager, "cgroup.controllers", "cpu memory pids\n")
+            .file(&own, "cgroup.controllers", "cpu memory pids\n");
+        let facts = answered(
+            root.facts(Some(&own), uid, root.bus()),
+            &[(own.as_str(), unit_answer(&own, false))],
+        );
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+        assert!(report.ready);
+        assert_eq!(report.burst_route, Some(BurstRoute::UserManager));
+        let command = burst_command_text(&root.mount_text(), "+memory +pids +cpu");
+        assert_eq!(report.burst_command.as_deref(), Some(command.as_str()));
+        assert!(
+            command.contains("echo \"+memory +pids +cpu\" >") && !command.contains("+io"),
+            "{command}"
+        );
+        let lines = render_launch_host(&report);
+        let bursts = lines
+            .iter()
+            .position(|line| line == BURSTS_SLOWER_LINE)
+            .expect("bursts line");
+        assert_eq!(lines[bursts + 1], format!("    {command}"));
     }
 
     /// The `bursts:` line of a launch that adopts a delegated parent.
@@ -1750,12 +1809,17 @@ mod tests {
          for bursts, start the launcher once in one delegated user scope, so every launch adopts \
          it as its delegated parent:";
 
-    /// The `bursts:` command line for the cgroup2 hierarchy at `mount`, spelled out.
-    fn burst_command_text(mount: &str) -> String {
+    /// The `+…` list of a `bursts:` command line on a host whose user manager delegates every
+    /// named controller.
+    const ENABLE_ALL: &str = "+memory +pids +cpu +io";
+
+    /// The `bursts:` command line for the cgroup2 hierarchy at `mount` enabling `enable`, spelled
+    /// out.
+    fn burst_command_text(mount: &str, enable: &str) -> String {
         format!(
             "systemd-run --user --scope -p Delegate=yes sh -c 'U={mount}$(cut -d: -f3 \
              /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \"$U/launcher/cgroup.procs\" \
-             && echo \"+memory +pids +cpu +io\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
+             && echo \"{enable}\" > \"$U/cgroup.subtree_control\" && exec \"$@\"' sh \
              <launcher command>"
         )
     }
@@ -2581,7 +2645,7 @@ mod tests {
                     .position(|line| line.starts_with("open files:"))
                     .expect("open files line");
                 let bursts = lines.iter().position(|line| line.starts_with("bursts:"));
-                let command = format!("    {}", burst_command_text(&root.mount_text()));
+                let command = format!("    {}", burst_command_text(&root.mount_text(), ENABLE_ALL));
                 match expected {
                     None => {
                         assert_eq!(bursts, None, "{at}: {lines:?}");
@@ -3510,7 +3574,7 @@ mod tests {
                      manager confirms run-u42.scope has Delegate=yes)"
                 ),
                 BURSTS_NOT_SUITED_LINE.to_string(),
-                format!("    {}", burst_command_text(&root.mount_text())),
+                format!("    {}", burst_command_text(&root.mount_text(), ENABLE_ALL)),
                 OPEN_FILES_LINE.to_string(),
             ]
         );
@@ -3527,7 +3591,7 @@ mod tests {
                 "start the launcher once in one delegated user scope, so every launch adopts it as \
                  its delegated parent: {} \u{2014} see \
                  https://docs.murmur.nexus/reference/diagnostics/#w-run-018",
-                burst_command_text(&root.mount_text())
+                burst_command_text(&root.mount_text(), ENABLE_ALL)
             )
         );
         let json = serde_json::to_value(diagnose(&facts, true)).expect("json");

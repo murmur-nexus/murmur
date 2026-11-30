@@ -1740,12 +1740,17 @@ Cgroup scope
 | `a launch adopts mur's own delegated scope` | `bursts: not suited — this mur runs alone in a delegated user scope, one scope per launch, and a burst of such scopes fails in systemd-run itself; for bursts, start the launcher once in one delegated user scope:`, then the command line, and the warning [`W-RUN-018`](diagnostics.md#w-run-018) |
 | `a launch asks the systemd user manager for a scope` | `bursts: slower — every launch asks the systemd user manager for a scope of its own; for bursts, start the launcher once in one delegated user scope, so every launch adopts it as its delegated parent:`, then the command line |
 
-The command line, with `<mount>` the cgroup2 mount (`/sys/fs/cgroup` on a stock host) and
-`<launcher command>` left for you to fill in:
+The command line:
 
 ```text
-systemd-run --user --scope -p Delegate=yes sh -c 'U=<mount>$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "+memory +pids +cpu +io" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command>
+systemd-run --user --scope -p Delegate=yes sh -c 'U=<mount>$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "<controllers>" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command>
 ```
+
+| Placeholder | Printed as |
+|---|---|
+| `<mount>` | The cgroup2 mount, `/sys/fs/cgroup` on a stock host |
+| `<controllers>` | Each of memory, pids, cpu and io that the systemd user manager's `cgroup.controllers` lists (`mur`'s own cgroup's when the user manager's cgroup is not found), with a `+`, in that order: `+memory +pids +cpu +io` when the user manager delegates io, `+memory +pids +cpu` when it does not, as Ubuntu 24.04's stock `user@.service` (`Delegate=pids memory cpu`) does. A `cgroup.subtree_control` write that names a controller the scope lacks enables none |
+| `<launcher command>` | As is, for you to fill in |
 
 | `<setup>` | `mur`'s cgroup |
 |---|---|

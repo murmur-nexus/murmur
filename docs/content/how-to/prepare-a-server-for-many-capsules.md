@@ -585,7 +585,9 @@ Failed to request invocation ID for scope: Connection timed out
 delegated parent, `slower` for the plain path, `not suited` for one scope per launch. Under the two
 that do not suit a burst it prints the `systemd-run` line that starts a launcher in one scope, and
 for one scope per launch it also warns with
-[`W-RUN-018`](../reference/diagnostics.md#w-run-018).
+[`W-RUN-018`](../reference/diagnostics.md#w-run-018). That line enables the controllers this host's
+user manager delegates: `+memory +pids +cpu +io` with the [Step 2](#user-manager) drop-in, as in the
+examples on this page, and `+memory +pids +cpu` on a user manager that delegates no io.
 
 ### How many launches to keep in flight { #in-flight }
 
