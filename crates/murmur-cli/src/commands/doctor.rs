@@ -4,7 +4,7 @@ use std::path::Path;
 use capsule_runtime::murmur_home::{audit_murmur_home, wide_entry_warning, HomeEntryState};
 use capsule_runtime::program_probe::ProgramsReport;
 use capsule_runtime::{
-    applied_mechanism, caller_overflow_fix, caller_overflow_warning,
+    applied_mechanism, burst_warning, caller_overflow_fix, caller_overflow_warning,
     capability_policy_from_runtime_manifest, check_egress_namespace,
     check_interpreted_entrypoints_reachable, check_roost_health, check_staged_runtime_floor,
     declares_io_limit, detect_landlock_abi, doctor_runtime_dir, find_on_path,
@@ -3502,6 +3502,20 @@ fn check_project(
         );
         findings.warning(
             murmur_artifact::W_RUN_016,
+            DoctorBlock::CgroupScope,
+            None,
+            warning.message,
+            warning.fix,
+        );
+    }
+    if let Some(warning) = burst_warning(&cgroup_host) {
+        capsule_runtime::report_eprintln!(
+            "[mur doctor] warning[{}]: {}",
+            murmur_artifact::W_RUN_018,
+            warning.message
+        );
+        findings.warning(
+            murmur_artifact::W_RUN_018,
             DoctorBlock::CgroupScope,
             None,
             warning.message,

@@ -112,9 +112,10 @@ mod parent;
 mod unit_delegation;
 
 pub use host_setup::{
-    open_files_warning, render_launch_host, DelegatedParentReport, DelegatedScopeReport, HostSetup,
-    LaunchHostReport, OpenFiles, OpenFilesWarning, ScopeSource, SystemdAnswerReport,
-    UserManagerReport, HINT_DELEGATED_SCOPE, OPEN_FILES_FLOOR,
+    burst_warning, open_files_warning, render_launch_host, BurstRoute, BurstWarning,
+    DelegatedParentReport, DelegatedScopeReport, HostSetup, LaunchHostReport, OpenFiles,
+    OpenFilesWarning, ScopeSource, SystemdAnswerReport, UserManagerReport, HINT_DELEGATED_SCOPE,
+    OPEN_FILES_FLOOR,
 };
 
 use crate::resources::HostResourceLimits;

@@ -290,6 +290,25 @@ fn cgroup_scope_block(text: &str) -> String {
         .collect()
 }
 
+/// The codes of `document`'s findings, in order.
+fn finding_codes(document: &serde_json::Value) -> Vec<String> {
+    document["findings"]
+        .as_array()
+        .map(|findings| {
+            findings
+                .iter()
+                .filter_map(|finding| finding["code"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The `bursts:` line's lead for a launch that asks the systemd user manager for its scope.
+const BURSTS_SLOWER: &str = "\n  bursts: slower \u{2014} every launch asks the systemd user \
+     manager for a scope of its own; for bursts, start the launcher once in one delegated user \
+     scope, so every launch adopts it as its delegated parent:\n      systemd-run --user --scope -p \
+     Delegate=yes sh -c '";
+
 /// The last component of a cgroup path.
 fn last(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or_default()
@@ -391,6 +410,40 @@ fn a_mur_started_in_a_delegated_user_scope_adopts_it() {
              confirms {unit} has Delegate=yes)\n"
         )),
         "{block}"
+    );
+    assert_eq!(host["burst_route"], "per-launch-scope", "{host}");
+    assert!(
+        block.contains(
+            "\n  bursts: not suited \u{2014} this mur runs alone in a delegated user scope, one \
+             scope per launch, and a burst of such scopes fails in systemd-run itself; for \
+             bursts, start the launcher once in one delegated user scope:\n      systemd-run \
+             --user --scope -p Delegate=yes sh -c '"
+        ),
+        "{block}"
+    );
+    let finding = document["findings"]
+        .as_array()
+        .and_then(|findings| {
+            findings
+                .iter()
+                .find(|finding| finding["code"] == "W-RUN-018")
+        })
+        .unwrap_or_else(|| panic!("no W-RUN-018 finding: {document}"));
+    assert_eq!(finding["severity"], "warning", "{finding}");
+    assert_eq!(finding["block"], "cgroup-scope", "{finding}");
+    let fix = finding["fix"].as_str().unwrap_or_default();
+    assert!(
+        fix.contains("systemd-run --user --scope -p Delegate=yes sh -c '")
+            && fix.ends_with("https://docs.murmur.nexus/reference/diagnostics/#w-run-018"),
+        "{finding}"
+    );
+    assert_eq!(document["verdict"], "ready", "{document}");
+    assert!(
+        text.lines().any(|line| line
+            == "[mur doctor] warning[W-RUN-018]: mur doctor runs alone in a delegated user \
+                scope: one systemd-run --user --scope per launch serves one launch, and a burst \
+                of them fails in systemd-run itself"),
+        "{text}"
     );
 
     let explain = capsule
@@ -517,9 +570,23 @@ fn twelve_launches_adopt_a_delegated_user_scope_as_parent() {
     assert!(
         block.contains(&format!(
             "\n  delegated parent: would be adopted \u{2014} {scope_path} (the systemd user \
-             manager confirms {scope} has Delegate=yes)\n"
+             manager confirms {scope} has Delegate=yes)\n  bursts: suited \u{2014} every launch \
+             started here builds under the delegated parent, with no request to the systemd user \
+             manager\n"
         )),
         "{block}"
+    );
+    let document: serde_json::Value =
+        serde_json::from_str(&read("doctor.json")).expect("doctor json");
+    assert_eq!(
+        document["cgroup_host"]["burst_route"], "delegated-parent",
+        "{document}"
+    );
+    assert!(
+        !finding_codes(&document)
+            .iter()
+            .any(|code| code == "W-RUN-018"),
+        "{document}"
     );
 }
 
@@ -576,10 +643,18 @@ fn a_plain_session_launch_is_not_adopted() {
     let block = cgroup_scope_block(&text);
     assert!(
         block.contains(&format!(
-            "\n  delegated scope: not adopted \u{2014} {reason}; {HINT}\n"
+            "\n  delegated scope: not adopted \u{2014} {reason}; {HINT}{BURSTS_SLOWER}"
         )),
         "{block}"
     );
+    assert_eq!(host["burst_route"], "user-manager", "{host}");
+    assert!(
+        !finding_codes(&document)
+            .iter()
+            .any(|code| code == "W-RUN-018"),
+        "{document}"
+    );
+    assert!(!text.contains("W-RUN-018"), "{text}");
 
     let run_sleep = folder.path().join("run.sleep");
     let (watched, output) = watch(capsule.prepared(in_terminal_scope(

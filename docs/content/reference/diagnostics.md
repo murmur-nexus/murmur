@@ -204,6 +204,7 @@ section that explains it.
 | `W-RUN-015` | `mur doctor --programs` probed a program `capabilities.shell.allow` grants, and it cannot run in this capsule | [W-RUN-015](#w-run-015) |
 | `W-RUN-016` | `mur doctor` found a soft open-file limit below 65,536 | [W-RUN-016](#w-run-016) |
 | `W-RUN-017` | `trace.records: on_failure` could not remove the record of a `mur run` that succeeded | [W-RUN-017](#w-run-017) |
+| `W-RUN-018` | `mur doctor` runs alone in a delegated user scope of its own, one scope per launch, which does not survive a burst | [W-RUN-018](#w-run-018) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -3977,6 +3978,47 @@ run that succeeded.
 
 **What to do:** remove what is left with [`mur trace rm`](cli.md#mur-trace-rm), or let
 [`trace.retain`](manifest.md#trace-retain) prune it at a later launch.
+
+### W-RUN-018 — one delegated user scope per launch does not survive a burst { #w-run-018 }
+
+```text
+[mur doctor] warning[W-RUN-018]: mur doctor runs alone in a delegated user scope: one systemd-run --user --scope per launch serves one launch, and a burst of them fails in systemd-run itself
+```
+
+**Fires when** [`mur doctor`](cli.md#doctor-cgroup-scope) runs alone in a delegated user scope the
+systemd user manager confirmed, the `delegated-scope` source: started as
+`systemd-run --user --scope -p Delegate=yes mur doctor`. Its `bursts:` line reads `not suited`. The
+line goes to stderr and the warning is counted. The finding's `block` is `cgroup-scope` and its
+`subject` is `null`. The check runs for every project, whether or not its capsule runs a
+subprocess.
+
+**Why:** that form gives every launch a `systemd-run` and a scope of its own. On an AWS
+`m7i.16xlarge` (64 vCPU, kernel 6.8, systemd 249), 4,000 launches started that way with 800 in
+flight gave:
+
+| Measured | Result |
+|---|---|
+| Failed in `systemd-run`, with `Failed to request invocation ID for scope: Connection timed out` | 481 of 4,000 |
+| Launches per second, of the rest | about 20 |
+| CPU of the systemd user manager per launch | 41.2 ms |
+
+A launcher started once in one delegated user scope, whose launches adopt that scope as their
+delegated parent, ran 223.3 launches per second on the same host with none failed. See
+[Routes for a user without root](../how-to/prepare-a-server-for-many-capsules.md#burst-routes).
+
+**Fix:** start the launcher once in one delegated user scope, with `<launcher command>` the program
+that starts your `mur run` commands. The line's `echo` enables the controllers the systemd user
+manager delegates ([`bursts:`](cli.md#doctor-cgroup-scope)); this one is from a host whose user
+manager delegates io:
+
+```text
+Fix: start the launcher once in one delegated user scope, so every launch adopts it as its delegated parent: systemd-run --user --scope -p Delegate=yes sh -c 'U=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "+memory +pids +cpu +io" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command> — see https://docs.murmur.nexus/reference/diagnostics/#w-run-018
+```
+
+For a single launch the form is fine, and the warning can be left.
+
+Nothing is refused: the verdict stays `ready` and the exit status `0`. `mur run` does not print
+this warning.
 
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 
