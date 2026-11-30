@@ -423,6 +423,7 @@ impl ConversationRecord {
                 &path,
                 contents.as_bytes(),
                 Some(RECORD_FILE_MODE),
+                crate::retention::Durability::Synced,
             )?
             .commit()?;
             // The adoption rewrote every line's position; the record is sealed again at once,

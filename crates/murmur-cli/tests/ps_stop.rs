@@ -790,6 +790,101 @@ fn ps_names_a_record_an_older_mur_wrote_and_leaves_it() {
     assert_eq!(fs::read(&older).unwrap(), older_body);
 }
 
+/// What a power loss or kernel crash can leave of a record that was never synced: an empty file,
+/// and one cut short mid-write.
+fn crash_left_bodies(session_id: &str) -> [(&'static str, Vec<u8>); 2] {
+    let whole = serde_json::to_vec_pretty(&json!({
+        "session_id": session_id,
+        "url": "127.0.0.1:1",
+        "pid": DEAD_PID,
+        "process_start": "1",
+        "capsule_name": "fabricated",
+        "capsule_version": "0.1.0",
+        "workdir": "/tmp/fabricated",
+        "records_dir": "/tmp/fabricated/records",
+        "outlives_launcher": true,
+        "started_at": "2026-01-01T00:00:00Z",
+    }))
+    .unwrap();
+    let cut = whole[..whole.len() / 2].to_vec();
+    [("empty", Vec::new()), ("cut short", cut)]
+}
+
+/// An empty or cut-short record is no running session to every reader of the running directory:
+/// `mur ps` prunes and counts it, `mur ps --json` lists nothing and leaves it, and each command
+/// that resolves a session address answers that it names no session — never that the records
+/// are unreadable — and removes it.
+#[test]
+fn an_empty_or_cut_short_record_is_no_running_session() {
+    let home = tempfile::tempdir().unwrap();
+    let session_id = fabricated_id("c0ffee");
+    let path = record_for(home.path(), &session_id);
+    fs::create_dir_all(running_dir(home.path())).unwrap();
+
+    for (shape, body) in crash_left_bodies(&session_id) {
+        fs::write(&path, &body).unwrap();
+        let (stdout, stderr) = ps_output(home.path());
+        assert!(
+            ps_rows(&stdout)
+                .iter()
+                .all(|row| !row.contains(&session_id)),
+            "{shape}: {stdout}"
+        );
+        assert_eq!(
+            pruned_summaries(&stderr),
+            [pruned_summary(1)],
+            "{shape}: {stderr}"
+        );
+        assert!(!path.exists(), "{shape}: mur ps removes it");
+
+        fs::write(&path, &body).unwrap();
+        let (stdout, _) = ps_output_with(home.path(), &["--json"]);
+        let listing: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(listing["capsules"], json!([]), "{shape}: {stdout}");
+        assert!(path.exists(), "{shape}: mur ps --json removes nothing");
+
+        let formation = capsule_runtime::FormationId::mint().to_string();
+        let commands: [Vec<&str>; 7] = [
+            vec!["stop", &session_id],
+            vec!["stop", "@1"],
+            vec!["token", &session_id],
+            vec!["watch", &session_id],
+            vec!["cancel", &session_id, "t_1"],
+            vec!["control", "show", &session_id],
+            vec!["stop", &formation],
+        ];
+        for args in commands {
+            fs::write(&path, &body).unwrap();
+            let output = mur(home.path())
+                .args(&args)
+                .timeout(Duration::from_secs(60))
+                .assert()
+                .failure()
+                .get_output()
+                .clone();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            assert!(
+                stderr.contains("E-RUN-022"),
+                "{shape}: mur {args:?}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("E-RUN-028") && !stderr.contains("E-IO-"),
+                "{shape}: mur {args:?}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("panicked"),
+                "{shape}: mur {args:?}: {stderr}"
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{shape}: mur {args:?}: {stderr}"
+            );
+            assert!(!path.exists(), "{shape}: mur {args:?} leaves the record");
+        }
+    }
+}
+
 /// A live pid whose start time differs from the recorded one belongs to another process now. The
 /// record is unlinked and named on stderr, and the process holding the pid is left alone.
 #[test]

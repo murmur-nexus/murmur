@@ -216,8 +216,13 @@ fn writable_dir(path: &Path) -> Result<(), String> {
 /// `mur config set -g`. The mode is set on the staged file before the rename, so the new contents
 /// are never visible at a wider mode. The parent directory must already exist.
 pub fn write_private_file(target: &Path, contents: &[u8]) -> Result<(), String> {
-    crate::retention::StagedRewrite::stage_with_mode(target, contents, Some(PRIVATE_FILE_MODE))?
-        .commit()
+    crate::retention::StagedRewrite::stage_with_mode(
+        target,
+        contents,
+        Some(PRIVATE_FILE_MODE),
+        crate::retention::Durability::Synced,
+    )?
+    .commit()
 }
 
 /// The identity and last change of a file, as `fstat(2)` reports them on an open handle: device,
@@ -945,6 +950,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(mode_of(&path), 0o600);
         assert_ne!(std::fs::metadata(&path).unwrap().ino(), before);
+    }
+
+    #[test]
+    fn murmur_home_write_private_file_is_synced_before_its_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.yaml");
+        crate::retention::take_staged_rewrite_journal();
+
+        write_private_file(&path, b"secret").unwrap();
+
+        let journal = crate::retention::take_staged_rewrite_journal();
+        assert_eq!(journal.synced, vec![path.clone()]);
+        assert_eq!(journal.committed, vec![path]);
     }
 
     /// Re-runs `test` with `HOME` removed from its environment, on [`run_with_home`]'s terms.
