@@ -192,7 +192,7 @@ agent session's record says where its [A2A door](../how-to/capsules-a2a-messagin
 | Directory mode | `0700` |
 | File mode | `0600` |
 | Written by | The runtime: for an agent session, once the capsule is serving its door and just before `mur run` prints its URL; for a script capsule, once its trace's `session_start` is written |
-| Written | Renamed into place, so a reader never sees half a record. Not synced to disk: after a power loss or kernel crash a record can be missing or empty, and an empty or cut-short record is unreadable and is removed on the next read like any other |
+| Durability | Renamed into place, so a reader never sees half a record, but not synced to disk: after a power loss or kernel crash a record can be missing, empty or cut short, and an empty or cut-short record is unreadable and is removed on the next read like any other |
 | Removed by | The runtime, when the session ends |
 
 A session whose manifest declares `control:` also holds its control token beside its record, at
