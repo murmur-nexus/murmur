@@ -1767,8 +1767,10 @@ fn on_demand_estimates_match_those_counted_before_the_send() {
     }
 }
 
-/// Four ceiling launches started together on a host with no shared table each count with tables
-/// built in their own process, and exactly one of them renames the table into place.
+/// Four ceiling launches of a precompiled driver started together on a host with no shared table
+/// each count with tables built in their own process, and exactly one of them renames the table
+/// into place before it exits: the table is there, and no lock or staged file, the moment the last
+/// launch exits.
 #[cfg(target_os = "linux")]
 #[test]
 fn simultaneous_cold_launches_write_the_table_once() {
@@ -1784,13 +1786,27 @@ fn simultaneous_cold_launches_write_the_table_once() {
         &session_ceiling(1_000_000),
     ));
     let home = home_with_driver();
+    // Precompiled, so no launch spends its session compiling the driver while the claim's
+    // winner writes; `mur precompile` also writes the table, which is removed again.
+    let driver_zip = common::find_file(
+        &home.path().join(".murmur/artifacts"),
+        "murmur-driver-anthropic-0.1.0.mur.zip",
+    )
+    .expect("the published driver");
+    let precompile = Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", home.path())
+        .args(["precompile", driver_zip.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(precompile.status.success());
     let table = common::token_table_path(home.path());
-    assert!(!table.exists());
+    fs::remove_file(&table).unwrap();
     let dir = table.parent().unwrap();
-    fs::create_dir_all(dir).unwrap();
     for held in [dir.parent().unwrap(), dir] {
         fs::set_permissions(held, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
     let watch = common::RenameWatch::on(dir);
 
     let release = std::sync::Barrier::new(launches);
@@ -1818,19 +1834,13 @@ fn simultaneous_cold_launches_write_the_table_once() {
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while fs::metadata(&table).is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "no launch wrote the shared table"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let renames = watch.renames_onto(table.file_name().unwrap());
+    // Read as soon as the last launch exits, with no grace: the launch that held the claim
+    // finished its write before exiting.
     let entries: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    let renames = watch.renames_onto(table.file_name().unwrap());
     println!("renames onto {}: {renames}", table.display());
     println!("token_tables/ after {launches} launches: {entries:?}");
     assert_eq!(

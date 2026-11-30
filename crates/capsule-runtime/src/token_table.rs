@@ -976,12 +976,15 @@ fn judge_lock(dir: &impl std::os::fd::AsFd, name: &std::ffi::OsStr, path: &Path)
     }
 }
 
-/// Whether the process a lock names still runs: `pid` is alive and not a zombie, and its start
-/// token equals `start`, which tells it from a later process that reuses the pid. A `start` of
+/// Whether the process a lock names still runs, as [`crate::running::process_state_of`] judges a
+/// running record: `pid` is alive and its start token equals `start`, which tells it from a later
+/// process that reuses the pid. A pid whose token cannot be read now counts as gone. A `start` of
 /// `-`, written by a holder that could not read its own token, is judged by the pid alone.
 fn owner_runs(pid: u32, start: &str) -> bool {
-    crate::running::pid_is_alive(pid)
-        && (start == "-" || crate::running::process_start_token(pid).as_deref() == Some(start))
+    if start == "-" {
+        return crate::running::pid_is_alive(pid);
+    }
+    crate::running::process_state_of(pid, start) == crate::running::ProcessState::Alive
 }
 
 /// A lock file's contents.
@@ -1969,11 +1972,17 @@ mod tests {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         crate::agent::build_token_tables_in_background();
         assert_eq!(crate::agent::count_tokens(PROBE), tiktoken_count(PROBE));
-        crate::agent::join_table_write();
+        // A loser's session end waits only for its own claim attempt, never for the owner.
+        let started = Instant::now();
+        crate::agent::finish_owned_table_write(crate::agent::TABLE_WRITE_FINISH_BOUND);
+        let waited = started.elapsed();
+        say!("a loser's finish_owned_table_write returned after {waited:?}");
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
         say!(
             "table write outcome: {:?}",
             crate::agent::table_write_outcome()
         );
+        crate::agent::join_table_write();
         std::fs::write(home.join("lost"), b"").unwrap();
         wait_for_file(&home.join("written"));
         assert!(MappedTable::open(&launch_table_path().unwrap()).is_ok());
@@ -1982,6 +1991,71 @@ mod tests {
         }
         assert_eq!(crate::agent::token_table_source(), Some(TableSource::Built));
         say!("table source after the file appeared: Some(Built)");
+    }
+
+    /// The process that holds the claim does not return from the end of its session until its
+    /// write is done: the table is in place and the lock gone the moment
+    /// [`crate::agent::finish_owned_table_write`] returns, with no join of the write thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owned_write_is_finished_before_the_session_returns() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        let dir = token_tables_dir(home.path());
+        let watch = RenameWatch::on(&dir);
+        let gate = home.path().join("gate");
+        let test =
+            "token_table::tests::an_owned_write_is_finished_before_the_session_returns_inner";
+        let stdout = crate::murmur_home::finish_with_home(
+            test,
+            crate::murmur_home::spawn_with_home(
+                test,
+                home.path(),
+                &[(WRITE_GATE_ENV, gate.as_os_str())],
+            ),
+        );
+        say!("{stdout}");
+        assert_eq!(outcome_line(&stdout), "Some(Ok(Written))");
+        let renames = watch.renames_onto(table.file_name().unwrap());
+        say!("renames onto {}: {renames}", table.display());
+        assert_eq!(renames, 1);
+        assert_verified(&table);
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+    }
+
+    /// Holds the write thread at [`WRITE_GATE_ENV`] for 300 ms after the count, so the session's
+    /// end finds it before its claim, then checks the table and lock as soon as the wait returns.
+    #[test]
+    #[ignore = "run by an_owned_write_is_finished_before_the_session_returns under a scratch HOME"]
+    fn an_owned_write_is_finished_before_the_session_returns_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let table = launch_table_path().unwrap();
+        let gate = PathBuf::from(std::env::var_os(WRITE_GATE_ENV).unwrap());
+        crate::agent::build_token_tables_in_background();
+        assert_eq!(crate::agent::count_tokens(PROBE), tiktoken_count(PROBE));
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(gate, b"").unwrap();
+        });
+        let started = Instant::now();
+        crate::agent::finish_owned_table_write(crate::agent::TABLE_WRITE_FINISH_BOUND);
+        let waited = started.elapsed();
+        say!("the owner's finish_owned_table_write returned after {waited:?}");
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        assert!(
+            waited < crate::agent::TABLE_WRITE_FINISH_BOUND,
+            "{waited:?}"
+        );
+        assert!(MappedTable::open(&table).is_ok());
+        assert!(std::fs::symlink_metadata(lock_path(&table)).is_err());
+        say!(
+            "table write outcome: {:?}",
+            crate::agent::table_write_outcome()
+        );
+        opener.join().unwrap();
+        crate::agent::join_table_write();
     }
 
     #[test]
