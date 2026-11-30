@@ -811,8 +811,21 @@ fn wide_credential_file_warning(path: &Path, name: &str, mode: u32) -> Option<St
 /// takes. The child test returns without asserting unless [`INNER_HOME_ENV`] is set.
 #[cfg(test)]
 pub(crate) fn run_with_home(test: &str, home: &Path) {
+    finish_with_home(test, spawn_with_home(test, home, &[]));
+}
+
+/// Starts the child [`run_with_home`] runs, with `env` set besides `HOME` and
+/// [`INNER_HOME_ENV`], and returns it without waiting, so a test can run several at once. Its
+/// stdout and stderr are piped; [`finish_with_home`] collects them.
+#[cfg(test)]
+pub(crate) fn spawn_with_home(
+    test: &str,
+    home: &Path,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> std::process::Child {
     let exe = std::env::current_exe().expect("test binary path");
-    let output = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .args([
             test,
             "--exact",
@@ -822,9 +835,25 @@ pub(crate) fn run_with_home(test: &str, home: &Path) {
         ])
         .env("HOME", home)
         .env(INNER_HOME_ENV, "1")
-        .output()
-        .expect("re-exec the test binary with a scratch HOME");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+        .spawn()
+        .expect("re-exec the test binary with a scratch HOME")
+}
+
+/// Waits for a child [`spawn_with_home`] started for `test`, asserts that it ran that one test
+/// and passed, and returns its stdout.
+#[cfg(test)]
+pub(crate) fn finish_with_home(test: &str, child: std::process::Child) -> String {
+    let output = child
+        .wait_with_output()
+        .expect("wait for the scratch-HOME child");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -834,6 +863,7 @@ pub(crate) fn run_with_home(test: &str, home: &Path) {
         stdout.contains("1 passed"),
         "{test} was not selected\n--- stdout ---\n{stdout}"
     );
+    stdout
 }
 
 /// Set only in the child [`run_with_home`] starts.

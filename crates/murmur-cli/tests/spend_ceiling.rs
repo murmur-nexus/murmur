@@ -1767,6 +1767,84 @@ fn on_demand_estimates_match_those_counted_before_the_send() {
     }
 }
 
+/// Four ceiling launches started together on a host with no shared table each count with tables
+/// built in their own process, and exactly one of them renames the table into place.
+#[cfg(target_os = "linux")]
+#[test]
+fn simultaneous_cold_launches_write_the_table_once() {
+    let launches = 4;
+    let server = common::ScriptedServer::start(
+        (0..launches)
+            .map(|launch| end_turn(&format!("msg_cold_{launch}"), "Hello."))
+            .collect(),
+    );
+    let project = project(&http_manifest(
+        "cold-burst",
+        &server.endpoint,
+        &session_ceiling(1_000_000),
+    ));
+    let home = home_with_driver();
+    let table = common::token_table_path(home.path());
+    assert!(!table.exists());
+    let dir = table.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    for held in [dir.parent().unwrap(), dir] {
+        fs::set_permissions(held, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let watch = common::RenameWatch::on(dir);
+
+    let release = std::sync::Barrier::new(launches);
+    let runs: Vec<Run> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..launches)
+            .map(|_| {
+                scope.spawn(|| {
+                    release.wait();
+                    run_task_with(&home, &project, "Say hello.", &[])
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    for run in &runs {
+        assert_eq!(
+            exit_status(&run.trace(), "session_end"),
+            "ok",
+            "stdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::metadata(&table).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "no launch wrote the shared table"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let renames = watch.renames_onto(table.file_name().unwrap());
+    let entries: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    println!("renames onto {}: {renames}", table.display());
+    println!("token_tables/ after {launches} launches: {entries:?}");
+    assert_eq!(
+        renames, 1,
+        "the table was renamed into place {renames} times"
+    );
+    common::assert_verified_token_table(home.path());
+    assert_eq!(
+        entries,
+        [table.file_name().unwrap().to_string_lossy().into_owned()],
+        "a lock or staged file was left behind"
+    );
+}
+
 /// A ceiling capsule counts the same with the shared table `mur precompile` wrote as with the
 /// tables built in process: the provider receives the same requests and every `inference` line
 /// the same counts. The run that built in process leaves a verified table behind.

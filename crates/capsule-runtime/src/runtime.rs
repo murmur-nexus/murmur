@@ -19671,6 +19671,11 @@ inference:
             agent::token_table_source(),
             Some(crate::token_table::TableSource::Mapped)
         );
+        // A warm host never claims the write: no `cl100k-write` thread ran, and no lock is there.
+        let path = crate::token_table::launch_table_path().unwrap();
+        assert!(std::fs::symlink_metadata(crate::token_table::lock_path(&path)).is_err());
+        agent::join_table_write();
+        assert_eq!(agent::table_write_outcome(), None);
     }
 
     /// With no shared table, staging starts one build, which counts in process and writes the

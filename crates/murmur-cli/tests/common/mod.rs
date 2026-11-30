@@ -115,6 +115,88 @@ pub fn assert_verified_token_table(home: &Path) -> PathBuf {
     path
 }
 
+/// Counts the renames onto one name in a directory, from an inotify watch made before the
+/// writers start.
+///
+/// The kernel merges an event identical to the last unread one, cookie aside, so unread
+/// `IN_MOVED_TO` events of the same name collapse into one. Watching `IN_MOVED_FROM` too puts
+/// each staged file's own name between them: every rename queues its `FROM` and `TO` under the
+/// directory's lock, so no two `TO` events are adjacent.
+#[cfg(target_os = "linux")]
+pub struct RenameWatch {
+    events: fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl RenameWatch {
+    #[allow(unsafe_code)]
+    pub fn on(dir: &Path) -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        // SAFETY: `inotify_init1` takes flags only and returns a new descriptor or -1.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(
+            raw >= 0,
+            "inotify_init1: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `raw` is a descriptor this call just created and nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is NUL-terminated and outlives the call; `fd` is open.
+        let watch = unsafe {
+            libc::inotify_add_watch(
+                fd.as_raw_fd(),
+                path.as_ptr(),
+                libc::IN_MOVED_FROM | libc::IN_MOVED_TO,
+            )
+        };
+        assert!(
+            watch >= 0,
+            "inotify_add_watch {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        );
+        Self {
+            events: fs::File::from(fd),
+        }
+    }
+
+    /// How many `IN_MOVED_TO` events named `name` arrived since the watch was made, or since the
+    /// last call.
+    pub fn renames_onto(&self, name: &std::ffi::OsStr) -> usize {
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut renames = 0;
+        loop {
+            let read = match (&self.events).read(&mut buf) {
+                Ok(read) => read,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return renames,
+                Err(err) => panic!("reading inotify events: {err}"),
+            };
+            // Each event is `wd: i32, mask: u32, cookie: u32, len: u32` and `len` bytes of
+            // NUL-padded name.
+            let mut at = 0;
+            while at + 16 <= read {
+                let field = |offset: usize| {
+                    u32::from_ne_bytes(buf[at + offset..at + offset + 4].try_into().unwrap())
+                };
+                let (mask, len) = (field(4), field(12) as usize);
+                let event_name = &buf[at + 16..at + 16 + len];
+                let event_name =
+                    &event_name[..event_name.iter().position(|&byte| byte == 0).unwrap_or(len)];
+                if mask & libc::IN_MOVED_TO != 0 && event_name == name.as_bytes() {
+                    renames += 1;
+                }
+                at += 16 + len;
+            }
+        }
+    }
+}
+
 /// `<home>/.murmur/records`, where every session's records directory is kept.
 pub fn records_root(home: &Path) -> PathBuf {
     home.join(".murmur").join("records")
