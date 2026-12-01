@@ -242,17 +242,19 @@ pub use streaming::STREAM_EXTENSION_URI;
 // three test-support probes from its integration tests, the cgroup scope and `io.max` reporting
 // from `mur run --explain-scope` and `mur doctor`, and the swap-bound reporting from `mur doctor`,
 // each of which has to answer the question a launch does without staging a session; and the
-// delegated parent sweep of `mur cgroup sweep`. Re-exported here rather than duplicating a probe
-// once per crate that needs it.
+// delegated parent sweep of `mur cgroup sweep`; and `cgroup.user_scope`, which `mur` reads from
+// its global config and hands over before any command runs. Re-exported here rather than
+// duplicating a probe once per crate that needs it.
 pub use cgroup::{
-    active_swap_areas, burst_warning, cgroup_delegation_available, declares_io_limit,
-    explain_scope_probe, io_max_device_available, launch_host_report, launch_refusal_cause_and_fix,
-    open_files_warning, probe_scope, probe_swap_control, render_cgroup_scope, render_launch_host,
-    requires_process_bounding, skip_without_host_support, sweep_delegated_parent, BurstRoute,
-    BurstWarning, CgroupScopeReport, CgroupScopeStatus, DelegatedParentReport,
-    DelegatedScopeReport, HostSetup, IoMaxReport, IoMaxStatus, LaunchHostReport, OpenFiles,
-    OpenFilesWarning, ParentSweep, ScopeProbe, ScopeSource, SwapControl, SweepRefusal,
-    SystemdAnswerReport, UserManagerReport, HINT_DELEGATED_SCOPE, OPEN_FILES_FLOOR, SCOPE_SWAP_MAX,
+    active_swap_areas, burst_warning, cgroup_delegation_available, configure_user_scope,
+    declares_io_limit, explain_scope_probe, io_max_device_available, launch_host_report,
+    launch_refusal_cause_and_fix, open_files_warning, probe_scope, probe_swap_control,
+    render_cgroup_scope, render_launch_host, requires_process_bounding, skip_without_host_support,
+    sweep_delegated_parent, unused_user_scope_warning, BurstRoute, BurstWarning, CgroupScopeReport,
+    CgroupScopeStatus, DelegatedParentReport, DelegatedScopeReport, HostSetup, IoMaxReport,
+    IoMaxStatus, LaunchHostReport, OpenFiles, OpenFilesWarning, ParentSweep, ScopeProbe,
+    ScopeSource, SwapControl, SweepRefusal, SystemdAnswerReport, UnusedUserScopeWarning,
+    UserManagerReport, UserScopeReport, HINT_DELEGATED_SCOPE, OPEN_FILES_FLOOR, SCOPE_SWAP_MAX,
 };
 // The door's protocol version and error tables: every client of a door sends the header pair,
 // and names the error it is answered with through `A2aError::from_code`.

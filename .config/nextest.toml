@@ -315,6 +315,7 @@ default-filter = """
     | binary_id(murmur-cli::unknown_manifest_keys)
     | binary_id(murmur-cli::untrusted_fence)
     | binary_id(murmur-cli::usage_reporting)
+    | binary_id(murmur-cli::user_scope)
     | binary_id(murmur-cli::wasm_roots)
     | binary_id(murmur-cli::watch_heartbeat)
     | binary_id(murmur-cli::wit_level)

@@ -3429,6 +3429,62 @@ mod tests {
         assert!(binds[0] < cover && cover < binds[1]);
     }
 
+    /// A persistent user scope's cgroups live under `/sys/fs/cgroup`: no step of a composed root,
+    /// with host paths, extra read-only folders and staged runtimes, binds, mirrors or creates
+    /// anything at or under `/sys`, on a host that has it.
+    #[test]
+    fn no_step_of_a_composed_root_reaches_sys() {
+        let mut host = FakeHost::usrmerge();
+        for path in ["/sys", "/sys/fs/cgroup", "/opt/tools", "/opt/staged"] {
+            host.0.insert(PathBuf::from(path), PathKind::Dir);
+        }
+        let host_paths = [
+            host_bind("/home/u/data", false, 1),
+            host_bind("/srv/shared", true, 2),
+        ];
+        let plan = plan_composed_root(
+            Path::new("/home/u/w"),
+            &SealedBindSources {
+                runtime_dir: Some((Path::new(TEST_RUNTIME_DIR), TEST_RUNTIME_IDENTITY)),
+                records_dir: Some((Path::new("/home/u/.murmur/records/x"), (64, 8))),
+                home_dir: Some((Path::new("/home/u/.murmur/records/x/home"), (64, 9))),
+                host_paths: &host_paths,
+                host_path_read_only: &[PathBuf::from("/srv/shared/bin")],
+                ..test_sources()
+            },
+            Path::new("/tmp"),
+            &[PathBuf::from("/opt/tools")],
+            &[PathBuf::from("/opt/staged")],
+            &host,
+        );
+        let under_sys = |path: &Path| {
+            path.starts_with("/sys")
+                || path
+                    .strip_prefix("/tmp")
+                    .is_ok_and(|p| p.starts_with("sys"))
+        };
+        for step in &plan.steps {
+            let paths: Vec<&Path> = match &step.op {
+                RootOp::MkDir(path) | RootOp::MkFile(path) | RootOp::RemountReadOnly(path) => {
+                    vec![path]
+                }
+                RootOp::Symlink { target, link } => vec![target, link],
+                RootOp::Bind { source, target, .. }
+                | RootOp::BindVerified { source, target, .. } => {
+                    vec![source, target]
+                }
+                RootOp::Tmpfs { target, .. }
+                | RootOp::Proc { target }
+                | RootOp::DevPts { target } => vec![target],
+            };
+            assert!(
+                !paths.iter().any(|path| under_sys(path)),
+                "a step reaches /sys: {step:?}"
+            );
+        }
+        assert!(!plan.steps.is_empty());
+    }
+
     #[test]
     fn no_host_paths_add_no_step() {
         let without = host_path_plan(&[], &[], &[]);

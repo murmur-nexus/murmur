@@ -75,6 +75,22 @@ pub struct MurConfig {
     /// one names itself rather than failing the whole file's parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_paths: Option<Vec<capsule_runtime::host_paths::HostPathEntry>>,
+    /// The `cgroup:` section. Read from the global file only: a project file's
+    /// `cgroup.user_scope` is ignored with a warning (see [`merge_mur_configs`] and
+    /// [`load_effective_mur_config_if_any_exists`]); a launch reads it through
+    /// [`global_cgroup_user_scope`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<CgroupConfig>,
+}
+
+/// The `cgroup:` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CgroupConfig {
+    /// The persistent delegated user unit (`<name>.service` or `<name>.scope`) a launch that would
+    /// ask the systemd user manager for a scope of its own is attached to instead
+    /// ([`capsule_runtime::configure_user_scope`]). Off when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_scope: Option<String>,
 }
 
 /// The `spend:` section.
@@ -99,6 +115,7 @@ impl Default for MurConfig {
             credentials: BTreeMap::new(),
             spend: None,
             host_paths: None,
+            cgroup: None,
         }
     }
 }
@@ -224,6 +241,9 @@ pub fn load_effective_mur_config_if_any_exists() -> Result<Option<MurConfig>, Cl
         if let Some(warning) = project_credentials_warning(&project_mur_config_path()?, project) {
             capsule_runtime::report_eprintln!("{warning}");
         }
+        if let Some(warning) = project_user_scope_warning(&project_mur_config_path()?, project) {
+            capsule_runtime::report_eprintln!("{warning}");
+        }
     }
 
     let global = global_opt.unwrap_or_default();
@@ -302,6 +322,7 @@ pub fn merge_mur_configs(global: MurConfig, project: Option<MurConfig>) -> MurCo
         credentials: global.credentials,
         spend: merge_spend(global.spend, project.spend),
         host_paths: global.host_paths,
+        cgroup: global.cgroup,
     }
 }
 
@@ -523,6 +544,44 @@ fn project_credentials_warning(path: &Path, project: &MurConfig) -> Option<Strin
             path.display()
         )
     })
+}
+
+/// The warning printed when the project-level file at `path` sets `cgroup.user_scope`, which only
+/// the global file may set.
+fn project_user_scope_warning(path: &Path, project: &MurConfig) -> Option<String> {
+    project
+        .cgroup
+        .as_ref()
+        .and_then(|cgroup| cgroup.user_scope.as_ref())
+        .map(|_| {
+            format!(
+                "{} sets cgroup.user_scope, which only ~/.murmur/config.yaml may set; it is \
+                 ignored",
+                path.display()
+            )
+        })
+}
+
+/// `cgroup.user_scope` from `~/.murmur/config.yaml` ([`mur_config_path`]), for
+/// [`capsule_runtime::configure_user_scope`]. Parses only that key, so a file another command would
+/// refuse still yields it; prints nothing, and is `None` for a missing file, an unset key, or any
+/// error reading or parsing the file.
+pub(crate) fn global_cgroup_user_scope() -> Option<String> {
+    #[derive(Deserialize)]
+    struct OnlyCgroup {
+        #[serde(default)]
+        cgroup: Option<OnlyUserScope>,
+    }
+    #[derive(Deserialize)]
+    struct OnlyUserScope {
+        #[serde(default)]
+        user_scope: Option<String>,
+    }
+    let raw = fs::read_to_string(mur_config_path().ok()?).ok()?;
+    serde_norway::from_str::<OnlyCgroup>(&raw)
+        .ok()?
+        .cgroup?
+        .user_scope
 }
 
 /// Whether `name` can be a credential name: the `${NAME}` grammar a manifest's `gateway.api_key`
@@ -1342,6 +1401,110 @@ mod tests {
         save_mur_config(&config).unwrap();
         let reread = load_mur_config().unwrap();
         assert_eq!(reread.host_paths, Some(entries));
+    }
+
+    #[test]
+    fn cgroup_user_scope_comes_from_the_global_config_only() {
+        let global = MurConfig {
+            cgroup: Some(CgroupConfig {
+                user_scope: Some("capsules.service".to_string()),
+            }),
+            ..MurConfig::default()
+        };
+        let project = MurConfig {
+            cgroup: Some(CgroupConfig {
+                user_scope: Some("other.scope".to_string()),
+            }),
+            ..MurConfig::default()
+        };
+        let path = Path::new("/work/.murmur/config.yaml");
+        assert_eq!(
+            project_user_scope_warning(path, &project).as_deref(),
+            Some(
+                "/work/.murmur/config.yaml sets cgroup.user_scope, which only \
+                 ~/.murmur/config.yaml may set; it is ignored"
+            )
+        );
+        assert!(project_user_scope_warning(path, &global).is_some());
+        assert_eq!(
+            project_user_scope_warning(path, &MurConfig::default()),
+            None
+        );
+        assert_eq!(
+            project_user_scope_warning(
+                path,
+                &MurConfig {
+                    cgroup: Some(CgroupConfig::default()),
+                    ..MurConfig::default()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            merge_mur_configs(global.clone(), Some(project.clone())).cgroup,
+            global.cgroup
+        );
+        assert_eq!(
+            merge_mur_configs(MurConfig::default(), Some(project)).cgroup,
+            None
+        );
+        assert_eq!(
+            merge_mur_configs(global.clone(), None).cgroup,
+            global.cgroup
+        );
+        // Unset, the section is not written back.
+        let rendered = serde_norway::to_string(&MurConfig::default()).unwrap();
+        assert!(!rendered.contains("cgroup"), "{rendered}");
+    }
+
+    #[test]
+    fn the_global_user_scope_is_read_alone_and_quietly() {
+        let (_home_dir, home) = host_paths_scratch();
+        let (_cwd_dir, cwd) = host_paths_scratch();
+        let _env = test_env::EnvGuard::set_up(&home, &cwd);
+        assert_eq!(global_cgroup_user_scope(), None, "no file");
+        std::fs::create_dir_all(home.join(".murmur")).unwrap();
+        let file = home.join(".murmur/config.yaml");
+        for (contents, expected) in [
+            (
+                "cgroup:\n  user_scope: capsules.service\n",
+                Some("capsules.service"),
+            ),
+            // A file that does not parse yields nothing.
+            (
+                "cgroup:\n  user_scope: capsules.scope\nspend:\n  bogus: [\n",
+                None,
+            ),
+            // Keys it does not read do not hide it.
+            (
+                "registry:\n  sources: []\ncgroup:\n  user_scope: capsules.scope\nunknown: 1\n",
+                Some("capsules.scope"),
+            ),
+            ("cgroup: {}\n", None),
+            ("cgroup:\n  user_scope: [1, 2]\n", None),
+            ("not yaml: [\n", None),
+            ("", None),
+        ] {
+            std::fs::write(&file, contents).unwrap();
+            assert_eq!(
+                global_cgroup_user_scope().as_deref(),
+                expected,
+                "{contents}"
+            );
+        }
+        // A project file never sets it.
+        std::fs::write(&file, "inference: {}\n").unwrap();
+        std::fs::create_dir_all(cwd.join(".murmur")).unwrap();
+        std::fs::write(
+            cwd.join(".murmur/config.yaml"),
+            "cgroup:\n  user_scope: capsules.service\n",
+        )
+        .unwrap();
+        assert_eq!(global_cgroup_user_scope(), None);
+        let merged = load_effective_mur_config_if_any_exists()
+            .unwrap()
+            .expect("config");
+        assert_eq!(merged.cgroup, None);
     }
 
     #[test]

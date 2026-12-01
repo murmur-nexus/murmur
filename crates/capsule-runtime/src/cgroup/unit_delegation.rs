@@ -18,9 +18,13 @@
 //! | Q5 | Does that unit have `Delegate=yes`? | its `Delegate` |
 //! | Q6 | Does it delegate every controller the capsule needs? | its `DelegateControllers` |
 //!
-//! [`confirms`] judges an answer without a bus. Any error, timeout, missing property or property
-//! of an unexpected type fails its question: nothing here confirms by default. No unit is created,
-//! started, stopped or changed.
+//! The same batch may also ask about a unit by name ([`Ask::Unit`], `cgroup.user_scope`'s
+//! persistent user scope): `GetUnit(<name>)` and the same three properties, with no cgroup to
+//! match.
+//!
+//! [`confirms`] and [`confirms_unit`] judge an answer without a bus. Any error, timeout, missing
+//! property or property of an unexpected type fails its question: nothing here confirms by
+//! default. No unit is created, started, stopped or changed.
 
 use std::time::Duration;
 
@@ -32,7 +36,27 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
-/// What the user manager answered about one candidate cgroup.
+/// One thing to ask the user manager about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ask<'a> {
+    /// The unit owning this cgroup, a path relative to the hierarchy's root as
+    /// `/proc/self/cgroup` gives it: `GetUnit` on its last component.
+    Cgroup(&'a str),
+    /// The unit of this name.
+    Unit(&'a str),
+}
+
+impl Ask<'_> {
+    /// The unit name `GetUnit` is asked for.
+    fn unit_name(&self) -> &str {
+        match self {
+            Self::Cgroup(cgroup) => last_component(cgroup),
+            Self::Unit(name) => name,
+        }
+    }
+}
+
+/// What the user manager answered about one candidate cgroup or unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UnitAnswer {
     /// Q1: the session bus lookup found no bus, so nothing was asked.
@@ -51,7 +75,7 @@ pub(super) enum UnitAnswer {
 /// was of another type, is `None`, which fails its question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnitFacts {
-    /// The unit's name: the cgroup's last path component.
+    /// The unit's name: the cgroup's last path component, or the name asked for.
     pub name: String,
     /// Its `ControlGroup`, relative to the root of the cgroup hierarchy.
     pub control_group: Option<String>,
@@ -114,53 +138,54 @@ fn could_not_ask(error: impl std::fmt::Display) -> String {
     format!("could not ask the systemd user manager: {error}")
 }
 
-/// Asks the systemd user manager on the session bus about each of `cgroups` (paths relative to
-/// the hierarchy's root, as `/proc/self/cgroup` gives them), one answer per cgroup in order.
+/// Asks the systemd user manager on the session bus about each of `asks`, one answer per ask in
+/// order.
 ///
 /// `session_bus` is the session bus lookup's verdict; without a bus every answer is
-/// [`UnitAnswer::NoBus`] and nothing is connected to. Otherwise one connection serves every
-/// cgroup, on a thread of its own (`zbus::block_on` must not run inside a tokio task), and the
-/// whole query is bounded by [`DELEGATION_QUERY_DEADLINE`]: past it, or when the thread cannot be
-/// started, every answer is [`UnitAnswer::NoAnswer`]. Q3 is asked once, before any unit query.
-/// Read-only: `GetConnectionUnixUser`, `GetUnit` and `Properties.Get` only.
-pub(super) fn ask_user_manager(cgroups: &[&str], euid: u32, session_bus: bool) -> Vec<UnitAnswer> {
-    ask_user_manager_at(cgroups, euid, session_bus, None)
+/// [`UnitAnswer::NoBus`] and nothing is connected to. Otherwise one connection serves every ask,
+/// on a thread of its own (`zbus::block_on` must not run inside a tokio task), and the whole query
+/// is bounded by [`DELEGATION_QUERY_DEADLINE`]: past it, or when the thread cannot be started,
+/// every answer is [`UnitAnswer::NoAnswer`]. Q3 is asked once, before any unit query. Read-only:
+/// `GetConnectionUnixUser`, `GetUnit` and `Properties.Get` only.
+pub(super) fn ask_user_manager(asks: &[Ask<'_>], euid: u32, session_bus: bool) -> Vec<UnitAnswer> {
+    ask_user_manager_at(asks, euid, session_bus, None)
 }
 
 /// [`ask_user_manager`], connecting to `address` instead of the session bus when one is given.
 fn ask_user_manager_at(
-    cgroups: &[&str],
+    asks: &[Ask<'_>],
     euid: u32,
     session_bus: bool,
     address: Option<String>,
 ) -> Vec<UnitAnswer> {
-    if cgroups.is_empty() {
+    if asks.is_empty() {
         return Vec::new();
     }
     if !session_bus {
-        return vec![UnitAnswer::NoBus; cgroups.len()];
+        return vec![UnitAnswer::NoBus; asks.len()];
     }
-    let owned: Vec<String> = cgroups.iter().map(|cgroup| (*cgroup).to_string()).collect();
+    let names: Vec<String> = asks.iter().map(|ask| ask.unit_name().to_string()).collect();
     let deadline = std::time::Instant::now() + DELEGATION_QUERY_DEADLINE;
-    match super::on_bus_thread(deadline, move || query(&owned, euid, address)) {
+    match super::on_bus_thread(deadline, move || query(&names, euid, address)) {
         Ok(answers) => answers,
         Err(super::BusWait::Unanswered) => vec![
             UnitAnswer::NoAnswer(format!(
                 "the systemd user manager did not answer within {}",
                 super::display_bound(DELEGATION_QUERY_DEADLINE)
             ));
-            cgroups.len()
+            asks.len()
         ],
         Err(super::BusWait::NotSpawned(reason)) => {
-            vec![UnitAnswer::NoAnswer(could_not_ask(reason)); cgroups.len()]
+            vec![UnitAnswer::NoAnswer(could_not_ask(reason)); asks.len()]
         }
     }
 }
 
-/// [`ask_user_manager`]'s connection and calls, on the D-Bus thread.
-fn query(cgroups: &[String], euid: u32, address: Option<String>) -> Vec<UnitAnswer> {
+/// [`ask_user_manager`]'s connection and calls, on the D-Bus thread, for the unit `names` the asks
+/// resolve to.
+fn query(names: &[String], euid: u32, address: Option<String>) -> Vec<UnitAnswer> {
     zbus::block_on(async {
-        let every = |answer: UnitAnswer| vec![answer; cgroups.len()];
+        let every = |answer: UnitAnswer| vec![answer; names.len()];
         let builder = match address {
             Some(address) => zbus::connection::Builder::address(address.as_str()),
             None => zbus::connection::Builder::session(),
@@ -184,17 +209,16 @@ fn query(cgroups: &[String], euid: u32, address: Option<String>) -> Vec<UnitAnsw
             Ok(owner) => return every(UnitAnswer::NotThisUsersManager(Some(owner))),
             Err(error) => return every(UnitAnswer::NoAnswer(could_not_ask(error))),
         }
-        let mut answers = Vec::with_capacity(cgroups.len());
-        for cgroup in cgroups {
-            answers.push(unit_answer(&connection, cgroup).await);
+        let mut answers = Vec::with_capacity(names.len());
+        for name in names {
+            answers.push(unit_answer(&connection, name).await);
         }
         answers
     })
 }
 
-/// Q4–Q6's calls for one cgroup: `GetUnit` on its last component, then the unit's properties.
-async fn unit_answer(connection: &zbus::Connection, cgroup: &str) -> UnitAnswer {
-    let name = last_component(cgroup);
+/// Q4–Q6's calls for one unit name: `GetUnit`, then the unit's properties.
+async fn unit_answer(connection: &zbus::Connection, name: &str) -> UnitAnswer {
     let Some(interface) = unit_interface(name) else {
         return UnitAnswer::NoUnit;
     };
@@ -332,6 +356,67 @@ pub(super) fn confirms_with_question(
         ));
     }
     Ok(unit.name.clone())
+}
+
+/// Whether `answer` confirms the unit named `name` as a running unit of this uid's user manager,
+/// strictly below `user@<euid>.service`, with `Delegate=yes` delegating every one of `wanted`: its
+/// `ControlGroup` (relative to the hierarchy's root), or the failed question and its text.
+///
+/// | Fails when | Question | Text |
+/// |---|---|---|
+/// | [`UnitAnswer::NoBus`], [`UnitAnswer::NoAnswer`], [`UnitAnswer::NotThisUsersManager`] | Q1–Q3 | as [`confirms_with_question`] words them |
+/// | [`UnitAnswer::NoUnit`], or an answer about another name | Q4 | `no unit <name> is loaded in the systemd user manager` |
+/// | `ControlGroup` empty or unreadable | Q4 | `unit <name> has no cgroup: it is not running` |
+/// | `ControlGroup` not strictly below `user@<euid>.service` | Q4 | `unit <name> is not in this user's systemd user manager` |
+/// | `Delegate` is not `true` | Q5 | `unit <name> does not have Delegate=yes` |
+/// | `DelegateControllers` lacks one of `wanted` | Q6 | `unit <name> does not delegate <missing>` |
+pub(super) fn confirms_unit(
+    answer: &UnitAnswer,
+    name: &str,
+    euid: u32,
+    wanted: &[&str],
+) -> Result<String, (Question, String)> {
+    let no_unit = |text: String| Err((Question::NoUnit, text));
+    let unit = match answer {
+        UnitAnswer::Unit(unit) if unit.name == name => unit,
+        UnitAnswer::NoUnit | UnitAnswer::Unit(_) => {
+            return no_unit(format!(
+                "no unit {name} is loaded in the systemd user manager"
+            ))
+        }
+        bus_failure => {
+            // Q1 to Q3 do not depend on the cgroup the question was about.
+            return confirms_with_question(bus_failure, "", euid, wanted).map(|_| String::new());
+        }
+    };
+    let control_group = match unit.control_group.as_deref() {
+        Some(group) if !group.is_empty() => group,
+        _ => return no_unit(format!("unit {name} has no cgroup: it is not running")),
+    };
+    if !below_user_manager(control_group, euid) {
+        return no_unit(format!(
+            "unit {name} is not in this user's systemd user manager"
+        ));
+    }
+    if unit.delegate != Some(true) {
+        return Err((
+            Question::NotDelegated,
+            format!("unit {name} does not have Delegate=yes"),
+        ));
+    }
+    let delegated = unit
+        .delegate_controllers
+        .as_deref()
+        .map(|controllers| controllers.join(" "))
+        .unwrap_or_default();
+    let missing = super::missing_controllers(&delegated, wanted);
+    if !missing.is_empty() {
+        return Err((
+            Question::Controllers,
+            format!("unit {name} does not delegate {}", missing.join(",")),
+        ));
+    }
+    Ok(control_group.to_string())
 }
 
 #[cfg(test)]
@@ -535,7 +620,7 @@ mod tests {
     #[test]
     fn without_a_bus_nothing_is_asked() {
         assert_eq!(
-            ask_user_manager(&[SCOPE, "/x"], UID, false),
+            ask_user_manager(&[Ask::Cgroup(SCOPE), Ask::Unit("x.service")], UID, false),
             vec![UnitAnswer::NoBus, UnitAnswer::NoBus]
         );
         assert!(ask_user_manager(&[], UID, true).is_empty());
@@ -560,13 +645,21 @@ mod tests {
         });
         let address = format!("unix:path={}", socket.display());
         let started = std::time::Instant::now();
-        let answers = ask_user_manager_at(&[SCOPE], UID, true, Some(address));
+        let answers = ask_user_manager_at(
+            &[Ask::Cgroup(SCOPE), Ask::Unit("capsules.service")],
+            UID,
+            true,
+            Some(address),
+        );
         let took = started.elapsed();
         assert_eq!(
             answers,
-            vec![UnitAnswer::NoAnswer(
-                "the systemd user manager did not answer within 2 s".to_string()
-            )]
+            vec![
+                UnitAnswer::NoAnswer(
+                    "the systemd user manager did not answer within 2 s".to_string()
+                );
+                2
+            ]
         );
         assert!(took >= DELEGATION_QUERY_DEADLINE, "{took:?}");
         assert!(took < Duration::from_secs(5), "{took:?}");
@@ -620,13 +713,171 @@ mod tests {
             crate::runtime_err!("[SKIP-HOST] {NAME}: the scope did not come up");
             return;
         };
-        let answers = ask_user_manager(&[&relative], euid, true);
+        let name = last_component(&relative).to_string();
+        let answers = ask_user_manager(
+            &[
+                Ask::Cgroup(&relative),
+                Ask::Unit(&name),
+                Ask::Unit("mur-no-such-unit.service"),
+            ],
+            euid,
+            true,
+        );
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(answers.len(), 1);
+        assert_eq!(answers.len(), 3);
         assert!(
             confirms(&answers[0], &relative, euid, WANTED).is_ok(),
             "{answers:?}"
         );
+        assert_eq!(
+            confirms_unit(&answers[1], &name, euid, WANTED),
+            Ok(relative.clone()),
+            "{answers:?}"
+        );
+        assert_eq!(answers[2], UnitAnswer::NoUnit);
+    }
+
+    const UNIT: &str = "capsules.service";
+    const UNIT_CGROUP: &str =
+        "/user.slice/user-1000.slice/user@1000.service/app.slice/capsules.service";
+
+    fn delegated_service() -> UnitFacts {
+        UnitFacts {
+            name: UNIT.to_string(),
+            control_group: Some(UNIT_CGROUP.to_string()),
+            ..delegated_scope()
+        }
+    }
+
+    #[test]
+    fn a_running_delegated_unit_of_this_user_is_confirmed_by_name() {
+        assert_eq!(
+            confirms_unit(
+                &UnitAnswer::Unit(delegated_service()),
+                UNIT,
+                UID,
+                &["memory", "pids", "cpu", "io"]
+            ),
+            Ok(UNIT_CGROUP.to_string())
+        );
+    }
+
+    #[test]
+    fn each_unit_question_fails_with_its_text() {
+        let unit = |facts: UnitFacts| UnitAnswer::Unit(facts);
+        let cases = [
+            (
+                UnitAnswer::NoBus,
+                Question::NoBus,
+                "no session bus to ask the systemd user manager",
+            ),
+            (
+                UnitAnswer::NoAnswer(
+                    "the systemd user manager did not answer within 2 s".to_string(),
+                ),
+                Question::NoAnswer,
+                "the systemd user manager did not answer within 2 s",
+            ),
+            (
+                UnitAnswer::NotThisUsersManager(Some(0)),
+                Question::NotThisUsersManager,
+                "org.freedesktop.systemd1 on the session bus is not owned by uid 1000",
+            ),
+            (
+                UnitAnswer::NoUnit,
+                Question::NoUnit,
+                "no unit capsules.service is loaded in the systemd user manager",
+            ),
+            (
+                unit(UnitFacts {
+                    name: "other.service".to_string(),
+                    ..delegated_service()
+                }),
+                Question::NoUnit,
+                "no unit capsules.service is loaded in the systemd user manager",
+            ),
+            (
+                unit(UnitFacts {
+                    control_group: Some(String::new()),
+                    ..delegated_service()
+                }),
+                Question::NoUnit,
+                "unit capsules.service has no cgroup: it is not running",
+            ),
+            (
+                unit(UnitFacts {
+                    control_group: None,
+                    ..delegated_service()
+                }),
+                Question::NoUnit,
+                "unit capsules.service has no cgroup: it is not running",
+            ),
+            (
+                unit(UnitFacts {
+                    control_group: Some("/system.slice/capsules.service".to_string()),
+                    ..delegated_service()
+                }),
+                Question::NoUnit,
+                "unit capsules.service is not in this user's systemd user manager",
+            ),
+            (
+                unit(UnitFacts {
+                    control_group: Some(
+                        "/user.slice/user-1001.slice/user@1001.service/capsules.service"
+                            .to_string(),
+                    ),
+                    ..delegated_service()
+                }),
+                Question::NoUnit,
+                "unit capsules.service is not in this user's systemd user manager",
+            ),
+            (
+                unit(UnitFacts {
+                    delegate: Some(false),
+                    ..delegated_service()
+                }),
+                Question::NotDelegated,
+                "unit capsules.service does not have Delegate=yes",
+            ),
+            (
+                unit(UnitFacts {
+                    delegate_controllers: Some(vec!["memory".to_string()]),
+                    ..delegated_service()
+                }),
+                Question::Controllers,
+                "unit capsules.service does not delegate pids,cpu",
+            ),
+        ];
+        for (answer, question, text) in cases {
+            assert_eq!(
+                confirms_unit(&answer, UNIT, UID, WANTED),
+                Err((question, text.to_string())),
+                "{answer:?}"
+            );
+        }
+        // io is wanted only when the capsule declares an io limit.
+        let no_io = unit(UnitFacts {
+            delegate_controllers: Some(strings_of(&["cpu", "memory", "pids"])),
+            ..delegated_service()
+        });
+        assert!(confirms_unit(&no_io, UNIT, UID, WANTED).is_ok());
+        assert_eq!(
+            confirms_unit(&no_io, UNIT, UID, &["memory", "pids", "cpu", "io"]),
+            Err((
+                Question::Controllers,
+                "unit capsules.service does not delegate io".to_string()
+            ))
+        );
+    }
+
+    fn strings_of(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn a_unit_ask_names_the_unit_and_a_cgroup_ask_its_last_component() {
+        assert_eq!(Ask::Unit(UNIT).unit_name(), UNIT);
+        assert_eq!(Ask::Cgroup(SCOPE).unit_name(), "run-u42.scope");
     }
 }

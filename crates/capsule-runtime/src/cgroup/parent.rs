@@ -291,6 +291,13 @@ fn first_five_checks(facts: &ParentFacts) -> Result<(&str, PathBuf), String> {
     Ok((parent_relative, parent))
 }
 
+/// Whether checks 1 to 6 pass on the filesystem facts alone, check 6 by its owner test: no answer
+/// of the systemd user manager can change whether this parent is a delegation boundary. Says
+/// nothing of checks 7 and 8.
+pub(super) fn boundary_by_owner(facts: &ParentFacts) -> bool {
+    first_five_checks(facts).is_ok_and(|(relative, _)| owner_shows_boundary(facts, relative))
+}
+
 /// Check 6's owner test: the parent is the visible root, or its own parent is readable and owned
 /// by another uid.
 fn owner_shows_boundary(facts: &ParentFacts, parent_relative: &str) -> bool {
@@ -746,8 +753,42 @@ fn adopt_with(
     read: impl FnOnce(&Path) -> Option<Vec<u32>>,
     on_adopted: impl FnOnce(ExitRecord),
 ) -> ParentAdoption {
+    let parent_reason = match adopt_parent_with(facts, declares_io_limit, on_adopted) {
+        ParentAdoption::Declined(reason) => reason,
+        adopted => return adopted,
+    };
+    match decide_own_scope_reading(
+        facts,
+        declares_io_limit,
+        std::process::id(),
+        companions,
+        read,
+    ) {
+        Ok(scope) => ParentAdoption::OwnScope(scope),
+        Err(own) => ParentAdoption::Declined(combined_decline(&parent_reason, &own)),
+    }
+}
+
+/// The parent half of [`adopt`] alone: [`decide`], then [`take_parent`], the exit hook registered
+/// on adoption; never [`ParentAdoption::OwnScope`], and a decline carries the parent's reason
+/// alone. What a launch attached to a persistent user scope's leaf asks of the unit's cgroup:
+/// the leaf is never a candidate for its own delegated scope.
+pub(super) fn adopt_parent(facts: &ParentFacts, declares_io_limit: bool) -> ParentAdoption {
+    adopt_parent_with(facts, declares_io_limit, |record| {
+        if EXIT_RECORD.set(record).is_ok() {
+            register_exit_hook();
+        }
+    })
+}
+
+/// [`adopt_parent`], with the adopted parent's [`ExitRecord`] handed to `on_adopted`.
+fn adopt_parent_with(
+    facts: &ParentFacts,
+    declares_io_limit: bool,
+    on_adopted: impl FnOnce(ExitRecord),
+) -> ParentAdoption {
     let pid = std::process::id();
-    let parent_reason = match decide(facts, declares_io_limit) {
+    let reason = match decide(facts, declares_io_limit) {
         Ok(parent) => match take_parent(&parent, pid) {
             Ok(own) => {
                 on_adopted(ExitRecord {
@@ -760,10 +801,17 @@ fn adopt_with(
         },
         Err(reason) => reason,
     };
-    match decide_own_scope_reading(facts, declares_io_limit, pid, companions, read) {
-        Ok(scope) => ParentAdoption::OwnScope(scope),
-        Err(own) => ParentAdoption::Declined(combined_decline(&parent_reason, &own)),
-    }
+    ParentAdoption::Declined(reason)
+}
+
+/// [`adopt_parent`] with no exit hook registered, for tests of the callers that adopt: an adopted
+/// directory under a test's temporary tree is left to the test.
+#[cfg(test)]
+pub(super) fn adopt_parent_without_exit_hook(
+    facts: &ParentFacts,
+    declares_io_limit: bool,
+) -> ParentAdoption {
+    adopt_parent_with(facts, declares_io_limit, |_| {})
 }
 
 /// Registers [`release_at_exit`] with `atexit`, so it runs on every `std::process::exit` and on
@@ -1108,6 +1156,21 @@ mod tests {
         };
         assert_eq!(parent_to_ask(&namespaced), None);
         assert_eq!(own_cgroup_to_ask(&namespaced), None);
+        assert!(boundary_by_owner(&facts));
+        assert!(boundary_by_owner(&namespaced));
+        // Checks 7 and 8 do not take part.
+        let enables_nothing = ParentFacts {
+            parent_subtree_control: String::new(),
+            ..system_unit()
+        };
+        assert!(decide(&enables_nothing, false).is_err());
+        assert!(boundary_by_owner(&enables_nothing));
+        // A parent below the user manager needs its answer, and a missing parent fails.
+        assert!(!boundary_by_owner(&launcher_in_user_scope()));
+        assert!(!boundary_by_owner(&ParentFacts {
+            unified_path: None,
+            ..system_unit()
+        }));
     }
 
     #[test]
@@ -1898,6 +1961,40 @@ mod tests {
         // the empty children are gone.
         assert!(!record.own.join("murmur-ses_x-0").exists());
         assert!(!record.own.join("murmur-ses_x-workers-0").exists());
+    }
+
+    /// A persistent user scope's shape: the exit hook of a launch under it and a sweep of it
+    /// remove only `murmur-<pid>-p` directories, never the unit's `holder` and `launches`.
+    #[test]
+    fn cleanup_under_a_user_scope_leaves_its_holder_and_launches() {
+        let unit = tempfile::TempDir::new().unwrap();
+        let root = unit.path();
+        let dead = dead_pid();
+        mkdirs(root, "holder");
+        mkdirs(root, "launches");
+        mkdirs(root, "murmur-1-p/murmur-ses_x-0");
+        mkdirs(root, &format!("murmur-{dead}-p/murmur-ses_y-0"));
+        std::fs::write(root.join("holder/cgroup.procs"), "").unwrap();
+        std::fs::write(root.join("launches/cgroup.procs"), "").unwrap();
+        let record = ExitRecord {
+            pid: std::process::id(),
+            own: root.join("murmur-1-p"),
+        };
+
+        release(&record, record.pid);
+        let report = sweep_stale(root, None);
+
+        assert!(!record.own.exists());
+        assert_eq!(report.removed, vec![root.join(format!("murmur-{dead}-p"))]);
+        assert!(root.join("holder").is_dir());
+        assert!(root.join("launches").is_dir());
+        for procs in ["holder/cgroup.procs", "launches/cgroup.procs"] {
+            assert_eq!(
+                std::fs::read_to_string(root.join(procs)).unwrap(),
+                "",
+                "{procs} was written"
+            );
+        }
     }
 
     /// Without `cgroup.kill` the hook freezes and kills instead, and still removes the tree.

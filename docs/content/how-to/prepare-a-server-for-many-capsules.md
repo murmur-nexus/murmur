@@ -176,6 +176,7 @@ Cgroup scope
   host setup: login session (session-36.scope) — a launch asks the systemd user manager for a scope; it delegates memory, pids, cpu, io
   delegated parent: not adopted — parent not owned by this uid
   delegated scope: not adopted — mur's cgroup is not in this user's systemd user manager; start mur with systemd-run --user --scope -p Delegate=yes <mur command> to have its scope adopted
+  user scope: not configured — set cgroup.user_scope in ~/.murmur/config.yaml to a unit installed once, and every launch is attached to it instead of asking for a scope of its own — see https://docs.murmur.nexus/reference/resource-limits/#persistent-user-scope
   bursts: slower — every launch asks the systemd user manager for a scope of its own; for bursts, start the launcher once in one delegated user scope, so every launch adopts it as its delegated parent:
       systemd-run --user --scope -p Delegate=yes sh -c 'U=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir -p "$U/launcher" && echo $$ > "$U/launcher/cgroup.procs" && echo "+memory +pids +cpu +io" > "$U/cgroup.subtree_control" && exec "$@"' sh <launcher command>
   open files: 1024 (hard 1048576) — below 65536, too few to launch many capsules at once
@@ -471,6 +472,66 @@ The scope's name, `run-<id>.scope`, changes with every `systemd-run`; systemd 24
 path with `murmur-<pid>-0.scope` in it means the launch asked the user manager for a scope after all; the
 `delegated parent:` and `delegated scope:` lines name why, and a scope the user manager confirmed
 but the launch could not use prints a warning on the launch's stderr.
+
+### A persistent user scope { #persistent-user-scope }
+
+When many launches start in a burst from a user without root, and no launcher can wrap them in
+`delegated-launch.sh`, install one delegated user unit once and name it in
+`~/.murmur/config.yaml`. Every launch that would ask the user manager for a scope of its own is
+attached to the unit's `launches` leaf instead, with no unit, job or stop per launch and no removed
+cgroups left behind. A single `mur run` does not need it, and behaves exactly as without it when
+the setting is unset.
+
+It needs the [Step 2](#user-manager) prerequisites listed above. Name the unit first:
+
+```yaml
+cgroup:
+  user_scope: capsules.service
+```
+
+Then run `mur doctor` in a project. Its `Cgroup scope` block says the unit is not used yet and
+prints the commands that install it, for the name you chose. For a `.service`, which comes back
+after a reboot:
+
+```bash
+mkdir -p ~/.config/systemd/user && printf '%s\n' '[Unit]
+Description=Persistent delegated cgroup for mur launches
+[Service]
+Delegate=yes
+TasksMax=infinity
+ExecStart=/bin/sh -c "C=/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup); mkdir -p $$C/holder $$C/launches && echo $$$$ > $$C/holder/cgroup.procs && echo +memory +pids +cpu +io > $$C/cgroup.subtree_control && exec sleep infinity"
+[Install]
+WantedBy=default.target' > ~/.config/systemd/user/capsules.service
+systemctl --user daemon-reload && systemctl --user enable --now capsules.service
+```
+
+On a server without a login session, keep the user manager running so the unit starts at boot:
+
+```bash
+sudo loginctl enable-linger $(whoami)
+```
+
+The unit runs one `sleep` in `holder`, enables the controllers for the cgroups below it, and keeps a
+`launches` leaf for every `mur`. A name ending `.scope` gets a one-line `systemd-run --user --scope`
+setup instead, which lasts until the next reboot.
+
+Confirm with `mur doctor`:
+
+```text
+  user scope: capsules.service is used — a launch is attached to /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/capsules.service/launches (the systemd user manager confirms capsules.service has Delegate=yes)
+      remove it with: systemctl --user disable --now capsules.service && rm ~/.config/systemd/user/capsules.service && systemctl --user daemon-reload
+  bursts: suited — every launch is attached to capsules.service by one request to the systemd user manager, with no scope of its own
+```
+
+While launches run, each `mur`'s `/proc/<pid>/cgroup` ends in `capsules.service/launches`, its
+capsules sit in `capsules.service/murmur-<pid>-p/…`, and `systemctl --user list-units 'murmur-*'`
+lists no unit for it. A unit that cannot be used prints one warning line per launch and doctor
+warns with [`W-RUN-020`](../reference/diagnostics.md#w-run-020); the launch goes on as without the
+setting. The checks the unit must pass, and what it means for CPU and memory, are in
+[Persistent user scope](../reference/resource-limits.md#persistent-user-scope).
+
+Remove it with the `remove it with:` command, only when no launch runs: stopping the unit kills
+every launch attached to it. Then delete `cgroup.user_scope` from the config.
 
 ## Step 4 — raise the launcher's open-file limit { #open-files }
 
