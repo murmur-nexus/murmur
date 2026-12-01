@@ -3554,6 +3554,27 @@ mod tests {
         assert_eq!(report.scope_source, ScopeSource::DelegatedParent);
         assert!(!adopted.parent.own_procs.is_read());
 
+        // An adopted parent whose own cgroup would pass S1 to S4 and S6: only asking the
+        // own-scope decision on a declined parent keeps its `cgroup.procs` unread.
+        let root = FakeRoot::new();
+        let (_, _, scope) = user_scope(&root, "cpu io memory pids\n", &[]);
+        let leaf = format!("{scope}/leaf.scope");
+        root.file(&scope, "cgroup.subtree_control", "cpu io memory pids\n")
+            .file(&leaf, "cgroup.controllers", "cpu io memory pids\n")
+            .file(&leaf, "cgroup.procs", &format!("{}\n", std::process::id()));
+        let both = answered(
+            root.facts(Some(&leaf), uid(), root.bus()),
+            &[
+                (scope.as_str(), unit_answer(&scope, true)),
+                (leaf.as_str(), unit_answer(&leaf, true)),
+            ],
+        );
+        let probe = both.parent.clone();
+        assert!(parent::decide_own_scope(&probe, true, std::process::id(), &[]).is_ok());
+        let report = diagnose(&both, true);
+        assert_eq!(report.scope_source, ScopeSource::DelegatedParent);
+        assert!(!both.parent.own_procs.is_read());
+
         let root = FakeRoot::new();
         let (_, app, scope) = user_scope(&root, "cpu io memory pids\n", &[std::process::id()]);
         let declined = answered(
