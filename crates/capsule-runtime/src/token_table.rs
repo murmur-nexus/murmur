@@ -668,17 +668,8 @@ pub(crate) fn prepare_table_dir(table: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
-    rustix::fs::access(
-        dir,
-        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
-    )
-    .map_err(|errno| {
-        format!(
-            "{} cannot be written ({}); it is left as it is",
-            dir.display(),
-            std::io::Error::from(errno)
-        )
-    })
+    crate::murmur_home::writable_dir(dir)
+        .map_err(|cause| format!("{} {cause}; it is left as it is", dir.display()))
 }
 
 /// The first shared-table write this process could not make, until [`take_write_failure`] hands
