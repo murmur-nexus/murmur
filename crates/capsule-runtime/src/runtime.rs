@@ -4656,10 +4656,9 @@ fn launch(
 
         // --- Identity and HTTP server setup ---
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| RuntimeError::Runtime(format!("failed to create tokio runtime: {e}")))?;
+        let rt = crate::supervisor_workers::build_supervisor_runtime(
+            crate::supervisor_workers::supervisor_worker_threads(&staged),
+        )?;
 
         let (tcp_listener, external_port) = rt.block_on(identity::bind_local_port(
             &staged.bind_addr,
@@ -6327,6 +6326,8 @@ fn launch(
 
     // Built while `staged` is still whole; written once `session_start` is.
     let running_record = running_record_for(&staged, &staged.session_id, None, false);
+    // Read while `staged` is still whole; the runtime is built further down.
+    let supervisor_workers = crate::supervisor_workers::supervisor_worker_threads(&staged);
 
     // Script capsule path — requires a compiled WASM component.
     let capsule_component = staged
@@ -6394,10 +6395,7 @@ fn launch(
 
     // Script capsule uses a multi-thread runtime so block_in_place works inside the host
     // functions (`invoke`, `send`, `pull`), which write the session's trace lines as they run.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| RuntimeError::Runtime(format!("failed to create tokio runtime: {e}")))?;
+    let rt = crate::supervisor_workers::build_supervisor_runtime(supervisor_workers)?;
 
     // The session frame, opened with what the agent path records and before the guest's own code
     // runs, so every line a host function writes has `session_start` to hang off. From here on
@@ -19334,6 +19332,55 @@ inference:
             murmur_md.contains("call by name to load guidance"),
             "MURMUR.md missing callable skill hint:\n{murmur_md}"
         );
+    }
+
+    /// Staging creates the session's runtime and records directories under `HOME`, so the body
+    /// runs in a process of its own with a scratch one.
+    #[test]
+    fn supervisor_workers_follow_the_staged_lifecycle() {
+        let home = tempfile::tempdir().unwrap();
+        crate::murmur_home::run_with_home(
+            "runtime::tests::supervisor_workers_follow_the_staged_lifecycle_inner",
+            home.path(),
+        );
+    }
+
+    /// A staged agent capsule on the default lifecycle is one-shot; the same capsule staged with
+    /// the `mur run` lifecycle overrides `queue` + `sleep` serves many tasks and is per-CPU; an
+    /// explicit count applies to both.
+    #[test]
+    #[ignore = "run by supervisor_workers_follow_the_staged_lifecycle under a scratch HOME"]
+    fn supervisor_workers_follow_the_staged_lifecycle_inner() {
+        use crate::supervisor_workers::{
+            resolve_worker_threads, visible_cpus, SupervisorGroup, SupervisorWork,
+        };
+        use murmur_artifact::{AfterTask, LifecycleOverride, TaskAcceptance};
+
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let cpus = visible_cpus();
+
+        let project = tempfile::tempdir().unwrap();
+        let request = local_source_skill_agent_request(project.path());
+        let one_shot = stage_session(Arc::new(LocalSourceOnlyRegistry), request).unwrap();
+        let group = SupervisorWork::from_staged(&one_shot).group();
+        assert_eq!(group, SupervisorGroup::OneShot);
+        assert_eq!(resolve_worker_threads(group, None, cpus).count, 2.min(cpus));
+        assert_eq!(resolve_worker_threads(group, Some("5"), cpus).count, 5);
+        drop(one_shot);
+
+        let project = tempfile::tempdir().unwrap();
+        let mut request = local_source_skill_agent_request(project.path());
+        request.lifecycle_override = Some(LifecycleOverride {
+            task_acceptance: Some(TaskAcceptance::Queue),
+            after_task: Some(AfterTask::Sleep),
+        });
+        let serving = stage_session(Arc::new(LocalSourceOnlyRegistry), request).unwrap();
+        let group = SupervisorWork::from_staged(&serving).group();
+        assert_eq!(group, SupervisorGroup::PerCpu);
+        assert_eq!(resolve_worker_threads(group, None, cpus).count, cpus);
+        assert_eq!(resolve_worker_threads(group, Some("5"), cpus).count, 5);
     }
 
     /// Staging creates the session's runtime and records directories under `HOME`, so the body

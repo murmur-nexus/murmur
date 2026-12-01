@@ -205,6 +205,7 @@ section that explains it.
 | `W-RUN-016` | `mur doctor` found a soft open-file limit below 65,536 | [W-RUN-016](#w-run-016) |
 | `W-RUN-017` | `trace.records: on_failure` could not remove the record of a `mur run` that succeeded | [W-RUN-017](#w-run-017) |
 | `W-RUN-018` | `mur doctor` runs alone in a delegated user scope of its own, one scope per launch, which does not survive a burst | [W-RUN-018](#w-run-018) |
+| `W-RUN-019` | `MURMUR_SUPERVISOR_WORKERS` is set to a value that is not a positive whole number | [W-RUN-019](#w-run-019) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -4024,6 +4025,23 @@ For a single launch the form is fine, and the warning can be left.
 
 Nothing is refused: the verdict stays `ready` and the exit status `0`. `mur run` does not print
 this warning.
+
+### W-RUN-019 — `MURMUR_SUPERVISOR_WORKERS` is not a positive whole number { #w-run-019 }
+
+```text
+warning[W-RUN-019]: MURMUR_SUPERVISOR_WORKERS is "<value>", which is not a positive whole number; this run uses <n> async worker threads (https://docs.murmur.nexus/reference/diagnostics/#w-run-019)
+```
+
+**Fires when** a launch starts with
+[`MURMUR_SUPERVISOR_WORKERS`](cli.md#mur-run-worker-threads) set to a value that is neither empty
+nor a positive whole number: `0`, `-1`, `two` and `2.5` all fire it. `<value>` is the value as set,
+quoted and escaped, and `<n>` is the count the run uses instead: the default for its kind of run.
+
+The warning goes to stderr once per launch. A delegated child is handed the same value and warns
+in its own launch. Nothing is refused: the run goes on with the default count.
+
+**What to do:** set `MURMUR_SUPERVISOR_WORKERS` to a positive whole number, or unset it to keep the
+default.
 
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 

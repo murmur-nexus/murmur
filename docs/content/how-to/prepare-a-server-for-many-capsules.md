@@ -563,6 +563,11 @@ worker, against a stub model that does no inference. Every number here comes fro
 one kernel (6.8) and one systemd (249), and will differ on others. Lock contention grows with the
 number of cores, so a larger host may level off at a different point.
 
+A one-shot launch starts 2 async worker threads, and a launch that serves many tasks, delegates or
+runs in a formation starts one per CPU. A capsule that keeps many model streams open at once in a
+one-shot launch should set `MURMUR_SUPERVISOR_WORKERS` to the CPU count; see
+[Async worker threads](../reference/cli.md#mur-run-worker-threads).
+
 ### Routes for a user without root { #burst-routes }
 
 A user without root has three routes to a scope for each launch. On the AWS `m7i.16xlarge` (64

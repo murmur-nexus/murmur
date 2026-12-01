@@ -143,6 +143,14 @@ pub const W_RUN_017: &str = "W-RUN-017";
 /// status `0`. Printed by `mur doctor`, once per project; `mur run` does not print it.
 pub const W_RUN_018: &str = "W-RUN-018";
 
+/// `MURMUR_SUPERVISOR_WORKERS` is set to a value that is not empty and not a positive whole
+/// number. The warning names the value and the async worker-thread count the run uses instead,
+/// which is the default for its kind of run.
+///
+/// Never refuses a launch. Printed by the launch itself, once per launch, including a delegated
+/// child's, which is handed the same value.
+pub const W_RUN_019: &str = "W-RUN-019";
+
 /// Builds the doc link for a `W-RUN-*` code, e.g. `.../diagnostics/#w-run-001`.
 pub fn runtime_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -159,6 +167,7 @@ mod tests {
         let codes = [
             W_RUN_001, W_RUN_002, W_RUN_003, W_RUN_004, W_RUN_007, W_RUN_008, W_RUN_009, W_RUN_010,
             W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016, W_RUN_017, W_RUN_018,
+            W_RUN_019,
         ];
         for code in codes {
             assert!(code.starts_with("W-RUN-"), "malformed code: {code}");
