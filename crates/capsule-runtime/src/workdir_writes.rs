@@ -1194,18 +1194,23 @@ mod tests {
         ),
         (
             "retention.rs",
-            "stage_with_mode",
-            "`StagedRewrite`, the sibling-file rewrite of a file under `~/.murmur` — a conversation record or a private file — outside every workdir.",
+            "create",
+            "`StagedRewrite`, the sibling-file rewrite of a file under `~/.murmur` — a conversation record, a private file or the shared token table — outside every workdir.",
+        ),
+        (
+            "retention.rs",
+            "finish",
+            "`StagedRewrite`'s mode re-assertion on its own staged file, on `create`'s terms.",
         ),
         (
             "retention.rs",
             "commit",
-            "`StagedRewrite`'s rename into place, on `stage_with_mode`'s terms.",
+            "`StagedRewrite`'s rename into place, on `create`'s terms.",
         ),
         (
             "retention.rs",
             "drop",
-            "`StagedRewrite`'s removal of an uncommitted sibling file, on `stage_with_mode`'s terms.",
+            "`StagedRewrite`'s removal of an uncommitted sibling file, on `create`'s terms.",
         ),
         (
             "runtime.rs",

@@ -196,7 +196,7 @@ pub(crate) fn home_path() -> Result<PathBuf, HomeUnusable> {
 }
 
 /// `Ok` when `path` is a directory this process may create entries in.
-fn writable_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn writable_dir(path: &Path) -> Result<(), String> {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Err("not a directory".to_string()),

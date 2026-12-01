@@ -43,7 +43,7 @@ terminates at `session_start`. The tree is session → task → turn → the tur
 | `inference` (a hook's, carrying `origin`), `effect_started`, `tool_call`, `skill_call`, `shell`, `shell_detached`, `shell_detach_unrecorded`, `safety_check`, `compaction`, `compaction_declined`, `record_check_failed` | The turn node, falling back to the task node and then the session node |
 | `call_denied`, `protected_path_denied`, `tool_input_refused`, `spend_ceiling_reached`, `inference_retry`, `call_deadline` | The turn node, falling back to the task node and then the session node |
 | `harness_start`, `harness_warning`, `harness_session`, `harness_session_forgotten`, `harness_retry`, `harness_note`, `harness_quota`, `harness_suggestion`, `harness_failed`, `harness_interrupt`, `harness_exit` | The task node |
-| `session_end`, `effects_unfinished`, `a2a_task_received`, `a2a_send`, `artifact_pulled`, `hook_dispatch_error`, `retention`, `task_rejected`, `formation_ended`, `spawner_ended`, `session_status`, `background_command`, `deadline_notice`, `deadline_reached`, `process_start`, `process_exit`, `process_refused`, `code_mode_instance_start`, `code_mode_instance_end`, `code_mode_detach` | The session node |
+| `session_end`, `token_table_unwritten`, `effects_unfinished`, `a2a_task_received`, `a2a_send`, `artifact_pulled`, `hook_dispatch_error`, `retention`, `task_rejected`, `formation_ended`, `spawner_ended`, `session_status`, `background_command`, `deadline_notice`, `deadline_reached`, `process_start`, `process_exit`, `process_refused`, `code_mode_instance_start`, `code_mode_instance_end`, `code_mode_detach` | The session node |
 | `inference_credential`, `gateway_credential` | The session node — written as the keyed request is sent, outside any turn |
 | `control_change`, `control_refused` | The session node — written as the control surface answers, outside any turn |
 | `control_applied`, `tools_refreshed` | The task node, or the session node between tasks. Written just before the turn's own `inference` line |
@@ -852,6 +852,18 @@ loop has exited, on every exit path
 | `"failed"` | Could not be run by the runtime, or a trace line could not be written |
 
 A script capsule ended by `SIGKILL`, `SIGTERM` or its spawner's lifeline writes no `session_end`.
+
+**`token_table_unwritten`**{ #token-table-unwritten } — written once, immediately before
+`session_end`, when this process could not write the [shared token table](config.md#murmur-home-permissions)
+and counted with tables it built in its own process
+
+| Field | Type | Notes |
+|---|---|---|
+| `path` | string | The table file the write was for, `~/.murmur/token_tables/cl100k-<digest>.bin` |
+| `reason` | string | One line naming the cause, such as a `token_tables/` directory that cannot be written |
+
+A process writes at most one such line, in the first `session_end` it writes. A write that fails
+after that `session_end` is not recorded.
 
 <span id="a2a-task-received"></span>**`a2a_task_received`** — written when an incoming message reserves the task slot
 

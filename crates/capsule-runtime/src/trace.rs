@@ -1632,6 +1632,21 @@ struct SessionEndEvent {
     exit_status: String,
 }
 
+/// `token_table_unwritten`: this process could not write the shared token table, and counted
+/// with tables it built in process. Written once per process, just before `session_end`.
+#[derive(Serialize)]
+struct TokenTableUnwrittenEvent {
+    event_type: &'static str,
+    event_id: String,
+    parent_id: Option<String>,
+    session_id: String,
+    timestamp: u64,
+    /// The table path the write was for.
+    path: String,
+    /// One line naming the cause.
+    reason: String,
+}
+
 #[derive(Serialize)]
 struct TaskStartEvent {
     event_type: &'static str,
@@ -5271,7 +5286,22 @@ impl TraceWriter {
         self.write_event(&event).await
     }
 
+    /// Writes `session_end`, preceded by `token_table_unwritten` when this process noted a shared
+    /// token table it could not write ([`crate::token_table::take_write_failure`]) and no earlier
+    /// session end in the process reported it. Syncs under an interval policy, then seals.
     pub(crate) async fn write_session_end(&mut self, exit_status: &str) -> std::io::Result<()> {
+        if let Some((path, reason)) = crate::token_table::take_write_failure() {
+            let event = TokenTableUnwrittenEvent {
+                event_type: "token_table_unwritten",
+                event_id: new_event_id(),
+                parent_id: self.session_parent(),
+                session_id: self.session_id.clone(),
+                timestamp: timestamp_ms(),
+                path: path.display().to_string(),
+                reason,
+            };
+            self.write_event(&event).await?;
+        }
         let duration_ms = self
             .session_start_time
             .elapsed()

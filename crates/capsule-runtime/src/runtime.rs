@@ -4343,14 +4343,20 @@ pub fn launch_session(
 /// ([`crate::token_table::write_shared_table_once`]) returns once that write is done, or after
 /// [`crate::agent::TABLE_WRITE_FINISH_BOUND`], whichever comes first, so the process exits with
 /// the table renamed into place and its lock removed. A process that does not hold the write
-/// claim returns at once.
+/// claim returns at once. On every return, `Ok` or `Err`, a staged table file this process has
+/// not renamed yet is removed ([`crate::token_table::remove_unfinished_staged_table`]).
 pub fn launch_session_handling_sigterm(
     staged: StagedSession,
     on_url: impl FnOnce(&str),
 ) -> Result<LaunchResult, RuntimeError> {
-    let launched = launch(staged, on_url, true)?;
-    crate::agent::finish_owned_table_write(crate::agent::TABLE_WRITE_FINISH_BOUND);
-    Ok(launched)
+    let launched = launch(staged, on_url, true);
+    if launched.is_ok() {
+        crate::agent::finish_owned_table_write(crate::agent::TABLE_WRITE_FINISH_BOUND);
+    }
+    // A table write still running after the wait, or cut short by an error return, leaves no
+    // staged file behind; its lock is left for the next claimer to take over.
+    crate::token_table::remove_unfinished_staged_table();
+    launched
 }
 
 fn launch(

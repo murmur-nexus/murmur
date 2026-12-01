@@ -1855,6 +1855,81 @@ fn simultaneous_cold_launches_write_the_table_once() {
     );
 }
 
+/// A launch whose `~/.murmur/token_tables/` the owner closed to `0500` counts with tables it
+/// builds in process, exits as it otherwise would, prints nothing about the table, and records
+/// one `token_table_unwritten` line before `session_end`; the directory stays `0500` and empty,
+/// launch after launch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_token_tables_directory_is_left_read_only() {
+    use std::os::unix::fs::MetadataExt;
+    let server = common::ScriptedServer::start(vec![
+        end_turn("msg_ro_1", "Hello."),
+        end_turn("msg_ro_2", "Hello again."),
+    ]);
+    let project = project(&http_manifest(
+        "ro-tables",
+        &server.endpoint,
+        &session_ceiling(1_000_000),
+    ));
+    let home = home_with_driver();
+    let table = common::token_table_path(home.path());
+    let dir = table.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    if fs::metadata(dir).unwrap().uid() == 0 {
+        println!("skipped: euid 0 can write a 0500 directory");
+        return;
+    }
+    if fs::symlink_metadata(&table).is_ok() {
+        fs::remove_file(&table).unwrap();
+    }
+    fs::set_permissions(dir.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let table_name = table.file_name().unwrap().to_string_lossy().into_owned();
+
+    let runs: Vec<Run> = (0..2)
+        .map(|_| run_task_with(&home, &project, "Say hello.", &[]))
+        .collect();
+    let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+    let entries: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for (launch, run) in runs.iter().enumerate() {
+        let trace = run.trace();
+        let context = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!(exit_status(&trace, "session_end"), "ok", "{context}");
+        let unwritten = events(&trace, "token_table_unwritten");
+        let [line] = &unwritten[..] else {
+            panic!("expected one token_table_unwritten line, got {unwritten:?}\n{context}");
+        };
+        println!("launch {launch}: {line}");
+        let session_start = events(&trace, "session_start")[0];
+        assert_eq!(line["parent_id"], session_start["event_id"]);
+        assert!(
+            line["path"].as_str().unwrap().ends_with(&table_name),
+            "{line}"
+        );
+        assert!(!line["reason"].as_str().unwrap().is_empty(), "{line}");
+        let position = |event_type: &str| {
+            trace
+                .iter()
+                .position(|event| event["event_type"] == event_type)
+                .unwrap()
+        };
+        assert!(position("token_table_unwritten") < position("session_end"));
+        assert!(
+            !run.stderr.contains("token table") && !run.stderr.contains("token_tables"),
+            "{context}"
+        );
+    }
+    println!("token_tables/ after two launches: mode {mode:o}, entries {entries:?}");
+    assert_eq!(mode, 0o500);
+    assert_eq!(entries, Vec::<String>::new());
+}
+
 /// A ceiling capsule counts the same with the shared table `mur precompile` wrote as with the
 /// tables built in process: the provider receives the same requests and every `inference` line
 /// the same counts. The run that built in process leaves a verified table behind.
