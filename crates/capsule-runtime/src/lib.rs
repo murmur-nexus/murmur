@@ -160,6 +160,8 @@ pub(crate) mod trace_blobs;
 pub mod tree_copy;
 pub(crate) mod trust_store;
 pub mod types;
+#[cfg(target_os = "linux")]
+pub(crate) mod wake_fd;
 pub(crate) mod wit_versions;
 pub mod workdir_fs;
 pub mod workdir_snapshot;

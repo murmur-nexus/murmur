@@ -233,11 +233,12 @@ impl BindObserver {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
     use super::HeldPortRecords;
+    use crate::wake_fd::WakeFd;
 
     /// The most `sockaddr` bytes the observer reads: `sizeof(struct sockaddr_in6)`.
     const SOCKADDR_READ_MAX: usize = 28;
@@ -268,23 +269,7 @@ mod linux {
     struct Shared {
         inbox: Mutex<Vec<OwnedFd>>,
         stop: AtomicBool,
-        wake: OwnedFd,
-    }
-
-    impl Shared {
-        fn wake(&self) {
-            let one: u64 = 1;
-            // SAFETY: `wake` is the eventfd this struct owns; the buffer is an 8-byte local, the
-            // size an eventfd write takes. A failed write (the counter saturated) still leaves the
-            // eventfd readable, which is all the thread needs.
-            unsafe {
-                libc::write(
-                    self.wake.as_raw_fd(),
-                    std::ptr::addr_of!(one).cast(),
-                    std::mem::size_of::<u64>(),
-                );
-            }
-        }
+        wake: WakeFd,
     }
 
     impl ObserverThread {
@@ -297,7 +282,7 @@ mod linux {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(listener);
-                    running.shared.wake();
+                    running.shared.wake.wake();
                 }
                 Self::NotStarted => match start(listener, Arc::clone(records)) {
                     Ok(running) => *self = Self::Running(running),
@@ -315,20 +300,14 @@ mod linux {
         pub(super) fn stop(&mut self) {
             if let Self::Running(running) = std::mem::replace(self, Self::Stopped) {
                 running.shared.stop.store(true, Ordering::SeqCst);
-                running.shared.wake();
+                running.shared.wake.wake();
                 let _ = running.handle.join();
             }
         }
     }
 
     fn start(first: OwnedFd, records: Arc<HeldPortRecords>) -> std::io::Result<Running> {
-        // SAFETY: `eventfd` takes two integers and returns a fresh descriptor or -1.
-        let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `raw` was just returned by a successful `eventfd` and nothing else owns it.
-        let wake = unsafe { OwnedFd::from_raw_fd(raw) };
+        let wake = WakeFd::new()?;
         let shared = Arc::new(Shared {
             inbox: Mutex::new(vec![first]),
             stop: AtomicBool::new(false),
@@ -369,15 +348,7 @@ mod linux {
                 continue;
             }
             if polled[0].revents & libc::POLLIN != 0 {
-                let mut counter: u64 = 0;
-                // SAFETY: an 8-byte read of the eventfd `shared` owns into a local `u64`.
-                unsafe {
-                    libc::read(
-                        shared.wake.as_raw_fd(),
-                        std::ptr::addr_of_mut!(counter).cast(),
-                        std::mem::size_of::<u64>(),
-                    );
-                }
+                shared.wake.drain();
             }
             let mut finished = Vec::new();
             for (index, entry) in polled[1..].iter().enumerate() {

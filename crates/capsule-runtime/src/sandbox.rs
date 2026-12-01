@@ -12906,6 +12906,121 @@ export UV_CACHE_DIR="$PWD/.uv-cache" UV_PYTHON_DOWNLOADS=never
         enforcement.end_session();
     }
 
+    /// A connection relayed through the session's proxy and blocked mid transfer is closed when
+    /// the session ends, and `end_session` returns.
+    ///
+    /// The client holds the connection and never reads, so the relay thread is blocked writing to
+    /// it. Killing the session's processes closes the client's socket, which ends the relay; the
+    /// relay holds the upstream socket until it ends, so the host server's write failing is the
+    /// relay having ended.
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn ending_a_session_closes_a_relayed_connection_busy_in_a_transfer() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        if crate::network_namespace::skip_without_egress_namespace(
+            "ending_a_session_closes_a_relayed_connection_busy_in_a_transfer",
+        ) {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let written = Arc::new(AtomicUsize::new(0));
+        let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
+        let (failed_tx, failed_rx) = mpsc::channel::<(Instant, std::io::ErrorKind)>();
+        {
+            let written = Arc::clone(&written);
+            std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = accepted_tx.send(());
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let chunk = vec![0x5au8; 64 * 1024];
+                loop {
+                    match stream.write(&chunk) {
+                        Ok(0) => {
+                            let _ = failed_tx.send((Instant::now(), std::io::ErrorKind::WriteZero));
+                            return;
+                        }
+                        Ok(sent) => {
+                            written.fetch_add(sent, Ordering::SeqCst);
+                        }
+                        Err(error) => {
+                            let _ = failed_tx.send((Instant::now(), error.kind()));
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let policy = CapabilityPolicy {
+            network_allow: vec![format!("http://127.0.0.1:{port}")],
+            ..server_policy(&[])
+        };
+        let enforcement = session_enforcement(&policy);
+        let client = bash(
+            &format!("(exec 3<>/dev/tcp/127.0.0.1/{port} && sleep 30) >/dev/null 2>&1 &"),
+            temp.path(),
+            &policy,
+            &enforcement,
+        )
+        .unwrap();
+        assert_eq!(client.exit_code, 0, "stderr: {}", client.stderr);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        accepted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the relayed connection reaches the host server");
+        while written.load(Ordering::SeqCst) < 256 * 1024 {
+            assert!(
+                Instant::now() < deadline,
+                "the server wrote only {} bytes in 10 s",
+                written.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let ended_at = Instant::now();
+        enforcement.end_session();
+        let ending = ended_at.elapsed();
+        let failure = failed_rx.recv_timeout(Duration::from_secs(10));
+        println!(
+            "written before end {} bytes; end_session took {ending:?}; server write failure \
+             {:?}",
+            written.load(Ordering::SeqCst),
+            failure
+                .as_ref()
+                .map(|(at, kind)| (at.saturating_duration_since(ended_at), *kind))
+        );
+        assert!(
+            ending < Duration::from_secs(5),
+            "end_session must return inside 5 s, took {ending:?}"
+        );
+        let (failed_at, kind) =
+            failure.expect("the upstream end of the relayed connection closes within 10 s");
+        assert!(
+            failed_at.saturating_duration_since(ended_at) < Duration::from_secs(10),
+            "the upstream write failed {:?} after the session ended",
+            failed_at.saturating_duration_since(ended_at)
+        );
+        assert!(
+            !matches!(
+                kind,
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the upstream write ran into its own 30 s timeout ({kind:?}) rather than the relay \
+             closing the connection"
+        );
+    }
+
     /// Commands whose first spawns race each other still create exactly one namespace, and
     /// all of them land in it.
     #[test]

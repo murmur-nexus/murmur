@@ -3101,6 +3101,52 @@ mod tests {
         );
     }
 
+    /// Ending a session joins its proxy's listener threads, which are parked in `poll` when no
+    /// connection is open; `end` must return on the stop signal's wake, not at a poll timeout.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn ending_a_session_with_an_idle_proxy_does_not_wait_out_a_poll() {
+        if skip_without_egress_namespace(
+            "ending_a_session_with_an_idle_proxy_does_not_wait_out_a_poll",
+        ) {
+            return;
+        }
+        let policy = || crate::egress_proxy::EgressPolicy::new(Vec::new(), Vec::new());
+        let mut durations = Vec::new();
+        for _ in 0..3 {
+            let netns = SessionNetns::new();
+            netns
+                .establish(&[8080], policy(), None)
+                .expect("the namespace is created");
+            // Long enough for every listener thread to be parked in its first `poll`.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let started = std::time::Instant::now();
+            netns.end();
+            durations.push(started.elapsed());
+            let refusal = netns
+                .establish(&[8080], policy(), None)
+                .expect_err("an ended session creates nothing");
+            assert!(refusal.contains("session has ended"), "{refusal}");
+        }
+
+        let mut sorted = durations.clone();
+        sorted.sort();
+        let median = sorted[sorted.len() / 2];
+        println!("end durations {durations:?}, median {median:?}");
+        assert!(
+            durations
+                .iter()
+                .all(|took| *took < std::time::Duration::from_secs(1)),
+            "every end must return inside 1 s, took {durations:?}"
+        );
+        assert!(
+            median < std::time::Duration::from_millis(100),
+            "ending a session with an idle proxy must not wait out a poll timeout, median \
+             {median:?} of {durations:?}"
+        );
+    }
+
     /// The creator's failure record survives the round trip, so the parent names the step and
     /// the errno rather than a bare exit status.
     #[cfg(target_os = "linux")]
