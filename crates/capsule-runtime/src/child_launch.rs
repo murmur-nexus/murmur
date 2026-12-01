@@ -1711,31 +1711,31 @@ mod tests {
     }
 
     /// A child is handed this process's supervisor worker count verbatim, once, whatever it
-    /// declared, and none when this process holds none. Decided by
-    /// [`crate::supervisor_workers::handed_on`], driven here with the parent's value as an
-    /// argument so no test mutates the variable every launch in this binary reads.
+    /// declared, and none when this process holds none or an empty one.
     #[test]
     fn a_child_is_handed_the_supervisor_worker_count_only_when_set() {
-        use crate::supervisor_workers::{handed_on, SUPERVISOR_WORKERS_ENV};
-        assert_eq!(
-            handed_on(Some("8")),
-            Some((SUPERVISOR_WORKERS_ENV.to_string(), "8".to_string()))
-        );
-        assert_eq!(
-            handed_on(Some(" 3 ")),
-            Some((SUPERVISOR_WORKERS_ENV.to_string(), " 3 ".to_string()))
-        );
-        assert_eq!(handed_on(Some("")), None);
-        assert_eq!(handed_on(None), None);
-
-        let parent = std::env::var(SUPERVISOR_WORKERS_ENV)
-            .ok()
-            .filter(|value| !value.is_empty());
-        let expected: Vec<&str> = parent.as_deref().into_iter().collect();
-        for allow in [&[][..], &[SUPERVISOR_WORKERS_ENV][..]] {
-            let env = child_environment(&request(allow, None), None);
-            assert_eq!(values_of(&env, SUPERVISOR_WORKERS_ENV), expected, "{env:?}");
+        use crate::supervisor_workers::SUPERVISOR_WORKERS_ENV;
+        for (parent, expected) in [
+            (Some("8"), vec!["8"]),
+            (Some(" 3 "), vec![" 3 "]),
+            (Some("zero"), vec!["zero"]),
+            (Some(""), vec![]),
+            (None, vec![]),
+        ] {
+            match parent {
+                Some(value) => std::env::set_var(SUPERVISOR_WORKERS_ENV, value),
+                None => std::env::remove_var(SUPERVISOR_WORKERS_ENV),
+            }
+            for allow in [&[][..], &[SUPERVISOR_WORKERS_ENV][..]] {
+                let env = child_environment(&request(allow, None), None);
+                assert_eq!(
+                    values_of(&env, SUPERVISOR_WORKERS_ENV),
+                    expected,
+                    "parent {parent:?}, allow {allow:?}: {env:?}"
+                );
+            }
         }
+        std::env::remove_var(SUPERVISOR_WORKERS_ENV);
     }
 
     fn values_of<'a>(env: &'a [(String, String)], name: &str) -> Vec<&'a str> {
