@@ -148,6 +148,7 @@ pub mod staged_runtime;
 pub mod state_store;
 pub(crate) mod stream_events;
 pub(crate) mod streaming;
+pub(crate) mod supervisor_workers;
 pub(crate) mod task_io_import;
 pub mod temp_dir;
 pub mod token_table;
@@ -273,6 +274,9 @@ pub use delegation_plane::{
     DelegationLaunch, DelegationOrigin, DelegationPlane, DelegationRequest, DelegationResult,
     StartedDelegation, DELEGATION_RESULT_TIMEOUT, DELEGATION_TIMEOUT_ENV,
 };
+// The operator's override of the supervisor's async worker-thread count, read by `mur run`'s
+// launch and handed to delegated children.
+pub use supervisor_workers::SUPERVISOR_WORKERS_ENV;
 // `reachability` is a private module, but both of its entry points are consumed from
 // `murmur-cli`'s `mur doctor` as well as from `stage_session`, so they are re-exported here — the
 // same facade shape `check_staged_runtime_floor` has, without making the module's internals

@@ -1063,15 +1063,17 @@ fn watch_for_completion(
 /// `capabilities.env.allow` is the child's own, not the parent's: a sibling's declaration reaches
 /// nothing here, and a variable the parent holds but the child did not declare is simply absent.
 /// The runtime-owned names — `PATH`, `HOME`, `LOGNAME` and `USER` ([`crate::shell::ACCOUNT_ENV`]),
-/// `MURMUR_ROOST_URL`, [`HOST_WARNINGS_REPORTED_ENV`], [`SPAWNER_ENV`] on a delegated launch and
-/// [`FORMATION_ID_ENV`] for a parent in a formation, in that order — are applied last, so a child
+/// `MURMUR_ROOST_URL`, [`HOST_WARNINGS_REPORTED_ENV`], [`SUPERVISOR_WORKERS_ENV`] when this process
+/// holds a non-empty value, [`SPAWNER_ENV`] on a delegated launch and [`FORMATION_ID_ENV`] for a
+/// parent in a formation, in that order — are applied last, so a child
 /// cannot displace the daemon URL it is required to register with, the handle it reports its
 /// outcome to, or the formation it joins, by allowlisting the name. `PATH`, `HOME` and the account
 /// names carry this process's values when it holds them and are absent when it does not, so a
 /// child's harness and commands run as the account this process runs as.
 /// [`HOST_WARNINGS_REPORTED_ENV`] is always `1`: the host-level warnings were printed by the
 /// process the operator started, so a child does not repeat them, and its manifest cannot choose
-/// otherwise.
+/// otherwise. [`SUPERVISOR_WORKERS_ENV`] carries this process's value verbatim, so the operator's
+/// worker-thread count reaches every launch they started, children included.
 ///
 /// Two kinds of name are never copied from this process's environment, whatever the child
 /// allowlists:
@@ -1084,6 +1086,7 @@ fn watch_for_completion(
 ///   [`launch_child_capsule`] hands it alongside this environment.
 ///
 /// [`HOST_WARNINGS_REPORTED_ENV`]: crate::host_warnings::HOST_WARNINGS_REPORTED_ENV
+/// [`SUPERVISOR_WORKERS_ENV`]: crate::supervisor_workers::SUPERVISOR_WORKERS_ENV
 /// [`SPAWNER_LIFELINE_ENV`]: crate::lifeline::SPAWNER_LIFELINE_ENV
 pub(crate) fn child_environment(
     request: &ChildLaunchRequest,
@@ -1100,6 +1103,7 @@ pub(crate) fn child_environment(
             && !crate::shell::ACCOUNT_ENV.contains(&key.as_str())
             && !crate::shell::LINEAGE_ENV.contains(&key.as_str())
             && !crate::formation::is_member_grant_env(key)
+            && key != crate::supervisor_workers::SUPERVISOR_WORKERS_ENV
     });
 
     if let Ok(path) = std::env::var("PATH") {
@@ -1116,6 +1120,11 @@ pub(crate) fn child_environment(
     );
     env.push(("MURMUR_ROOST_URL".to_string(), request.roost_url.clone()));
     env.push(crate::host_warnings::reported_env_pair());
+    env.extend(crate::supervisor_workers::handed_on(
+        std::env::var(crate::supervisor_workers::SUPERVISOR_WORKERS_ENV)
+            .ok()
+            .as_deref(),
+    ));
     // Last, with the other runtime-owned names, and only for a launch that has a spawner: a child
     // nobody wants told holds no handle at all, whatever this process's own environment carries
     // and whatever the child declared.
@@ -1699,6 +1708,34 @@ mod tests {
             }
         }
         std::env::remove_var(HOST_WARNINGS_REPORTED_ENV);
+    }
+
+    /// A child is handed this process's supervisor worker count verbatim, once, whatever it
+    /// declared, and none when this process holds none. Decided by
+    /// [`crate::supervisor_workers::handed_on`], driven here with the parent's value as an
+    /// argument so no test mutates the variable every launch in this binary reads.
+    #[test]
+    fn a_child_is_handed_the_supervisor_worker_count_only_when_set() {
+        use crate::supervisor_workers::{handed_on, SUPERVISOR_WORKERS_ENV};
+        assert_eq!(
+            handed_on(Some("8")),
+            Some((SUPERVISOR_WORKERS_ENV.to_string(), "8".to_string()))
+        );
+        assert_eq!(
+            handed_on(Some(" 3 ")),
+            Some((SUPERVISOR_WORKERS_ENV.to_string(), " 3 ".to_string()))
+        );
+        assert_eq!(handed_on(Some("")), None);
+        assert_eq!(handed_on(None), None);
+
+        let parent = std::env::var(SUPERVISOR_WORKERS_ENV)
+            .ok()
+            .filter(|value| !value.is_empty());
+        let expected: Vec<&str> = parent.as_deref().into_iter().collect();
+        for allow in [&[][..], &[SUPERVISOR_WORKERS_ENV][..]] {
+            let env = child_environment(&request(allow, None), None);
+            assert_eq!(values_of(&env, SUPERVISOR_WORKERS_ENV), expected, "{env:?}");
+        }
     }
 
     fn values_of<'a>(env: &'a [(String, String)], name: &str) -> Vec<&'a str> {

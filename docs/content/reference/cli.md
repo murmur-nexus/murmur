@@ -2363,6 +2363,39 @@ its parent does, through its [spawner lifeline](roost-api.md#spawner-lifeline).
 [`lifecycle.delegation_deadline_secs`](manifest.md#lifecycle-delegation-deadline-secs)
 bounds the parent's wait for a child separately, and whichever falls first ends the child.
 
+### Async worker threads { #mur-run-worker-threads }
+
+The process that runs a capsule serves its tool calls, its door and its children on a pool of async
+worker threads. How many it starts depends on what the run does at once:
+
+| Run | Async worker threads |
+|---|---|
+| A one-shot run: none of the rows below applies | 2, or 1 on a 1-CPU host |
+| An agent capsule whose lifecycle, after `--lifecycle-task-acceptance` and `--lifecycle-after-task`, is [`task_acceptance: queue`](manifest.md#lifecycle-task-acceptance) with [`after_task: sleep`](manifest.md#lifecycle-after-task), the one lifecycle that [serves more than one task](manifest.md#queued-tasks-at-session-end) | The CPU count |
+| An agent capsule that is a [formation](#mur-run-roster) member, or runs in a formation | The CPU count |
+| A capsule that declares [`capabilities.spawn.allow`](manifest.md#field-capabilities), script capsules included | The CPU count |
+| An agent capsule that declares [`code_mode`](manifest.md#code-mode) | The CPU count |
+| An agent capsule on [`transport: process`](manifest.md#transport-process) | The CPU count |
+| An agent capsule that declares [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs) | The CPU count |
+
+The CPU count is the number of CPUs available to `mur`, or 1 when it cannot be read. A delegated
+child is classified by the same rows as any other run.
+
+`MURMUR_SUPERVISOR_WORKERS` sets the count for any run:
+
+| `MURMUR_SUPERVISOR_WORKERS` | Async worker threads |
+|---|---|
+| Unset, or empty | The count in the table above |
+| A positive whole number; surrounding whitespace is ignored | That number, above or below the default, and above the CPU count too |
+| Anything else, such as `0`, `-1`, `two` or `2.5` | The count in the table above, and one [`W-RUN-019`](diagnostics.md#w-run-019) warning on stderr |
+
+The variable is read once per launch from the environment `mur run` starts with. A child launched
+by `delegate-task` or a plan `capsule` step is handed the same value, and a formation member
+inherits it from the launcher. It is not recorded in `trace.jsonl`.
+
+A capsule that runs many model streams at once without matching any row of the first table should
+set `MURMUR_SUPERVISOR_WORKERS` to the CPU count.
+
 ### Launching a formation (`--roster`) { #mur-run-roster }
 
 `mur run --roster` launches every member of the formation a project's
