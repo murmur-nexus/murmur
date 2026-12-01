@@ -6,7 +6,8 @@ its whole process tree. A desktop login gets that scope from the systemd user ma
 A fresh cloud server often cannot give one, and its first sealed launch fails with `E-RUN-012`. This
 guide takes such a server to a host where hundreds of sealed capsules launch at once: it shows how
 to tell whether the host needs setup, the two ways to provide the scope, the host limits a long
-burst runs into, and how many launches in flight still raise throughput.
+burst runs into, and how the launch rate measured on one host changed with the number of launches
+in flight and with the disk.
 
 ??? definition "What is a delegated cgroup?"
     A **delegated cgroup** is a cgroup v2 directory the kernel lets your own user manage, with the
@@ -32,13 +33,20 @@ The host settings this guide changes are:
 | `LimitNOFILE=` or `ulimit -n` | How many files the launcher may hold open |
 
 !!! note "What was measured, and on what"
-    The rates and thresholds in the steps come from one AWS `m7i.8xlarge` (32 vCPU, 16 cores)
-    running a fresh Ubuntu 22.04 with kernel 6.8 and systemd 249, launching sealed capsules against
-    a stub model that does no inference, 1,500 launches per run. Those in
-    [Launching many capsules at once](#many-at-once) come from one AWS `m7i.16xlarge` (64 vCPU, 32
-    cores) with the same Ubuntu, kernel and systemd. The example output comes from a fresh Ubuntu
-    22.04 VM with 16 vCPU. Thresholds move on other hosts: treat each number as the
-    order of magnitude to expect, and measure your own.
+    Every rate and threshold on this page comes from AWS hosts running a fresh Ubuntu 22.04 with
+    kernel 6.8 and systemd 249, launching sealed capsules against a stub model that does no
+    inference:
+
+    | Figures | Host | Disk |
+    |---|---|---|
+    | Steps 2 to 4, 1,500 launches per run | `m7i.8xlarge` (32 vCPU, 16 cores) | Not recorded |
+    | [Launching many capsules at once](#many-at-once) | `m7i.16xlarge` (64 vCPU, 32 cores) | Named in each subsection: a gp3 root volume of 200 GB at 3,000 IOPS and 125 MB/s, an EBS root volume, or not recorded |
+
+    "In flight" in a figure is the launcher's setting, how many launches it was allowed to run at
+    once. Where the mean actually in flight was measured, it was lower than the setting; [Launching
+    many capsules at once](#many-at-once) gives those means. The example output comes from a fresh
+    Ubuntu 22.04 VM with 16 vCPU. Thresholds move on other hosts: treat each number as the order of
+    magnitude to expect, and measure your own.
 
 You need `mur` installed (see [Install](../getting-started/install.md)), `sudo` on the server, and a
 project folder whose `murmur.yaml` declares a capsule that starts subprocesses.
@@ -189,19 +197,22 @@ instead. The `delegated scope:` line names the no-root way to skip that request 
 `systemd-run` line starts a launcher in one delegated user scope, the faster route in
 [Routes for a user without root](#burst-routes).
 
-Every launch then asks the user manager for a scope over the session bus. On the measurement host
-this path launched 1,500 capsules at 800 in flight with no refusal in six runs, at 139–156 launches
-per second with 50 in flight and 126–143 with 800, while the user manager itself used 18–23 % of a
-CPU at 50 in flight.
+Every launch then asks the user manager for a scope over the session bus. On the `m7i.8xlarge`
+measurement host (disk not recorded, kernel 6.8, systemd 249) this path launched 1,500 capsules at
+a launcher setting of 800 in flight with no refusal in six runs, at 139–156 launches per second at
+a setting of 50 and 126–143 at 800, while the user manager itself used 18–23 % of a CPU at a
+setting of 50. The mean actually in flight was not measured for these runs; see
+[what in flight means](#many-at-once).
 
 ## Step 3 — option two: launch from a delegated parent { #delegated-parent }
 
 A host that launches many capsules at once can give `mur` a cgroup to build under directly. The
 launcher runs in a system unit with `Delegate=yes` as your user, and every `mur run` it starts
 adopts the unit's cgroup as its [delegated parent](../reference/resource-limits.md#delegated-parent):
-it makes no systemd request and needs no session bus. On the measurement host this launched 1,500
-capsules at 50, 200, 300, 500 and 800 in flight with no refusal, at 148–169 launches per second,
-with the systemd user manager at 0 % CPU.
+it makes no systemd request and needs no session bus. On the `m7i.8xlarge` measurement host (disk
+not recorded, kernel 6.8, systemd 249) this launched 1,500 capsules at launcher settings of 50, 200,
+300, 500 and 800 in flight with no refusal, at 148–169 launches per second, with the systemd user
+manager at 0 % CPU. The mean actually in flight was not measured for these runs.
 
 Create a `delegated-launch.sh` file in your home folder:
 
@@ -536,8 +547,10 @@ every launch attached to it. Then delete `cgroup.user_scope` from the config.
 ## Step 4 — raise the launcher's open-file limit { #open-files }
 
 A launcher holds pipes and files for every launch in flight. An ssh login on Ubuntu 22.04 starts
-with a soft limit of 1,024 open files, and a launcher with 500 launches in flight crashed at that
-limit until it was raised to 65,536. Check the limit in the shell that starts the launcher:
+with a soft limit of 1,024 open files. On the `m7i.8xlarge` measurement host (disk not recorded,
+kernel 6.8, systemd 249), a launcher at a setting of 500 launches in flight crashed at that limit
+until it was raised to 65,536; the mean actually in flight was not measured for that run. Check the
+limit in the shell that starts the launcher:
 
 ```bash
 ulimit -n
@@ -598,31 +611,30 @@ grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat
 nr_dying_descendants 889
 ```
 
-For a big run, start on a fresh VM. An operator with root can see how many of the removed cgroups
-only cached pages were keeping by dropping the kernel's caches and reading the count again. The drop
-throws away the page cache, dentries and inodes of the whole host, so it is not for a production
-host:
-
-```bash
-sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-grep nr_dying_descendants /sys/fs/cgroup/cgroup.stat
-```
-
-```text
-3
-nr_dying_descendants 507
-```
-
 How fast later waves of launches run does not follow this count: see
 [Why identical bursts slow down](#wave-drift).
 
 ## Launching many capsules at once { #many-at-once }
 
-The figures in this section come from one AWS `m7i.16xlarge` (32 cores, 64 vCPU) running a fresh
+The figures in this section come from AWS `m7i.16xlarge` hosts (32 cores, 64 vCPU) running a fresh
 Ubuntu 22.04 with kernel 6.8 and systemd 249, launching sealed capsules whose driver runs in a guest
-worker, against a stub model that does no inference. Every number here comes from one host type,
-one kernel (6.8) and one systemd (249), and will differ on others. Lock contention grows with the
-number of cores, so a larger host may level off at a different point.
+worker, against a stub model that does no inference, through a launcher written in Python. Every
+number here comes from one host type, one kernel (6.8) and one systemd (249), and will differ on
+others. Each subsection names its disk and the `mur` it measured:
+
+| `mur` | Disk | Subsections |
+|---|---|---|
+| A `mur` that created no cgroup for itself and synced its [running-capsule record](../reference/cli.md#running-capsule-records) to disk on every launch | A gp3 root volume of 200 GB at 3,000 IOPS and 125 MB/s, ext4 with a 64 MB journal | [How many launches to keep in flight](#in-flight) (its table), [What binds a burst on a default volume](#disk-bound), [Why identical bursts slow down](#wave-drift) |
+| The same `mur` | An EBS root volume | [Routes for a user without root](#burst-routes), and the `trace.records: on_failure` figure in [Why identical bursts slow down](#wave-drift) |
+| An older `mur`, which moved itself into a cgroup made for each launch | Not recorded | The older figures in [How many launches to keep in flight](#in-flight) |
+
+A figure's "in flight" is the launcher's setting: how many `mur run` commands the launcher was
+allowed to run at once. Where it was measured, the Python launcher held fewer. For the `mur` that
+synced its running-capsule record, launching through a [delegated parent](#delegated-parent) on the
+gp3 volume, settings of 100, 200, 400, 800 and 1,600 held a mean of 91, 178, 338, 491 and 526
+launches actually in flight, with peaks of 754 and 766 at the last two. A figure below that gives no
+mean comes from runs where the mean actually in flight was not measured. `xargs -P N`, as in [Run
+the launcher](#run-the-launcher), holds N in flight.
 
 A one-shot launch starts 2 async worker threads, and a launch that serves many tasks, delegates or
 runs in a formation starts one per CPU. A capsule that keeps many model streams open at once in a
@@ -632,7 +644,9 @@ one-shot launch should set `MURMUR_SUPERVISOR_WORKERS` to the CPU count; see
 ### Routes for a user without root { #burst-routes }
 
 A user without root has three routes to a scope for each launch. On the AWS `m7i.16xlarge` (64
-vCPU, kernel 6.8, systemd 249), 4,000 launches per route with 800 in flight ran:
+vCPU, an EBS root volume, kernel 6.8, systemd 249), with the `mur` that synced its running-capsule
+record, 4,000 launches per route at a launcher setting of 800 ran as below. The mean actually in
+flight was not measured for these runs.
 
 | Route | Launches per second | Failed | Removed cgroups per launch | User manager CPU per launch |
 |---|---|---|---|---|
@@ -657,69 +671,104 @@ examples on this page, and `+memory +pids +cpu` on a user manager that delegates
 
 ### How many launches to keep in flight { #in-flight }
 
-Through a [delegated parent](#delegated-parent) at 800 in flight, `mur` launched
-213 to 218 launches per second (median 217) in three runs of 4,000, with 0 refused and under 0.01
-removed cgroups per launch: it creates no cgroup for itself and never moves, so the kernel's
-`cgroup_mutex` (below) has less to serialize.
+On the AWS `m7i.16xlarge` (64 vCPU, a gp3 root volume of 200 GB at 3,000 IOPS and 125 MB/s, kernel
+6.8, systemd 249), the `mur` that synced its running-capsule record launched through a
+[delegated parent](#delegated-parent) at these launcher settings, 4,000 launches per run and 3 runs
+per setting:
 
-With an older `mur`, which moved itself into a cgroup made for each launch, throughput had stopped
-rising by 800 launches in flight and stayed at 130 to 150 launches per second up to 2,000: past
-800, more in flight bought nothing. No launch refused at 800,
-1,200, 1,600 or 2,000 in flight on either path; above 2,000 was not tested. The bound is the
-kernel's `cgroup_mutex`, one lock that serializes every cgroup create, remove and process move on
-the host: launching through a delegated parent at 800 in flight, it was held 86 to 93% of the time.
-Host CPU peaked at 79 to 88%, and splitting the launches across 1 to 8 launchers gave the same or a
-lower total.
+| Launcher setting | Mean actually in flight | Launches per second |
+|---|---|---|
+| 100 | 91 | 269.2 ± 5.9 |
+| 200 | 178 | 268.2 ± 5.6 |
+| 400 | 338 | 238.1 ± 5.4 |
+| 800 | 491 | 217.6 ± 3.0 |
+| 1,600 | 526 | 209.7 ± 5.9 |
+
+The rate peaked at settings of 100 to 200 and fell as the setting rose. At a setting of 1,600 the
+launcher held a mean of only 526 launches actually in flight. What bound the rate on this volume is
+in [What binds a burst on a default volume](#disk-bound).
+
+An older `mur`, which moved itself into a cgroup made for each launch, was measured on the same host
+type with the disk not recorded, through the Python launcher at settings of 800 to 2,000; the mean
+actually in flight was not measured for any of these runs. With that older `mur` and the Python
+launcher, throughput had stopped rising by a setting of 800 and stayed at 130 to 150 launches per
+second up to 2,000. No launch refused at settings of 800, 1,200, 1,600 or 2,000 on either path;
+above 2,000 was not tested. The bound for that older `mur` was the kernel's `cgroup_mutex`, one lock
+that serializes every cgroup create, remove and process move on the host: launching through a
+delegated parent at a setting of 800, it was held 86 to 93% of the time. Host CPU peaked at 79 to
+88%, and splitting the launches across 1 to 8 launchers gave the same or a lower total.
 
 With that older `mur`, bursts ran faster through a [delegated parent](#delegated-parent), and no
 launch through it refused:
 
 | Measured | Delegated parent ([Step 3](#delegated-parent)) | User manager ([Step 2](#user-manager)) |
 |---|---|---|
-| 37,044 capsules, three waves of 12,348 at 2,000 in flight | 297 s, 0 refused | 361 s, 0 refused |
+| 37,044 capsules, three waves of 12,348 at a launcher setting of 2,000 | 297 s, 0 refused | 361 s, 0 refused |
 | First wave of 12,348 | 96 s | 106 s |
-| Launches per second, 800 to 2,000 in flight | 132 to 149 | 151 at 800, about 135 at 2,000 |
-| CPU of the systemd user manager, 800 to 2,000 in flight | 0% | Peaks at 96 to 100% of one core, averages 41 to 48% |
-| The same wave of 12,348 run three times, page cache not dropped | Runs 2 and 3 took 5% and 30% longer than run 1, 0 refused | Runs 2 and 3 took 14% and 26% longer than run 1, with 19 and 389 refused; on a second VM 17% and 33% longer, 0 refused |
+| Launches per second, settings of 800 to 2,000 | 132 to 149 | 151 at 800, about 135 at 2,000 |
+| CPU of the systemd user manager, settings of 800 to 2,000 | 0% | Peaks at 96 to 100% of one core, averages 41 to 48% |
+| The same wave of 12,348 run three times, back to back | Runs 2 and 3 took 5% and 30% longer than run 1, 0 refused | Runs 2 and 3 took 14% and 26% longer than run 1, with 19 and 389 refused; on a second VM 17% and 33% longer, 0 refused |
 
 On the user manager path a launch waits 30 s for its scope, and when the user manager takes longer
-the launch refuses with `E-RUN-012`. Six identical waves of 12,348 at 2,000 in flight on that path
-ran:
+the launch refuses with `E-RUN-012`. With that older `mur`, six identical waves of 12,348 at a
+launcher setting of 2,000 on that path ran:
 
 - waves 1 to 3 with no refusal;
-- waves 4, 5 and 6 with 709, 844 and 253 launches refused with `E-RUN-012`;
-- after a page cache drop, a seventh wave like the first: 0 refused, at 120.4 launches per second
-  against 121.5.
+- waves 4, 5 and 6 with 709, 844 and 253 launches refused with `E-RUN-012`.
 
-A launcher with the 1,024 open-file soft limit of an ssh login crashed at 500 launches in flight on
-the 16-core `m7i.8xlarge`; [Step 4](#open-files) raises the limit.
+A launcher with the 1,024 open-file soft limit of an ssh login crashed at a setting of 500 launches
+in flight on the 16-core `m7i.8xlarge`; [Step 4](#open-files) raises the limit.
+
+### What binds a burst on a default volume { #disk-bound }
+
+On the AWS `m7i.16xlarge` (64 vCPU, kernel 6.8, systemd 249) with a gp3 root volume of 200 GB at
+3,000 IOPS and 125 MB/s, ext4 with a 64 MB journal, the `mur` measured here synced its
+[running-capsule record](../reference/cli.md#running-capsule-records) to disk on every launch. It
+launched through a delegated parent at a launcher setting of 800, a mean of 491 actually in flight,
+4,000 launches per run and 3 runs per control:
+
+| Control | Launches per second |
+|---|---|
+| The default volume | 212 to 230, with a launch waiting 189 ms on average for space in the ext4 journal |
+| `~/.murmur` and the workdirs on a tmpfs | 330 |
+| The same volume raised to 16,000 IOPS and 1,000 MB/s | 302 to 308, against 186 to 200 before the change on the same host |
+
+On that host, where a launch's files lived set the rate. A tmpfs keeps its files only until the
+host restarts.
+
+The sync of the running-capsule record forced an ext4 journal commit on every launch, so files a
+launch created and removed reached the disk. A control on a fresh default volume made only that
+sync do nothing, 3 runs each:
+
+| Running-capsule record | Launches per second | Written per launch |
+|---|---|---|
+| Synced on every launch | 241.8, 221.5, 211.6 | 319 to 367 KB |
+| Sync made a no-op | 325.7, 326.0, 321.0 | 99 to 109 KB |
 
 ### Why identical bursts slow down { #wave-drift }
 
-The same wave launched again right after the last one runs slower. On the AWS `m7i.16xlarge` (64
-vCPU, kernel 6.8, systemd 249), three waves of 12,348 launches each, 2,000 in flight, through a
-launcher in one delegated user scope ([the first route](#burst-routes)) ran:
+The same wave launched again runs at a different speed. On the AWS `m7i.16xlarge` (64 vCPU, a gp3
+root volume of 200 GB at 3,000 IOPS and 125 MB/s, kernel 6.8, systemd 249), with the `mur` that
+synced its running-capsule record, identical waves run back to back gave:
 
-| Waves | Wave 1 | Wave 2 | Wave 3 |
-|---|---|---|---|
-| `trace.records: on_failure`, back to back | 41.4 s (298 / s) | 48.6 s (254 / s) | 50.0 s (247 / s) |
-| `trace.records: light`, back to back | 64.1 s (193 / s) | 72.6 s (170 / s) | 72.9 s (169 / s) |
-| `trace.records: on_failure`, with `sync`, a cache drop and 10 s of idle before each wave | 40.8 s (302 / s) | 41.1 s (300 / s) | 40.6 s (304 / s) |
+- **Measured**: 12 waves of 12,348 launches, through a launcher in one delegated user scope
+  ([the first route](#burst-routes)), ran 63.0 to 72.0 s each, with no trend. Each wave's duration correlated
+  0.94 with the disk's mean write latency and 0.95 with its queue depth, while writes sat at 3,039
+  to 3,079 per second in every wave: the volume's cap of 3,000 IOPS. 6 waves on a tmpfs ran 41.0 to
+  43.6 s.
+- **Cause**: the disk's write latency at the volume's IOPS cap. The slowdown between identical waves
+  that earlier runs on this host type showed was EBS write latency rising during those runs.
+- **Ruled out**: dropping the page, dentry and inode caches made no difference over 15 waves, and
+  waves ran at the same speed with 7,500 or 950,000 dentries cached.
+- **On a fresh VM**: 18 back-to-back waves, with nothing, a `sync`, a 10 s pause, or the page,
+  dentry and inode caches dropped between waves, had a spread under 4%.
 
-All nine waves had 0 refusals and 0 failures. The host held 29 to 97 removed cgroups during the
-`on_failure` waves run back to back, and 41 to 44 before each wave of the last row.
-
-- **Cause**: the page cache, dentries and inodes the previous wave left. With them dropped before
-  each wave, the rate held at 300 to 304 per second; without the drop it fell 17% under
-  `on_failure` and 12% under `light`.
-- **Not known**: which kernel path pays for that cache state; it has not been measured.
-- **What helps**: fewer files written per launch.
-  [trace.records: on_failure](../reference/manifest.md#trace-records-on-failure) keeps no records
-  for a launch that succeeds, and ran the first wave at 298 launches per second against 193 under
-  `light`.
-- **Root only, not for production**: `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches` throws
-  away the page cache, dentries and inodes of the whole host between waves. It is an operator
-  action, and it is not recommended on a production host.
+Fewer writes per launch ran faster. On the same host type with an EBS root volume, at a launcher
+setting of 2,000 with the mean actually in flight not measured,
+[trace.records: on_failure](../reference/manifest.md#trace-records-on-failure), which keeps no
+records for a launch that succeeds, ran a first wave of 12,348 at 298 launches per second against
+193 under `light`. What a launch writes and where is in
+[What binds a burst on a default volume](#disk-bound).
 
 ## What a laptop already has { #laptop }
 
@@ -750,7 +799,8 @@ terminal that starts a launcher before a large burst there as well.
 | System unit with `Delegate=yes` and `delegated-launch.sh` | Every `mur run` the launcher starts builds under the unit's cgroup, with no systemd request and no session bus |
 | `mur run --explain-scope`, `delegated parent:`, `murmur-<pid>-p` | Confirm that launches adopt the unit's cgroup |
 | `LimitNOFILE=65536` or `ulimit -n 65536` | Lets the launcher hold the files of hundreds of launches in flight |
-| `journalctl --disk-usage`, `nr_dying_descendants` | Read what a long burst leaves behind; start a big run on a fresh VM |
+| `journalctl --disk-usage`, `nr_dying_descendants` | Read what a long burst leaves behind |
 | `mur doctor`'s `bursts:` line, `W-RUN-018` | Names whether the route a launch from this shell takes suits a burst, and prints the `systemd-run` line that starts a launcher in one delegated user scope; `W-RUN-018` warns when `mur` runs in one scope per launch |
-| [Wave drift](#wave-drift) | Identical waves run slower after the first, from the cache state the previous wave left; `trace.records: on_failure` writes fewer files per launch |
-| [Launches in flight](#many-at-once) | On a 32-core host, 217 launches per second at 800 in flight through a delegated parent; an older `mur` levelled off at 130 to 150 from 800 to 2,000 in flight, bound by the kernel's `cgroup_mutex` |
+| [Wave drift](#wave-drift) | On a gp3 volume at its 3,000 IOPS cap, identical waves ran 63.0 to 72.0 s with no trend, following the disk's write latency; `trace.records: on_failure` writes fewer files per launch |
+| [Launches in flight](#in-flight) | "In flight" is the launcher's setting. On a 32-core host with a gp3 volume, through a delegated parent, 269.2 launches per second at a setting of 100 (a mean of 91 actually in flight) and 217.6 at 800 (a mean of 491); an older `mur` with a Python launcher stayed at 130 to 150 from settings of 800 to 2,000, bound by the kernel's `cgroup_mutex` |
+| [What binds a burst](#disk-bound) | On that gp3 volume, where a launch's files lived set the rate: 212 to 230 launches per second on the volume, 330 with `~/.murmur` and the workdirs on a tmpfs |
