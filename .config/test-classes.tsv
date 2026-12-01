@@ -3416,6 +3416,7 @@ capsule-runtime	types::tests::unix_sockets_opt_in_is_independent_of_the_ip_allow
 capsule-runtime	types::tests::workdir_exec_allowed_when_declared_true	capsule	unit	beta-all	false
 capsule-runtime	types::tests::workdir_exec_denied_for_every_shape_of_undeclared	capsule	unit	beta-all	false
 capsule-runtime	types::tests::workdir_exec_denied_when_declared_false	capsule	unit	beta-all	false
+capsule-runtime	wake_fd::tests::a_wake_stays_readable_until_drained	capsule	unit	beta-all	false
 capsule-runtime	wit_versions::tests::wit_levels_file_parses	capsule	unit	beta-all	false
 capsule-runtime	wit_versions::tests::wit_levels_level_2_moves_only_the_driver_package	capsule	unit	beta-all	false
 capsule-runtime	wit_versions::tests::wit_levels_level_3_moves_the_tool_packages	capsule	unit	beta-all	false

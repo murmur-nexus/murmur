@@ -486,7 +486,7 @@ pub(crate) use linux::{start_egress_proxy, EgressProxyHandle};
 mod linux {
     use std::io;
     use std::net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -496,6 +496,7 @@ mod linux {
         DNS_RCODE_FORMERR, MAX_DNS_MESSAGE_BYTES,
     };
     use crate::dns_resolver::{DnsResolver, NoAnswer, Resolution};
+    use crate::wake_fd::WakeFd;
 
     /// Read/write timeout on a relayed connection, and how long an upstream connect may take.
     /// Both bound a capsule's ability to pin a proxy thread indefinitely.
@@ -522,27 +523,15 @@ mod linux {
     #[derive(Debug)]
     pub(crate) struct StopSignal {
         requested: AtomicBool,
-        wake: OwnedFd,
+        wake: WakeFd,
     }
 
     impl StopSignal {
         /// Errors if the kernel refuses a new eventfd (the process or system descriptor limit).
-        ///
-        /// The eventfd is close-on-exec: capsule commands are spawned from this process, and the
-        /// descriptor must never reach one.
         pub(crate) fn new() -> io::Result<Self> {
-            // SAFETY: `eventfd` takes two integers and returns a fresh descriptor or -1.
-            #[allow(unsafe_code)]
-            let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-            if raw < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `raw` was just returned by a successful `eventfd` and nothing else owns it.
-            #[allow(unsafe_code)]
-            let wake = unsafe { OwnedFd::from_raw_fd(raw) };
             Ok(Self {
                 requested: AtomicBool::new(false),
-                wake,
+                wake: WakeFd::new()?,
             })
         }
 
@@ -550,18 +539,7 @@ mod linux {
         /// that returns from its `poll` on the wake always finds it set.
         pub(crate) fn request(&self) {
             self.requested.store(true, Ordering::SeqCst);
-            let one: u64 = 1;
-            // SAFETY: `wake` is the eventfd this struct owns; the buffer is an 8-byte local, the
-            // size an eventfd write takes. One write of 1 to a counter nothing drains cannot
-            // overflow it, and a failed write leaves `STOP_BACKSTOP_MS` as the bound on the stop.
-            #[allow(unsafe_code)]
-            let _ = unsafe {
-                libc::write(
-                    self.wake.as_raw_fd(),
-                    std::ptr::addr_of!(one).cast(),
-                    std::mem::size_of::<u64>(),
-                )
-            };
+            self.wake.wake();
         }
 
         fn is_requested(&self) -> bool {
@@ -794,9 +772,8 @@ mod linux {
     /// socket when it finishes. That is what keeps a slow name off the critical path of every
     /// other one, and what lets `EgressProxyHandle::shutdown` join this thread as soon as the stop
     /// signal's wake returns its `poll`, no matter how many lookups are still in flight — a task
-    /// outliving the session it
-    /// was started for writes its reply into a namespace that is already gone, which is a datagram
-    /// nobody receives rather than a wait anybody pays for.
+    /// outliving the session it was started for writes its reply into a namespace that is already
+    /// gone, which is a datagram nobody receives rather than a wait anybody pays for.
     ///
     /// The socket is shared with those tasks rather than lent as a raw descriptor, so the last
     /// task to finish is what closes it. A descriptor number outliving its socket is a write into
