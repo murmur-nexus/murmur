@@ -4328,11 +4328,19 @@ pub fn launch_session(
 ///
 /// Whichever lifeline closes first while nothing else has begun the termination is the one whose
 /// record is written.
+///
+/// A session that ends and returns `Ok` while this process writes the shared token table
+/// ([`crate::token_table::write_shared_table_once`]) returns once that write is done, or after
+/// [`crate::agent::TABLE_WRITE_FINISH_BOUND`], whichever comes first, so the process exits with
+/// the table renamed into place and its lock removed. A process that does not hold the write
+/// claim returns at once.
 pub fn launch_session_handling_sigterm(
     staged: StagedSession,
     on_url: impl FnOnce(&str),
 ) -> Result<LaunchResult, RuntimeError> {
-    launch(staged, on_url, true)
+    let launched = launch(staged, on_url, true)?;
+    crate::agent::finish_owned_table_write(crate::agent::TABLE_WRITE_FINISH_BOUND);
+    Ok(launched)
 }
 
 fn launch(
@@ -19671,6 +19679,16 @@ inference:
             agent::token_table_source(),
             Some(crate::token_table::TableSource::Mapped)
         );
+        // A warm host never claims the write: no `cl100k-write` thread ran, and no lock is there.
+        let path = crate::token_table::launch_table_path().unwrap();
+        assert!(std::fs::symlink_metadata(crate::token_table::lock_path(&path)).is_err());
+        // Nor does the end of its session wait for one.
+        let started = std::time::Instant::now();
+        agent::finish_owned_table_write(agent::TABLE_WRITE_FINISH_BOUND);
+        let waited = started.elapsed();
+        assert!(waited < std::time::Duration::from_millis(100), "{waited:?}");
+        agent::join_table_write();
+        assert_eq!(agent::table_write_outcome(), None);
     }
 
     /// With no shared table, staging starts one build, which counts in process and writes the

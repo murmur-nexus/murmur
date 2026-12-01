@@ -10,7 +10,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::LazyLock,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use murmur_artifact::{runtime_warning_link, ConversationMode, InferenceConfig, W_RUN_001};
@@ -6074,28 +6074,137 @@ fn load_counter() -> Counter {
 
 static TOKEN_TABLE_WRITE: std::sync::Once = std::sync::Once::new();
 
+/// Where this process's `cl100k-write` thread is, read by [`finish_owned_table_write`].
+static TOKEN_TABLE_WRITE_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(TABLE_WRITE_NONE);
+/// No `cl100k-write` thread was started.
+const TABLE_WRITE_NONE: u8 = 0;
+/// The thread runs and has not yet learned whether this process holds the write claim.
+const TABLE_WRITE_DECIDING: u8 = 1;
+/// This process holds the claim and is building, staging or renaming the table.
+const TABLE_WRITE_OWNED: u8 = 2;
+/// The thread has returned, and any claim it held is released.
+const TABLE_WRITE_DONE: u8 = 3;
+
+/// How long the end of a `mur run` waits for a table write this process owns
+/// ([`finish_owned_table_write`]).
+pub(crate) const TABLE_WRITE_FINISH_BOUND: Duration = Duration::from_secs(10);
+
 /// Writes the shared table at `path` from this process's built counter, on a `cl100k-write`
 /// thread, at most once per process. Called from inside [`CL100K`]'s initialiser, so the thread
 /// waits for it to finish before reading the counter. Writes nothing when a file that verifies
-/// has appeared at `path` since the initialiser looked, as when another process wrote it first.
-/// A failed write is dropped: the next process builds in process and tries again.
+/// has appeared at `path` since the initialiser looked, or when another process holds the write
+/// claim ([`crate::token_table::write_shared_table_once`]): this process then keeps counting with
+/// its own tables for the rest of its life, and the next process maps the other's file. The
+/// table's bytes are built only once this process holds the claim. A failed write is dropped: the
+/// next process builds in process and tries again. A process that owns the session waits for the
+/// thread at the session's end ([`finish_owned_table_write`]).
 fn write_shared_table_in_background(path: PathBuf) {
+    use crate::token_table::{MappedTable, SharedWrite};
+
     TOKEN_TABLE_WRITE.call_once(|| {
-        let _ = std::thread::Builder::new()
+        TOKEN_TABLE_WRITE_STATE.store(TABLE_WRITE_DECIDING, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new()
             .name("cl100k-write".to_string())
             .spawn(move || {
+                /// Marks the thread done on every return, a panic included.
+                struct Done;
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        TOKEN_TABLE_WRITE_STATE.store(TABLE_WRITE_DONE, Ordering::SeqCst);
+                    }
+                }
+                let _done = Done;
                 let Counter::Built(bpe) = &*CL100K else {
                     return;
                 };
-                if crate::token_table::MappedTable::open(&path).is_ok() {
-                    return;
-                }
-                let _ = crate::token_table::write_shared_table(
-                    &path,
-                    &crate::token_table::table_bytes_from(bpe),
-                );
+                let outcome = if MappedTable::open(&path).is_ok() {
+                    Ok(SharedWrite::AlreadyPresent)
+                } else {
+                    #[cfg(test)]
+                    crate::token_table::wait_at_write_gate();
+                    // The bytes are asked for only once the claim is held and no file verifies.
+                    crate::token_table::write_shared_table_once(&path, || {
+                        TOKEN_TABLE_WRITE_STATE.store(TABLE_WRITE_OWNED, Ordering::SeqCst);
+                        crate::token_table::table_bytes_from(bpe)
+                    })
+                };
+                record_table_write(outcome);
             });
+        match spawned {
+            Ok(handle) => keep_table_write_thread(handle),
+            Err(_) => TOKEN_TABLE_WRITE_STATE.store(TABLE_WRITE_NONE, Ordering::SeqCst),
+        }
     });
+}
+
+/// Waits, at most `bound`, while this process's `cl100k-write` thread holds the write claim or
+/// has not yet learned whether it does, so that a process about to exit finishes the one write a
+/// burst of launches makes instead of leaving its lock and no table. Returns at once when no
+/// thread was started (the table was mapped, or no home is known), when another process holds the
+/// claim, and when the thread has returned. A process that outlives `bound` leaves the write to
+/// the thread; exiting then leaves its lock, which the next claimer judges stale.
+pub(crate) fn finish_owned_table_write(bound: Duration) {
+    let deadline = Instant::now() + bound;
+    while matches!(
+        TOKEN_TABLE_WRITE_STATE.load(Ordering::SeqCst),
+        TABLE_WRITE_DECIDING | TABLE_WRITE_OWNED
+    ) {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+    }
+}
+
+/// The `cl100k-write` thread, for [`join_table_write`].
+#[cfg(test)]
+static TOKEN_TABLE_WRITE_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// What the `cl100k-write` thread's write came to.
+#[cfg(test)]
+static TOKEN_TABLE_WRITE_OUTCOME: std::sync::OnceLock<
+    Result<crate::token_table::SharedWrite, String>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn keep_table_write_thread(handle: std::thread::JoinHandle<()>) {
+    *TOKEN_TABLE_WRITE_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+}
+
+/// Detached: [`finish_owned_table_write`] waits on [`TOKEN_TABLE_WRITE_STATE`] instead.
+#[cfg(not(test))]
+fn keep_table_write_thread(_handle: std::thread::JoinHandle<()>) {}
+
+#[cfg(test)]
+fn record_table_write(outcome: Result<crate::token_table::SharedWrite, String>) {
+    let _ = TOKEN_TABLE_WRITE_OUTCOME.set(outcome);
+}
+
+#[cfg(not(test))]
+fn record_table_write(_outcome: Result<crate::token_table::SharedWrite, String>) {}
+
+/// Waits for this process's `cl100k-write` thread, if one was started.
+#[cfg(test)]
+pub(crate) fn join_table_write() {
+    let handle = TOKEN_TABLE_WRITE_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(handle) = handle {
+        handle.join().expect("the cl100k-write thread panicked");
+    }
+}
+
+/// What this process's `cl100k-write` thread did, `None` while it has not finished or when none
+/// was started.
+#[cfg(test)]
+pub(crate) fn table_write_outcome() -> Option<Result<crate::token_table::SharedWrite, String>> {
+    TOKEN_TABLE_WRITE_OUTCOME.get().cloned()
 }
 
 static TOKEN_TABLE_BUILD: std::sync::Once = std::sync::Once::new();

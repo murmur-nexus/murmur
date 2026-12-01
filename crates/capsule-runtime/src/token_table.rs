@@ -29,6 +29,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Lowercase hex of the sha256 of the whole table file [`table_bytes_from`] writes for
 /// `tiktoken_rs::cl100k_base()`. A tiktoken-rs upgrade that changes a rank changes this digest,
@@ -257,7 +258,7 @@ impl Mapping {
     fn of(file: &std::fs::File, len: usize) -> std::io::Result<Self> {
         // SAFETY: a fresh read-only private mapping at an address the kernel picks aliases no
         // Rust object. The runtime never writes a table file in place: every write stages a new
-        // file and renames it over the path (`write_private_file`), and a rename replaces the
+        // file and renames it over the path (`StagedRewrite`), and a rename replaces the
         // directory entry, not the inode this descriptor holds, so the mapped bytes stay the
         // ones verified below. Another process of this uid truncating the inode would raise
         // SIGBUS on a read past the new end; nothing in murmur truncates one.
@@ -562,15 +563,21 @@ pub fn counter_probe() -> CounterProbe {
 /// What [`ensure_shared_table`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableEnsured {
-    /// A file that verifies was already there; nothing was written.
+    /// A file that verifies was already there, or another process wrote one while this one
+    /// waited; this process wrote nothing.
     AlreadyPresent,
     /// The file was built and written, and verifies.
     Written,
 }
 
 /// Makes sure `~/.murmur/token_tables/` holds a shared table this `mur` trusts: leaves one that
-/// verifies, and otherwise builds `cl100k_base`, writes the table by rename and verifies what it
-/// wrote. `mur install` and `mur precompile` call it.
+/// verifies, and otherwise builds `cl100k_base`, writes the table by rename under the write claim
+/// ([`write_shared_table_once`]) and verifies what it wrote. `mur install` and `mur precompile`
+/// call it.
+///
+/// While another live process holds the claim, polls every 100 ms until that process's file
+/// verifies or the claim can be taken, for at most [`LOCK_EXPIRY`] plus 10 seconds: a claim older
+/// than [`LOCK_EXPIRY`] is taken over, so the wait ends by then unless claims keep being renewed.
 ///
 /// The `Err` is one line naming the path and the cause, which the caller prints as is.
 pub fn ensure_shared_table() -> Result<TableEnsured, String> {
@@ -595,14 +602,34 @@ pub fn ensure_shared_table() -> Result<TableEnsured, String> {
     }
     let bpe = tiktoken_rs::cl100k_base()
         .map_err(|err| failed(&path.display(), format!("cl100k_base did not build: {err}")))?;
-    write_shared_table(&path, &table_bytes_from(&bpe))
-        .map_err(|cause| failed(&path.display(), cause))?;
-    Ok(TableEnsured::Written)
+    let deadline = Instant::now() + LOCK_EXPIRY + Duration::from_secs(10);
+    loop {
+        match write_shared_table_once(&path, || table_bytes_from(&bpe)) {
+            Ok(SharedWrite::Written) => return Ok(TableEnsured::Written),
+            Ok(SharedWrite::AlreadyPresent) => return Ok(TableEnsured::AlreadyPresent),
+            Ok(SharedWrite::LeftToOwner { pid }) => {
+                if Instant::now() >= deadline {
+                    return Err(failed(
+                        &path.display(),
+                        format!(
+                            "another process (pid {pid}) holds {}",
+                            lock_path(&path).display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                if MappedTable::open(&path).is_ok() {
+                    return Ok(TableEnsured::AlreadyPresent);
+                }
+            }
+            Err(cause) => return Err(failed(&path.display(), cause)),
+        }
+    }
 }
 
-/// Writes `bytes` to the shared table `path`, creating its `token_tables/` directory owner-only,
-/// by staging a new file and renaming it over the path, and confirms the result verifies.
-pub(crate) fn write_shared_table(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Holds `path`'s `token_tables/` directory owner-only, creating it, and refuses a symlinked or
+/// foreign one.
+fn hold_table_dir(path: &Path) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -613,16 +640,423 @@ pub(crate) fn write_shared_table(path: &Path, bytes: &[u8]) -> Result<(), String
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(TOKEN_TABLES_DIR);
-    crate::murmur_home::private_subdir(murmur_home, name, true, |_| false).ok_or_else(|| {
-        format!(
-            "{} is not a directory of yours that can be held at mode 0700",
-            dir.display()
-        )
-    })?;
+    crate::murmur_home::private_subdir(murmur_home, name, true, |_| false)
+        .map(drop)
+        .ok_or_else(|| {
+            format!(
+                "{} is not a directory of yours that can be held at mode 0700",
+                dir.display()
+            )
+        })
+}
+
+/// Writes `bytes` to the shared table `path` without the write claim, creating its
+/// `token_tables/` directory owner-only, by staging a new file and renaming it over the path, and
+/// confirms the result verifies. Tests use it to stand in for another process's write; the
+/// runtime writes only through [`write_shared_table_once`].
+#[cfg(test)]
+pub(crate) fn write_shared_table(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    hold_table_dir(path)?;
     crate::murmur_home::write_private_file(path, bytes)?;
     MappedTable::open(path)
         .map(drop)
         .map_err(|refusal| refusal.to_string())
+}
+
+/// What [`write_shared_table_once`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SharedWrite {
+    /// This process held the claim, wrote the file by rename, and the file verifies.
+    Written,
+    /// This process held the claim and found a file that verifies: another process wrote it
+    /// between this process's first look and its claim. Nothing was written.
+    AlreadyPresent,
+    /// Another live process holds the claim; this process wrote nothing. `pid` is the one the
+    /// lock names, `0` while its holder has not finished writing it.
+    LeftToOwner { pid: u32 },
+}
+
+/// Writes the shared table at `path` from `bytes()` unless another process is writing it, so
+/// that any number of processes starting at once on a host without the file write it once.
+///
+/// In order: holds `token_tables/` owner-only; claims [`lock_path`] ([`TableWriteLock::claim`]),
+/// returning [`SharedWrite::LeftToOwner`] when a live process holds it; with the claim, returns
+/// [`SharedWrite::AlreadyPresent`] when the file now verifies; removes staged files a killed
+/// writer left ([`remove_orphan_staged_files`]); calls `bytes()`, stages the result at `0600`
+/// beside `path`, renames it over `path`, and verifies the file. The claim is released on every
+/// return. `bytes` is called only by the claim's holder.
+pub(crate) fn write_shared_table_once(
+    path: &Path,
+    bytes: impl FnOnce() -> Vec<u8>,
+) -> Result<SharedWrite, String> {
+    hold_table_dir(path)?;
+    let _claim = match TableWriteLock::claim(path) {
+        WriteClaim::Owned(lock) => lock,
+        WriteClaim::HeldBy { pid } => return Ok(SharedWrite::LeftToOwner { pid }),
+        WriteClaim::Unavailable(cause) => return Err(cause),
+    };
+    if MappedTable::open(path).is_ok() {
+        return Ok(SharedWrite::AlreadyPresent);
+    }
+    remove_orphan_staged_files(path);
+    let staged = crate::retention::StagedRewrite::stage_with_mode(
+        path,
+        &bytes(),
+        Some(crate::murmur_home::PRIVATE_FILE_MODE),
+        crate::retention::Durability::Synced,
+    )?;
+    #[cfg(test)]
+    pause_before_commit();
+    staged.commit()?;
+    MappedTable::open(path)
+        .map(|_| SharedWrite::Written)
+        .map_err(|refusal| refusal.to_string())
+}
+
+/// Removes the files a writer killed between staging and renaming left beside `path`: regular
+/// files named `.<table file name>.<pid>.<nonce>.tmp`, as [`crate::retention::StagedRewrite`]
+/// names them, whose `<pid>` no longer runs. Called only by the claim's holder, so no live writer
+/// of this lock is mid-write; a staged file of a live process is left alone.
+fn remove_orphan_staged_files(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    for (file, metadata) in crate::murmur_home::direct_files(dir) {
+        if !metadata.is_file() {
+            continue;
+        }
+        let pid = file
+            .file_name()
+            .and_then(|entry| entry.to_str())
+            .and_then(|entry| entry.strip_prefix(&prefix))
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .and_then(|rest| rest.split_once('.'))
+            .filter(|(_, nonce)| !nonce.is_empty() && !nonce.contains('.'))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        if let Some(pid) = pid {
+            if pid != std::process::id() && !crate::running::pid_is_alive(pid) {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
+}
+
+/// How long a write claim holds against other claimers whatever its owner: a lock whose mtime is
+/// further than this from now, in either direction, is taken over even when its process runs.
+pub(crate) const LOCK_EXPIRY: Duration = Duration::from_secs(60);
+
+/// The write claim for the table at `table`: the same path with `.lock` appended, in the same
+/// owner-only `token_tables/`.
+pub(crate) fn lock_path(table: &Path) -> PathBuf {
+    let mut name = table.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// The claim to write the shared table, held as the lock file this process created.
+///
+/// The lock is created with `O_CREAT | O_EXCL | O_NOFOLLOW` at mode `0600` and holds two lines,
+/// `pid <pid>\nstart <token>\n`, where `<token>` is [`crate::running::process_start_token`] of
+/// that pid, or `-` when it could not be read. Dropping the claim removes the lock, but only
+/// while the path still names the file this process created.
+///
+/// Another claimer takes the lock over when it is stale ([`TableWriteLock::claim`]). Two
+/// processes judging the same stale lock in the same instant can both take it: one removes it
+/// and creates its own, the other then finds that new lock's inode where it judged the old one,
+/// unless it removed the old one first, in which case both create and one of the creates fails.
+/// The remaining case, both removing in turn before either creates, makes two writers; each
+/// stages its own file and renames it over the table, so the cost is a second atomic rename of a
+/// file that verifies, never a corrupt table.
+pub(crate) struct TableWriteLock {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+/// What [`TableWriteLock::claim`] got.
+pub(crate) enum WriteClaim {
+    /// This process holds the claim until the lock is dropped.
+    Owned(TableWriteLock),
+    /// A live process holds the claim. `pid` is the one its lock names, `0` while the lock's
+    /// contents are not complete.
+    HeldBy { pid: u32 },
+    /// The lock could not be created or judged; the message names the path.
+    Unavailable(String),
+}
+
+/// What an existing lock is, as [`judge_lock`] reads it.
+enum Judged {
+    /// A live claim: its holder is still writing.
+    Live { pid: u32, complete: bool },
+    /// Anything else, identified by the `(dev, ino)` it was judged by.
+    Stale { dev: u64, ino: u64 },
+    /// Nothing is at the path any more.
+    Gone,
+    /// A private regular file is at the path but could not be opened.
+    Unreadable(String),
+}
+
+impl TableWriteLock {
+    /// Claims the right to write the table at `table` by creating [`lock_path`] exclusively.
+    ///
+    /// When the lock exists, it is live, and left to its holder, while all of these hold: it is a
+    /// regular file of this uid at `0600` or narrower, read without following a symlink; its
+    /// mtime is within [`LOCK_EXPIRY`] of now; and either its `pid` line names a process that
+    /// runs and, unless the recorded token is `-`, whose start token equals the recorded one, or
+    /// its contents are not yet complete (a claimer between creating and writing it). A lock
+    /// read as incomplete is read again for up to 10 ms before it is reported.
+    ///
+    /// Any other lock is stale: it is checked again by `lstat`, removed only when its
+    /// `(dev, ino)` is still the one judged, without following it, and the create is retried
+    /// once. A lock that disappears between the create and the judgement is retried the same
+    /// way. Never waits on a live holder.
+    pub(crate) fn claim(table: &Path) -> WriteClaim {
+        use rustix::fs::{Mode, OFlags};
+
+        let path = lock_path(table);
+        let unavailable = |cause: &dyn std::fmt::Display| {
+            WriteClaim::Unavailable(format!("{}: {cause}", path.display()))
+        };
+        let (Some(dir_path), Some(name)) = (path.parent(), path.file_name()) else {
+            return unavailable(&"has no parent directory");
+        };
+        let dir = match rustix::fs::open(
+            dir_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => dir,
+            Err(errno) => return unavailable(&std::io::Error::from(errno)),
+        };
+        let mut took_over = false;
+        for _ in 0..3 {
+            match rustix::fs::openat(
+                &dir,
+                name,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => {
+                    let lock = Self {
+                        path: path.clone(),
+                        file: std::fs::File::from(fd),
+                    };
+                    let pid = std::process::id();
+                    let start =
+                        crate::running::process_start_token(pid).unwrap_or_else(|| "-".into());
+                    // On a failed write the lock is dropped, which removes it: a lock left
+                    // incomplete would read as live until it expired.
+                    return match std::io::Write::write_all(
+                        &mut &lock.file,
+                        format!("pid {pid}\nstart {start}\n").as_bytes(),
+                    ) {
+                        Ok(()) => WriteClaim::Owned(lock),
+                        Err(err) => unavailable(&err),
+                    };
+                }
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => return unavailable(&std::io::Error::from(errno)),
+            }
+            match judge_settled(&dir, name, &path) {
+                Judged::Live { pid, .. } => return WriteClaim::HeldBy { pid },
+                Judged::Unreadable(cause) => return unavailable(&cause),
+                Judged::Gone => {}
+                Judged::Stale { dev, ino } => {
+                    if took_over {
+                        return unavailable(&"was found stale again after a takeover");
+                    }
+                    took_over = true;
+                    if file_identity_at(&dir, name) == Some((dev, ino)) {
+                        let _ = rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty());
+                    }
+                }
+            }
+        }
+        unavailable(&"changed under every attempt to claim it")
+    }
+}
+
+impl Drop for TableWriteLock {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+
+        let held = self.file.metadata().map(|m| (m.dev(), m.ino()));
+        let named = std::fs::symlink_metadata(&self.path).map(|m| (m.dev(), m.ino()));
+        if let (Ok(held), Ok(named)) = (held, named) {
+            if held == named {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// `(dev, ino)` of the entry `name` in `dir`, not following a symlink.
+#[allow(clippy::unnecessary_cast)] // `st_dev` is `i32` on macOS.
+fn file_identity_at(dir: &impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> Option<(u64, u64)> {
+    rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .ok()
+        .map(|stat| (stat.st_dev as u64, stat.st_ino as u64))
+}
+
+/// [`judge_lock`], read again every millisecond for up to 10 ms while the lock is a live one
+/// with incomplete contents or cannot be opened, so a claimer caught between creating and
+/// writing its lock is reported with its pid.
+fn judge_settled(dir: &impl std::os::fd::AsFd, name: &std::ffi::OsStr, path: &Path) -> Judged {
+    let mut judged = judge_lock(dir, name, path);
+    for _ in 0..10 {
+        if !matches!(
+            judged,
+            Judged::Live {
+                complete: false,
+                ..
+            } | Judged::Unreadable(_)
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        judged = judge_lock(dir, name, path);
+    }
+    judged
+}
+
+/// Judges the existing lock at `path` (entry `name` of `dir`) as [`TableWriteLock::claim`]
+/// describes.
+#[allow(clippy::unnecessary_cast)] // `st_dev` is `i32` and `st_mode` `u16` on macOS.
+fn judge_lock(dir: &impl std::os::fd::AsFd, name: &std::ffi::OsStr, path: &Path) -> Judged {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let Some((file, metadata)) = crate::murmur_home::open_private(path) else {
+        return match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Judged::Gone,
+            Err(errno) => Judged::Unreadable(std::io::Error::from(errno).to_string()),
+            Ok(stat)
+                if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file()
+                    && stat.st_uid == crate::murmur_home::current_euid()
+                    && !crate::murmur_home::is_wider_than(
+                        stat.st_mode as u32,
+                        crate::murmur_home::PRIVATE_FILE_MODE,
+                    ) =>
+            {
+                Judged::Unreadable("could not be opened".to_string())
+            }
+            Ok(stat) => Judged::Stale {
+                dev: stat.st_dev as u64,
+                ino: stat.st_ino as u64,
+            },
+        };
+    };
+    let stale = Judged::Stale {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    };
+    let now = std::time::SystemTime::now();
+    let age = match metadata.modified() {
+        Ok(mtime) => now
+            .duration_since(mtime)
+            .unwrap_or_else(|ahead| ahead.duration()),
+        Err(_) => return stale,
+    };
+    if age > LOCK_EXPIRY {
+        return stale;
+    }
+    let mut contents = Vec::new();
+    if file.take(256).read_to_end(&mut contents).is_err() {
+        return stale;
+    }
+    match LockContents::parse(&String::from_utf8_lossy(&contents)) {
+        LockContents::Complete { pid, start } if owner_runs(pid, &start) => Judged::Live {
+            pid,
+            complete: true,
+        },
+        LockContents::Incomplete { pid } => Judged::Live {
+            pid: pid.unwrap_or(0),
+            complete: false,
+        },
+        LockContents::Complete { .. } | LockContents::Malformed => stale,
+    }
+}
+
+/// Whether the process a lock names still runs, as [`crate::running::process_state_of`] judges a
+/// running record: `pid` is alive and its start token equals `start`, which tells it from a later
+/// process that reuses the pid. A pid whose token cannot be read now counts as gone. A `start` of
+/// `-`, written by a holder that could not read its own token, is judged by the pid alone.
+fn owner_runs(pid: u32, start: &str) -> bool {
+    if start == "-" {
+        return crate::running::pid_is_alive(pid);
+    }
+    crate::running::process_state_of(pid, start) == crate::running::ProcessState::Alive
+}
+
+/// A lock file's contents.
+#[derive(Debug, PartialEq, Eq)]
+enum LockContents {
+    /// `pid <pid>\nstart <token>\n`.
+    Complete { pid: u32, start: String },
+    /// No `start` line ending in a newline yet; `pid` when the `pid` line is complete.
+    Incomplete { pid: Option<u32> },
+    /// A complete `start` line, but not the two-line format.
+    Malformed,
+}
+
+impl LockContents {
+    fn parse(text: &str) -> Self {
+        let pid_line = text
+            .split_once('\n')
+            .and_then(|(line, _)| line.strip_prefix("pid "))
+            .and_then(|pid| pid.parse::<u32>().ok());
+        let Some(rest) = text.split_once('\n').map(|(_, rest)| rest) else {
+            return Self::Incomplete { pid: None };
+        };
+        let Some((start_line, after)) = rest.split_once('\n') else {
+            return Self::Incomplete { pid: pid_line };
+        };
+        match (pid_line, start_line.strip_prefix("start ")) {
+            (Some(pid), Some(start)) if !start.is_empty() && after.is_empty() => Self::Complete {
+                pid,
+                start: start.to_string(),
+            },
+            _ => Self::Malformed,
+        }
+    }
+}
+
+/// `MURMUR_TEST_TABLE_WRITE_GATE=<file>`: the launch's `cl100k-write` thread creates
+/// `<file>.ready.<pid>` once its counter is built and waits, for up to 60 s, until `<file>`
+/// exists before claiming, so a test can make several processes claim in the same instant.
+#[cfg(test)]
+pub(crate) const WRITE_GATE_ENV: &str = "MURMUR_TEST_TABLE_WRITE_GATE";
+
+/// `MURMUR_TEST_TABLE_WRITE_PAUSE=<file>`: [`write_shared_table_once`] creates `<file>` once its
+/// staged file is written and then sleeps forever before the rename, so a test can kill a writer
+/// mid-write.
+#[cfg(test)]
+pub(crate) const WRITE_PAUSE_ENV: &str = "MURMUR_TEST_TABLE_WRITE_PAUSE";
+
+/// The [`WRITE_GATE_ENV`] seam.
+#[cfg(test)]
+pub(crate) fn wait_at_write_gate() {
+    let Some(gate) = std::env::var_os(WRITE_GATE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let mut ready = gate.clone().into_os_string();
+    ready.push(format!(".ready.{}", std::process::id()));
+    std::fs::write(&ready, b"").expect("create the gate's ready file");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !gate.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The [`WRITE_PAUSE_ENV`] seam.
+#[cfg(test)]
+fn pause_before_commit() {
+    if let Some(marker) = std::env::var_os(WRITE_PAUSE_ENV) {
+        std::fs::write(&marker, b"").expect("create the pause marker");
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1049,6 +1483,618 @@ mod tests {
                 median(&mut mapped_ms),
             )
             .as_bytes(),
+        );
+    }
+
+    // ── The write claim ──────────────────────────────────────────────────────────────────────
+
+    /// `println!` for the evidence lines these tests print, which the crate's `print_stdout` lint
+    /// otherwise refuses.
+    macro_rules! say {
+        ($($arg:tt)*) => {{
+            #[allow(clippy::print_stdout)]
+            {
+                println!($($arg)*);
+            }
+        }};
+    }
+
+    const PROBE: &str = "Count me: <|endoftext|> it's 12345 tokens? 日本語 👋🏽 \r\n  trailing  ";
+
+    const LAUNCH: &str = "token_table::tests::a_launch_writes_the_table_inner";
+
+    /// `<home>/.murmur/token_tables/cl100k-<digest16>.bin` of a scratch `HOME`.
+    fn scratch_table(home: &Path) -> PathBuf {
+        shared_table_path(&home.join(".murmur"))
+    }
+
+    /// Creates `<home>/.murmur/token_tables/` at mode `0700`, as staging would, and returns it.
+    fn token_tables_dir(home: &Path) -> PathBuf {
+        let dir = scratch_table(home).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        for held in [dir.parent().unwrap(), dir.as_path()] {
+            std::fs::set_permissions(held, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    /// Counts the renames onto one name in a directory, from an inotify watch made before the
+    /// writers start.
+    ///
+    /// The kernel merges an event identical to the last unread one, cookie aside, so unread
+    /// `IN_MOVED_TO` events of the same name collapse into one. Watching `IN_MOVED_FROM` too puts
+    /// each staged file's own name between them: every rename queues its `FROM` and `TO` under
+    /// the directory's lock, so no two `TO` events are adjacent.
+    #[cfg(target_os = "linux")]
+    struct RenameWatch {
+        fd: std::os::fd::OwnedFd,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RenameWatch {
+        fn on(dir: &Path) -> Self {
+            use rustix::fs::inotify;
+            let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
+                .unwrap();
+            inotify::add_watch(
+                &fd,
+                dir,
+                inotify::WatchFlags::MOVED_FROM | inotify::WatchFlags::MOVED_TO,
+            )
+            .unwrap();
+            Self { fd }
+        }
+
+        /// How many `IN_MOVED_TO` events named `name` arrived since the watch was made, or
+        /// since the last call.
+        fn renames_onto(&self, name: &std::ffi::OsStr) -> usize {
+            use std::os::unix::ffi::OsStrExt;
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+            let mut reader = rustix::fs::inotify::Reader::new(&self.fd, &mut buf);
+            let mut renames = 0;
+            loop {
+                match reader.next() {
+                    Ok(event) => {
+                        if event
+                            .events()
+                            .contains(rustix::fs::inotify::ReadFlags::MOVED_TO)
+                            && event
+                                .file_name()
+                                .is_some_and(|file| file.to_bytes() == name.as_bytes())
+                        {
+                            renames += 1;
+                        }
+                    }
+                    Err(rustix::io::Errno::AGAIN) => return renames,
+                    Err(errno) => panic!("reading inotify events: {errno}"),
+                }
+            }
+        }
+    }
+
+    /// Runs `test` in a scratch-HOME child to the end and returns its stdout.
+    fn run_child(test: &str, home: &Path) -> String {
+        crate::murmur_home::finish_with_home(
+            test,
+            crate::murmur_home::spawn_with_home(test, home, &[]),
+        )
+    }
+
+    /// What follows `table write outcome: ` in a launch child's stdout; the test harness may print
+    /// the test's name before it on the same line.
+    fn outcome_line(stdout: &str) -> &str {
+        stdout
+            .lines()
+            .find_map(|line| {
+                line.split_once("table write outcome: ")
+                    .map(|(_, rest)| rest)
+            })
+            .unwrap_or_else(|| panic!("no outcome line in\n{stdout}"))
+    }
+
+    /// What follows `table source: ` in a launch child's stdout.
+    fn source_line(stdout: &str) -> &str {
+        stdout
+            .lines()
+            .find_map(|line| line.split_once("table source: ").map(|(_, rest)| rest))
+            .unwrap_or_else(|| panic!("no source line in\n{stdout}"))
+    }
+
+    /// Waits up to 60 s for `path` to exist.
+    fn wait_for_file(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{} did not appear within 60 s",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The entries of `dir` other than the table, which a finished write leaves none of.
+    #[cfg(target_os = "linux")]
+    fn leftovers(dir: &Path) -> Vec<String> {
+        let table = scratch_table(Path::new("/"));
+        let table_name = table.file_name().unwrap();
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != table_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The table at `path` verifies, has the pinned digest, is `0600` in a `0700` directory.
+    fn assert_verified(path: &Path) {
+        assert!(
+            MappedTable::open(path).is_ok(),
+            "{} does not verify",
+            path.display()
+        );
+        assert_eq!(
+            murmur_artifact::sha256_hex(&std::fs::read(path).unwrap()),
+            CL100K_TABLE_SHA256
+        );
+        assert_eq!(crate::murmur_home::mode_of(path), 0o600);
+        assert_eq!(crate::murmur_home::mode_of(path.parent().unwrap()), 0o700);
+    }
+
+    /// Writes a lock naming this test process, which is live while the test runs.
+    fn write_own_lock(table: &Path) -> PathBuf {
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock = lock_path(table);
+        let pid = std::process::id();
+        let start = crate::running::process_start_token(pid).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("pid {pid}\nstart {start}\n").as_bytes())
+            .unwrap();
+        lock
+    }
+
+    /// One launch that needs counts: staging's background build, an exact first count, then the
+    /// `cl100k-write` thread's outcome and the counter's source, printed for the parent. Under
+    /// [`WRITE_GATE_ENV`], starts only once `$HOME/go` exists.
+    #[test]
+    #[ignore = "run by the write-claim tests under a scratch HOME"]
+    fn a_launch_writes_the_table_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        if std::env::var_os(WRITE_GATE_ENV).is_some() {
+            wait_for_file(&home.join("go"));
+        }
+        crate::agent::build_token_tables_in_background();
+        assert_eq!(crate::agent::count_tokens(PROBE), tiktoken_count(PROBE));
+        crate::agent::join_table_write();
+        say!(
+            "table write outcome: {:?}",
+            crate::agent::table_write_outcome()
+        );
+        say!("table source: {:?}", crate::agent::token_table_source());
+    }
+
+    /// Five launches on a host with no table, each built in process and released to claim in the
+    /// same instant, rename the table into place exactly once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn simultaneous_launches_write_the_table_once() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        let dir = token_tables_dir(home.path());
+        let watch = RenameWatch::on(&dir);
+        let gate = home.path().join("gate");
+        let children: Vec<_> = (0..5)
+            .map(|_| {
+                crate::murmur_home::spawn_with_home(
+                    LAUNCH,
+                    home.path(),
+                    &[(WRITE_GATE_ENV, gate.as_os_str())],
+                )
+            })
+            .collect();
+        std::fs::write(home.path().join("go"), b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let ready = std::fs::read_dir(home.path())
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("gate.ready.")
+                })
+                .count();
+            if ready == 5 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {ready} of 5 launches reached the gate"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(&gate, b"").unwrap();
+        let outcomes: Vec<(u32, String)> = children
+            .into_iter()
+            .map(|child| {
+                let pid = child.id();
+                let stdout = crate::murmur_home::finish_with_home(LAUNCH, child);
+                (pid, outcome_line(&stdout).to_string())
+            })
+            .collect();
+        let renames = watch.renames_onto(table.file_name().unwrap());
+        say!("renames onto {}: {renames}", table.display());
+        for (pid, outcome) in &outcomes {
+            say!("child {pid}: table write outcome: {outcome}");
+        }
+        assert_eq!(
+            renames, 1,
+            "the table was renamed into place {renames} times"
+        );
+        let writers: Vec<u32> = outcomes
+            .iter()
+            .filter(|(_, outcome)| outcome == "Some(Ok(Written))")
+            .map(|(pid, _)| *pid)
+            .collect();
+        assert_eq!(writers.len(), 1, "{outcomes:?}");
+        let left_to_writer = format!("Some(Ok(LeftToOwner {{ pid: {} }}))", writers[0]);
+        for (_, outcome) in &outcomes {
+            assert!(
+                outcome == "Some(Ok(Written))"
+                    || *outcome == left_to_writer
+                    || outcome == "Some(Ok(AlreadyPresent))",
+                "{outcomes:?}"
+            );
+        }
+        for (program, argument) in [("ls", dir.as_path()), ("sha256sum", table.as_path())] {
+            let listed = std::process::Command::new(program)
+                .args((program == "ls").then_some("-la"))
+                .arg(argument)
+                .output()
+                .unwrap();
+            say!(
+                "$ {program} {}\n{}",
+                argument.display(),
+                String::from_utf8_lossy(&listed.stdout)
+            );
+        }
+        assert_verified(&table);
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+    }
+
+    /// A writer killed between staging and renaming leaves its lock and staged file; the next
+    /// launch takes the lock over, removes the staged file and writes the table once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_writer_killed_mid_write_is_recovered() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        let dir = token_tables_dir(home.path());
+        let watch = RenameWatch::on(&dir);
+        let paused = home.path().join("paused");
+        let mut writer = crate::murmur_home::spawn_with_home(
+            LAUNCH,
+            home.path(),
+            &[(WRITE_PAUSE_ENV, paused.as_os_str())],
+        );
+        wait_for_file(&paused);
+        let lock = std::fs::read_to_string(lock_path(&table)).unwrap();
+        assert_eq!(
+            lock.lines().next(),
+            Some(format!("pid {}", writer.id()).as_str()),
+            "{lock}"
+        );
+        let staged = format!(
+            ".{}.{}.",
+            table.file_name().unwrap().to_string_lossy(),
+            writer.id()
+        );
+        let staged_files: Vec<String> = leftovers(&dir)
+            .into_iter()
+            .filter(|name| name.starts_with(&staged) && name.ends_with(".tmp"))
+            .collect();
+        assert_eq!(staged_files.len(), 1, "{:?}", leftovers(&dir));
+        assert!(!table.exists());
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+
+        let stdout = run_child(LAUNCH, home.path());
+        let renames = watch.renames_onto(table.file_name().unwrap());
+        say!("renames onto {}: {renames}", table.display());
+        say!(
+            "second launch: table write outcome: {}",
+            outcome_line(&stdout)
+        );
+        assert_eq!(outcome_line(&stdout), "Some(Ok(Written))");
+        assert_eq!(renames, 1);
+        assert_verified(&table);
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+    }
+
+    /// A lock a live process holds, fresh, is left alone: the launch counts with its own tables
+    /// and writes nothing.
+    #[test]
+    fn a_live_claim_is_left_to_its_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        token_tables_dir(home.path());
+        let lock = write_own_lock(&table);
+        let (bytes, ino) = (
+            std::fs::read(&lock).unwrap(),
+            std::fs::metadata(&lock).unwrap().ino(),
+        );
+        let stdout = run_child(LAUNCH, home.path());
+        say!("table write outcome: {}", outcome_line(&stdout));
+        assert_eq!(
+            outcome_line(&stdout),
+            format!("Some(Ok(LeftToOwner {{ pid: {} }}))", std::process::id())
+        );
+        assert_eq!(source_line(&stdout), "Some(Built)");
+        assert!(!table.exists());
+        assert_eq!(std::fs::read(&lock).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&lock).unwrap().ino(), ino);
+    }
+
+    /// A lock older than [`LOCK_EXPIRY`] is taken over whatever its owner.
+    #[test]
+    fn an_expired_claim_is_taken_over() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        token_tables_dir(home.path());
+        let lock = write_own_lock(&table);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(61))
+            .unwrap();
+        let stdout = run_child(LAUNCH, home.path());
+        say!("table write outcome: {}", outcome_line(&stdout));
+        assert_eq!(outcome_line(&stdout), "Some(Ok(Written))");
+        assert_verified(&table);
+        assert!(std::fs::symlink_metadata(&lock).is_err());
+    }
+
+    /// A symlink at the lock path is never followed: it is removed as stale and the file it
+    /// points at keeps its bytes, mode and inode.
+    #[test]
+    fn a_symlinked_claim_is_never_followed() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        token_tables_dir(home.path());
+        let outside = home.path().join("outside.txt");
+        std::fs::write(&outside, b"not a lock\n").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let ino = std::fs::metadata(&outside).unwrap().ino();
+        let lock = lock_path(&table);
+        std::os::unix::fs::symlink(&outside, &lock).unwrap();
+
+        let stdout = run_child(LAUNCH, home.path());
+        say!("table write outcome: {}", outcome_line(&stdout));
+        assert_eq!(outcome_line(&stdout), "Some(Ok(Written))");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"not a lock\n");
+        assert_eq!(crate::murmur_home::mode_of(&outside), 0o644);
+        assert_eq!(std::fs::metadata(&outside).unwrap().ino(), ino);
+        assert!(std::fs::symlink_metadata(&lock).is_err());
+        assert_verified(&table);
+    }
+
+    /// `ensure_shared_table`, as `mur install` and `mur precompile` call it, waits for the file
+    /// another live claim holder writes instead of writing a second one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_waits_for_another_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        let dir = token_tables_dir(home.path());
+        let watch = RenameWatch::on(&dir);
+        write_own_lock(&table);
+        let stdout = run_child(
+            "token_table::tests::ensure_waits_for_another_writer_inner",
+            home.path(),
+        );
+        say!("{stdout}");
+        let renames = watch.renames_onto(table.file_name().unwrap());
+        say!("renames onto {}: {renames}", table.display());
+        assert_eq!(renames, 1);
+        assert_verified(&table);
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+    }
+
+    #[test]
+    #[ignore = "run by ensure_waits_for_another_writer under a scratch HOME"]
+    fn ensure_waits_for_another_writer_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let table = launch_table_path().unwrap();
+        let stand_in = {
+            let table = table.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                write_shared_table(
+                    &table,
+                    &table_bytes_from(&tiktoken_rs::cl100k_base().unwrap()),
+                )
+                .unwrap();
+                std::fs::remove_file(lock_path(&table)).unwrap();
+            })
+        };
+        let started = Instant::now();
+        assert_eq!(ensure_shared_table(), Ok(TableEnsured::AlreadyPresent));
+        say!(
+            "ensure_shared_table returned AlreadyPresent after {:?}",
+            started.elapsed()
+        );
+        stand_in.join().unwrap();
+    }
+
+    /// A launch that left the write to another process keeps counting with its own tables after
+    /// that process's file appears: a process never swaps its counter.
+    #[test]
+    fn a_loser_keeps_its_built_counter() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        token_tables_dir(home.path());
+        let lock = write_own_lock(&table);
+        let test = "token_table::tests::a_loser_keeps_its_built_counter_inner";
+        let child = crate::murmur_home::spawn_with_home(test, home.path(), &[]);
+        wait_for_file(&home.path().join("lost"));
+        write_shared_table(&table, table_bytes()).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::write(home.path().join("written"), b"").unwrap();
+        let stdout = crate::murmur_home::finish_with_home(test, child);
+        say!("{stdout}");
+        assert_eq!(
+            outcome_line(&stdout),
+            format!("Some(Ok(LeftToOwner {{ pid: {} }}))", std::process::id())
+        );
+    }
+
+    #[test]
+    #[ignore = "run by a_loser_keeps_its_built_counter under a scratch HOME"]
+    fn a_loser_keeps_its_built_counter_inner() {
+        use crate::token_table::TableSource;
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        crate::agent::build_token_tables_in_background();
+        assert_eq!(crate::agent::count_tokens(PROBE), tiktoken_count(PROBE));
+        // A loser's session end waits only for its own claim attempt, never for the owner.
+        let started = Instant::now();
+        crate::agent::finish_owned_table_write(crate::agent::TABLE_WRITE_FINISH_BOUND);
+        let waited = started.elapsed();
+        say!("a loser's finish_owned_table_write returned after {waited:?}");
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+        say!(
+            "table write outcome: {:?}",
+            crate::agent::table_write_outcome()
+        );
+        crate::agent::join_table_write();
+        std::fs::write(home.join("lost"), b"").unwrap();
+        wait_for_file(&home.join("written"));
+        assert!(MappedTable::open(&launch_table_path().unwrap()).is_ok());
+        for text in [PROBE, "after the file appeared", "<|endoftext|> again"] {
+            assert_eq!(crate::agent::count_tokens(text), tiktoken_count(text));
+        }
+        assert_eq!(crate::agent::token_table_source(), Some(TableSource::Built));
+        say!("table source after the file appeared: Some(Built)");
+    }
+
+    /// The process that holds the claim does not return from the end of its session until its
+    /// write is done: the table is in place and the lock gone the moment
+    /// [`crate::agent::finish_owned_table_write`] returns, with no join of the write thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owned_write_is_finished_before_the_session_returns() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        let dir = token_tables_dir(home.path());
+        let watch = RenameWatch::on(&dir);
+        let gate = home.path().join("gate");
+        let test =
+            "token_table::tests::an_owned_write_is_finished_before_the_session_returns_inner";
+        let stdout = crate::murmur_home::finish_with_home(
+            test,
+            crate::murmur_home::spawn_with_home(
+                test,
+                home.path(),
+                &[(WRITE_GATE_ENV, gate.as_os_str())],
+            ),
+        );
+        say!("{stdout}");
+        assert_eq!(outcome_line(&stdout), "Some(Ok(Written))");
+        let renames = watch.renames_onto(table.file_name().unwrap());
+        say!("renames onto {}: {renames}", table.display());
+        assert_eq!(renames, 1);
+        assert_verified(&table);
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+    }
+
+    /// Holds the write thread at [`WRITE_GATE_ENV`] for 300 ms after the count, so the session's
+    /// end finds it before its claim, then checks the table and lock as soon as the wait returns.
+    #[test]
+    #[ignore = "run by an_owned_write_is_finished_before_the_session_returns under a scratch HOME"]
+    fn an_owned_write_is_finished_before_the_session_returns_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let table = launch_table_path().unwrap();
+        let gate = PathBuf::from(std::env::var_os(WRITE_GATE_ENV).unwrap());
+        crate::agent::build_token_tables_in_background();
+        assert_eq!(crate::agent::count_tokens(PROBE), tiktoken_count(PROBE));
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(gate, b"").unwrap();
+        });
+        let started = Instant::now();
+        crate::agent::finish_owned_table_write(crate::agent::TABLE_WRITE_FINISH_BOUND);
+        let waited = started.elapsed();
+        say!("the owner's finish_owned_table_write returned after {waited:?}");
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        assert!(
+            waited < crate::agent::TABLE_WRITE_FINISH_BOUND,
+            "{waited:?}"
+        );
+        assert!(MappedTable::open(&table).is_ok());
+        assert!(std::fs::symlink_metadata(lock_path(&table)).is_err());
+        say!(
+            "table write outcome: {:?}",
+            crate::agent::table_write_outcome()
+        );
+        opener.join().unwrap();
+        crate::agent::join_table_write();
+    }
+
+    #[test]
+    fn lock_contents_parse() {
+        assert_eq!(
+            LockContents::parse("pid 12\nstart 345\n"),
+            LockContents::Complete {
+                pid: 12,
+                start: "345".to_string()
+            }
+        );
+        assert_eq!(
+            LockContents::parse(""),
+            LockContents::Incomplete { pid: None }
+        );
+        assert_eq!(
+            LockContents::parse("pid 1"),
+            LockContents::Incomplete { pid: None }
+        );
+        assert_eq!(
+            LockContents::parse("pid 12\nstart 3"),
+            LockContents::Incomplete { pid: Some(12) }
+        );
+        assert_eq!(
+            LockContents::parse("pid x\nstart 3\n"),
+            LockContents::Malformed
+        );
+        assert_eq!(
+            LockContents::parse("pid 1\nstart 3\nmore"),
+            LockContents::Malformed
+        );
+        assert_eq!(
+            LockContents::parse("pid 1\nstart \n"),
+            LockContents::Malformed
+        );
+        assert_eq!(
+            lock_path(Path::new("/h/token_tables/cl100k-5935da441251caa2.bin")),
+            PathBuf::from("/h/token_tables/cl100k-5935da441251caa2.bin.lock")
         );
     }
 }
