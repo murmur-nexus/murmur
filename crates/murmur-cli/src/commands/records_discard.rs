@@ -73,6 +73,11 @@ pub(crate) fn discard_records(
     if !launched.discard_records_on_success {
         return Ok(None);
     }
+    // Before anything goes, so no held bootstrap line is written into, or recreates, a records
+    // directory being removed.
+    if let Some(held) = &launched.held_bootstrap_log {
+        held.discard();
+    }
     // An unusable `HOME` leaves no records root to climb to; the session directory still goes.
     let records_root = capsule_runtime::records_dir_root().ok();
     discard_session(
@@ -247,6 +252,7 @@ mod tests {
             records_dir: records_dir.to_path_buf(),
             ending: capsule_runtime::LaunchEnding::Completed,
             discard_records_on_success: discard,
+            held_bootstrap_log: None,
         }
     }
 
@@ -330,6 +336,27 @@ mod tests {
             None
         );
         assert!(layout.session.join(TRACE_FILE).is_file());
+    }
+
+    /// A held bootstrap line is never written: not before the removal, and not into a records
+    /// directory recreated by a line appended after it or by the last handle dropping.
+    #[test]
+    fn records_discard_writes_no_held_bootstrap_line() {
+        let layout = layout();
+        let session = WorkdirRoot::open(&layout.session).unwrap();
+        let mut result = launched(&layout.session, true);
+        result.held_bootstrap_log = Some(capsule_runtime::HeldBootstrapLog::hold(&session));
+        capsule_runtime::append_bootstrap_log(&session, "Installed tools (JSON):");
+        assert!(!layout.session.join("logs/bootstrap.log").exists());
+
+        discard_records(&result, None).unwrap().unwrap();
+        assert!(!layout.session.exists());
+        capsule_runtime::append_bootstrap_log(&session, "a line after the removal");
+        if let Some(held) = &result.held_bootstrap_log {
+            held.write();
+        }
+        drop(result);
+        assert!(!layout.session.exists());
     }
 
     /// A created work folder goes, the folder holding it stays, and a sibling's work folder is

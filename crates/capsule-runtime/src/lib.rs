@@ -32,11 +32,13 @@ pub(crate) mod artifact_removal;
 pub mod artifact_supply;
 pub mod background_command;
 pub mod bindings;
+pub(crate) mod bootstrap_log;
 pub mod build_cache;
 #[cfg(test)]
 #[path = "../build/libseccomp.rs"]
 mod build_libseccomp;
 pub(crate) mod bus;
+pub use bootstrap_log::{append_bootstrap_log, HeldBootstrapLog};
 pub use bus::refuse_bus_import;
 pub(crate) mod cancel;
 pub(crate) mod capsule_facts;

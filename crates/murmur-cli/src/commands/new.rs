@@ -310,6 +310,11 @@ pub(crate) fn run_new(task: &str, index: Option<&str>) -> Result<(), CliError> {
     // writes it to out/murmur.yaml with murmur/tool-editor's write_file operation. The session
     // exits via after_task: exit.
     let launched = launch_session(staged, |_url| {});
+    // Written now, while the generator's records directory is still there: a held log written
+    // when `launched` drops would recreate it.
+    if let Ok(Some(held)) = launched.as_ref().map(|l| l.held_bootstrap_log.as_ref()) {
+        held.write();
+    }
     // The agent's result text is in the generator's records directory, read before those
     // records go.
     let agent_output = records_root

@@ -3822,6 +3822,15 @@ pub fn stage_session(
     )
     .map_err(|reason| RuntimeError::RecordsDirUnavailable { reason })?;
     let records_root = records_dir.root().clone();
+    // Under `trace.records: on_failure` every bootstrap line from here on is held in memory, so
+    // a run whose record is removed never writes `logs/bootstrap.log`. A refusal below drops the
+    // handle, which writes the lines. Whether the session is a delegated child or a formation
+    // member, which keep their record, is settled later; `launch` writes at once for those.
+    let held_bootstrap_log = request
+        .trace
+        .as_ref()
+        .is_some_and(|t| t.records.is_on_failure())
+        .then(|| crate::bootstrap_log::HeldBootstrapLog::hold(&records_root));
     // The session's temporary folder, created through the records root and held by descriptor
     // from here on.
     records_root.create_dir_all(
@@ -4252,6 +4261,7 @@ pub fn stage_session(
             .as_ref()
             .map(|t| t.records)
             .unwrap_or_default(),
+        held_bootstrap_log,
         host_probe,
         provider_tool_terms,
         temp_mapping,
@@ -4377,6 +4387,17 @@ fn launch(
         staged.spawner.is_some(),
         staged.formation_member.is_some() || staged.formation_id.is_some(),
     );
+    // The bootstrap log `stage_session` held. A session that keeps its record anyway writes it
+    // now and appends every later line as it happens. Otherwise the handle stays held here and
+    // writes on every return but the success `mur run` may remove, which hands it over in the
+    // `LaunchResult`. Declared before the guards below, so it drops after them and their lines
+    // are in what it writes.
+    let mut held_bootstrap_log = staged.held_bootstrap_log.take();
+    if !discard_records_on_success {
+        if let Some(held) = held_bootstrap_log.take() {
+            held.write();
+        }
+    }
 
     // A lifeline winds the process down, so only a launch that owns the process may hold one, and
     // only an agent session — the one kind with a door, and so the one kind a formation has as a
@@ -6312,6 +6333,7 @@ fn launch(
             records_dir: records_dir_ret,
             ending,
             discard_records_on_success,
+            held_bootstrap_log: hand_over_on_completion(held_bootstrap_log, ending),
         });
     }
 
@@ -6325,6 +6347,7 @@ fn launch(
                 crate::runtime_err!("{SPAWNER_LIFELINE_CLOSED}; ending the run");
                 ending.end_session();
                 ending.remove_runtime_dir();
+                crate::bootstrap_log::write_every_held();
                 std::process::exit(143);
             })
             .map_err(|error| RuntimeError::SpawnerLifelineUnreadable {
@@ -6736,7 +6759,24 @@ fn launch(
         records_dir: staged.records_dir,
         ending: LaunchEnding::Completed,
         discard_records_on_success,
+        held_bootstrap_log: hand_over_on_completion(held_bootstrap_log, LaunchEnding::Completed),
     })
+}
+
+/// The held bootstrap log a launch returns in its `LaunchResult`: handed to the launcher, which
+/// may remove the record, only when the launch completed. Any other ending keeps the record, so
+/// its lines are written here.
+fn hand_over_on_completion(
+    held: Option<crate::bootstrap_log::HeldBootstrapLog>,
+    ending: LaunchEnding,
+) -> Option<crate::bootstrap_log::HeldBootstrapLog> {
+    if ending == LaunchEnding::Completed {
+        return held;
+    }
+    if let Some(held) = &held {
+        held.write();
+    }
+    None
 }
 
 /// What a script capsule's root store is built from in the driver worker, decided in the
@@ -15549,6 +15589,7 @@ async fn run_termination(
                     // An exit runs no teardown, so the session's processes are killed first.
                     shell_enforcement.end_session();
                     shell_enforcement.remove_runtime_dir();
+                    crate::bootstrap_log::write_every_held();
                     std::process::exit(143);
                 }
                 TerminationCause::Sigterm
@@ -15694,6 +15735,7 @@ fn begin_termination(
         std::thread::sleep(TERMINATE_TEARDOWN_DEADLINE);
         ending.end_session();
         ending.remove_runtime_dir();
+        crate::bootstrap_log::write_every_held();
         std::process::exit(143);
     });
 }

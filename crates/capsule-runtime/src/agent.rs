@@ -6028,15 +6028,7 @@ pub(crate) fn log_tool_inventory(
     Ok(())
 }
 
-/// Appends `message` and a newline to `logs/bootstrap.log` in the session's records directory.
-/// Never fails: a refused append is on `records_root`'s refusal latch, which fails the task at its
-/// next checkpoint.
-pub(crate) fn append_bootstrap_log(records_root: &WorkdirRoot, message: &str) {
-    if let Ok(mut file) = records_root.open_append("logs/bootstrap.log", DEFAULT_FILE_MODE) {
-        let _ = file.write_all(message.as_bytes());
-        let _ = file.write_all(b"\n");
-    }
-}
+pub(crate) use crate::bootstrap_log::append_bootstrap_log;
 
 /// What [`count_tokens`] counts with: the shared table file mapped read-only, the
 /// `cl100k_base` tables built in this process, or neither.

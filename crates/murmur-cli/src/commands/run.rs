@@ -1186,7 +1186,12 @@ pub(crate) fn run_run(
         .and_then(|launched| {
             if launched.ending == LaunchEnding::Completed {
                 if let Some(output) = &output {
-                    output.deliver(&launched.records_dir, &launched.workdir, script)?;
+                    if let Err(error) =
+                        output.deliver(&launched.records_dir, &launched.workdir, script)
+                    {
+                        write_held_bootstrap_log(&launched);
+                        return Err(error);
+                    }
                 }
                 discard_records_after_success(&launched, created_workdirs.as_deref());
             }
@@ -1248,6 +1253,7 @@ pub(crate) fn run_run(
                     if let Err(error) =
                         output.deliver(&launched.records_dir, &launched.workdir, script)
                     {
+                        write_held_bootstrap_log(&launched);
                         print_run_output(
                             &launched.session_id,
                             &launched.workdir,
@@ -1280,6 +1286,14 @@ fn discard_records_after_success(launched: &LaunchResult, created_workdirs: Opti
              session that succeeded; {error} ({})",
             runtime_warning_link(W_RUN_017)
         );
+    }
+}
+
+/// Writes the bootstrap log a completed launch still holds, for a run that keeps its record after
+/// all: its `--output` could not be delivered.
+fn write_held_bootstrap_log(launched: &LaunchResult) {
+    if let Some(held) = &launched.held_bootstrap_log {
+        held.write();
     }
 }
 
