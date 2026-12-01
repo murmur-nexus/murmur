@@ -27,6 +27,7 @@ Where both files set a value, the effective config is built per field:
 | `beta.enabled` | Union by value: global flags first, then any project-only flags appended, in the project file's order |
 | `containment` | **Strongest wins**: a project file may raise the class the global file asked for, never lower it. `unconfined` is global-only: in the global file it chooses the [unconfined stance](containment.md#unconfined), which `mur` refuses as root with [`E-RUN-063`](diagnostics.md#e-run-063), and takes no part in the merge, and in a project file it is refused with [`E-CFG-005`](diagnostics.md#e-cfg-005). See [Containment class](containment.md#field-containment) |
 | `spend.machine_tokens_per_day` | **Lowest wins**: a project file may lower the ceiling, never raise it. See [`spend:` section](#spend) |
+| `cgroup.user_scope` | Always the global value. A project file setting it is ignored, with the line `<path> sets cgroup.user_scope, which only ~/.murmur/config.yaml may set; it is ignored` on stderr — see [`cgroup:` section](#cgroup) |
 | `host_paths` | Always the global list. A project file holding the key at all, `host_paths: []` included, is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004) by every command that reads the config — see [`host_paths:` section](#host-paths) |
 
 The base of the merge is the global file, or an empty config when `~/.murmur/config.yaml` is
@@ -349,6 +350,24 @@ host_paths:
 A malformed entry is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004), naming its index and
 its path as written, by `mur run` and `mur run --explain-scope`; `mur doctor` reports it as a
 warning.
+
+### `cgroup:` section { #cgroup }
+
+Where a launch's cgroups go when it would otherwise ask the systemd user manager for a scope of
+its own. Read from `~/.murmur/config.yaml` only; off when unset.
+
+```yaml
+cgroup:
+  user_scope: capsules.service
+```
+
+| Key | Type | Required | Description |
+|---|---|---|---|
+| `user_scope` | string | no | A persistent delegated user unit, `<name>.service` or `<name>.scope`, installed once. A launch that would ask the systemd user manager for a scope of its own is attached to the unit's `launches` leaf instead and builds its cgroups under the unit. The unit is used only when every check in [Persistent user scope](resource-limits.md#persistent-user-scope) passes; otherwise the launch prints one warning line and asks for a scope of its own, as without the key. No default |
+
+A project file's `cgroup.user_scope` is ignored, with one line on stderr naming that file.
+`mur config set` does not write this key: it is an unsupported key (`E-CFG-002`). Edit the file.
+`mur doctor` prints the commands that install and remove the named unit.
 
 ### `spend:` section { #spend }
 

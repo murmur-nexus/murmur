@@ -309,6 +309,13 @@ const BURSTS_SLOWER: &str = "\n  bursts: slower \u{2014} every launch asks the s
      scope, so every launch adopts it as its delegated parent:\n      systemd-run --user --scope -p \
      Delegate=yes sh -c '";
 
+/// The `user scope:` line on the user-manager route when `cgroup.user_scope` is not set, which
+/// sits between `delegated scope:` and `bursts:`.
+const USER_SCOPE_NOT_CONFIGURED: &str = "\n  user scope: not configured \u{2014} set \
+     cgroup.user_scope in ~/.murmur/config.yaml to a unit installed once, and every launch is \
+     attached to it instead of asking for a scope of its own \u{2014} see \
+     https://docs.murmur.nexus/reference/resource-limits/#persistent-user-scope";
+
 /// The last component of a cgroup path.
 fn last(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or_default()
@@ -643,7 +650,8 @@ fn a_plain_session_launch_is_not_adopted() {
     let block = cgroup_scope_block(&text);
     assert!(
         block.contains(&format!(
-            "\n  delegated scope: not adopted \u{2014} {reason}; {HINT}{BURSTS_SLOWER}"
+            "\n  delegated scope: not adopted \u{2014} {reason}; \
+             {HINT}{USER_SCOPE_NOT_CONFIGURED}{BURSTS_SLOWER}"
         )),
         "{block}"
     );

@@ -110,12 +110,14 @@ mod host_setup;
 mod parent;
 #[cfg(target_os = "linux")]
 mod unit_delegation;
+#[cfg(target_os = "linux")]
+mod user_scope;
 
 pub use host_setup::{
-    burst_warning, open_files_warning, render_launch_host, BurstRoute, BurstWarning,
-    DelegatedParentReport, DelegatedScopeReport, HostSetup, LaunchHostReport, OpenFiles,
-    OpenFilesWarning, ScopeSource, SystemdAnswerReport, UserManagerReport, HINT_DELEGATED_SCOPE,
-    OPEN_FILES_FLOOR,
+    burst_warning, open_files_warning, render_launch_host, unused_user_scope_warning, BurstRoute,
+    BurstWarning, DelegatedParentReport, DelegatedScopeReport, HostSetup, LaunchHostReport,
+    OpenFiles, OpenFilesWarning, ScopeSource, SystemdAnswerReport, UnusedUserScopeWarning,
+    UserManagerReport, UserScopeReport, HINT_DELEGATED_SCOPE, OPEN_FILES_FLOOR,
 };
 
 use crate::resources::HostResourceLimits;
@@ -2449,13 +2451,14 @@ fn delegated_base(declares_io_limit: bool) -> Result<PathBuf, CgroupError> {
                 std::process::id(),
                 &companion_pids(),
             );
-            (
-                Some(match hint {
-                    Some(hint) => format!("{reason}; {hint}"),
-                    None => reason.clone(),
-                }),
-                None,
-            )
+            let mut declined = match hint {
+                Some(hint) => format!("{reason}; {hint}"),
+                None => reason.clone(),
+            };
+            if let Some((unit, why)) = USER_SCOPE_NOT_USED.get() {
+                declined.push_str(&format!("; cgroup.user_scope {unit} was not used: {why}"));
+            }
+            (Some(declined), None)
         }
     };
     let give_up = match declined.as_deref() {
@@ -2503,29 +2506,127 @@ fn with_decline(error: CgroupError, declined: Option<&str>) -> CgroupError {
     }
 }
 
+/// `cgroup.user_scope` as the operator configured it ([`configure_user_scope`]); unset is off.
+static USER_SCOPE_SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Names the persistent user scope a launch that would ask the systemd user manager for a scope of
+/// its own is attached to instead: `cgroup.user_scope` from `~/.murmur/config.yaml`, `None` when it
+/// is not set. The first call in a process wins; a process that never calls this has the setting
+/// off. Call it before anything resolves a cgroup scope: the host facts read it once
+/// ([`launch_host_report`], a launch's delegated base). Off Linux it is recorded and nothing reads
+/// it.
+pub fn configure_user_scope(unit: Option<String>) {
+    let _ = USER_SCOPE_SETTING.set(unit);
+}
+
+/// The configured `cgroup.user_scope`, `None` when it is not set or was never configured.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn user_scope_setting() -> Option<String> {
+    USER_SCOPE_SETTING.get().cloned().flatten()
+}
+
+/// Why the configured persistent user scope was not used by this process's launch: the unit and the
+/// reason, set once by [`adopt_delegated_parent`] when it tried the unit and did not use it.
+#[cfg(target_os = "linux")]
+static USER_SCOPE_NOT_USED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
 /// What [`adopt_delegated_parent`] decided, with the `declares_io_limit` it decided for.
 #[cfg(target_os = "linux")]
 static ADOPTION: std::sync::OnceLock<(parent::ParentAdoption, bool)> = std::sync::OnceLock::new();
 
 /// Adopt the delegated parent cgroup this process sits in, or its own cgroup as a delegated scope
-/// ([`parent::adopt`]), or decline both with the reason why. Runs at most once per process, beside
+/// ([`parent::adopt`]), or, when both decline and `cgroup.user_scope` names a unit, attach this
+/// process to that persistent user scope and adopt the unit's cgroup ([`user_scope::join`]), or
+/// decline with the reason why. Runs at most once per process, beside
 /// [`move_self_into_own_systemd_scope`]'s own guard and for the same reason: where the process
 /// lives is a property of the process, and [`delegated_base`] caches only success. The first
 /// caller's `declares_io_limit` decides.
+///
+/// A joined unit is recorded as [`parent::ParentAdoption::Adopted`], so [`delegated_base`] builds
+/// under it as under any adopted parent. A unit that is not used leaves the decline as it was and
+/// records why in [`USER_SCOPE_NOT_USED`], for [`user_scope_warning`] and the refusal.
 #[cfg(target_os = "linux")]
 fn adopt_delegated_parent(declares_io_limit: bool) -> &'static parent::ParentAdoption {
     &ADOPTION
         .get_or_init(|| {
-            (
-                parent::adopt(
-                    &launch_host_facts().parent,
-                    declares_io_limit,
-                    &companion_pids(),
-                ),
-                declares_io_limit,
-            )
+            let facts = launch_host_facts();
+            let (adoption, not_used) = adopt_or_join(
+                facts,
+                || parent::adopt(&facts.parent, declares_io_limit, &companion_pids()),
+                |user_scope| {
+                    let host = user_scope::SystemdHost {
+                        deadline: std::time::Instant::now()
+                            + user_scope::USER_SCOPE_ATTACH_DEADLINE,
+                    };
+                    user_scope::join(
+                        user_scope,
+                        facts.parent.euid,
+                        &facts.parent.mount,
+                        declares_io_limit,
+                        &scope_pids(),
+                        &host,
+                        host.deadline,
+                    )
+                },
+            );
+            if let Some(not_used) = not_used {
+                let _ = USER_SCOPE_NOT_USED.set(not_used);
+            }
+            (adoption, declares_io_limit)
         })
         .0
+}
+
+/// [`adopt_delegated_parent`]'s route: `adopt` first; only when it declines and `facts` hold a
+/// configured `cgroup.user_scope`, `join`. A joined unit becomes
+/// [`parent::ParentAdoption::Adopted`]; a unit that is not used leaves `adopt`'s decline as it was
+/// and comes back beside it as `(unit, why)`.
+#[cfg(target_os = "linux")]
+fn adopt_or_join(
+    facts: &host_setup::HostFacts,
+    adopt: impl FnOnce() -> parent::ParentAdoption,
+    join: impl FnOnce(&user_scope::UserScopeFacts) -> user_scope::JoinOutcome,
+) -> (parent::ParentAdoption, Option<(String, String)>) {
+    let adoption = adopt();
+    if !matches!(adoption, parent::ParentAdoption::Declined(_))
+        || facts.user_scope.setting.is_none()
+    {
+        return (adoption, None);
+    }
+    match join(&facts.user_scope) {
+        user_scope::JoinOutcome::Joined(own) => (parent::ParentAdoption::Adopted(own), None),
+        user_scope::JoinOutcome::NotUsed { unit, reason, .. } => (adoption, Some((unit, reason))),
+    }
+}
+
+/// The launch warning for a configured `cgroup.user_scope` this launch is not attached to, without
+/// its `[capsule-runtime] warning: ` prefix: `cgroup.user_scope names <unit>, but this launch is
+/// not attached to it (<why>), so it asks the systemd user manager for a scope of its own — see
+/// <docs>`. `None` off Linux, when the setting is off, when the unit is used, when another route
+/// adopted a cgroup first, and after the first call in a process that returned one. Staging prints
+/// it once [`await_delegated_base`] has returned `Ok`.
+pub(crate) fn user_scope_warning() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (unit, why) = USER_SCOPE_NOT_USED.get()?;
+        if WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        Some(user_scope_warning_text(unit, why))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// [`user_scope_warning`]'s text for `unit`, not used because of `why`.
+#[cfg(target_os = "linux")]
+fn user_scope_warning_text(unit: &str, why: &str) -> String {
+    format!(
+        "cgroup.user_scope names {unit}, but this launch is not attached to it ({why}), so it asks \
+         the systemd user manager for a scope of its own \u{2014} see {}",
+        host_setup::URL_USER_SCOPE
+    )
 }
 
 /// The launch warning for a delegated cgroup the systemd user manager confirms but this process
@@ -5326,5 +5427,95 @@ mod tests {
         let before = state();
         check_child_creatable(temp.path()).expect("a writable directory passes");
         assert_eq!(state(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn route_facts(setting: Option<&str>) -> host_setup::HostFacts {
+        let mut facts = host_setup::read_host_facts_at(
+            Some("0::/user.slice/user-1000.slice/session-3.scope\n"),
+            PathBuf::from("/nonexistent-cgroup-mount"),
+            1000,
+            host_setup::SessionBus {
+                reachable: true,
+                detail: String::new(),
+            },
+            OpenFiles::default(),
+        );
+        facts.user_scope.setting = setting.map(str::to_string);
+        facts
+    }
+
+    /// With the setting off, or with a route that adopted, the unit is never joined: the decision
+    /// is `adopt`'s alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_user_scope_is_joined_only_after_a_decline_with_the_setting_on() {
+        let declined = || parent::ParentAdoption::Declined("parent is the root cgroup".to_string());
+        let never =
+            |_: &user_scope::UserScopeFacts| -> user_scope::JoinOutcome { panic!("joined") };
+        assert_eq!(
+            adopt_or_join(&route_facts(None), declined, never),
+            (declined(), None)
+        );
+        for adopted in [
+            parent::ParentAdoption::Adopted(PathBuf::from("/p/murmur-1-p")),
+            parent::ParentAdoption::OwnScope(PathBuf::from("/own")),
+        ] {
+            assert_eq!(
+                adopt_or_join(
+                    &route_facts(Some("capsules.service")),
+                    || adopted.clone(),
+                    never
+                ),
+                (adopted.clone(), None)
+            );
+        }
+        let joined = PathBuf::from("/u/capsules.service/murmur-1-p");
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(
+            adopt_or_join(&route_facts(Some("capsules.service")), declined, |facts| {
+                calls.set(calls.get() + 1);
+                assert_eq!(facts.setting.as_deref(), Some("capsules.service"));
+                user_scope::JoinOutcome::Joined(joined.clone())
+            }),
+            (parent::ParentAdoption::Adopted(joined.clone()), None)
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            adopt_or_join(&route_facts(Some("murmur-x.scope")), declined, |_| {
+                user_scope::JoinOutcome::NotUsed {
+                    unit: "murmur-x.scope".to_string(),
+                    check: user_scope::UserScopeCheck::MurmurName,
+                    reason: "why".to_string(),
+                }
+            }),
+            (
+                declined(),
+                Some(("murmur-x.scope".to_string(), "why".to_string()))
+            )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_user_scope_launch_warning_names_the_unit_why_and_the_docs() {
+        assert_eq!(
+            user_scope_warning_text(
+                "capsules.service",
+                "unit capsules.service does not have Delegate=yes"
+            ),
+            "cgroup.user_scope names capsules.service, but this launch is not attached to it \
+             (unit capsules.service does not have Delegate=yes), so it asks the systemd user \
+             manager for a scope of its own \u{2014} see \
+             https://docs.murmur.nexus/reference/resource-limits/#persistent-user-scope"
+        );
+    }
+
+    /// Never configured, the setting reads as off.
+    #[test]
+    fn an_unconfigured_user_scope_is_off() {
+        // Nothing in this test binary configures it.
+        assert_eq!(user_scope_setting(), None);
+        assert_eq!(user_scope_warning(), None);
     }
 }

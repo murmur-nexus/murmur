@@ -15,15 +15,15 @@ use capsule_runtime::{
     preopen_reports, probe_scope, profile_gap_remedy_parts, read_only_advisory_for,
     render_cgroup_scope, render_install, render_launch_host, render_read_only, render_records_dir,
     render_routes, render_runtime_dir, render_temp_dir, route_table, runtime_dir_inside_warning,
-    served_wit_level, undeclarable_runtime_pin_role, warn_on_gateway_endpoint_in_network_allow,
-    warn_on_interpreter_runtime_grants, warn_on_launch_only_gateway_credential,
-    warn_on_secret_shaped_env_grants, warn_on_uncovered_routes, warn_on_unmetered_gateways,
-    warn_on_unreachable_toolchain_helpers, warn_on_userns_restriction_disabled_host_wide,
-    warn_on_workdir_exec, wit_levels, ArtifactRequest, CgroupScopeReport, CgroupScopeStatus,
-    EgressNamespaceFailure, HostProbe, InstalledProfileState, LaunchHostReport, MountAttempt,
-    NamespaceReading, PreopenReport, ProfileAttachment, ProfileGap, RouteInputs, UsernsGrant,
-    HOME_UNUSABLE_HINT, SEALED_APPARMOR_ATTACHMENT_PATHS, SEALED_APPARMOR_PROFILE_PATH,
-    SEALED_APPARMOR_PROFILE_SHA256,
+    served_wit_level, undeclarable_runtime_pin_role, unused_user_scope_warning,
+    warn_on_gateway_endpoint_in_network_allow, warn_on_interpreter_runtime_grants,
+    warn_on_launch_only_gateway_credential, warn_on_secret_shaped_env_grants,
+    warn_on_uncovered_routes, warn_on_unmetered_gateways, warn_on_unreachable_toolchain_helpers,
+    warn_on_userns_restriction_disabled_host_wide, warn_on_workdir_exec, wit_levels,
+    ArtifactRequest, CgroupScopeReport, CgroupScopeStatus, EgressNamespaceFailure, HostProbe,
+    InstalledProfileState, LaunchHostReport, MountAttempt, NamespaceReading, PreopenReport,
+    ProfileAttachment, ProfileGap, RouteInputs, UsernsGrant, HOME_UNUSABLE_HINT,
+    SEALED_APPARMOR_ATTACHMENT_PATHS, SEALED_APPARMOR_PROFILE_PATH, SEALED_APPARMOR_PROFILE_SHA256,
 };
 use murmur_artifact::{
     effective_containment_floor, newest_fitting_level, read_runtime_manifest_text,
@@ -3530,6 +3530,20 @@ fn check_project(
         );
         findings.warning(
             murmur_artifact::W_RUN_018,
+            DoctorBlock::CgroupScope,
+            None,
+            warning.message,
+            warning.fix,
+        );
+    }
+    if let Some(warning) = unused_user_scope_warning(&cgroup_host) {
+        capsule_runtime::report_eprintln!(
+            "[mur doctor] warning[{}]: {}",
+            murmur_artifact::W_RUN_020,
+            warning.message
+        );
+        findings.warning(
+            murmur_artifact::W_RUN_020,
             DoctorBlock::CgroupScope,
             None,
             warning.message,

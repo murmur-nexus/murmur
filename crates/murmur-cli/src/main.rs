@@ -771,6 +771,8 @@ fn main() {
         .try_get_matches()
         .unwrap_or_else(|e| exit_on_parse_error(&e));
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // Before any command can resolve a cgroup scope, which reads the setting once per process.
+    capsule_runtime::configure_user_scope(config::global_cgroup_user_scope());
 
     let result = match cli.command {
         #[cfg(not(feature = "beta-mur-new"))]

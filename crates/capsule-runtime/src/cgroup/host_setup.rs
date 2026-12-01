@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use super::parent::{self, DeclineCheck, OwnScopeCheck, ParentFacts};
 #[cfg(target_os = "linux")]
-use super::unit_delegation::{self, Question, UnitAnswer};
+use super::unit_delegation::{self, Ask, Question, UnitAnswer};
+#[cfg(target_os = "linux")]
+use super::user_scope::{self, UserScopeDecision, UserScopeFacts};
 #[cfg(target_os = "linux")]
 use super::{missing_controllers, REQUIRED_CONTROLLERS};
 
@@ -33,6 +35,10 @@ const URL_PARENT: &str = murmur_artifact::docs_reference_url!("resource-limits/#
 #[cfg(target_os = "linux")]
 pub(super) const URL_SCOPE: &str =
     murmur_artifact::docs_reference_url!("resource-limits/#delegated-scope");
+
+/// The docs section the persistent user scope's warnings and doctor lines cite.
+pub(super) const URL_USER_SCOPE: &str =
+    murmur_artifact::docs_reference_url!("resource-limits/#persistent-user-scope");
 
 /// What `mur doctor`'s `delegated scope:` line and `E-RUN-012`'s decline clause append when
 /// starting `mur` in a delegated user scope would get that scope adopted ([`scope_hint`]).
@@ -126,6 +132,9 @@ pub enum ScopeSource {
     DelegatedParent,
     /// This process's own cgroup, a delegated scope the systemd user manager confirms, is adopted.
     DelegatedScope,
+    /// The launch is attached to the persistent user scope `cgroup.user_scope` names, whose cgroup
+    /// is adopted as its delegated parent.
+    UserScope,
     /// The systemd user manager is asked for a transient scope over the session bus.
     UserManager,
     /// The scope is built under this process's own cgroup.
@@ -145,6 +154,9 @@ pub enum BurstRoute {
     /// `mur` alone in its own delegated user scope ([`ScopeSource::DelegatedScope`]): one
     /// `systemd-run --user --scope` per launch, which a burst makes fail in `systemd-run` itself.
     PerLaunchScope,
+    /// Every launch is attached to the persistent user scope by one request to the systemd user
+    /// manager, with no scope of its own: suits a burst.
+    UserScope,
     /// Every launch asks the systemd user manager for a transient scope of its own: slower in a
     /// burst than a delegated parent.
     UserManager,
@@ -211,6 +223,88 @@ pub struct DelegatedScopeReport {
     /// [`Self::hint`] decides whether `mur doctor` prints the `delegated scope:` line.
     #[serde(skip)]
     pub in_user_manager: bool,
+}
+
+/// The persistent user scope check: the unit `cgroup.user_scope` names and whether a launch is
+/// attached to it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UserScopeReport {
+    /// The configured unit; `null` when `cgroup.user_scope` is not set.
+    pub unit: Option<String>,
+    /// The unit's cgroup, absolute under the cgroup2 mount; `null` when the systemd user manager
+    /// named none.
+    pub cgroup: Option<String>,
+    /// `<cgroup>/launches`, the leaf a launch is attached to; `null` when `cgroup` is.
+    pub leaf: Option<String>,
+    /// Whether a launch is attached to the unit.
+    pub adopts: bool,
+    /// Why it is not: the first failed check, or `not needed: …` when another route adopts a
+    /// cgroup first; `null` when it is attached or the setting is off.
+    pub reason: Option<String>,
+    /// What the systemd user manager answered about the unit; `null` when it was not asked.
+    pub systemd_answer: Option<SystemdAnswerReport>,
+    /// The commands that install the unit once; `null` when the setting is off, the name is not
+    /// a `.service` or `.scope` or starts with `murmur-`, or the unit is used.
+    pub setup: Option<String>,
+    /// The command that removes it; `null` when the setting is off or the name is not a
+    /// `.service` or `.scope` or starts with `murmur-`.
+    pub remove: Option<String>,
+}
+
+impl UserScopeReport {
+    /// The report when `cgroup.user_scope` is not set.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn not_configured() -> Self {
+        Self {
+            unit: None,
+            cgroup: None,
+            leaf: None,
+            adopts: false,
+            reason: None,
+            systemd_answer: None,
+            setup: None,
+            remove: None,
+        }
+    }
+
+    /// Whether another route adopts a cgroup first, so the unit is not needed.
+    fn not_needed(&self) -> Option<&str> {
+        self.reason.as_deref()?.strip_prefix(NOT_NEEDED)
+    }
+}
+
+/// How [`UserScopeReport::reason`] starts when another route adopts a cgroup first.
+const NOT_NEEDED: &str = "not needed: ";
+
+/// `mur doctor`'s `W-RUN-020` for a configured `cgroup.user_scope` a launch here is not attached
+/// to: the warning's one-line message and its `Fix:` text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedUserScopeWarning {
+    /// The warning's headline, naming the unit and why it is not used.
+    pub message: String,
+    /// What to do about it.
+    pub fix: String,
+}
+
+/// The `W-RUN-020` warning for `report`: `Some` when `cgroup.user_scope` is set and a launch here
+/// is not attached to the unit, for any reason but another route adopting a cgroup first.
+#[must_use]
+pub fn unused_user_scope_warning(report: &LaunchHostReport) -> Option<UnusedUserScopeWarning> {
+    let scope = report.user_scope.as_ref()?;
+    let unit = scope.unit.as_deref()?;
+    if scope.adopts || scope.not_needed().is_some() {
+        return None;
+    }
+    let link = murmur_artifact::diagnostic_link(murmur_artifact::W_RUN_020);
+    Some(UnusedUserScopeWarning {
+        message: format!(
+            "cgroup.user_scope names {unit}, but a launch here is not attached to it: {}",
+            scope.reason.as_deref().unwrap_or_default()
+        ),
+        fix: format!(
+            "install it once as mur doctor prints, or remove cgroup.user_scope \u{2014} see {link}"
+        ),
+    })
 }
 
 /// The systemd user manager's cgroup, when it exists.
@@ -343,6 +437,8 @@ pub struct LaunchHostReport {
     /// The delegated scope check; `null` off Linux, without a cgroup v2 hierarchy, and when the
     /// delegated parent is adopted.
     pub delegated_scope: Option<DelegatedScopeReport>,
+    /// The persistent user scope check; `null` off Linux and without a cgroup v2 hierarchy.
+    pub user_scope: Option<UserScopeReport>,
     /// This process's own `cgroup.controllers`, as listed.
     pub own_controllers: Vec<String>,
     /// Whether a session bus is reachable, by the lookup a launch's systemd request makes.
@@ -376,6 +472,7 @@ impl LaunchHostReport {
             burst_command: None,
             delegated_parent: None,
             delegated_scope: None,
+            user_scope: None,
             own_controllers: Vec::new(),
             session_bus: false,
             user_manager: None,
@@ -430,6 +527,18 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
                 .and_then(|scope| scope.path.as_deref())
                 .unwrap_or_default()
         ),
+        ScopeSource::UserScope => {
+            let scope = report.user_scope.as_ref();
+            format!(
+                "a launch is attached to the persistent user scope {} ({})",
+                scope
+                    .and_then(|scope| scope.unit.as_deref())
+                    .unwrap_or_default(),
+                scope
+                    .and_then(|scope| scope.leaf.as_deref())
+                    .unwrap_or_default()
+            )
+        }
         ScopeSource::UserManager => format!(
             "a launch asks the systemd user manager for a scope; it delegates {}",
             report
@@ -486,6 +595,7 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
             }
         });
     }
+    lines.extend(render_user_scope(report));
     lines.extend(render_bursts(report));
     lines.push(render_open_files(&report.open_files));
     if let Some(cause) = &report.cause {
@@ -495,6 +605,50 @@ pub fn render_launch_host(report: &LaunchHostReport) -> Vec<String> {
         let mut fix_lines = fix.lines();
         lines.push(format!("fix: {}", fix_lines.next().unwrap_or_default()));
         lines.extend(fix_lines.map(str::to_string));
+    }
+    lines
+}
+
+/// The `user scope:` lines for `report`'s [`LaunchHostReport::user_scope`]: when the setting is off,
+/// one line naming it on the user-manager route and nothing elsewhere; when it is set, whether the
+/// unit is used, not needed or not used and why, then the commands that install it (when it is not
+/// used) and remove it, indented.
+fn render_user_scope(report: &LaunchHostReport) -> Vec<String> {
+    let Some(scope) = &report.user_scope else {
+        return Vec::new();
+    };
+    let Some(unit) = &scope.unit else {
+        if report.scope_source != ScopeSource::UserManager {
+            return Vec::new();
+        }
+        return vec![format!(
+            "user scope: not configured \u{2014} set cgroup.user_scope in ~/.murmur/config.yaml \
+             to a unit installed once, and every launch is attached to it instead of asking for a \
+             scope of its own \u{2014} see {URL_USER_SCOPE}"
+        )];
+    };
+    let mut lines = Vec::new();
+    if scope.adopts {
+        lines.push(format!(
+            "user scope: {unit} is used \u{2014} a launch is attached to {} (the systemd user \
+             manager confirms {unit} has Delegate=yes)",
+            scope.leaf.as_deref().unwrap_or_default()
+        ));
+    } else if let Some(why) = scope.not_needed() {
+        return vec![format!("user scope: {unit} is not needed \u{2014} {why}")];
+    } else {
+        lines.push(format!(
+            "user scope: {unit} is not used \u{2014} {}; a launch asks the systemd user manager \
+             for a scope of its own",
+            scope.reason.as_deref().unwrap_or_default()
+        ));
+        if let Some(setup) = &scope.setup {
+            lines.push("    install it once with:".to_string());
+            lines.extend(setup.lines().map(|line| format!("        {line}")));
+        }
+    }
+    if let Some(remove) = &scope.remove {
+        lines.push(format!("    remove it with: {remove}"));
     }
     lines
 }
@@ -511,6 +665,15 @@ fn render_bursts(report: &LaunchHostReport) -> Vec<String> {
              with no request to the systemd user manager"
                 .to_string(),
         ],
+        Some(BurstRoute::UserScope) => vec![format!(
+            "bursts: suited \u{2014} every launch is attached to {} by one request to the systemd \
+             user manager, with no scope of its own",
+            report
+                .user_scope
+                .as_ref()
+                .and_then(|scope| scope.unit.as_deref())
+                .unwrap_or_default()
+        )],
         Some(BurstRoute::PerLaunchScope) => vec![
             "bursts: not suited \u{2014} this mur runs alone in a delegated user scope, one scope \
              per launch, and a burst of such scopes fails in systemd-run itself; for bursts, start \
@@ -624,13 +787,16 @@ pub(super) struct HostFacts {
     pub user_manager: Option<(PathBuf, String)>,
     /// `RLIMIT_NOFILE`.
     pub open_files: OpenFiles,
+    /// The persistent user scope `cgroup.user_scope` names, and what was read about it.
+    pub user_scope: UserScopeFacts,
 }
 
 /// This process's facts: `/proc/self/cgroup`, `/proc/mounts` (fallback `/sys/fs/cgroup`), the
 /// effective uid, the session bus lookup and `RLIMIT_NOFILE`, then [`read_host_facts_at`], then
-/// the systemd user manager's answers ([`ask_about_candidates`]). Writes nothing and needs no
-/// privilege. Opens a session-bus connection only when a candidate needs the user manager's
-/// answer, and then only for reads bounded by [`unit_delegation::DELEGATION_QUERY_DEADLINE`].
+/// `cgroup.user_scope` ([`super::configure_user_scope`]), then the systemd user manager's answers
+/// ([`ask_about_candidates`]). Writes nothing and needs no privilege. Opens a session-bus
+/// connection only when a candidate needs the user manager's answer, and then only for reads
+/// bounded by [`unit_delegation::DELEGATION_QUERY_DEADLINE`].
 #[cfg(target_os = "linux")]
 pub(super) fn read_host_facts() -> HostFacts {
     let proc_self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
@@ -647,36 +813,59 @@ pub(super) fn read_host_facts() -> HostFacts {
         read_session_bus(euid),
         read_open_files(),
     );
+    facts.user_scope.setting = super::user_scope_setting();
     ask_about_candidates(&mut facts, unit_delegation::ask_user_manager);
     facts
 }
 
-/// Fills [`ParentFacts::parent_unit`] and [`ParentFacts::own_unit`] with `ask`'s answers, in one
-/// call for both: the parent only when check 6 needs the answer ([`parent::parent_to_ask`]), the
-/// own cgroup only when checks S1 to S3 pass ([`parent::own_cgroup_to_ask`]). `ask` is
-/// [`unit_delegation::ask_user_manager`]'s signature; it is not called when neither is asked
-/// about.
+/// Fills [`ParentFacts::parent_unit`], [`ParentFacts::own_unit`] and [`UserScopeFacts::answer`]
+/// with `ask`'s answers, in one call for all three: the parent only when check 6 needs the answer
+/// ([`parent::parent_to_ask`]), the own cgroup only when checks S1 to S3 pass
+/// ([`parent::own_cgroup_to_ask`]), and last the unit `cgroup.user_scope` names only when it is set,
+/// its name passes U1 and U2 ([`user_scope::check_name`]), and checks 1 to 6 do not already pass on
+/// the filesystem facts alone ([`parent::boundary_by_owner`]). `ask` is
+/// [`unit_delegation::ask_user_manager`]'s signature; it is not called when nothing is asked about.
+///
+/// When the unit's answer names a cgroup strictly below `user@<euid>.service`, that cgroup and its
+/// leaf are read ([`user_scope::read_unit_cgroup`]); no `cgroup.procs` is read.
 #[cfg(target_os = "linux")]
 pub(super) fn ask_about_candidates(
     facts: &mut HostFacts,
-    ask: impl FnOnce(&[&str], u32, bool) -> Vec<UnitAnswer>,
+    ask: impl FnOnce(&[Ask<'_>], u32, bool) -> Vec<UnitAnswer>,
 ) {
     let parent = parent::parent_to_ask(&facts.parent);
     let own = parent::own_cgroup_to_ask(&facts.parent);
-    let cgroups: Vec<&str> = parent
+    let unit = facts.user_scope.setting.clone().filter(|name| {
+        user_scope::check_name(name).is_ok() && !parent::boundary_by_owner(&facts.parent)
+    });
+    let asks: Vec<Ask<'_>> = parent
         .iter()
         .chain(own.iter())
-        .map(String::as_str)
+        .map(|cgroup| Ask::Cgroup(cgroup))
+        .chain(unit.iter().map(|name| Ask::Unit(name)))
         .collect();
-    if cgroups.is_empty() {
+    if asks.is_empty() {
         return;
     }
-    let mut answers = ask(&cgroups, facts.parent.euid, facts.session_bus.reachable).into_iter();
+    let mut answers = ask(&asks, facts.parent.euid, facts.session_bus.reachable).into_iter();
     if parent.is_some() {
         facts.parent.parent_unit = answers.next();
     }
     if own.is_some() {
         facts.parent.own_unit = answers.next();
+    }
+    if unit.is_some() {
+        facts.user_scope.answer = answers.next();
+        facts.user_scope.cgroup = match &facts.user_scope.answer {
+            Some(UnitAnswer::Unit(unit)) => unit
+                .control_group
+                .as_deref()
+                .filter(|group| unit_delegation::below_user_manager(group, facts.parent.euid))
+                .map(|group| {
+                    user_scope::read_unit_cgroup(parent::under_mount(&facts.parent.mount, group))
+                }),
+            _ => None,
+        };
     }
 }
 
@@ -831,6 +1020,7 @@ pub(super) fn read_host_facts_at(
         session_bus,
         user_manager,
         open_files,
+        user_scope: UserScopeFacts::default(),
     }
 }
 
@@ -992,10 +1182,19 @@ pub(super) fn diagnose_with(
         .as_ref()
         .map(|(_, controllers)| missing_controllers(controllers, REQUIRED_CONTROLLERS));
 
+    let user_scope_decision = user_scope::decide(
+        &facts.user_scope,
+        euid,
+        &parent_facts.mount,
+        declares_io_limit,
+    );
+
     let (scope_source, ready) = if decision.is_ok() {
         (ScopeSource::DelegatedParent, true)
     } else if own_decision.as_ref().is_some_and(Result::is_ok) {
         (ScopeSource::DelegatedScope, true)
+    } else if matches!(user_scope_decision, UserScopeDecision::Use { .. }) {
+        (ScopeSource::UserScope, true)
     } else if let (true, Some(lacks)) = (facts.session_bus.reachable, &user_manager_lacks) {
         (ScopeSource::UserManager, lacks.is_empty())
     } else if parent_facts.own_owner == Some(euid)
@@ -1009,6 +1208,7 @@ pub(super) fn diagnose_with(
     let burst_route = match (scope_source, ready) {
         (ScopeSource::DelegatedParent, true) => Some(BurstRoute::DelegatedParent),
         (ScopeSource::DelegatedScope, true) => Some(BurstRoute::PerLaunchScope),
+        (ScopeSource::UserScope, true) => Some(BurstRoute::UserScope),
         (ScopeSource::UserManager, true) => Some(BurstRoute::UserManager),
         _ => None,
     };
@@ -1030,6 +1230,8 @@ pub(super) fn diagnose_with(
             &named_in(&listed(delegated)),
         )
     });
+    let user_scope = unified_path
+        .map(|_| user_scope_report(facts, &user_scope_decision, scope_source, declares_io_limit));
 
     let mut report = LaunchHostReport {
         setup,
@@ -1042,6 +1244,7 @@ pub(super) fn diagnose_with(
         burst_command,
         delegated_parent: Some(delegated_parent),
         delegated_scope,
+        user_scope,
         own_controllers: listed(&parent_facts.own_controllers),
         session_bus: facts.session_bus.reachable,
         user_manager,
@@ -1057,6 +1260,93 @@ pub(super) fn diagnose_with(
         report.fix = Some(fix);
     }
     report
+}
+
+/// The persistent user scope check for `facts`, given `decision` ([`user_scope::decide`]) and the
+/// scope source the report chose: a unit another route makes unneeded says so, and the setup and
+/// removal are printed for every name that can be installed.
+#[cfg(target_os = "linux")]
+fn user_scope_report(
+    facts: &HostFacts,
+    decision: &UserScopeDecision,
+    scope_source: ScopeSource,
+    declares_io_limit: bool,
+) -> UserScopeReport {
+    let Some(unit) = facts.user_scope.setting.as_deref() else {
+        return UserScopeReport::not_configured();
+    };
+    let parent_facts = &facts.parent;
+    let euid = parent_facts.euid;
+    let wanted = parent::required_controllers(declares_io_limit);
+    let named_cgroup = match &facts.user_scope.answer {
+        Some(UnitAnswer::Unit(answer)) if answer.name == unit => answer
+            .control_group
+            .as_deref()
+            .filter(|group| !group.is_empty())
+            .map(|group| parent::under_mount(&parent_facts.mount, group)),
+        _ => None,
+    };
+    let systemd_answer = facts.user_scope.answer.as_ref().map(|answer| {
+        let verdict = unit_delegation::confirms_unit(answer, unit, euid, &wanted);
+        let found = match answer {
+            UnitAnswer::Unit(found) if found.name == unit => Some(found),
+            _ => None,
+        };
+        SystemdAnswerReport {
+            unit: found.map(|found| found.name.clone()),
+            delegate: found.and_then(|found| found.delegate),
+            delegate_controllers: found
+                .and_then(|found| found.delegate_controllers.clone())
+                .unwrap_or_default(),
+            confirms: verdict.is_ok(),
+            failed: verdict.err().map(|(_, text)| text),
+        }
+    });
+    let not_needed = match scope_source {
+        ScopeSource::DelegatedParent => Some("a launch adopts the delegated parent"),
+        ScopeSource::DelegatedScope => Some("a launch adopts mur's own delegated scope"),
+        _ => None,
+    };
+    let (adopts, reason, name_fails) = match (decision, not_needed) {
+        (UserScopeDecision::Off, _) => (false, None, false),
+        (UserScopeDecision::NotUsed { check, reason, .. }, _) if check.is_name() => {
+            (false, Some(reason.clone()), true)
+        }
+        (_, Some(why)) => (false, Some(format!("{NOT_NEEDED}{why}")), false),
+        (UserScopeDecision::Use { .. }, None) => (true, None, false),
+        (UserScopeDecision::NotUsed { reason, .. }, None) => (false, Some(reason.clone()), false),
+    };
+    // A new unit gets the controllers the user manager delegates; the cgroup this process runs in
+    // stands in when the user manager's cgroup was not read.
+    let delegated = facts
+        .user_manager
+        .as_ref()
+        .map_or(&parent_facts.own_controllers, |(_, controllers)| {
+            controllers
+        });
+    let installable = !name_fails;
+    UserScopeReport {
+        unit: Some(unit.to_string()),
+        cgroup: named_cgroup.as_deref().map(display_path),
+        leaf: named_cgroup
+            .as_deref()
+            .map(|cgroup| display_path(&cgroup.join(user_scope::USER_SCOPE_LEAF))),
+        adopts,
+        reason,
+        systemd_answer,
+        setup: (installable && !adopts)
+            .then(|| {
+                user_scope::setup_text(
+                    unit,
+                    &display_path(&parent_facts.mount),
+                    &named_in(&listed(delegated)),
+                )
+            })
+            .flatten(),
+        remove: installable
+            .then(|| user_scope::removal_text(unit))
+            .flatten(),
+    }
 }
 
 /// The report of `answer` about the cgroup at `relative`, judged for `wanted`.
@@ -1484,6 +1774,20 @@ pub(super) fn refusal_cause_and_fix(
                 .map(|(directory, _)| unit_name(directory))
                 .unwrap_or_default()
         ),
+        ScopeSource::UserScope => {
+            let scope = report.user_scope.as_ref();
+            format!(
+                "cgroup.user_scope {} is a persistent user scope the systemd user manager \
+                 confirms, owned by uid {euid}, enabling memory, pids, cpu for its children and \
+                 with its leaf {}, so the step named above is what failed",
+                scope
+                    .and_then(|scope| scope.unit.as_deref())
+                    .unwrap_or_default(),
+                scope
+                    .and_then(|scope| scope.leaf.as_deref())
+                    .unwrap_or_default()
+            )
+        }
         ScopeSource::DelegatedScope => format!(
             "mur's own cgroup ({}) is a delegated scope the systemd user manager confirms, owned \
              by uid {euid} and listing memory, pids, cpu, so the step named above is what failed",
@@ -1750,17 +2054,18 @@ mod tests {
                  {HINT_DELEGATED_SCOPE}"
             )
         );
-        assert_eq!(lines[3], BURSTS_SLOWER_LINE);
+        assert_eq!(lines[3], USER_SCOPE_NOT_CONFIGURED_LINE);
+        assert_eq!(lines[4], BURSTS_SLOWER_LINE);
         assert_eq!(
-            lines[4],
+            lines[5],
             format!("    {}", burst_command_text(&root.mount_text(), ENABLE_ALL))
         );
         assert_eq!(
-            lines[5],
+            lines[6],
             "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many \
              capsules at once"
         );
-        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(lines.len(), 7, "{lines:?}");
         assert_eq!(report.burst_route, Some(BurstRoute::UserManager));
         assert_eq!(burst_warning(&report), None);
     }
@@ -3276,6 +3581,7 @@ mod tests {
             "burst_route",
             "delegated_parent",
             "delegated_scope",
+            "user_scope",
             "own_controllers",
             "session_bus",
             "user_manager",
@@ -3488,16 +3794,18 @@ mod tests {
     /// `facts` with the user manager's answers filled from `answers`, keyed by relative path; a
     /// cgroup missing from it answers [`UnitAnswer::NoUnit`].
     fn answered(mut facts: HostFacts, answers: &[(&str, UnitAnswer)]) -> HostFacts {
-        ask_about_candidates(&mut facts, |cgroups, _, session_bus| {
-            cgroups
-                .iter()
-                .map(|cgroup| {
+        ask_about_candidates(&mut facts, |asks, _, session_bus| {
+            asks.iter()
+                .map(|ask| {
                     if !session_bus {
                         return UnitAnswer::NoBus;
                     }
+                    let key = match ask {
+                        Ask::Cgroup(cgroup) | Ask::Unit(cgroup) => *cgroup,
+                    };
                     answers
                         .iter()
-                        .find(|(path, _)| path == cgroup)
+                        .find(|(path, _)| *path == key)
                         .map_or(UnitAnswer::NoUnit, |(_, answer)| answer.clone())
                 })
                 .collect()
@@ -3922,12 +4230,17 @@ mod tests {
         let uid = uid();
         let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
         let ask = |facts: &mut HostFacts| {
-            ask_about_candidates(facts, |cgroups, euid, _| {
+            ask_about_candidates(facts, |asks, euid, _| {
                 assert_eq!(euid, uid);
-                calls
-                    .borrow_mut()
-                    .push(cgroups.iter().map(|c| (*c).to_string()).collect());
-                vec![UnitAnswer::NoUnit; cgroups.len()]
+                calls.borrow_mut().push(
+                    asks.iter()
+                        .map(|ask| match ask {
+                            Ask::Cgroup(cgroup) => (*cgroup).to_string(),
+                            Ask::Unit(name) => format!("unit {name}"),
+                        })
+                        .collect(),
+                );
+                vec![UnitAnswer::NoUnit; asks.len()]
             });
         };
 
@@ -3991,6 +4304,473 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&report).expect("json")["burst_route"],
             serde_json::Value::Null
+        );
+    }
+
+    /// The `user scope:` line on the user-manager route with the setting off.
+    const USER_SCOPE_NOT_CONFIGURED_LINE: &str =
+        "user scope: not configured \u{2014} set cgroup.user_scope in ~/.murmur/config.yaml to a \
+         unit installed once, and every launch is attached to it instead of asking for a scope of \
+         its own \u{2014} see https://docs.murmur.nexus/reference/resource-limits/#persistent-user-scope";
+
+    const USER_UNIT: &str = "capsules.service";
+
+    /// [`user_scope`]'s tree with mur in `run-u42.scope` (an undelegated terminal scope here), and
+    /// beside it the persistent unit `capsules.service` as its setup leaves it: `app.slice`'s and
+    /// the unit's relative paths.
+    fn user_scope_unit_tree(root: &FakeRoot) -> (String, String, String) {
+        let (_, app, scope) = user_scope(root, "cpu io memory pids\n", &[std::process::id()]);
+        let unit = format!("{app}/{USER_UNIT}");
+        root.file(&unit, "cgroup.type", "domain\n")
+            .file(&unit, "cgroup.subtree_control", "cpu io memory pids\n")
+            .file(&unit, "cpu.weight", "100\n")
+            .file(&format!("{unit}/holder"), "cgroup.procs", "")
+            .file(
+                &format!("{unit}/launches"),
+                "cgroup.controllers",
+                "cpu io memory pids\n",
+            );
+        (app, scope, unit)
+    }
+
+    /// The facts for mur in that terminal scope, `cgroup.user_scope` set to `setting`, the user
+    /// manager answering `Delegate=no` for `app.slice` and the terminal scope, and `unit_answer`
+    /// for the unit.
+    fn user_scope_facts(
+        root: &FakeRoot,
+        setting: Option<&str>,
+        unit: Option<UnitAnswer>,
+    ) -> HostFacts {
+        let (app, scope, _) = user_scope_unit_tree(root);
+        let mut facts = root.facts(Some(&scope), uid(), root.bus());
+        facts.user_scope.setting = setting.map(str::to_string);
+        let mut answers = vec![
+            (app.as_str(), unit_answer(&app, false)),
+            (scope.as_str(), unit_answer(&scope, false)),
+        ];
+        if let Some(unit) = unit {
+            answers.push((USER_UNIT, unit));
+        }
+        answered(facts, &answers)
+    }
+
+    fn service_setup(root: &FakeRoot) -> String {
+        user_scope::setup_text(USER_UNIT, &root.mount_text(), NAMED_CONTROLLERS).expect("setup")
+    }
+
+    const SERVICE_REMOVAL: &str = "systemctl --user disable --now capsules.service && rm \
+                                   ~/.config/systemd/user/capsules.service && systemctl --user \
+                                   daemon-reload";
+
+    /// The lines between `delegated scope:` and `bursts:`.
+    fn user_scope_lines(lines: &[String]) -> Vec<String> {
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("delegated scope:"))
+            .map_or(2, |at| at + 1);
+        let end = lines
+            .iter()
+            .position(|line| line.starts_with("bursts:") || line.starts_with("open files:"))
+            .expect("bursts or open files");
+        lines[start..end].to_vec()
+    }
+
+    #[test]
+    fn a_configured_unit_that_passes_is_the_scope_source() {
+        let root = FakeRoot::new();
+        let uid = uid();
+        let (_, _, unit) = user_scope_unit_tree(&root);
+        let facts = user_scope_facts(&root, Some(USER_UNIT), Some(unit_answer(&unit, true)));
+        let report = diagnose(&facts, true);
+        let cgroup = format!("{}{unit}", root.mount_text());
+        let leaf = format!("{cgroup}/launches");
+        assert_eq!(report.scope_source, ScopeSource::UserScope);
+        assert!(report.ready);
+        assert_eq!(report.burst_route, Some(BurstRoute::UserScope));
+        assert_eq!(report.burst_command, None);
+        assert_eq!((&report.cause, &report.fix), (&None, &None));
+        let lines = render_launch_host(&report);
+        assert_eq!(
+            lines[0],
+            format!(
+                "host setup: systemd user manager (user@{uid}.service) \u{2014} a launch is \
+                 attached to the persistent user scope {USER_UNIT} ({leaf})"
+            )
+        );
+        assert_eq!(
+            user_scope_lines(&lines),
+            vec![
+                format!(
+                    "user scope: {USER_UNIT} is used \u{2014} a launch is attached to {leaf} (the \
+                     systemd user manager confirms {USER_UNIT} has Delegate=yes)"
+                ),
+                format!("    remove it with: {SERVICE_REMOVAL}"),
+            ]
+        );
+        let bursts = lines
+            .iter()
+            .position(|line| line.starts_with("bursts:"))
+            .expect("bursts");
+        assert_eq!(
+            lines[bursts],
+            format!(
+                "bursts: suited \u{2014} every launch is attached to {USER_UNIT} by one request \
+                 to the systemd user manager, with no scope of its own"
+            )
+        );
+        assert!(lines[bursts + 1].starts_with("open files:"), "{lines:?}");
+        assert_eq!(unused_user_scope_warning(&report), None);
+        assert_eq!(burst_warning(&report), None);
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["scope_source"], "user-scope");
+        assert_eq!(json["burst_route"], "user-scope");
+        assert_eq!(json["ready"], true);
+        assert_eq!(
+            json["user_scope"],
+            serde_json::json!({
+                "unit": USER_UNIT,
+                "cgroup": cgroup,
+                "leaf": leaf,
+                "adopts": true,
+                "reason": null,
+                "systemd_answer": {
+                    "unit": USER_UNIT,
+                    "delegate": true,
+                    "delegate_controllers": ["cpu", "cpuset", "io", "memory", "pids"],
+                    "confirms": true,
+                    "failed": null,
+                },
+                "setup": null,
+                "remove": SERVICE_REMOVAL,
+            })
+        );
+        let (cause, _) = refusal_cause_and_fix(&facts, true, &UserManagerRequest::NotMade);
+        assert_eq!(
+            cause,
+            format!(
+                "cgroup.user_scope {USER_UNIT} is a persistent user scope the systemd user manager \
+                 confirms, owned by uid {uid}, enabling memory, pids, cpu for its children and \
+                 with its leaf {leaf}, so the step named above is what failed"
+            )
+        );
+    }
+
+    #[test]
+    fn an_absent_unit_is_not_used_and_prints_its_setup_and_removal() {
+        let root = FakeRoot::new();
+        let facts = user_scope_facts(&root, Some(USER_UNIT), Some(UnitAnswer::NoUnit));
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+        assert_eq!(report.burst_route, Some(BurstRoute::UserManager));
+        let reason = format!("no unit {USER_UNIT} is loaded in the systemd user manager");
+        let mut expected = vec![
+            format!(
+                "user scope: {USER_UNIT} is not used \u{2014} {reason}; a launch asks the systemd \
+                 user manager for a scope of its own"
+            ),
+            "    install it once with:".to_string(),
+        ];
+        expected.extend(
+            service_setup(&root)
+                .lines()
+                .map(|line| format!("        {line}")),
+        );
+        expected.push(format!("    remove it with: {SERVICE_REMOVAL}"));
+        assert_eq!(user_scope_lines(&render_launch_host(&report)), expected);
+        let warning = unused_user_scope_warning(&report).expect("W-RUN-020");
+        assert_eq!(
+            warning.message,
+            format!("cgroup.user_scope names {USER_UNIT}, but a launch here is not attached to it: {reason}")
+        );
+        assert_eq!(
+            warning.fix,
+            "install it once as mur doctor prints, or remove cgroup.user_scope \u{2014} see \
+             https://docs.murmur.nexus/reference/diagnostics/#w-run-020"
+        );
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(
+            json["user_scope"],
+            serde_json::json!({
+                "unit": USER_UNIT,
+                "cgroup": null,
+                "leaf": null,
+                "adopts": false,
+                "reason": reason,
+                "systemd_answer": {
+                    "unit": null,
+                    "delegate": null,
+                    "delegate_controllers": [],
+                    "confirms": false,
+                    "failed": reason,
+                },
+                "setup": service_setup(&root),
+                "remove": SERVICE_REMOVAL,
+            })
+        );
+    }
+
+    #[test]
+    fn a_delegate_no_unit_names_the_answer() {
+        let root = FakeRoot::new();
+        let (_, _, unit) = user_scope_unit_tree(&root);
+        let facts = user_scope_facts(&root, Some(USER_UNIT), Some(unit_answer(&unit, false)));
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+        let scope = report.user_scope.as_ref().expect("user scope");
+        let reason = format!("unit {USER_UNIT} does not have Delegate=yes");
+        assert_eq!(scope.reason.as_deref(), Some(reason.as_str()));
+        assert_eq!(
+            scope.cgroup.as_deref(),
+            Some(format!("{}{unit}", root.mount_text()).as_str())
+        );
+        let lines = user_scope_lines(&render_launch_host(&report));
+        assert_eq!(
+            lines[0],
+            format!(
+                "user scope: {USER_UNIT} is not used \u{2014} {reason}; a launch asks the systemd \
+                 user manager for a scope of its own"
+            )
+        );
+        assert_eq!(lines[1], "    install it once with:");
+        assert!(unused_user_scope_warning(&report).is_some());
+        let answer = scope.systemd_answer.as_ref().expect("answer");
+        assert_eq!(answer.delegate, Some(false));
+        assert!(!answer.confirms);
+    }
+
+    #[test]
+    fn a_unit_another_route_makes_unneeded_says_so_and_does_not_warn() {
+        // A launcher in a delegated user scope adopts it as its parent.
+        let root = FakeRoot::new();
+        let (scope, launcher) = launcher_in_user_scope(&root);
+        let mut facts = root.facts(Some(&launcher), uid(), root.bus());
+        facts.user_scope.setting = Some(USER_UNIT.to_string());
+        let facts = answered(facts, &[(scope.as_str(), unit_answer(&scope, true))]);
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::DelegatedParent);
+        assert_eq!(
+            user_scope_lines(&render_launch_host(&report)),
+            vec![format!(
+                "user scope: {USER_UNIT} is not needed \u{2014} a launch adopts the delegated \
+                 parent"
+            )]
+        );
+        let unit_report = report.user_scope.as_ref().expect("user scope");
+        assert!(!unit_report.adopts);
+        assert_eq!(
+            unit_report.reason.as_deref(),
+            Some("not needed: a launch adopts the delegated parent")
+        );
+        assert_eq!(unit_report.remove.as_deref(), Some(SERVICE_REMOVAL));
+        assert_eq!(unused_user_scope_warning(&report), None);
+
+        // mur alone in a delegated scope adopts its own.
+        let root = FakeRoot::new();
+        let (_, app, scope) = user_scope(&root, "cpu io memory pids\n", &[std::process::id()]);
+        let mut facts = root.facts(Some(&scope), uid(), root.bus());
+        facts.user_scope.setting = Some(USER_UNIT.to_string());
+        let facts = answered(
+            facts,
+            &[
+                (app.as_str(), unit_answer(&app, false)),
+                (scope.as_str(), unit_answer(&scope, true)),
+            ],
+        );
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::DelegatedScope);
+        assert_eq!(
+            user_scope_lines(&render_launch_host(&report)),
+            vec![format!(
+                "user scope: {USER_UNIT} is not needed \u{2014} a launch adopts mur's own \
+                 delegated scope"
+            )]
+        );
+        assert_eq!(unused_user_scope_warning(&report), None);
+
+        // A delegated parent the owner shows is never asked about the unit.
+        let root = FakeRoot::new();
+        delegated_root(&root, "memory pids cpu io\n", "memory pids cpu io\n");
+        let mut facts = root.facts(Some("/launcher"), uid(), root.bus());
+        facts.user_scope.setting = Some(USER_UNIT.to_string());
+        ask_about_candidates(&mut facts, |_, _, _| panic!("asked"));
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::DelegatedParent);
+        assert_eq!(
+            report
+                .user_scope
+                .as_ref()
+                .and_then(|scope| scope.reason.as_deref()),
+            Some("not needed: a launch adopts the delegated parent")
+        );
+        assert_eq!(unused_user_scope_warning(&report), None);
+    }
+
+    #[test]
+    fn with_the_setting_off_only_the_user_manager_route_names_it() {
+        let root = FakeRoot::new();
+        let facts = user_scope_facts(&root, None, None);
+        let report = diagnose(&facts, false);
+        assert_eq!(report.scope_source, ScopeSource::UserManager);
+        assert_eq!(
+            user_scope_lines(&render_launch_host(&report)),
+            vec![USER_SCOPE_NOT_CONFIGURED_LINE.to_string()]
+        );
+        assert_eq!(unused_user_scope_warning(&report), None);
+        assert_eq!(
+            serde_json::to_value(&report).expect("json")["user_scope"],
+            serde_json::json!({
+                "unit": null,
+                "cgroup": null,
+                "leaf": null,
+                "adopts": false,
+                "reason": null,
+                "systemd_answer": null,
+                "setup": null,
+                "remove": null,
+            })
+        );
+
+        // On a delegated parent: no line.
+        let root = FakeRoot::new();
+        delegated_root(&root, "memory pids cpu io\n", "memory pids cpu io\n");
+        let report = diagnose(&root.facts(Some("/launcher"), uid(), root.bus()), false);
+        assert!(
+            !render_launch_host(&report)
+                .iter()
+                .any(|line| line.starts_with("user scope:")),
+            "{report:?}"
+        );
+        assert_eq!(unused_user_scope_warning(&report), None);
+        // Without cgroup v2 there is no check at all.
+        let report = diagnose(&root.facts(None, uid(), root.bus()), false);
+        assert_eq!(report.user_scope, None);
+    }
+
+    #[test]
+    fn a_name_that_can_never_be_used_is_not_asked_about_and_prints_no_setup() {
+        for (name, reason) in [
+            (
+                "murmur-x.service",
+                "cgroup.user_scope murmur-x.service starts with murmur-, the prefix of the cgroups \
+                 mur creates and removes itself",
+            ),
+            (
+                "capsules.slice",
+                "cgroup.user_scope capsules.slice is not a .service or .scope unit name",
+            ),
+            (
+                "capsules",
+                "cgroup.user_scope capsules is not a .service or .scope unit name",
+            ),
+            (
+                "a/b.service",
+                "cgroup.user_scope a/b.service is not a .service or .scope unit name",
+            ),
+        ] {
+            let root = FakeRoot::new();
+            let (app, scope, _) = user_scope_unit_tree(&root);
+            let mut facts = root.facts(Some(&scope), uid(), root.bus());
+            facts.user_scope.setting = Some(name.to_string());
+            let asked = std::cell::RefCell::new(Vec::new());
+            ask_about_candidates(&mut facts, |asks, _, _| {
+                asked
+                    .borrow_mut()
+                    .extend(asks.iter().map(|ask| format!("{ask:?}")));
+                vec![UnitAnswer::NoUnit; asks.len()]
+            });
+            assert_eq!(
+                asked.borrow().as_slice(),
+                &[format!("Cgroup({app:?})"), format!("Cgroup({scope:?})")],
+                "{name}"
+            );
+            let report = diagnose(&facts, false);
+            let user_scope = report.user_scope.as_ref().expect("user scope");
+            assert_eq!(user_scope.reason.as_deref(), Some(reason), "{name}");
+            assert_eq!((&user_scope.setup, &user_scope.remove), (&None, &None), "{name}");
+            assert_eq!(
+                user_scope_lines(&render_launch_host(&report)),
+                vec![format!(
+                    "user scope: {name} is not used \u{2014} {reason}; a launch asks the systemd \
+                     user manager for a scope of its own"
+                )],
+                "{name}"
+            );
+            assert!(unused_user_scope_warning(&report).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_unit_is_asked_about_last_in_the_one_batch_and_its_cgroup_read() {
+        let root = FakeRoot::new();
+        let (app, scope, unit) = user_scope_unit_tree(&root);
+        let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let mut facts = root.facts(Some(&scope), uid(), root.bus());
+        facts.user_scope.setting = Some(USER_UNIT.to_string());
+        let answer = unit_answer(&unit, true);
+        ask_about_candidates(&mut facts, |asks, _, _| {
+            calls
+                .borrow_mut()
+                .push(asks.iter().map(|ask| format!("{ask:?}")).collect());
+            let mut answers = vec![UnitAnswer::NoUnit; asks.len()];
+            *answers.last_mut().expect("asked") = answer.clone();
+            answers
+        });
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[vec![
+                format!("Cgroup({app:?})"),
+                format!("Cgroup({scope:?})"),
+                format!("Unit({USER_UNIT:?})"),
+            ]]
+        );
+        assert_eq!(facts.user_scope.answer, Some(answer));
+        let read = facts.user_scope.cgroup.as_ref().expect("read");
+        assert_eq!(read.path, root.path(&unit));
+        assert_eq!(read.cpu_weight.as_deref(), Some("100\n"));
+        assert!(read.leaf_exists);
+        // A unit outside this user's manager is not read.
+        let mut facts = root.facts(Some(&scope), uid(), root.bus());
+        facts.user_scope.setting = Some(USER_UNIT.to_string());
+        ask_about_candidates(&mut facts, |asks, _, _| {
+            let mut answers = vec![UnitAnswer::NoUnit; asks.len()];
+            *answers.last_mut().expect("asked") =
+                unit_answer("/system.slice/capsules.service", true);
+            answers
+        });
+        assert_eq!(facts.user_scope.cgroup, None);
+    }
+
+    #[test]
+    fn setup_controllers_follow_the_user_managers() {
+        let root = FakeRoot::new();
+        let uid = uid();
+        let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+        let own = format!("{manager}/app.slice/tmux-spawn-1.scope");
+        root.file(&manager, "cgroup.controllers", "cpu memory pids\n")
+            .file(&own, "cgroup.controllers", "cpu memory pids\n");
+        let mut facts = root.facts(Some(&own), uid, root.bus());
+        facts.user_scope.setting = Some("capsules.scope".to_string());
+        let facts = answered(facts, &[(own.as_str(), unit_answer(&own, false))]);
+        let report = diagnose(&facts, false);
+        let setup = report
+            .user_scope
+            .as_ref()
+            .and_then(|scope| scope.setup.clone())
+            .expect("setup");
+        assert_eq!(
+            Some(setup),
+            user_scope::setup_text(
+                "capsules.scope",
+                &root.mount_text(),
+                &["memory", "pids", "cpu"]
+            )
+        );
+        assert_eq!(
+            report
+                .user_scope
+                .as_ref()
+                .and_then(|scope| scope.remove.as_deref()),
+            Some("systemctl --user stop capsules.scope")
         );
     }
 }

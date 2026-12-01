@@ -206,6 +206,7 @@ section that explains it.
 | `W-RUN-017` | `trace.records: on_failure` could not remove the record of a `mur run` that succeeded | [W-RUN-017](#w-run-017) |
 | `W-RUN-018` | `mur doctor` runs alone in a delegated user scope of its own, one scope per launch, which does not survive a burst | [W-RUN-018](#w-run-018) |
 | `W-RUN-019` | `MURMUR_SUPERVISOR_WORKERS` is set to a value that is not a positive whole number | [W-RUN-019](#w-run-019) |
+| `W-RUN-020` | `mur doctor` found `cgroup.user_scope` set, and a launch here is not attached to the unit it names | [W-RUN-020](#w-run-020) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -4042,6 +4043,33 @@ in its own launch. Nothing is refused: the run goes on with the default count.
 
 **What to do:** set `MURMUR_SUPERVISOR_WORKERS` to a positive whole number, or unset it to keep the
 default.
+
+### W-RUN-020 — the configured persistent user scope is not used { #w-run-020 }
+
+```text
+[mur doctor] warning[W-RUN-020]: cgroup.user_scope names capsules.service, but a launch here is not attached to it: no unit capsules.service is loaded in the systemd user manager
+```
+
+**Fires when** [`cgroup.user_scope`](config.md#cgroup) is set in `~/.murmur/config.yaml` and
+[`mur doctor`](cli.md#doctor-cgroup-scope) finds that a launch from this shell would not be
+attached to the unit: the first check of
+[Persistent user scope](resource-limits.md#persistent-user-scope) that fails is named after the
+colon. It does not fire when the setting is unset, or when the delegated parent or `mur`'s own
+delegated scope is adopted first (`user scope: <unit> is not needed`). The line goes to stderr and
+the warning is counted; the verdict and exit status are unchanged. The finding's `block` is
+`cgroup-scope` and its `subject` is `null`.
+
+**What a launch does:** it asks the systemd user manager for a scope of its own, as without the
+setting, and prints one line on stderr naming the same reason:
+
+```text
+[capsule-runtime] warning: cgroup.user_scope names capsules.service, but this launch is not attached to it (no unit capsules.service is loaded in the systemd user manager), so it asks the systemd user manager for a scope of its own — see https://docs.murmur.nexus/reference/resource-limits/#persistent-user-scope
+```
+
+**Fix:** install the unit once with the commands the `user scope:` line's `install it once with:`
+prints for its name, or remove `cgroup.user_scope` from `~/.murmur/config.yaml`. For a unit that is
+installed but fails a later check, the reason names what to change: `Delegate=yes`, the controllers
+the unit delegates or enables, its `cpu.weight`, or its `launches` leaf.
 
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 

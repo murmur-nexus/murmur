@@ -3756,6 +3756,11 @@ pub fn stage_session(
             if let Some(warning) = cgroup::declined_delegation_warning() {
                 crate::runtime_err!("[capsule-runtime] warning: {warning}");
             }
+            // A configured persistent user scope this launch is not attached to costs the same
+            // per-launch request; the operator who configured it is told why, once.
+            if let Some(warning) = cgroup::user_scope_warning() {
+                crate::runtime_err!("[capsule-runtime] warning: {warning}");
+            }
         }
     }
 

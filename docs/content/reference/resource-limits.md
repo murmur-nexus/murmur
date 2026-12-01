@@ -219,7 +219,9 @@ or has any `runtime: tool`, `runtime: driver` or `runtime: hook` artifact or a n
 process. On launch, `mur` first checks whether it already sits in a
 [delegated parent](#delegated-parent) cgroup its own uid owns, or directly in a
 [delegated user scope](#delegated-scope) the systemd user manager confirms, and takes it when
-every check passes, without asking systemd for a scope. Otherwise it asks the systemd user session for a fresh delegated
+every check passes, without asking systemd for a scope. Otherwise, when
+[`cgroup.user_scope`](config.md#cgroup) names a [persistent user scope](#persistent-user-scope)
+that passes its checks, the user manager attaches `mur` to it. Otherwise it asks the systemd user session for a fresh delegated
 scope of its own — the same mechanism rootless Podman and Docker use — so it works from an
 ordinary shell without any setup. What happens next depends on how systemd answers:
 
@@ -436,6 +438,120 @@ A launch from a desktop terminal or login, whose units answer `Delegate=no`, pri
 and [`W-SEC-010`](diagnostics.md#w-sec-010) names the residual gap: no aggregate bound across the
 tree, and no per-process memory bound either, because macOS has no `RLIMIT_AS` and its kernel does
 not enforce `RLIMIT_DATA`.
+
+#### Persistent user scope { #persistent-user-scope }
+
+An operator without root can install one delegated user unit once and name it in
+`~/.murmur/config.yaml`:
+
+```yaml
+cgroup:
+  user_scope: capsules.service
+```
+
+A launch that would otherwise ask the systemd user manager for a scope of its own is then attached
+by the user manager to the unit's `launches` leaf, and builds its capsule cgroups under the unit as
+under a [delegated parent](#delegated-parent). Per launch there is no transient unit, no systemd
+job, no unit stop, and no removed cgroup left behind. The setting is off by default; unset, a
+launch never asks about any unit.
+
+Where it sits among the routes, first that applies:
+
+| # | Route | Asks the user manager |
+|---|---|---|
+| 1 | The [delegated parent](#delegated-parent) `mur` sits in | Only to confirm a parent below `user@<uid>.service` |
+| 2 | `mur`'s own cgroup as a [delegated scope](#delegated-scope) | To confirm it |
+| 3 | The persistent user scope `cgroup.user_scope` names | To confirm it, then one attach |
+| 4 | A transient scope of its own ([Platform behavior](#platform-behavior)) | One scope per launch |
+
+A launch that takes route 1 or 2 never asks about the unit and is never attached to it.
+
+The unit's shape, which the setup `mur doctor` prints creates:
+
+| Cgroup | Holds |
+|---|---|
+| `<unit>/holder` | The unit's one process, a `sleep` that keeps it running |
+| `<unit>/launches` | Every attached `mur` |
+| `<unit>/murmur-<pid>-p/…` | Each launch's [two capsule cgroups](#cgroup-placement), with the declared limits |
+
+The unit is used only when every check passes, in this order; the first that fails is the reason
+it is not. `<cgroup>` and `<leaf>` are absolute paths under the cgroup2 mount; the controllers are
+`memory`, `pids` and `cpu`, and `io` when the capsule declares `cgroup_io_bytes_per_sec`;
+`<missing>` names the absent ones comma-joined in the order `memory,pids,cpu,io`.
+
+| # | Check | Reason |
+|---|---|---|
+| U1 | The name is not empty, has no `/`, and ends `.service` or `.scope` | `cgroup.user_scope <name> is not a .service or .scope unit name` |
+| U2 | The name does not start with `murmur-` | `cgroup.user_scope <name> starts with murmur-, the prefix of the cgroups mur creates and removes itself` |
+| U3 | The user manager was asked | `the systemd user manager was not asked about <unit>: mur's parent cgroup is a delegation boundary this uid owns` |
+| U4 | The bus answers as this uid's user manager | Q1 to Q3's texts in [The questions](#delegated-scope-questions) |
+| U5 | The unit is loaded, running, and its `ControlGroup` lies strictly below `user@<uid>.service` | `no unit <name> is loaded in the systemd user manager`, `unit <name> has no cgroup: it is not running`, or `unit <name> is not in this user's systemd user manager` |
+| U6 | Its `Delegate` is `true` | `unit <name> does not have Delegate=yes` |
+| U7 | Its `DelegateControllers` lists the controllers | `unit <name> does not delegate <missing>` |
+| U8 | Its cgroup is owned by `mur`'s effective uid | `<cgroup> is not owned by uid <uid>` |
+| U9 | Its `cgroup.subtree_control` enables the controllers | `<cgroup> does not enable <missing> for the cgroups below it` |
+| U10 | Its `cpu.weight` is at most 100 | `unit <name> has cpu.weight <n>, above the default 100, so its launches together would outweigh the owner's other processes`, or `could not read <cgroup>/cpu.weight` |
+| U11 | `<cgroup>/launches` is a directory owned by `mur`'s effective uid | `<leaf> does not exist`, or `<leaf> is not owned by uid <uid>` |
+| U12 | The leaf's `cgroup.controllers` lists the controllers | `<leaf> does not list <missing>` |
+
+U1 and U2 are judged before anything is asked. U4 to U7 are asked with the parent's and own
+cgroup's questions, in the same read-only batch bounded at 2 s: `GetUnit(<name>)`, then the unit's
+`ControlGroup`, `Delegate` and `DelegateControllers`. When every check passes, `mur` sends one
+request, `AttachProcessesToUnit(<unit>, "/launches", <mur and its guest workers>)`, and waits up to
+30 s for `/proc/self/cgroup` to name the leaf. It then adopts the unit's cgroup as its delegated
+parent, the user manager's answer standing in for check 6. Each step can still fail:
+
+| Step | Reason |
+|---|---|
+| The user manager answers the attach with an error | `the systemd user manager refused to attach this launch to <unit>: <error>` |
+| `mur` is not in the leaf within 30 s | `the systemd user manager did not attach this launch to <unit> within 30 s` |
+| The unit's cgroup is declined as the delegated parent | `this launch was attached to <leaf>, but <unit>'s cgroup was declined as its delegated parent: <reason>` |
+
+On any failed check or step, the launch asks for a scope of its own, as without the setting, and
+the `mur` the operator started prints once on stderr:
+
+```text
+[capsule-runtime] warning: cgroup.user_scope names <unit>, but this launch is not attached to it (<reason>), so it asks the systemd user manager for a scope of its own — see https://docs.murmur.nexus/reference/resource-limits/#persistent-user-scope
+```
+
+A launch refused with `E-RUN-012` after that adds `; cgroup.user_scope <unit> was not used:
+<reason>` after the decline clause. The containment class and the tier are never changed by the
+setting.
+
+What `mur` writes and never writes:
+
+| `mur` | Under the unit |
+|---|---|
+| Creates and removes | Its own `<unit>/murmur-<pid>-p` and the capsule cgroups inside it, as under any delegated parent |
+| Never creates, starts, stops or removes | The unit, `holder` or `launches` |
+| Never writes | Any control file of the unit or the leaf |
+
+A launch's exit and [`mur cgroup sweep`](cli.md#mur-cgroup-sweep) remove only `murmur-<pid>-p`
+directories, never `launches` or `holder`. Stopping the unit kills every launch attached to it, so
+remove it only when no launch runs.
+
+**CPU priority.** The leaf carries no CPU weight, priority or limit of its own. All the launches
+attached to the unit share the unit's one weight, 100 by default, against the owner's other
+processes: less CPU in total than per-launch scopes, each of which gets weight 100, never more. U10
+declines a unit whose weight is above 100.
+
+**Memory charged to the leaf.** Pages a `mur` touches, such as the file cache of the binary and the
+artifacts it reads, are charged to `launches`, the cgroup it lives in. File pages stay charged
+until the kernel reclaims them or the file is deleted; they are reclaimable and bounded by the
+host's memory. A memory limit belongs on the unit (`MemoryHigh=`, which bounds every capsule under
+it too) or on the user's slice, never on the leaf. The count of memory cgroups stays constant,
+where per-launch scopes leave two removed cgroups per launch for the kernel to free.
+
+**What a capsule can reach of it.** Nothing in the unit is granted to a capsule:
+
+| Tier | `/sys/fs/cgroup` |
+|---|---|
+| `sealed` | Not in the composed root; a `host_paths` entry under `/sys` is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004), and `mount` is denied by seccomp |
+| `scoped` | No Landlock grant under `/sys` from `mur`; a capsule's own [`interpreter_runtime`](containment.md#library-grant-reach) entry can name a `/sys` folder to read and run, never to write |
+| `advisory`, `unconfined` | As without the setting: the user's own cgroups, reachable as the user |
+
+The setup, with a `.service` that survives a reboot, is in
+[How to prepare a server to launch many capsules at once](../how-to/prepare-a-server-for-many-capsules.md#persistent-user-scope).
 
 ### Whether the I/O ceiling applied { #io-max-report }
 
