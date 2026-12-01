@@ -573,7 +573,8 @@ pub enum TableEnsured {
 /// Makes sure `~/.murmur/token_tables/` holds a shared table this `mur` trusts: leaves one that
 /// verifies, and otherwise builds `cl100k_base`, writes the table by rename under the write claim
 /// ([`write_shared_table_once`]) and verifies what it wrote. `mur install` and `mur precompile`
-/// call it.
+/// call it. Whenever it finds a table that verifies, it also removes the stale staged files a
+/// killed writer left ([`remove_orphan_staged_files`]).
 ///
 /// While another live process holds the claim, polls every 100 ms until that process's file
 /// verifies or the claim can be taken, for at most [`LOCK_EXPIRY`] plus 10 seconds: a claim older
@@ -597,8 +598,12 @@ pub fn ensure_shared_table() -> Result<TableEnsured, String> {
         )
     })?;
     let path = shared_table_path(&murmur_home);
+    let already_present = || {
+        remove_orphan_staged_files(&path);
+        Ok(TableEnsured::AlreadyPresent)
+    };
     if MappedTable::open(&path).is_ok() {
-        return Ok(TableEnsured::AlreadyPresent);
+        return already_present();
     }
     let bpe = tiktoken_rs::cl100k_base()
         .map_err(|err| failed(&path.display(), format!("cl100k_base did not build: {err}")))?;
@@ -606,7 +611,7 @@ pub fn ensure_shared_table() -> Result<TableEnsured, String> {
     loop {
         match write_shared_table_once(&path, || table_bytes_from(&bpe)) {
             Ok(SharedWrite::Written) => return Ok(TableEnsured::Written),
-            Ok(SharedWrite::AlreadyPresent) => return Ok(TableEnsured::AlreadyPresent),
+            Ok(SharedWrite::AlreadyPresent) => return already_present(),
             Ok(SharedWrite::LeftToOwner { pid }) => {
                 if Instant::now() >= deadline {
                     return Err(failed(
@@ -619,7 +624,7 @@ pub fn ensure_shared_table() -> Result<TableEnsured, String> {
                 }
                 std::thread::sleep(Duration::from_millis(100));
                 if MappedTable::open(&path).is_ok() {
-                    return Ok(TableEnsured::AlreadyPresent);
+                    return already_present();
                 }
             }
             Err(cause) => return Err(failed(&path.display(), cause)),
@@ -627,36 +632,141 @@ pub fn ensure_shared_table() -> Result<TableEnsured, String> {
     }
 }
 
-/// Holds `path`'s `token_tables/` directory owner-only, creating it, and refuses a symlinked or
-/// foreign one.
-fn hold_table_dir(path: &Path) -> Result<(), String> {
-    let dir = path
+/// Makes `table`'s `token_tables/` directory usable for a write without changing it: creates it
+/// at `0700` when it is missing, and otherwise requires a real directory of this euid with no
+/// permission bit beyond `0700` that this process can create entries in. Never changes the mode
+/// of a directory that exists, never empties one and never follows a symlink: a directory it
+/// refuses is left exactly as it is, and the caller counts with tables built in process.
+///
+/// Only the last level is created: `~/.murmur` exists on every caller's path. The mode is given
+/// to `mkdir`, which the umask can only narrow. As root, `access(2)` reports a `0500` directory
+/// writable, so root writes the table into it, still without changing its mode.
+pub(crate) fn prepare_table_dir(table: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = table
         .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    let murmur_home = dir
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", dir.display()))?;
-    let name = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(TOKEN_TABLES_DIR);
-    crate::murmur_home::private_subdir(murmur_home, name, true, |_| false)
-        .map(drop)
-        .ok_or_else(|| {
-            format!(
-                "{} is not a directory of yours that can be held at mode 0700",
-                dir.display()
-            )
-        })
+        .ok_or_else(|| format!("{} has no parent directory", table.display()))?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new()
+                .mode(crate::murmur_home::MURMUR_HOME_DIR_MODE)
+                .create(dir)
+            {
+                Ok(()) => {}
+                // A concurrent creator made it first; it is judged below like any other.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(format!("{}: {err}", dir.display())),
+            }
+        }
+        Err(err) => return Err(format!("{}: {err}", dir.display())),
+    }
+    if !crate::murmur_home::held_private(dir) {
+        return Err(format!(
+            "{} is not a directory of yours at mode 0700 or narrower; it is left as it is",
+            dir.display()
+        ));
+    }
+    rustix::fs::access(
+        dir,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    )
+    .map_err(|errno| {
+        format!(
+            "{} cannot be written ({}); it is left as it is",
+            dir.display(),
+            std::io::Error::from(errno)
+        )
+    })
+}
+
+/// The first shared-table write this process could not make, until [`take_write_failure`] hands
+/// it out. `noted` stays set once anything was noted, so a later failure is never reported.
+struct WriteFailure {
+    noted: bool,
+    failure: Option<(PathBuf, String)>,
+}
+
+static WRITE_FAILURE: std::sync::Mutex<WriteFailure> = std::sync::Mutex::new(WriteFailure {
+    noted: false,
+    failure: None,
+});
+
+/// Notes that this process could not write the shared table at `path`, for `cause`, a line naming
+/// the path. Only the first failure a process notes is kept; the session's trace reports it as
+/// `token_table_unwritten` ([`take_write_failure`]). Prints nothing.
+pub(crate) fn note_write_failure(path: &Path, cause: String) {
+    let mut slot = WRITE_FAILURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !slot.noted {
+        slot.noted = true;
+        slot.failure = Some((path.to_path_buf(), cause.replace(['\r', '\n'], " ")));
+    }
+}
+
+/// The failure [`note_write_failure`] kept, the first time it is asked for after the note; `None`
+/// on every other call, so a process reports it at most once.
+pub(crate) fn take_write_failure() -> Option<(PathBuf, String)> {
+    WRITE_FAILURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .failure
+        .take()
+}
+
+/// The staged file this process's [`write_shared_table_once`] is writing, between its creation
+/// and its rename, for [`remove_unfinished_staged_table`].
+static STAGED_TABLE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Registers a staged table file in [`STAGED_TABLE`] and clears the registration on drop, while it
+/// still names that file.
+struct RegisteredStage(PathBuf);
+
+impl RegisteredStage {
+    fn new(temp: &Path) -> Self {
+        *STAGED_TABLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(temp.to_path_buf());
+        Self(temp.to_path_buf())
+    }
+}
+
+impl Drop for RegisteredStage {
+    fn drop(&mut self) {
+        let mut registered = STAGED_TABLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registered.as_deref() == Some(self.0.as_path()) {
+            *registered = None;
+        }
+    }
+}
+
+/// Removes the staged table file this process is still writing or has not yet renamed, if any,
+/// so a process that returns while its `cl100k-write` thread is mid-write leaves no staged file.
+/// That write's rename then fails, which is harmless in a process about to exit, and its lock is
+/// left for the next claimer to take over ([`TableWriteLock::claim`]). Never touches the table or
+/// the lock.
+pub(crate) fn remove_unfinished_staged_table() {
+    let registered = STAGED_TABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(temp) = registered {
+        // `NotFound` means the rename or the guard got there first.
+        let _ = std::fs::remove_file(temp);
+    }
 }
 
 /// Writes `bytes` to the shared table `path` without the write claim, creating its
-/// `token_tables/` directory owner-only, by staging a new file and renaming it over the path, and
+/// `token_tables/` directory at `0700` when missing ([`prepare_table_dir`]), by staging a new file and renaming it over the path, and
 /// confirms the result verifies. Tests use it to stand in for another process's write; the
 /// runtime writes only through [`write_shared_table_once`].
 #[cfg(test)]
 pub(crate) fn write_shared_table(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    hold_table_dir(path)?;
+    prepare_table_dir(path)?;
     crate::murmur_home::write_private_file(path, bytes)?;
     MappedTable::open(path)
         .map(drop)
@@ -679,17 +789,21 @@ pub(crate) enum SharedWrite {
 /// Writes the shared table at `path` from `bytes()` unless another process is writing it, so
 /// that any number of processes starting at once on a host without the file write it once.
 ///
-/// In order: holds `token_tables/` owner-only; claims [`lock_path`] ([`TableWriteLock::claim`]),
+/// In order: prepares `token_tables/` without changing an existing one ([`prepare_table_dir`]);
+/// claims [`lock_path`] ([`TableWriteLock::claim`]),
 /// returning [`SharedWrite::LeftToOwner`] when a live process holds it; with the claim, returns
 /// [`SharedWrite::AlreadyPresent`] when the file now verifies; removes staged files a killed
 /// writer left ([`remove_orphan_staged_files`]); calls `bytes()`, stages the result at `0600`
 /// beside `path`, renames it over `path`, and verifies the file. The claim is released on every
 /// return. `bytes` is called only by the claim's holder.
+///
+/// The staged file is removed on every return before its rename, a panic included, and is
+/// registered for [`remove_unfinished_staged_table`] while it exists.
 pub(crate) fn write_shared_table_once(
     path: &Path,
     bytes: impl FnOnce() -> Vec<u8>,
 ) -> Result<SharedWrite, String> {
-    hold_table_dir(path)?;
+    prepare_table_dir(path)?;
     let _claim = match TableWriteLock::claim(path) {
         WriteClaim::Owned(lock) => lock,
         WriteClaim::HeldBy { pid } => return Ok(SharedWrite::LeftToOwner { pid }),
@@ -699,12 +813,16 @@ pub(crate) fn write_shared_table_once(
         return Ok(SharedWrite::AlreadyPresent);
     }
     remove_orphan_staged_files(path);
-    let staged = crate::retention::StagedRewrite::stage_with_mode(
-        path,
-        &bytes(),
-        Some(crate::murmur_home::PRIVATE_FILE_MODE),
-        crate::retention::Durability::Synced,
-    )?;
+    let bytes = bytes();
+    let mode = Some(crate::murmur_home::PRIVATE_FILE_MODE);
+    let (staged, mut file) = crate::retention::StagedRewrite::create(path, mode)?;
+    let _registered = RegisteredStage::new(staged.temp_path());
+    std::io::Write::write_all(&mut file, &bytes)
+        .map_err(|err| format!("{}: {err}", staged.temp_path().display()))?;
+    staged.finish(&file, mode, crate::retention::Durability::Synced)?;
+    drop(file);
+    #[cfg(test)]
+    panic_before_commit();
     #[cfg(test)]
     pause_before_commit();
     staged.commit()?;
@@ -713,17 +831,29 @@ pub(crate) fn write_shared_table_once(
         .map_err(|refusal| refusal.to_string())
 }
 
-/// Removes the files a writer killed between staging and renaming left beside `path`: regular
-/// files named `.<table file name>.<pid>.<nonce>.tmp`, as [`crate::retention::StagedRewrite`]
-/// names them, whose `<pid>` no longer runs. Called only by the claim's holder, so no live writer
-/// of this lock is mid-write; a staged file of a live process is left alone.
+/// How old a staged table file must be, by mtime in either direction from now, to be removed
+/// whatever its pid ([`remove_orphan_staged_files`]): no write takes this long, and a pid that
+/// was reused since its writer was killed would otherwise keep the file forever.
+pub(crate) const STAGED_ORPHAN_AGE: Duration = Duration::from_secs(3600);
+
+/// Removes the staged files a writer that died between staging and renaming left beside `path`:
+/// regular files of this euid named `.<table file name>.<pid>.<nonce>.tmp`, as
+/// [`crate::retention::StagedRewrite`] names them, whose `<pid>` is not this process and no
+/// longer runs, or whose mtime is more than [`STAGED_ORPHAN_AGE`] from now. A fresh staged file
+/// of a live process is never removed, so this is safe without the claim too. Called by the
+/// claim's holder before it writes, and by [`ensure_shared_table`] whenever it finds a table that
+/// verifies.
 fn remove_orphan_staged_files(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return;
     };
     let prefix = format!(".{name}.");
+    let euid = crate::murmur_home::current_euid();
+    let now = std::time::SystemTime::now();
     for (file, metadata) in crate::murmur_home::direct_files(dir) {
-        if !metadata.is_file() {
+        if !metadata.is_file() || metadata.uid() != euid {
             continue;
         }
         let pid = file
@@ -734,10 +864,17 @@ fn remove_orphan_staged_files(path: &Path) {
             .and_then(|rest| rest.split_once('.'))
             .filter(|(_, nonce)| !nonce.is_empty() && !nonce.contains('.'))
             .and_then(|(pid, _)| pid.parse::<u32>().ok());
-        if let Some(pid) = pid {
-            if pid != std::process::id() && !crate::running::pid_is_alive(pid) {
-                let _ = std::fs::remove_file(&file);
-            }
+        let Some(pid) = pid else {
+            continue;
+        };
+        let dead = pid != std::process::id() && !crate::running::pid_is_alive(pid);
+        let aged = metadata.modified().is_ok_and(|mtime| {
+            now.duration_since(mtime)
+                .unwrap_or_else(|ahead| ahead.duration())
+                > STAGED_ORPHAN_AGE
+        });
+        if dead || aged {
+            let _ = std::fs::remove_file(&file);
         }
     }
 }
@@ -1032,6 +1169,19 @@ pub(crate) const WRITE_GATE_ENV: &str = "MURMUR_TEST_TABLE_WRITE_GATE";
 /// mid-write.
 #[cfg(test)]
 pub(crate) const WRITE_PAUSE_ENV: &str = "MURMUR_TEST_TABLE_WRITE_PAUSE";
+
+/// `MURMUR_TEST_TABLE_WRITE_PANIC=1`: [`write_shared_table_once`] panics once its staged file is
+/// written, before the rename, so a test can unwind through a writer.
+#[cfg(test)]
+pub(crate) const WRITE_PANIC_ENV: &str = "MURMUR_TEST_TABLE_WRITE_PANIC";
+
+/// The [`WRITE_PANIC_ENV`] seam.
+#[cfg(test)]
+fn panic_before_commit() {
+    if std::env::var_os(WRITE_PANIC_ENV).is_some() {
+        panic!("{WRITE_PANIC_ENV} is set: panicking before the rename");
+    }
+}
 
 /// The [`WRITE_GATE_ENV`] seam.
 #[cfg(test)]
@@ -2096,5 +2246,487 @@ mod tests {
             lock_path(Path::new("/h/token_tables/cl100k-5935da441251caa2.bin")),
             PathBuf::from("/h/token_tables/cl100k-5935da441251caa2.bin.lock")
         );
+    }
+
+    /// Every entry of `dir`, with its size, sorted by name: no exception for the table.
+    fn entries_with_sizes(dir: &Path) -> Vec<(String, u64)> {
+        let mut entries: Vec<(String, u64)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                (entry.file_name().to_string_lossy().into_owned(), size)
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// What follows `prefix` in a child's stdout.
+    fn line_after<'a>(stdout: &'a str, prefix: &str) -> &'a str {
+        stdout
+            .lines()
+            .find_map(|line| line.split_once(prefix).map(|(_, rest)| rest))
+            .unwrap_or_else(|| panic!("no `{prefix}` line in\n{stdout}"))
+    }
+
+    /// A staged file name for the table at `table`, as `StagedRewrite` names one for `pid`.
+    fn staged_name(table: &Path, pid: u32) -> String {
+        format!(
+            ".{}.{pid}.{}.tmp",
+            table.file_name().unwrap().to_string_lossy(),
+            uuid::Uuid::now_v7().simple()
+        )
+    }
+
+    /// The pid of a process that has exited and been reaped.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// A `sleep 60` child, killed on drop.
+    struct Sleeper(std::process::Child);
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether this test runs as root, for which `access(2)` reports a `0500` directory writable.
+    fn as_root(test: &str) -> bool {
+        let root = crate::murmur_home::current_euid() == 0;
+        if root {
+            say!("{test}: skipped, euid 0 can write a 0500 directory");
+        }
+        root
+    }
+
+    /// A write that fails partway, here at a 1 MiB file size limit, removes its staged file: the
+    /// table write, `ensure_shared_table` and `write_private_file` all leave nothing behind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_write_leaves_no_staged_file() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = token_tables_dir(home.path());
+        let stdout = run_child(
+            "token_table::tests::a_failed_write_leaves_no_staged_file_inner",
+            home.path(),
+        );
+        for prefix in [
+            "write_shared_table_once: ",
+            "ensure_shared_table: ",
+            "write_private_file: ",
+            "token_tables/ after three failed writes: ",
+        ] {
+            say!("{prefix}{}", line_after(&stdout, prefix));
+        }
+        assert_eq!(entries_with_sizes(&dir), Vec::<(String, u64)>::new());
+    }
+
+    /// Caps this process's file size at 1 MiB, with `SIGXFSZ` ignored so a write past it fails
+    /// with `EFBIG`; process-wide, which is why it runs only in this re-executed child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by a_failed_write_leaves_no_staged_file under a scratch HOME"]
+    #[allow(unsafe_code)]
+    fn a_failed_write_leaves_no_staged_file_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        // SAFETY: `SIG_IGN` installs no handler code, and this child runs only this test.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        rustix::process::setrlimit(
+            rustix::process::Resource::Fsize,
+            rustix::process::Rlimit {
+                current: Some(1 << 20),
+                maximum: Some(1 << 20),
+            },
+        )
+        .unwrap();
+        let path = launch_table_path().unwrap();
+        let dir = path.parent().unwrap().to_path_buf();
+        let none = Vec::<(String, u64)>::new();
+
+        let err = write_shared_table_once(&path, || table_bytes().to_vec()).unwrap_err();
+        say!("write_shared_table_once: Err({err})");
+        assert!(err.contains("File too large"), "{err}");
+        assert_eq!(
+            entries_with_sizes(&dir),
+            none,
+            "after write_shared_table_once"
+        );
+
+        let err = ensure_shared_table().unwrap_err();
+        say!("ensure_shared_table: Err({err})");
+        assert!(
+            err.starts_with("could not write the shared token table at"),
+            "{err}"
+        );
+        assert_eq!(entries_with_sizes(&dir), none, "after ensure_shared_table");
+
+        let err = crate::murmur_home::write_private_file(&dir.join("big"), &vec![0u8; 2 << 20])
+            .unwrap_err();
+        say!("write_private_file: Err({err})");
+        assert_eq!(entries_with_sizes(&dir), none, "after write_private_file");
+        say!(
+            "token_tables/ after three failed writes: {:?}",
+            entries_with_sizes(&dir)
+        );
+    }
+
+    /// A panic between staging and renaming unwinds through the writer's guards: no staged file,
+    /// no lock and no table remain.
+    #[test]
+    fn a_panicking_writer_leaves_no_staged_file() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = token_tables_dir(home.path());
+        let test = "token_table::tests::a_panicking_writer_leaves_no_staged_file_inner";
+        let stdout = crate::murmur_home::finish_with_home(
+            test,
+            crate::murmur_home::spawn_with_home(
+                test,
+                home.path(),
+                &[(WRITE_PANIC_ENV, std::ffi::OsStr::new("1"))],
+            ),
+        );
+        say!(
+            "writer unwound: {}",
+            line_after(&stdout, "writer unwound: ")
+        );
+        let left = entries_with_sizes(&dir);
+        say!("token_tables/ after the panic: {left:?}");
+        assert_eq!(left, Vec::<(String, u64)>::new());
+    }
+
+    #[test]
+    #[ignore = "run by a_panicking_writer_leaves_no_staged_file under a scratch HOME"]
+    fn a_panicking_writer_leaves_no_staged_file_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let path = launch_table_path().unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_shared_table_once(&path, || table_bytes().to_vec())
+        }));
+        let message = unwound
+            .as_ref()
+            .err()
+            .and_then(|payload| payload.downcast_ref::<String>().cloned());
+        say!("writer unwound: {message:?}");
+        assert!(unwound.is_err(), "the writer returned {unwound:?}");
+    }
+
+    /// A process that returns while its `cl100k-write` thread is between staging and renaming
+    /// removes the staged file on the way out, as `launch_session_handling_sigterm` does; the
+    /// lock it leaves is taken over by the next launch, which writes the table.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exit_mid_write_removes_the_staged_table() {
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        let dir = token_tables_dir(home.path());
+        let paused = home.path().join("paused");
+        let test = "token_table::tests::an_exit_mid_write_removes_the_staged_table_inner";
+        let child = crate::murmur_home::spawn_with_home(
+            test,
+            home.path(),
+            &[(WRITE_PAUSE_ENV, paused.as_os_str())],
+        );
+        wait_for_file(&paused);
+        let staged_prefix = format!(
+            ".{}.{}.",
+            table.file_name().unwrap().to_string_lossy(),
+            child.id()
+        );
+        let staged_while_paused: Vec<String> = leftovers(&dir)
+            .into_iter()
+            .filter(|name| name.starts_with(&staged_prefix) && name.ends_with(".tmp"))
+            .collect();
+        say!("staged while paused: {staged_while_paused:?}");
+        assert_eq!(staged_while_paused.len(), 1, "{:?}", leftovers(&dir));
+        std::fs::write(home.path().join("go"), b"").unwrap();
+        let stdout = crate::murmur_home::finish_with_home(test, child);
+        say!(
+            "{}",
+            line_after(&stdout, "removed the unfinished staged table")
+        );
+        let after_exit = leftovers(&dir);
+        say!("token_tables/ after the exit: {after_exit:?}");
+        assert!(
+            after_exit.iter().all(|name| !name.ends_with(".tmp")),
+            "{after_exit:?}"
+        );
+        assert!(!table.exists());
+
+        let stdout = run_child(LAUNCH, home.path());
+        say!(
+            "next launch: table write outcome: {}",
+            outcome_line(&stdout)
+        );
+        assert_eq!(outcome_line(&stdout), "Some(Ok(Written))");
+        assert_verified(&table);
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+    }
+
+    /// Counts, waits for the write to pause before its rename and for the parent's `go`, then
+    /// removes the unfinished staged file from the main thread and returns with the write thread
+    /// still asleep.
+    #[test]
+    #[ignore = "run by an_exit_mid_write_removes_the_staged_table under a scratch HOME"]
+    fn an_exit_mid_write_removes_the_staged_table_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let paused = PathBuf::from(std::env::var_os(WRITE_PAUSE_ENV).unwrap());
+        crate::agent::build_token_tables_in_background();
+        assert_eq!(crate::agent::count_tokens(PROBE), tiktoken_count(PROBE));
+        wait_for_file(&paused);
+        wait_for_file(&home.join("go"));
+        remove_unfinished_staged_table();
+        let table = launch_table_path().unwrap();
+        let staged: Vec<String> = std::fs::read_dir(table.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        say!("removed the unfinished staged table; staged files left: {staged:?}");
+        assert!(staged.is_empty(), "{staged:?}");
+    }
+
+    /// A staged file whose process is gone, or which is more than an hour old, is removed by the
+    /// next write and by `ensure_shared_table` finding the table present; a fresh staged file of
+    /// a live process and an unrelated file are kept.
+    #[test]
+    fn stale_staged_files_are_removed_and_live_ones_kept() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let table = scratch_table(home.path());
+        let dir = token_tables_dir(home.path());
+        let plant = |name: &str| {
+            let path = dir.join(name);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            path
+        };
+        let sleeper = Sleeper(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        );
+        let live = sleeper.0.id();
+        let dead_file = plant(&staged_name(&table, dead_pid()));
+        let live_file = plant(&staged_name(&table, live));
+        let aged_file = plant(&staged_name(&table, live));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&aged_file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+            .unwrap();
+        let notes = plant("notes.txt");
+
+        assert_eq!(
+            write_shared_table_once(&table, || table_bytes().to_vec()),
+            Ok(SharedWrite::Written)
+        );
+        say!(
+            "after the write: {:?}",
+            entries_with_sizes(&dir)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        );
+        assert!(!dead_file.exists(), "a dead writer's staged file was kept");
+        assert!(!aged_file.exists(), "a two-hour-old staged file was kept");
+        assert!(
+            live_file.exists(),
+            "a live writer's staged file was removed"
+        );
+        assert!(notes.exists());
+        assert_verified(&table);
+
+        std::fs::remove_file(&table).unwrap();
+        let first_dead = plant(&staged_name(&table, dead_pid()));
+        let stdout = run_child(
+            "token_table::tests::stale_staged_files_are_removed_and_live_ones_kept_inner",
+            home.path(),
+        );
+        say!("first ensure: {}", line_after(&stdout, "first ensure: "));
+        say!("second ensure: {}", line_after(&stdout, "second ensure: "));
+        assert!(!first_dead.exists());
+        assert!(
+            live_file.exists(),
+            "a live writer's staged file was removed"
+        );
+        assert!(notes.exists());
+        assert_verified(&table);
+        drop(sleeper);
+    }
+
+    /// The first `ensure_shared_table` writes the table; a dead writer's staged file planted
+    /// after it is removed by the second, which finds the table present.
+    #[test]
+    #[ignore = "run by stale_staged_files_are_removed_and_live_ones_kept under a scratch HOME"]
+    fn stale_staged_files_are_removed_and_live_ones_kept_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let table = launch_table_path().unwrap();
+        let first = ensure_shared_table();
+        say!("first ensure: {first:?}");
+        assert_eq!(first, Ok(TableEnsured::Written));
+        let planted = table
+            .parent()
+            .unwrap()
+            .join(staged_name(&table, dead_pid()));
+        std::fs::write(&planted, b"partial").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let second = ensure_shared_table();
+        say!(
+            "second ensure: {second:?}, dead writer's staged file planted after the write \
+             still there: {}",
+            planted.exists()
+        );
+        assert_eq!(second, Ok(TableEnsured::AlreadyPresent));
+        assert!(!planted.exists());
+    }
+
+    /// A launch whose `token_tables/` is `0500` counts with tables it builds, writes nothing,
+    /// notes the failure once, and leaves the directory `0500` and empty.
+    #[test]
+    fn a_read_only_token_tables_directory_is_left_read_only() {
+        let test = "a_read_only_token_tables_directory_is_left_read_only";
+        if as_root(test) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = token_tables_dir(home.path());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            run_child(
+                "token_table::tests::a_read_only_token_tables_directory_is_left_read_only_inner",
+                home.path(),
+            )
+        });
+        let mode = crate::murmur_home::mode_of(&dir);
+        let left = entries_with_sizes(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stdout = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let (outcome, source) = (outcome_line(&stdout), source_line(&stdout));
+        let (first, second) = (
+            line_after(&stdout, "first take: "),
+            line_after(&stdout, "second take: "),
+        );
+        say!("table write outcome: {outcome}");
+        say!("table source: {source}");
+        say!("first take: {first}");
+        say!("second take: {second}");
+        say!("token_tables/ mode {mode:o}, entries {left:?}");
+        assert_eq!(outcome, "None");
+        assert_eq!(source, "Some(Built)");
+        assert!(first.starts_with("Some("), "{first}");
+        assert!(first.contains("cannot be written"), "{first}");
+        assert!(first.contains("left as it is"), "{first}");
+        assert_eq!(second, "None");
+        assert_eq!(mode, 0o500);
+        assert_eq!(left, Vec::<(String, u64)>::new());
+    }
+
+    #[test]
+    #[ignore = "run by a_read_only_token_tables_directory_is_left_read_only under a scratch HOME"]
+    fn a_read_only_token_tables_directory_is_left_read_only_inner() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        crate::agent::build_token_tables_in_background();
+        assert_eq!(crate::agent::count_tokens(PROBE), tiktoken_count(PROBE));
+        crate::agent::join_table_write();
+        say!(
+            "table write outcome: {:?}",
+            crate::agent::table_write_outcome()
+        );
+        say!("table source: {:?}", crate::agent::token_table_source());
+        say!("first take: {:?}", take_write_failure());
+        say!("second take: {:?}", take_write_failure());
+    }
+
+    /// `prepare_table_dir`, through the table write, creates a missing `token_tables/` at `0700`
+    /// and never changes the mode of one that exists: a `0700` one is written into, a `0750` one
+    /// and a symlinked one are refused and left exactly as they were.
+    #[test]
+    fn an_existing_token_tables_mode_is_never_changed() {
+        let write = |table: &Path| write_shared_table_once(table, || table_bytes().to_vec());
+
+        // Missing: created at 0700 under umask 022, and written.
+        let home = tempfile::tempdir().unwrap();
+        let table = shared_table_path(home.path());
+        let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+        let written = write(&table);
+        rustix::process::umask(previous);
+        say!(
+            "missing: {written:?}, created at {:o}",
+            crate::murmur_home::mode_of(table.parent().unwrap())
+        );
+        assert_eq!(written, Ok(SharedWrite::Written));
+        assert_verified(&table);
+
+        // 0700: stays 0700, and written.
+        let home = tempfile::tempdir().unwrap();
+        let table = shared_table_path(home.path());
+        crate::murmur_home::wide_dir(table.parent().unwrap(), 0o700);
+        let written = write(&table);
+        say!(
+            "0700: {written:?}, mode after {:o}",
+            crate::murmur_home::mode_of(table.parent().unwrap())
+        );
+        assert_eq!(written, Ok(SharedWrite::Written));
+        assert_verified(&table);
+
+        // 0750 with a planted file: refused, mode and contents unchanged.
+        let home = tempfile::tempdir().unwrap();
+        let table = shared_table_path(home.path());
+        let dir = table.parent().unwrap();
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("planted"), b"planted").unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let refused = write(&table);
+        say!("0750: {refused:?}");
+        let cause = refused.unwrap_err();
+        assert!(cause.contains("left as it is"), "{cause}");
+        assert_eq!(crate::murmur_home::mode_of(dir), 0o750);
+        assert_eq!(
+            entries_with_sizes(dir),
+            vec![("planted".to_string(), 7)],
+            "the directory was changed"
+        );
+
+        // A symlink to a 0700 directory: refused, nothing written through it.
+        let home = tempfile::tempdir().unwrap();
+        let table = shared_table_path(home.path());
+        let real = home.path().join("real");
+        crate::murmur_home::wide_dir(&real, 0o700);
+        std::os::unix::fs::symlink(&real, table.parent().unwrap()).unwrap();
+        let refused = write(&table);
+        say!("symlink: {refused:?}");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(std::fs::symlink_metadata(table.parent().unwrap())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(crate::murmur_home::mode_of(&real), 0o700);
+        assert_eq!(entries_with_sizes(&real), Vec::<(String, u64)>::new());
     }
 }

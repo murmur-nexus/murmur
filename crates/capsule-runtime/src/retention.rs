@@ -724,16 +724,15 @@ pub(crate) struct StagedRewrite {
 }
 
 impl StagedRewrite {
-    /// Stage `contents` for `target`, with the staged file's mode set explicitly for a target whose
-    /// permissions are part of its contract. `None` leaves the mode to the process umask.
-    pub(crate) fn stage_with_mode(
+    /// Opens a new staged file beside `target`, named `.<target name>.<pid>.<nonce>.tmp`, and
+    /// returns its guard with the open file. The guard exists from the moment the file does, so
+    /// an error return or an unwinding panic before [`StagedRewrite::commit`] removes the file.
+    /// `mode` applies only on creation; `None` leaves it to the process umask.
+    pub(crate) fn create(
         target: &Path,
-        contents: &[u8],
         mode: Option<u32>,
-        durability: Durability,
-    ) -> Result<Self, String> {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    ) -> Result<(Self, std::fs::File), String> {
+        use std::os::unix::fs::OpenOptionsExt;
 
         let dir = target
             .parent()
@@ -752,36 +751,68 @@ impl StagedRewrite {
         if let Some(mode) = mode {
             options.mode(mode);
         }
-        let mut file = options
+        let file = options
             .open(&temp)
             .map_err(|err| format!("{}: {err}", temp.display()))?;
+        Ok((
+            Self {
+                target: target.to_path_buf(),
+                temp,
+                committed: false,
+            },
+            file,
+        ))
+    }
+
+    /// Stage `contents` for `target`, with the staged file's mode set explicitly for a target whose
+    /// permissions are part of its contract. `None` leaves the mode to the process umask. A write,
+    /// sync or mode change that fails removes the staged file before the error returns.
+    pub(crate) fn stage_with_mode(
+        target: &Path,
+        contents: &[u8],
+        mode: Option<u32>,
+        durability: Durability,
+    ) -> Result<Self, String> {
+        use std::io::Write;
+
+        let (staged, mut file) = Self::create(target, mode)?;
         file.write_all(contents)
-            .map_err(|err| format!("{}: {err}", temp.display()))?;
+            .map_err(|err| format!("{}: {err}", staged.temp.display()))?;
+        staged.finish(&file, mode, durability)?;
+        Ok(staged)
+    }
+
+    /// Forces a staged file written through `file` to disk under `durability`, and re-asserts
+    /// `mode` on it. An `Err` leaves the staged file to this guard's `Drop`.
+    pub(crate) fn finish(
+        &self,
+        file: &std::fs::File,
+        mode: Option<u32>,
+        durability: Durability,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+
         // The rename that commits the staged file is atomic for every reader of the page cache
         // either way. Across a power loss or kernel crash it is atomic only for bytes already on
         // disk: an unsynced staged file can leave the target name pointing at an empty or short
         // file, or at nothing.
         if durability == Durability::Synced {
             file.sync_all()
-                .map_err(|err| format!("{}: {err}", temp.display()))?;
+                .map_err(|err| format!("{}: {err}", self.temp.display()))?;
             #[cfg(test)]
-            journal::record_synced(target);
+            journal::record_synced(&self.target);
         }
         // Re-asserted after the write: `mode` on the open only applies when this call created the
         // file, and a mode that is part of the target's contract must hold for a staged file an
         // earlier run left behind too.
         if let Some(mode) = mode {
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))
-                .map_err(|err| format!("{}: {err}", temp.display()))?;
+            std::fs::set_permissions(&self.temp, std::fs::Permissions::from_mode(mode))
+                .map_err(|err| format!("{}: {err}", self.temp.display()))?;
         }
-        Ok(Self {
-            target: target.to_path_buf(),
-            temp,
-            committed: false,
-        })
+        Ok(())
     }
 
-    #[cfg(test)]
+    /// The staged file's path, which exists until the guard commits or drops.
     pub(crate) fn temp_path(&self) -> &Path {
         &self.temp
     }
@@ -1772,6 +1803,41 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
         let journal = take_staged_rewrite_journal();
         assert!(journal.synced.is_empty() && journal.committed.is_empty());
+    }
+
+    /// The staged file's guard exists from the moment the file is opened: a panic halfway
+    /// through the write removes it, and so does dropping a whole staged file uncommitted.
+    #[test]
+    fn a_staged_rewrite_is_removed_on_panic() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("table.bin");
+        let buffer = vec![0x5au8; 64 * 1024];
+
+        let unwound = std::panic::catch_unwind(|| {
+            let (_staged, mut file) = StagedRewrite::create(&target, Some(0o600)).unwrap();
+            file.write_all(&buffer[..buffer.len() / 2]).unwrap();
+            panic!("halfway through the staged write");
+        });
+        assert!(unwound.is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        let staged =
+            StagedRewrite::stage_with_mode(&target, &buffer, Some(0o600), Durability::Synced)
+                .unwrap();
+        assert!(staged.temp_path().exists());
+        drop(staged);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        #[allow(clippy::print_stdout)]
+        {
+            println!(
+                "after a panic mid-write and an uncommitted drop: {} entries in {}",
+                left.len(),
+                dir.path().display()
+            );
+        }
     }
 
     // ── Record pruning ───────────────────────────────────────────────────────

@@ -6044,7 +6044,10 @@ enum Counter {
 static CL100K: LazyLock<Counter> = LazyLock::new(load_counter);
 
 /// Maps the shared table when it verifies; otherwise builds `cl100k_base` here, exactly as
-/// tiktoken-rs does, and starts writing the shared file so the next process maps it.
+/// tiktoken-rs does, and starts writing the shared file so the next process maps it. A
+/// `token_tables/` directory this process cannot write ([`crate::token_table::prepare_table_dir`])
+/// starts no write: the failure is noted for the session's trace
+/// ([`crate::token_table::note_write_failure`]) and nothing is printed.
 fn load_counter() -> Counter {
     let path = crate::token_table::launch_table_path();
     if let Some(table) = path
@@ -6056,7 +6059,10 @@ fn load_counter() -> Counter {
     match tiktoken_rs::cl100k_base() {
         Ok(bpe) => {
             if let Some(path) = path {
-                write_shared_table_in_background(path);
+                match crate::token_table::prepare_table_dir(&path) {
+                    Ok(()) => write_shared_table_in_background(path),
+                    Err(cause) => crate::token_table::note_write_failure(&path, cause),
+                }
             }
             Counter::Built(bpe)
         }
@@ -6088,7 +6094,8 @@ pub(crate) const TABLE_WRITE_FINISH_BOUND: Duration = Duration::from_secs(10);
 /// has appeared at `path` since the initialiser looked, or when another process holds the write
 /// claim ([`crate::token_table::write_shared_table_once`]): this process then keeps counting with
 /// its own tables for the rest of its life, and the next process maps the other's file. The
-/// table's bytes are built only once this process holds the claim. A failed write is dropped: the
+/// table's bytes are built only once this process holds the claim. A failed write is noted for
+/// the session's trace ([`crate::token_table::note_write_failure`]) and nothing is printed: the
 /// next process builds in process and tries again. A process that owns the session waits for the
 /// thread at the session's end ([`finish_owned_table_write`]).
 fn write_shared_table_in_background(path: PathBuf) {
@@ -6121,6 +6128,9 @@ fn write_shared_table_in_background(path: PathBuf) {
                         crate::token_table::table_bytes_from(bpe)
                     })
                 };
+                if let Err(cause) = &outcome {
+                    crate::token_table::note_write_failure(&path, cause.clone());
+                }
                 record_table_write(outcome);
             });
         match spawned {

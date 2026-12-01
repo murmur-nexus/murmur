@@ -186,6 +186,51 @@ fn an_unwritable_token_table_fails_nothing() {
     );
 }
 
+/// A `token_tables/` the owner closed to `0500` is left closed and empty: `mur precompile` prints
+/// its one line and keeps its report and exit status.
+#[test]
+fn precompile_leaves_a_read_only_token_tables_directory_read_only() {
+    let files = Files::new();
+    let murmur_home = files.home.path().join(".murmur");
+    let dir = murmur_home.join("token_tables");
+    fs::create_dir_all(&dir).unwrap();
+    if fs::metadata(&dir).unwrap().uid() == 0 {
+        println!("skipped: euid 0 can write a 0500 directory");
+        return;
+    }
+    fs::set_permissions(&murmur_home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let output = files.precompile(&[&files.echo], true);
+    let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    let entries: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    println!("stderr: {stderr}");
+    println!("token_tables/ after: mode {mode:o}, entries {entries:?}");
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(json_report(&output)["artifacts"][0]["outcome"], "compiled");
+    let path = common::token_table_path(files.home.path());
+    let prefix = format!(
+        "could not write the shared token table at {}: ",
+        path.display()
+    );
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("shared token table"))
+        .collect();
+    let [line] = &lines[..] else {
+        panic!("expected one token table line, got {stderr:?}");
+    };
+    assert!(line.starts_with(&prefix), "{line}");
+    assert_eq!(mode, 0o500);
+    assert_eq!(entries, Vec::<String>::new());
+}
+
 #[test]
 fn every_file_is_reported_in_order_and_only_the_wasm_tool_is_stored() {
     let files = Files::new();
