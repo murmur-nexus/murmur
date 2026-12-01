@@ -1708,8 +1708,8 @@ These sessions keep their record whatever `trace.records` says:
 | A session [`mur eval run`](cli.md#mur-eval-run) launches | Each case is scored from its trace |
 
 A record that is kept is the one `full` writes, `logs/bootstrap.log` included, apart from
-`trace_records: "on_failure"`, the last field of `session_start` before `prev_hash`. It is chained and sealed with the rest of the line, so
-[`mur trace verify`](cli.md#mur-trace-verify) checks it the same way, and
+`trace_records: "on_failure"`, the last field of `session_start` before `prev_hash`. It is
+chained and sealed with the rest of the line, so [`mur trace verify`](cli.md#mur-trace-verify) checks it the same way, and
 [`mur trace show`](cli.md#mur-trace-show) prints `records:    on_failure`.
 
 What a kill leaves:

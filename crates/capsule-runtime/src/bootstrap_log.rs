@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use crate::workdir_fs::{WorkdirRoot, DEFAULT_FILE_MODE};
@@ -111,12 +111,6 @@ impl HeldBootstrapLog {
         if let Some(entry @ Held::Holding { .. }) = held.get_mut(&self.0.records_dir) {
             *entry = Held::Discarded;
         }
-    }
-
-    /// The records directory whose bootstrap log this holds.
-    #[must_use]
-    pub fn records_dir(&self) -> &Path {
-        &self.0.records_dir
     }
 }
 

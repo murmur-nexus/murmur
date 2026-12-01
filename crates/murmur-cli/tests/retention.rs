@@ -1628,6 +1628,11 @@ fn trace_records_on_failure_failure_keeps_the_full_record() {
             event_of(&full_events, "session_end")["exit_status"],
             "{case}"
         );
+        assert_ne!(
+            event_of(&events, "session_end")["exit_status"],
+            "ok",
+            "{case}"
+        );
         println!(
             "{case}: exit_status {}; entries {:?}; events {:?}",
             event_of(&events, "session_end")["exit_status"],
