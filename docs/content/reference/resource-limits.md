@@ -464,7 +464,9 @@ Where it sits among the routes, first that applies:
 | 3 | The persistent user scope `cgroup.user_scope` names | To confirm it, then one attach |
 | 4 | A transient scope of its own ([Platform behavior](#platform-behavior)) | One scope per launch |
 
-A launch that takes route 1 or 2 never asks about the unit and is never attached to it.
+A launch that takes route 1 or 2 is never attached to the unit. Its read-only questions about the
+unit go in the same batch as the route 1 and 2 questions, so they are asked unless the delegated
+parent passes check 6 by its owner alone.
 
 The unit's shape, which the setup `mur doctor` prints creates:
 
