@@ -73,14 +73,60 @@ pub(super) struct ParentFacts {
     pub own_controllers: String,
     /// The uid owning this process's own cgroup directory; `None` when it could not be read.
     pub own_owner: Option<u32>,
-    /// The pids this process's own `cgroup.procs` lists; `None` when it could not be read.
-    pub own_procs: Option<Vec<u32>>,
+    /// The pids this process's own `cgroup.procs` lists, read only when [`decide_own_scope`]
+    /// reaches S5.
+    pub own_procs: OwnProcs,
     /// What the systemd user manager answered about the parent; `None` when it was not asked
     /// ([`parent_to_ask`]).
     pub parent_unit: Option<UnitAnswer>,
     /// What the systemd user manager answered about this process's own cgroup; `None` when it was
     /// not asked ([`own_cgroup_to_ask`]).
     pub own_unit: Option<UnitAnswer>,
+}
+
+/// This process's own `cgroup.procs`: read at most once, and only when the own-scope check
+/// reaches S5. `None` inside means the file could not be read.
+///
+/// Under a delegated parent that cgroup is the launcher's, which lists every launch in flight;
+/// reading it walks all of their tasks under the kernel's global `css_set_lock`, so a launch that
+/// adopts the parent never reads it. Clones carry what was read; two values compare equal when
+/// both are unread or both read the same pids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct OwnProcs(OnceLock<Option<Vec<u32>>>);
+
+impl OwnProcs {
+    /// The pids, read from `path` with `read` on the first call; every later call returns that
+    /// first result and calls nothing.
+    fn get_or_read(
+        &self,
+        path: &Path,
+        read: impl FnOnce(&Path) -> Option<Vec<u32>>,
+    ) -> Option<&[u32]> {
+        self.0.get_or_init(|| read(path)).as_deref()
+    }
+
+    /// Pids taken as already read: `None` for a `cgroup.procs` that could not be read.
+    #[cfg(test)]
+    pub(super) fn known(pids: Option<Vec<u32>>) -> Self {
+        Self(OnceLock::from(pids))
+    }
+
+    /// Whether the pids have been read, or were given as [`Self::known`].
+    #[cfg(test)]
+    pub(super) fn is_read(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+/// The pids a `cgroup.procs` at `path` lists, skipping any token that is not one; `None` when it
+/// could not be read.
+fn read_own_procs(path: &Path) -> Option<Vec<u32>> {
+    std::fs::read_to_string(path).ok().map(|contents| {
+        contents
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .collect()
+    })
 }
 
 /// Whether a delegated parent was adopted. Decided at most once per process, by
@@ -341,11 +387,31 @@ pub(super) fn own_cgroup_to_ask(facts: &ParentFacts) -> Option<String> {
 /// controllers are [`required_controllers`]. The reason names no count of the other processes:
 /// it is printed on every launch, and a count of whatever else shares the cgroup would make a
 /// launch's output differ from one run to the next.
+///
+/// Only S5 reads `cgroup.procs`, through [`ParentFacts::own_procs`]: once per facts value, from the
+/// cgroup `facts.unified_path` names, however often the decision is asked.
 pub(super) fn decide_own_scope(
     facts: &ParentFacts,
     declares_io_limit: bool,
     own_pid: u32,
     companions: &[u32],
+) -> Result<PathBuf, (OwnScopeCheck, String)> {
+    decide_own_scope_reading(
+        facts,
+        declares_io_limit,
+        own_pid,
+        companions,
+        read_own_procs,
+    )
+}
+
+/// [`decide_own_scope`], with S5's pids read by `read` when they have not been read yet.
+fn decide_own_scope_reading(
+    facts: &ParentFacts,
+    declares_io_limit: bool,
+    own_pid: u32,
+    companions: &[u32],
+    read: impl FnOnce(&Path) -> Option<Vec<u32>>,
 ) -> Result<PathBuf, (OwnScopeCheck, String)> {
     let decline = |check: OwnScopeCheck, reason: String| Err((check, reason));
     let unified_path = match facts.unified_path.as_deref() {
@@ -386,7 +452,8 @@ pub(super) fn decide_own_scope(
             format!("the systemd user manager does not confirm mur's cgroup: {text}"),
         );
     }
-    let Some(procs) = facts.own_procs.as_deref() else {
+    let procs_file = under_mount(&facts.mount, unified_path).join("cgroup.procs");
+    let Some(procs) = facts.own_procs.get_or_read(&procs_file, read) else {
         return decline(
             OwnScopeCheck::Shared,
             "could not read mur's cgroup.procs".to_string(),
@@ -446,8 +513,10 @@ pub(super) fn directory_owner(path: &Path) -> Option<u32> {
 /// (the contents of `/proc/self/cgroup`, `None` when unreadable) parsed, and the cgroup
 /// directories of the cgroup2 hierarchy at `mount` read. The systemd user manager's answers are
 /// left unasked (`None`); [`super::host_setup::read_host_facts`] fills them. Needs no privilege;
-/// whatever cannot be read is recorded as absent, which fails the check that needs it. The two `/proc` reads are [`super::host_setup::read_host_facts`]'s, which every
-/// caller in a process shares.
+/// whatever cannot be read is recorded as absent, which fails the check that needs it. The two
+/// `/proc` reads are [`super::host_setup::read_host_facts`]'s, which every caller in a process
+/// shares. The own `cgroup.procs` is not read: [`ParentFacts::own_procs`] reads it when
+/// [`decide_own_scope`] reaches S5.
 pub(super) fn read_parent_facts_from(
     proc_self_cgroup: Option<&str>,
     mount: PathBuf,
@@ -464,7 +533,7 @@ pub(super) fn read_parent_facts_from(
         parent_subtree_control: String::new(),
         own_controllers: String::new(),
         own_owner: None,
-        own_procs: None,
+        own_procs: OwnProcs::default(),
         parent_unit: None,
         own_unit: None,
     };
@@ -473,14 +542,6 @@ pub(super) fn read_parent_facts_from(
     };
     let own = under_mount(&facts.mount, &unified_path);
     facts.own_owner = directory_owner(&own);
-    facts.own_procs = std::fs::read_to_string(own.join("cgroup.procs"))
-        .ok()
-        .map(|contents| {
-            contents
-                .split_whitespace()
-                .filter_map(|pid| pid.parse().ok())
-                .collect()
-        });
     let Some(parent_relative) = parent_of(&unified_path) else {
         return facts;
     };
@@ -663,24 +724,43 @@ pub(super) fn adopt(
     declares_io_limit: bool,
     companions: &[u32],
 ) -> ParentAdoption {
+    adopt_with(
+        facts,
+        declares_io_limit,
+        companions,
+        read_own_procs,
+        |record| {
+            if EXIT_RECORD.set(record).is_ok() {
+                register_exit_hook();
+            }
+        },
+    )
+}
+
+/// [`adopt`], with the own cgroup's pids read by `read` and the adopted parent's [`ExitRecord`]
+/// handed to `on_adopted`, which [`adopt`] records for the exit hook.
+fn adopt_with(
+    facts: &ParentFacts,
+    declares_io_limit: bool,
+    companions: &[u32],
+    read: impl FnOnce(&Path) -> Option<Vec<u32>>,
+    on_adopted: impl FnOnce(ExitRecord),
+) -> ParentAdoption {
     let pid = std::process::id();
     let parent_reason = match decide(facts, declares_io_limit) {
         Ok(parent) => match take_parent(&parent, pid) {
             Ok(own) => {
-                let record = ExitRecord {
+                on_adopted(ExitRecord {
                     pid,
                     own: own.clone(),
-                };
-                if EXIT_RECORD.set(record).is_ok() {
-                    register_exit_hook();
-                }
+                });
                 return ParentAdoption::Adopted(own);
             }
             Err(reason) => reason,
         },
         Err(reason) => reason,
     };
-    match decide_own_scope(facts, declares_io_limit, pid, companions) {
+    match decide_own_scope_reading(facts, declares_io_limit, pid, companions, read) {
         Ok(scope) => ParentAdoption::OwnScope(scope),
         Err(own) => ParentAdoption::Declined(combined_decline(&parent_reason, &own)),
     }
@@ -759,7 +839,7 @@ mod tests {
             parent_subtree_control: "cpu io memory pids".to_string(),
             own_controllers: "cpu io memory pids".to_string(),
             own_owner: Some(UID),
-            own_procs: Some(vec![std::process::id()]),
+            own_procs: OwnProcs::known(Some(vec![std::process::id()])),
             parent_unit: None,
             own_unit: None,
         }
@@ -1194,7 +1274,7 @@ mod tests {
         );
         // The guest workers are part of the launch.
         let with_workers = ParentFacts {
-            own_procs: Some(vec![std::process::id(), 7, 8]),
+            own_procs: OwnProcs::known(Some(vec![std::process::id(), 7, 8])),
             ..mur_in_user_scope()
         };
         assert!(decide_own_scope(&with_workers, false, std::process::id(), &[7, 8]).is_ok());
@@ -1267,7 +1347,7 @@ mod tests {
             ),
             (
                 ParentFacts {
-                    own_procs: Some(vec![pid, 1, 2]),
+                    own_procs: OwnProcs::known(Some(vec![pid, 1, 2])),
                     ..base.clone()
                 },
                 OwnScopeCheck::Shared,
@@ -1277,7 +1357,7 @@ mod tests {
             ),
             (
                 ParentFacts {
-                    own_procs: None,
+                    own_procs: OwnProcs::known(None),
                     ..base.clone()
                 },
                 OwnScopeCheck::Shared,
@@ -1329,7 +1409,7 @@ mod tests {
     fn the_user_managers_answer_is_checked_before_the_cgroup_is_shared() {
         // A terminal's scope: shared, and Delegate=no; named for the answer.
         let terminal = ParentFacts {
-            own_procs: Some(vec![std::process::id(), 1, 2, 3]),
+            own_procs: OwnProcs::known(Some(vec![std::process::id(), 1, 2, 3])),
             own_unit: Some(undelegated_unit(&scope_path())),
             ..mur_in_user_scope()
         };
@@ -1339,7 +1419,7 @@ mod tests {
         );
         // A delegated scope shared with another process: named for the sharing.
         let shared = ParentFacts {
-            own_procs: Some(vec![std::process::id(), 1]),
+            own_procs: OwnProcs::known(Some(vec![std::process::id(), 1])),
             ..mur_in_user_scope()
         };
         assert_eq!(
@@ -1356,7 +1436,7 @@ mod tests {
     #[test]
     fn the_decline_names_the_own_cgroup_only_past_s1_and_s2() {
         let shared = ParentFacts {
-            own_procs: Some(vec![std::process::id(), 1]),
+            own_procs: OwnProcs::known(Some(vec![std::process::id(), 1])),
             ..mur_in_user_scope()
         };
         let ParentAdoption::Declined(reason) = adopt(&shared, false, &[]) else {
@@ -1405,11 +1485,169 @@ mod tests {
             root.path().to_path_buf(),
             crate::murmur_home::current_euid(),
         );
-        assert_eq!(facts.own_procs, Some(vec![12, 34]));
+        assert!(!facts.own_procs.is_read());
+        assert_eq!(
+            facts
+                .own_procs
+                .get_or_read(&root.path().join("a/b/cgroup.procs"), read_own_procs),
+            Some(&[12, 34][..])
+        );
         assert_eq!(facts.own_owner, Some(crate::murmur_home::current_euid()));
         assert_eq!((facts.parent_unit, facts.own_unit), (None, None));
         let unreadable = read_parent_facts_from(Some("0::/gone\n"), root.path().to_path_buf(), 0);
-        assert_eq!((unreadable.own_procs, unreadable.own_owner), (None, None));
+        assert!(!unreadable.own_procs.is_read());
+        assert_eq!(
+            (
+                unreadable
+                    .own_procs
+                    .get_or_read(&root.path().join("gone/cgroup.procs"), read_own_procs),
+                unreadable.own_owner
+            ),
+            (None, None)
+        );
+    }
+
+    /// A reader that counts its calls and answers `pids`, for facts whose `cgroup.procs` must be
+    /// read at most once.
+    fn counting_reader(
+        calls: &std::cell::Cell<u32>,
+        pids: Option<Vec<u32>>,
+    ) -> impl FnOnce(&Path) -> Option<Vec<u32>> + '_ {
+        move |_| {
+            calls.set(calls.get() + 1);
+            pids
+        }
+    }
+
+    #[test]
+    fn an_adopted_parent_never_reads_its_own_cgroup_procs() {
+        let root = tempfile::TempDir::new().unwrap();
+        mkdirs(root.path(), "launcher");
+        std::fs::write(root.path().join("cgroup.type"), "domain\n").unwrap();
+        std::fs::write(
+            root.path().join("cgroup.subtree_control"),
+            "cpu io memory pids\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("launcher/cgroup.controllers"),
+            "cpu io memory pids\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("launcher/cgroup.procs"), "1\n2\n").unwrap();
+        let facts = read_parent_facts_from(
+            Some("0::/launcher\n"),
+            root.path().to_path_buf(),
+            crate::murmur_home::current_euid(),
+        );
+        let calls = std::cell::Cell::new(0);
+        let mut recorded = None;
+
+        let adoption = adopt_with(
+            &facts,
+            true,
+            &[],
+            counting_reader(&calls, Some(vec![1, 2])),
+            |record| recorded = Some(record),
+        );
+
+        let own = root.path().join(format!("murmur-{}-p", std::process::id()));
+        assert_eq!(adoption, ParentAdoption::Adopted(own.clone()));
+        assert_eq!(calls.get(), 0);
+        assert!(!facts.own_procs.is_read());
+        assert_eq!(recorded.map(|record| record.own), Some(own));
+    }
+
+    #[test]
+    fn a_declined_parent_reads_its_own_cgroup_procs_once() {
+        let pid = std::process::id();
+        let shared = |cause: &str| {
+            ParentAdoption::Declined(format!(
+                "{NOT_CONFIRMED}unit app.slice does not have Delegate=yes; mur's own cgroup was \
+                 not adopted either: {cause}"
+            ))
+        };
+        let holds_others = "mur's cgroup holds processes other than this launch, so it cannot \
+                            hand controllers to cgroups below it";
+        let cases = [
+            (
+                Some(vec![pid]),
+                ParentAdoption::OwnScope(PathBuf::from(format!("/sys/fs/cgroup{}", scope_path()))),
+            ),
+            (Some(vec![pid, 1]), shared(holds_others)),
+            (None, shared("could not read mur's cgroup.procs")),
+        ];
+        for (pids, expected) in cases {
+            let facts = ParentFacts {
+                own_procs: OwnProcs::default(),
+                ..mur_in_user_scope()
+            };
+            let calls = std::cell::Cell::new(0);
+            let adoption = adopt_with(
+                &facts,
+                false,
+                &[],
+                counting_reader(&calls, pids.clone()),
+                |_| panic!("the parent declines"),
+            );
+            assert_eq!(adoption, expected, "{pids:?}");
+            let again = decide_own_scope_reading(
+                &facts,
+                false,
+                pid,
+                &[],
+                counting_reader(&calls, Some(vec![pid])),
+            );
+            assert_eq!(again.is_ok(), pids == Some(vec![pid]), "{pids:?}");
+            assert_eq!(calls.get(), 1, "{pids:?}");
+            assert!(facts.own_procs.is_read());
+        }
+    }
+
+    #[test]
+    fn an_own_scope_declined_before_s5_reads_no_cgroup_procs() {
+        let s1 = ParentFacts {
+            grandparent_owner: Some(UID),
+            own_procs: OwnProcs::default(),
+            ..system_unit()
+        };
+        let s6 = ParentFacts {
+            own_unit: Some(undelegated_unit(&scope_path())),
+            own_procs: OwnProcs::default(),
+            ..mur_in_user_scope()
+        };
+        let calls = std::cell::Cell::new(0);
+
+        let s1_adoption = adopt_with(
+            &s1,
+            false,
+            &[],
+            counting_reader(&calls, Some(vec![1])),
+            |_| panic!("the parent declines"),
+        );
+        let s6_decision = decide_own_scope_reading(
+            &s6,
+            false,
+            std::process::id(),
+            &[],
+            counting_reader(&calls, Some(vec![1])),
+        );
+
+        assert_eq!(
+            s1_adoption,
+            ParentAdoption::Declined(NOT_A_BOUNDARY.to_string())
+        );
+        assert_eq!(
+            s6_decision,
+            Err((
+                OwnScopeCheck::NotConfirmed(Question::NotDelegated),
+                "the systemd user manager does not confirm mur's cgroup: unit run-u42.scope does \
+                 not have Delegate=yes"
+                    .to_string()
+            ))
+        );
+        assert_eq!(calls.get(), 0);
+        assert!(!s1.own_procs.is_read() && !s6.own_procs.is_read());
     }
 
     #[test]

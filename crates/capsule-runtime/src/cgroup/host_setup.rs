@@ -953,10 +953,13 @@ pub(super) fn diagnose_with(
         }),
         stale_cgroups: Vec::new(),
     };
-    let own_decision =
-        parent::decide_own_scope(parent_facts, declares_io_limit, own_pid, companions);
-    let delegated_scope = match (unified_path, decision.is_ok()) {
-        (Some(relative), false) => Some(DelegatedScopeReport {
+    // Asked only when the parent declines, the one route that reports or uses it: its S5 reads
+    // the own `cgroup.procs`, which an adopted parent's launch never reads.
+    let own_decision = decision
+        .is_err()
+        .then(|| parent::decide_own_scope(parent_facts, declares_io_limit, own_pid, companions));
+    let delegated_scope = match (unified_path, &own_decision) {
+        (Some(relative), Some(own_decision)) => Some(DelegatedScopeReport {
             path: Some(display_path(&parent::under_mount(
                 &parent_facts.mount,
                 relative,
@@ -967,7 +970,7 @@ pub(super) fn diagnose_with(
                 .as_ref()
                 .err()
                 .map(|(_, reason)| reason.clone()),
-            hint: hint_for(facts, declares_io_limit, &decision, &own_decision).map(str::to_string),
+            hint: hint_for(facts, declares_io_limit, &decision, own_decision).map(str::to_string),
             systemd_answer: parent::own_cgroup_to_ask(parent_facts).and_then(|relative| {
                 let answer = parent_facts.own_unit.as_ref()?;
                 Some(systemd_answer(answer, &relative, euid, &wanted))
@@ -991,7 +994,7 @@ pub(super) fn diagnose_with(
 
     let (scope_source, ready) = if decision.is_ok() {
         (ScopeSource::DelegatedParent, true)
-    } else if own_decision.is_ok() {
+    } else if own_decision.as_ref().is_some_and(Result::is_ok) {
         (ScopeSource::DelegatedScope, true)
     } else if let (true, Some(lacks)) = (facts.session_bus.reachable, &user_manager_lacks) {
         (ScopeSource::UserManager, lacks.is_empty())
@@ -3540,6 +3543,31 @@ mod tests {
     const OPEN_FILES_LINE: &str =
         "open files: 1024 (hard unlimited) \u{2014} below 65536, too few to launch many capsules \
          at once";
+
+    #[test]
+    fn the_report_reads_cgroup_procs_only_when_the_parent_is_declined() {
+        let root = FakeRoot::new();
+        delegated_root(&root, "memory pids cpu io\n", "memory pids cpu io\n");
+        root.file("/launcher", "cgroup.procs", "1\n2\n");
+        let adopted = root.facts(Some("/launcher"), uid(), root.no_bus());
+        let report = diagnose(&adopted, true);
+        assert_eq!(report.scope_source, ScopeSource::DelegatedParent);
+        assert!(!adopted.parent.own_procs.is_read());
+
+        let root = FakeRoot::new();
+        let (_, app, scope) = user_scope(&root, "cpu io memory pids\n", &[std::process::id()]);
+        let declined = answered(
+            root.facts(Some(&scope), uid(), root.bus()),
+            &[
+                (app.as_str(), unit_answer(&app, false)),
+                (scope.as_str(), unit_answer(&scope, true)),
+            ],
+        );
+        assert!(!declined.parent.own_procs.is_read());
+        let report = diagnose(&declined, true);
+        assert_eq!(report.scope_source, ScopeSource::DelegatedScope);
+        assert!(declined.parent.own_procs.is_read());
+    }
 
     #[test]
     fn mur_alone_in_a_delegated_user_scope_adopts_it() {
