@@ -1461,39 +1461,142 @@ fn failing_run(f: &Fixture, manifest: &Path, extra: &[&str]) -> (PathBuf, String
     (f.sessions_root().join(new[0]), stderr)
 }
 
+/// One `mur run` of `manifest` with `f`'s home and `--workdir`, in the background, its stdout and
+/// stderr going to `<name>.stdout` and `<name>.stderr` in `f`'s project directory.
+fn spawn_run(f: &Fixture, manifest: &Path, extra: &[&str], name: &str) -> std::process::Child {
+    let file =
+        |ext: &str| fs::File::create(f.project.path().join(format!("{name}.{ext}"))).unwrap();
+    std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .env("HOME", f.home.path())
+        .args([
+            "run",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--task",
+            TASK_TEXT,
+            "--workdir",
+            f.workdir.path().to_str().unwrap(),
+        ])
+        .args(extra)
+        .stdout(file("stdout"))
+        .stderr(file("stderr"))
+        .spawn()
+        .unwrap()
+}
+
+/// Waits until `f`'s provider has received more than `before` requests: the session has logged
+/// its installed tools, which it does before every first model call.
+fn await_provider_request(f: &Fixture, before: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while f._server.requests().len() <= before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no provider request within 120 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits up to 120 s for `child` to exit.
+fn await_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mur run did not exit within 120 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One run of `f`'s home and `--workdir` under `manifest`, sent one `SIGTERM` once its model call
+/// is in flight, returning its records directory and stderr. The run exits with an error.
+fn sigterm_run(f: &Fixture, manifest: &Path, extra: &[&str], name: &str) -> (PathBuf, String) {
+    let before = sessions(&f.sessions_root());
+    let requests = f._server.requests().len();
+    let mut child = spawn_run(f, manifest, extra, name);
+    await_provider_request(f, requests);
+    common::signal(child.id(), libc::SIGTERM);
+    let status = await_exit(&mut child);
+    let stderr = fs::read_to_string(f.project.path().join(format!("{name}.stderr"))).unwrap();
+    assert!(!status.success(), "{status}: {stderr}");
+    let after = sessions(&f.sessions_root());
+    let new: Vec<_> = after.iter().filter(|s| !before.contains(s)).collect();
+    assert_eq!(new.len(), 1, "{after:?}: {stderr}");
+    (f.sessions_root().join(new[0]), stderr)
+}
+
+/// A records directory's `logs/bootstrap.log`, with the session's id read as `<session>`: two
+/// sessions' logs differ by their ids.
+fn bootstrap_log_of(records: &Path) -> String {
+    let session_id = records.file_name().unwrap().to_str().unwrap();
+    fs::read_to_string(records.join("logs/bootstrap.log"))
+        .unwrap_or_else(|error| panic!("{}: {error}", records.display()))
+        .replace(session_id, "<session>")
+}
+
+/// How a failure case's runs end.
+enum Failure {
+    /// Each run fails on its own, with these extra `mur run` arguments.
+    OnItsOwn(Vec<&'static str>),
+    /// Each run is sent one `SIGTERM` while its model call is in flight.
+    Sigterm,
+}
+
 /// A run that fails under `on_failure` keeps the record a `full` run of the same failure keeps,
 /// plus `session_start.trace_records: "on_failure"`: the same entries, the same events, the same
-/// grant set and ending, sealed and verified. No `--output` file is written.
+/// grant set and ending, the same `logs/bootstrap.log`, sealed and verified. No `--output` file
+/// is written.
 #[test]
 fn trace_records_on_failure_failure_keeps_the_full_record() {
-    for (case, f, extra, error) in [
+    for (case, f, failure, error) in [
         (
             "failing provider body",
             Fixture::new(vec![FAILING_BODY.to_string(); 2], ON_FAILURE),
-            vec![],
+            Failure::OnItsOwn(vec![]),
             "scripted failure",
         ),
         (
             "deadline",
             Fixture::with_delay(responses(3), ON_FAILURE, Duration::from_secs(5)),
-            vec!["--deadline", "1"],
+            Failure::OnItsOwn(vec!["--deadline", "1"]),
             "E-RUN-053",
+        ),
+        (
+            "sigterm",
+            Fixture::with_delay(responses(3), ON_FAILURE, Duration::from_secs(5)),
+            Failure::Sigterm,
+            "SIGTERM received",
         ),
     ] {
         let full_manifest = sibling_manifest(&f, "full", "trace:\n  records: full\n");
-        if !extra.is_empty() {
+        if !matches!(&failure, Failure::OnItsOwn(extra) if extra.is_empty()) {
             // A run that succeeds first compiles the driver, so neither deadline run spends its
-            // one second compiling and both reach the task before the deadline cancels it. It
-            // succeeds under on_failure, so it leaves no record behind.
+            // one second compiling and both reach the task before the deadline cancels it, and
+            // neither signalled run is still compiling when its signal arrives. It succeeds
+            // under on_failure, so it leaves no record behind.
             f.run(&[]).success();
             assert!(sessions(&f.sessions_root()).is_empty(), "{case}");
         }
         let answer = f.project.path().join("answer.txt");
         let mut args: Vec<&str> = vec!["--output", answer.to_str().unwrap()];
-        args.extend(extra.iter().copied());
 
-        let (full, full_stderr) = failing_run(&f, &full_manifest, &args);
-        let (kept, stderr) = failing_run(&f, &f.manifest, &args);
+        let ((full, full_stderr), (kept, stderr)) = match &failure {
+            Failure::OnItsOwn(extra) => {
+                args.extend(extra.iter().copied());
+                (
+                    failing_run(&f, &full_manifest, &args),
+                    failing_run(&f, &f.manifest, &args),
+                )
+            }
+            Failure::Sigterm => (
+                sigterm_run(&f, &full_manifest, &args, "full"),
+                sigterm_run(&f, &f.manifest, &args, "on_failure"),
+            ),
+        };
         assert!(stderr.contains(error), "{case}: {stderr}");
         assert!(full_stderr.contains(error), "{case}: {full_stderr}");
         assert!(!answer.exists(), "{case}: no --output file on a failure");
@@ -1525,11 +1628,27 @@ fn trace_records_on_failure_failure_keeps_the_full_record() {
             event_of(&full_events, "session_end")["exit_status"],
             "{case}"
         );
+        assert_ne!(
+            event_of(&events, "session_end")["exit_status"],
+            "ok",
+            "{case}"
+        );
         println!(
             "{case}: exit_status {}; entries {:?}; events {:?}",
             event_of(&events, "session_end")["exit_status"],
             record_entries(&kept),
             types(&events)
+        );
+        let bootstrap = bootstrap_log_of(&kept);
+        let full_bootstrap = bootstrap_log_of(&full);
+        assert!(
+            bootstrap.contains("Installed tools (JSON):"),
+            "{case}: {bootstrap}"
+        );
+        assert_eq!(
+            bootstrap.lines().collect::<Vec<_>>(),
+            full_bootstrap.lines().collect::<Vec<_>>(),
+            "{case}"
         );
         assert_sealed_and_verified(&f, &kept);
         assert_sealed_and_verified(&f, &full);
@@ -1551,7 +1670,8 @@ fn trace_records_on_failure_failure_keeps_the_full_record() {
 }
 
 /// A run killed mid-session never reaches the removal: its record is on disk as written so far,
-/// saying `on_failure`, with the whole grant set and no `session_end`.
+/// saying `on_failure`, with the whole grant set and no `session_end`. The bootstrap lines it held
+/// in memory are lost with it: there is no `logs/bootstrap.log`.
 #[test]
 fn trace_records_on_failure_killed_keeps_the_record_so_far() {
     let f = Fixture::with_delay(responses(1), ON_FAILURE, Duration::from_secs(30));
@@ -1588,10 +1708,16 @@ fn trace_records_on_failure_killed_keeps_the_record_so_far() {
         );
         std::thread::sleep(Duration::from_millis(100));
     };
+    // Killed once the model call is in flight, after the session has logged its installed tools.
+    await_provider_request(&f, 0);
     common::signal(child.id(), libc::SIGKILL);
     child.wait().unwrap();
 
     assert!(records.is_dir(), "the killed session keeps its record");
+    assert!(
+        !records.join("logs/bootstrap.log").exists(),
+        "a killed run loses the bootstrap lines it held"
+    );
     assert_chain_kept(f.home.path(), &records);
     let events: Vec<Value> = fs::read_to_string(records.join("trace.jsonl"))
         .unwrap()
@@ -1606,6 +1732,103 @@ fn trace_records_on_failure_killed_keeps_the_record_so_far() {
         "{events:?}"
     );
     drop(f.project);
+}
+
+/// Under `on_failure` a run that succeeds never has a `logs/bootstrap.log`, at any moment from
+/// the creation of its records directory to its exit; under `full` the same run has one, holding
+/// the installed tools, while it is still live.
+#[test]
+fn trace_records_on_failure_success_never_writes_the_bootstrap_log() {
+    let f = Fixture::with_delay(responses(2), ON_FAILURE, Duration::from_secs(3));
+    let full_manifest = sibling_manifest(&f, "full", "trace:\n  records: full\n");
+    for (level, manifest) in [("full", &full_manifest), ("on_failure", &f.manifest)] {
+        let root = f.sessions_root();
+        let before = sessions(&root);
+        let mut child = spawn_run(&f, manifest, &[], level);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let mut started = false;
+        let mut seen_live: Option<String> = None;
+        let status = loop {
+            let running = child.try_wait().unwrap();
+            for name in sessions(&root).iter().filter(|s| !before.contains(s)) {
+                let dir = root.join(name);
+                started |= fs::read_to_string(dir.join("trace.jsonl"))
+                    .is_ok_and(|trace| trace.contains("\"event_type\":\"session_start\""));
+                if running.is_none() {
+                    if let Ok(log) = fs::read_to_string(dir.join("logs/bootstrap.log")) {
+                        seen_live = Some(log);
+                    }
+                }
+            }
+            if let Some(status) = running {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{level}: no exit within 120 s"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let stderr = fs::read_to_string(f.project.path().join(format!("{level}.stderr"))).unwrap();
+        assert!(status.success(), "{level}: {status}: {stderr}");
+        assert!(
+            started,
+            "{level}: session_start was seen while the run was live"
+        );
+        if level == "full" {
+            let log = seen_live.unwrap_or_else(|| panic!("full: no bootstrap.log while live"));
+            assert!(log.contains("Installed tools (JSON):"), "full: {log}");
+        } else {
+            assert_eq!(seen_live, None, "on_failure: bootstrap.log while live");
+            assert_eq!(sessions(&root), before, "on_failure: no ses_* remains");
+        }
+    }
+}
+
+/// `full`, `light` and no `trace.records` write `logs/bootstrap.log` in a run that succeeds, with
+/// the installed tools in it.
+#[test]
+fn trace_records_full_and_light_write_the_bootstrap_log() {
+    for blocks in [
+        "",
+        "trace:\n  records: full\n",
+        "trace:\n  records: light\n",
+    ] {
+        let f = Fixture::new(responses(1), blocks);
+        f.run(&[]).success();
+        let records = only_session(&f);
+        let log = bootstrap_log_of(&records);
+        assert!(log.contains("Installed tools (JSON):"), "{blocks:?}: {log}");
+        drop(f.project);
+    }
+}
+
+/// A run that completes under `on_failure` but cannot deliver its `--output`, because the folder
+/// the file goes in was removed during the run, fails and keeps its record, `logs/bootstrap.log`
+/// included, in the plain and the `--json` branch of `mur run` alike.
+#[test]
+fn trace_records_on_failure_failed_delivery_writes_the_bootstrap_log() {
+    for extra in [&[][..], &["--json"][..]] {
+        let f = Fixture::with_delay(responses(1), ON_FAILURE, Duration::from_secs(2));
+        let out_dir = f.project.path().join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let answer = out_dir.join("answer.txt");
+        let mut args = vec!["--output", answer.to_str().unwrap()];
+        args.extend(extra.iter().copied());
+        let mut child = spawn_run(&f, &f.manifest, &args, "delivery");
+        await_provider_request(&f, 0);
+        fs::remove_dir(&out_dir).unwrap();
+        let status = await_exit(&mut child);
+        let stderr = fs::read_to_string(f.project.path().join("delivery.stderr")).unwrap();
+        assert!(!status.success(), "{extra:?}: {status}: {stderr}");
+        assert!(stderr.contains("E-IO-003"), "{extra:?}: {stderr}");
+        let records = only_session(&f);
+        let events = trace_events(&records);
+        assert_eq!(event_of(&events, "session_end")["exit_status"], "ok");
+        let log = bootstrap_log_of(&records);
+        assert!(log.contains("Installed tools (JSON):"), "{extra:?}: {log}");
+        drop(f.project);
+    }
 }
 
 /// Every entry beneath `dir`, relative to it, directories with a trailing `/`; nothing when

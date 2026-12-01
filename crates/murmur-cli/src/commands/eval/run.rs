@@ -1102,7 +1102,12 @@ fn run_one(
     let case_session_id = staged.session_id.clone();
 
     match launch_session(staged, |_| {}) {
-        Ok(_) => {}
+        // An eval run scores the session from its record and keeps it.
+        Ok(launched) => {
+            if let Some(held) = &launched.held_bootstrap_log {
+                held.write();
+            }
+        }
         Err(RuntimeError::CapsuleTrap(msg)) => {
             run.outcome = RunOutcome::LaunchFailed;
             capsule_runtime::report_eprintln!("    session trapped: {msg}");

@@ -1670,9 +1670,16 @@ mur run --manifest murmur.yaml --explain-scope --json | head -c -1 | sha256sum
 
 ##### Records only on failure { #trace-records-on-failure }
 
-`trace.records: on_failure` keeps a session's record only when the session went wrong. The session
-writes its full record while it runs. When a top-level `mur run` ends `status: ok`, `mur run`
-removes the record, so a launch that succeeds leaves nothing on disk except its `--output` file.
+`trace.records: on_failure` keeps a session's record only when the session went wrong. When a
+top-level `mur run` ends `status: ok`, `mur run` removes the record, so a launch that succeeds
+leaves nothing on disk except its `--output` file.
+
+While the session runs, its record is written as under `full`, with one exception:
+
+| File | `full` and `light` | `on_failure` |
+|---|---|---|
+| [`logs/bootstrap.log`](workdir.md#records-directory) | Written line by line, as each line happens | Its lines are held in memory and written in one go, as the file `full` writes, only when the record is kept. A run that succeeds never has the file. |
+| Every other file | Written as it happens | Written as it happens |
 
 What a `mur run` leaves on disk under each level, directories included:
 
@@ -1700,16 +1707,18 @@ These sessions keep their record whatever `trace.records` says:
 | A [formation](roster.md) member | The formation's trace view joins its members' records |
 | A session [`mur eval run`](cli.md#mur-eval-run) launches | Each case is scored from its trace |
 
-A record that is kept is the one `full` writes, apart from `trace_records: "on_failure"`, the last
-field of `session_start` before `prev_hash`. It is chained and sealed with the rest of the line, so
-[`mur trace verify`](cli.md#mur-trace-verify) checks it the same way, and
+A record that is kept is the one `full` writes, `logs/bootstrap.log` included, apart from
+`trace_records: "on_failure"`, the last field of `session_start` before `prev_hash`. It is
+chained and sealed with the rest of the line, so [`mur trace verify`](cli.md#mur-trace-verify) checks it the same way, and
 [`mur trace show`](cli.md#mur-trace-show) prints `records:    on_failure`.
 
 What a kill leaves:
 
 | The process is killed | What is left |
 |---|---|
-| Before the run ends (`SIGKILL`, a second `SIGTERM`, the teardown deadline, the host going down) | The record as written up to the kill, with `trace_records: "on_failure"` and no `session_end`. [`trace.sync`](#trace-sync) applies as under `full`. |
+| Before the run ends by `SIGKILL`, an out-of-memory kill of `mur`, `mur` crashing, or the host going down | The record as written up to the kill, with `trace_records: "on_failure"` and no `session_end`, and no `logs/bootstrap.log`. [`trace.sync`](#trace-sync) applies as under `full`. The warnings that also go to standard error reached it as they happened; the installed tool list and the other lines written only to `logs/bootstrap.log` are lost. |
+| Before the run ends by a second `SIGTERM` or the teardown deadline | The record as written up to the kill, with `trace_records: "on_failure"` and no `session_end`. `logs/bootstrap.log` is written before the process exits. [`trace.sync`](#trace-sync) applies as under `full`. |
+| By a single `SIGTERM`, [`mur stop`](cli.md#mur-stop) or `--deadline` | The whole record of a failed run, `logs/bootstrap.log` included: these end the session through its normal teardown. |
 | While the record is being removed | Part of the records directory. Its trace, while it is left, says `on_failure` and ends `exit_status: "ok"`: a record being discarded, not a lost one. |
 
 `mur run` removes, in this order, each by descriptor without following a link:

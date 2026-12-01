@@ -201,6 +201,7 @@ mod tests {
         ("agent.rs", include_str!("agent.rs")),
         ("agent/inventory.rs", include_str!("agent/inventory.rs")),
         ("agent/process.rs", include_str!("agent/process.rs")),
+        ("bootstrap_log.rs", include_str!("bootstrap_log.rs")),
         ("build_cache.rs", include_str!("build_cache.rs")),
         ("child_launch.rs", include_str!("child_launch.rs")),
         ("delegation.rs", include_str!("delegation.rs")),

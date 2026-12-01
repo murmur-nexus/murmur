@@ -795,6 +795,9 @@ pub struct StagedSession {
     /// How much of the records directory this session keeps, from the manifest's
     /// `trace.records` ([`murmur_artifact::TraceRecords::Full`] when absent).
     pub(crate) trace_records: murmur_artifact::TraceRecords,
+    /// The session's `logs/bootstrap.log`, held in memory since the records directory was
+    /// created: `Some` under `trace.records: on_failure`, until `launch` takes it.
+    pub(crate) held_bootstrap_log: Option<crate::bootstrap_log::HeldBootstrapLog>,
     /// Address the HTTP server is bound to (copied from StageRequest::bind_addr).
     pub(crate) bind_addr: String,
     /// Internal port from the manifest (copied from StageRequest::internal_port).
@@ -1012,6 +1015,13 @@ pub struct LaunchResult {
     /// formation member. The runtime removes nothing itself; a launcher that scores the session
     /// from its record (`mur eval run`) ignores it.
     pub discard_records_on_success: bool,
+    /// The session's `logs/bootstrap.log`, still held in memory: `Some` only for a
+    /// [`LaunchEnding::Completed`] launch with [`Self::discard_records_on_success`] set. Every
+    /// other launch has written the file already. A launcher that keeps the record calls
+    /// [`HeldBootstrapLog::write`](crate::HeldBootstrapLog::write); one that removes it calls
+    /// [`HeldBootstrapLog::discard`](crate::HeldBootstrapLog::discard) first. Dropping the last
+    /// clone with neither called writes the file.
+    pub held_bootstrap_log: Option<crate::HeldBootstrapLog>,
 }
 
 /// How a launch that reports no error ended. A launch whose task did not complete for any other
