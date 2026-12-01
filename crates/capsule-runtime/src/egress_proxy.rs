@@ -486,7 +486,7 @@ pub(crate) use linux::{start_egress_proxy, EgressProxyHandle};
 mod linux {
     use std::io;
     use std::net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -502,24 +502,83 @@ mod linux {
     const IO_TIMEOUT: Duration = Duration::from_secs(300);
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-    /// How often the accept/receive loops wake to notice a shutdown request. Only the *idle* path
-    /// pays it: the wait is a `poll(2)` on the socket, so an arriving connection is served with no
-    /// added latency.
-    const POLL_INTERVAL_MS: libc::c_int = 200;
+    /// The longest a listener thread's `poll(2)` waits before rechecking [`StopSignal`]'s flag.
+    ///
+    /// A session ends on the stop signal's wake, which returns every `poll` at once; this bound
+    /// only matters if a wake were ever missed, and is long enough that a session end taking this
+    /// long points at that rather than passing for an ordinary slow teardown.
+    const STOP_BACKSTOP_MS: libc::c_int = 5_000;
 
     /// Concurrent relayed connections one session will serve. A capsule that opens more has them
     /// closed immediately rather than growing the runtime's thread population without bound.
     const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 
+    /// The request that ends one proxy's listener threads, and the descriptor that wakes them.
+    ///
+    /// `wake` is an eventfd every listener thread polls beside its own socket. It is written once,
+    /// by [`StopSignal::request`], and never read, so its counter stays non-zero: every `poll` in
+    /// progress returns, and so does every `poll` that starts after the write, which is what makes
+    /// a lost wake impossible however the threads interleave with the request.
+    #[derive(Debug)]
+    pub(crate) struct StopSignal {
+        requested: AtomicBool,
+        wake: OwnedFd,
+    }
+
+    impl StopSignal {
+        /// Errors if the kernel refuses a new eventfd (the process or system descriptor limit).
+        ///
+        /// The eventfd is close-on-exec: capsule commands are spawned from this process, and the
+        /// descriptor must never reach one.
+        pub(crate) fn new() -> io::Result<Self> {
+            // SAFETY: `eventfd` takes two integers and returns a fresh descriptor or -1.
+            #[allow(unsafe_code)]
+            let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `raw` was just returned by a successful `eventfd` and nothing else owns it.
+            #[allow(unsafe_code)]
+            let wake = unsafe { OwnedFd::from_raw_fd(raw) };
+            Ok(Self {
+                requested: AtomicBool::new(false),
+                wake,
+            })
+        }
+
+        /// Sets the flag, then wakes every listener thread. The flag is stored first, so a thread
+        /// that returns from its `poll` on the wake always finds it set.
+        pub(crate) fn request(&self) {
+            self.requested.store(true, Ordering::SeqCst);
+            let one: u64 = 1;
+            // SAFETY: `wake` is the eventfd this struct owns; the buffer is an 8-byte local, the
+            // size an eventfd write takes. One write of 1 to a counter nothing drains cannot
+            // overflow it, and a failed write leaves `STOP_BACKSTOP_MS` as the bound on the stop.
+            #[allow(unsafe_code)]
+            let _ = unsafe {
+                libc::write(
+                    self.wake.as_raw_fd(),
+                    std::ptr::addr_of!(one).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
+
+        fn is_requested(&self) -> bool {
+            self.requested.load(Ordering::SeqCst)
+        }
+    }
+
     /// Live handle to one session's proxy.
     #[derive(Debug)]
     pub(crate) struct EgressProxyHandle {
-        stop: Arc<AtomicBool>,
+        stop: Arc<StopSignal>,
         threads: Vec<std::thread::JoinHandle<()>>,
     }
 
     impl EgressProxyHandle {
-        /// Stops accepting and joins the listener threads.
+        /// Stops accepting and joins the listener threads, which return from their `poll` on the
+        /// stop signal's wake rather than at a timeout.
         ///
         /// Called when the session ends, after its processes have been killed. In-flight relay
         /// threads are deliberately *not* joined: their capsule-side peer is already gone — a
@@ -527,7 +586,7 @@ mod linux {
         /// so each returns on its own next read, and blocking the session's end on them would
         /// trade a bounded wait for an unbounded one.
         pub(crate) fn shutdown(self) {
-            self.stop.store(true, Ordering::SeqCst);
+            self.stop.request();
             for thread in self.threads {
                 let _ = thread.join();
             }
@@ -553,7 +612,7 @@ mod linux {
             ));
         };
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(StopSignal::new()?);
         let resolved = Arc::new(ResolvedNames::default());
         let in_flight = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::with_capacity(sockets.len());
@@ -583,33 +642,47 @@ mod linux {
         Ok(EgressProxyHandle { stop, threads })
     }
 
-    /// Blocks until `fd` is readable or the interval elapses.
+    /// Blocks until `fd` is readable, `stop` is requested, or `STOP_BACKSTOP_MS` elapses.
     ///
-    /// A `poll(2)` rather than a non-blocking loop with a sleep: an arriving connection is served
-    /// with no added latency, and an idle proxy wakes five times a second only to ask whether the
-    /// session has ended.
-    fn wait_readable(fd: RawFd) -> bool {
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pollfd` is a live local and the count matches it; `poll` dereferences nothing
-        // else and cannot retain the pointer past the call.
+    /// True only when `fd` is readable and the stop signal's wake did not fire in the same `poll`:
+    /// a connection that arrives together with the stop request is left unaccepted. A failed
+    /// `poll` (`EINTR`) is false, and the caller's loop rechecks the flag. An idle proxy sleeps in
+    /// the kernel until a connection, a query or the session's end.
+    fn wait_readable(fd: RawFd, stop: &StopSignal) -> bool {
+        let mut polled = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `polled` is a live local array and the count is its length; `poll` dereferences
+        // nothing else and cannot retain the pointer past the call.
         #[allow(unsafe_code)]
-        let rc = unsafe { libc::poll(&mut pollfd, 1, POLL_INTERVAL_MS) };
-        rc > 0 && pollfd.revents & libc::POLLIN != 0
+        let rc = unsafe {
+            libc::poll(
+                polled.as_mut_ptr(),
+                polled.len() as libc::nfds_t,
+                STOP_BACKSTOP_MS,
+            )
+        };
+        rc > 0 && polled[0].revents & libc::POLLIN != 0 && polled[1].revents == 0
     }
 
     fn serve_tcp(
         listener: TcpListener,
         policy: EgressPolicy,
         resolved: Arc<ResolvedNames>,
-        stop: Arc<AtomicBool>,
+        stop: Arc<StopSignal>,
         in_flight: Arc<AtomicUsize>,
     ) {
-        while !stop.load(Ordering::SeqCst) {
-            if !wait_readable(listener.as_raw_fd()) {
+        while !stop.is_requested() {
+            if !wait_readable(listener.as_raw_fd(), &stop) {
                 continue;
             }
             let Ok((client, _)) = listener.accept() else {
@@ -719,8 +792,9 @@ mod linux {
     ///
     /// One query's lookup is a task on `crate::dns_resolver`'s runtime, which replies on the same
     /// socket when it finishes. That is what keeps a slow name off the critical path of every
-    /// other one, and what lets `EgressProxyHandle::shutdown` join this thread inside one poll
-    /// interval no matter how many lookups are still in flight — a task outliving the session it
+    /// other one, and what lets `EgressProxyHandle::shutdown` join this thread as soon as the stop
+    /// signal's wake returns its `poll`, no matter how many lookups are still in flight — a task
+    /// outliving the session it
     /// was started for writes its reply into a namespace that is already gone, which is a datagram
     /// nobody receives rather than a wait anybody pays for.
     ///
@@ -731,14 +805,14 @@ mod linux {
         socket: UdpSocket,
         policy: EgressPolicy,
         resolved: Arc<ResolvedNames>,
-        stop: Arc<AtomicBool>,
+        stop: Arc<StopSignal>,
         names: Option<DnsResolver>,
     ) {
         let socket = Arc::new(socket);
         let fd = socket.as_raw_fd();
         let mut buffer = vec![0u8; MAX_DNS_MESSAGE_BYTES];
-        while !stop.load(Ordering::SeqCst) {
-            if !wait_readable(fd) {
+        while !stop.is_requested() {
+            if !wait_readable(fd, &stop) {
                 continue;
             }
             let Some((len, peer, local)) = recv_query(fd, &mut buffer) else {
@@ -1337,7 +1411,7 @@ mod tests {
     // ---- the running DNS server ----
 
     /// Binds a loopback socket, runs [`linux::serve_dns`] over it against `upstream`, and returns
-    /// the address to send queries to, the stop flag and the server thread.
+    /// the address to send queries to, the stop signal and the server thread.
     ///
     /// A plain loopback socket carries no `IP_PKTINFO`, so `recv_query` reports no local address
     /// and `send_reply` sends without one — the path a namespace socket does not take, kept
@@ -1348,17 +1422,16 @@ mod tests {
         entries: &[&str],
     ) -> (
         std::net::SocketAddr,
-        Arc<std::sync::atomic::AtomicBool>,
+        Arc<linux::StopSignal>,
         std::thread::JoinHandle<()>,
     ) {
         use std::net::{Ipv4Addr, UdpSocket};
-        use std::sync::atomic::AtomicBool;
 
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = socket.local_addr().unwrap();
         let policy = policy(entries, &[]);
         let names = DnsResolver::from_config(upstream.config()).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(linux::StopSignal::new().unwrap());
         let thread = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
@@ -1425,7 +1498,7 @@ mod tests {
             "the blackholed name must answer at its deadline, {second:?}"
         );
 
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.request();
         thread.join().unwrap();
     }
 
@@ -1472,7 +1545,7 @@ mod tests {
             "no query the allowlist refuses may reach an upstream nameserver"
         );
 
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.request();
         thread.join().unwrap();
     }
 
@@ -1492,12 +1565,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         let started = Instant::now();
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.request();
         thread.join().unwrap();
         let waited = started.elapsed();
         assert!(
             waited < Duration::from_secs(1),
-            "teardown is bounded by the poll interval, not by the lookup deadline, {waited:?}"
+            "the stop signal's wake ends the receive loop without waiting on the lookup \
+             deadline, {waited:?}"
+        );
+    }
+
+    // ---- the running proxy ----
+
+    /// An idle proxy's listener threads sit in `poll` with nothing to read; `shutdown` must return
+    /// them on the stop signal's wake, not when the poll times out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn an_idle_proxy_shuts_down_without_waiting_out_its_poll() {
+        use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+        use std::os::fd::OwnedFd;
+
+        let mut durations = Vec::new();
+        for _ in 0..5 {
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let proxy = start_egress_proxy(
+                vec![OwnedFd::from(tcp), OwnedFd::from(udp)],
+                policy(&[], &[]),
+            )
+            .unwrap();
+            // Long enough for both listener threads to be parked in their first `poll`.
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            proxy.shutdown();
+            durations.push(started.elapsed());
+        }
+
+        let mut sorted = durations.clone();
+        sorted.sort();
+        let median = sorted[sorted.len() / 2];
+        println!("shutdown durations {durations:?}, median {median:?}");
+        assert!(
+            durations.iter().all(|took| *took < Duration::from_secs(1)),
+            "every shutdown must return inside 1 s, took {durations:?}"
+        );
+        assert!(
+            median < Duration::from_millis(100),
+            "an idle proxy's shutdown must not wait out a poll timeout, median {median:?} of \
+             {durations:?}"
         );
     }
 }
