@@ -703,6 +703,7 @@ pub(crate) fn write_shared_table_once(
         path,
         &bytes(),
         Some(crate::murmur_home::PRIVATE_FILE_MODE),
+        crate::retention::Durability::Synced,
     )?;
     #[cfg(test)]
     pause_before_commit();
