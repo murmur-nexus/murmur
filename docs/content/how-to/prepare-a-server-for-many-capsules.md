@@ -724,8 +724,9 @@ in flight on the 16-core `m7i.8xlarge`; [Step 4](#open-files) raises the limit.
 On the AWS `m7i.16xlarge` (64 vCPU, kernel 6.8, systemd 249) with a gp3 root volume of 200 GB at
 3,000 IOPS and 125 MB/s, ext4 with a 64 MB journal, the `mur` measured here synced its
 [running-capsule record](../reference/cli.md#running-capsule-records) to disk on every launch. It
-launched through a delegated parent at a launcher setting of 800, a mean of 491 actually in flight,
-4,000 launches per run and 3 runs per control:
+launched through a delegated parent at a launcher setting of 800, 4,000 launches per run and 3 runs
+per control. On the default volume that setting held a mean of 491 launches actually in flight; the
+mean was not measured for the other controls:
 
 | Control | Launches per second |
 |---|---|
