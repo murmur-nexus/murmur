@@ -207,6 +207,7 @@ section that explains it.
 | `W-RUN-018` | `mur doctor` runs alone in a delegated user scope of its own, one scope per launch, which does not survive a burst | [W-RUN-018](#w-run-018) |
 | `W-RUN-019` | `MURMUR_SUPERVISOR_WORKERS` is set to a value that is not a positive whole number | [W-RUN-019](#w-run-019) |
 | `W-RUN-020` | `mur doctor` found `cgroup.user_scope` set, and a launch here is not attached to the unit it names | [W-RUN-020](#w-run-020) |
+| `W-RUN-021` | `trace.timeline: true` could not append a session's line to `~/.murmur/records/timeline.jsonl` | [W-RUN-021](#w-run-021) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -4070,6 +4071,35 @@ setting, and prints one line on stderr naming the same reason:
 prints for its name, or remove `cgroup.user_scope` from `~/.murmur/config.yaml`. For a unit that is
 installed but fails a later check, the reason names what to change: `Delegate=yes`, the controllers
 the unit delegates or enables, its `cpu.weight`, or its `launches` leaf.
+
+### W-RUN-021 — the launch timeline line was not written { #w-run-021 }
+
+```text
+warning[W-RUN-021]: trace.timeline could not append the line for session ses_0192aaaa00007000800000000000cafe to /home/dev/.murmur/records/timeline.jsonl: No space left on device (os error 28) (https://docs.murmur.nexus/reference/diagnostics/#w-run-021)
+```
+
+**Fires when** a session of a capsule that sets
+[`trace.timeline: true`](manifest.md#trace-timeline) writes its `session_end` and cannot append
+its line to `~/.murmur/records/timeline.jsonl`. The cause follows the path:
+
+| Cause | Printed after the path |
+|---|---|
+| The records root cannot be opened | The error opening it |
+| `timeline.jsonl` is a link, not a regular file, or has more than one hard link | The refusal, naming `timeline.jsonl` |
+| The write failed: a full disk, a read-only file system | The write error |
+| The write was short | `short write: <n> of <m> bytes` |
+| The line would be longer than 1,024 bytes | `the line is <n> bytes, longer than the 1024-byte limit; nothing was written` |
+
+A failed rotation of a full file is named in parentheses only when the line could not be written
+afterwards. The warning goes to stderr once, from the session that failed.
+
+**What is left:** the session has no line in the timeline. Its outcome, exit status, stdout and
+record are unchanged: a successful `mur run` still removes its record, a failed one keeps it.
+
+**What to do:** free disk space, or make `~/.murmur/records` a directory you own and can write;
+replace a link or other entry at `~/.murmur/records/timeline.jsonl` with nothing, and the next
+session creates the file. A line over 1,024 bytes comes from a capsule name or version that long;
+shorten it.
 
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 

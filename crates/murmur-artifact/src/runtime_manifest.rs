@@ -1496,6 +1496,11 @@ pub struct TraceConfig {
     /// ends (`observability.eval`, a `filesystem.records` hook) is refused. Absent is
     /// [`TraceRecords::Full`].
     pub records: TraceRecords,
+    /// Whether each session appends one line of timestamps (start, first task start, answer,
+    /// exit status) to `~/.murmur/records/timeline.jsonl` when its `session_end` is written —
+    /// resolved from `trace.timeline`. Absent is `false`. `true` is accepted only beside
+    /// [`TraceRecords::OnFailure`]: `full` and `light` keep every timestamp in `trace.jsonl`.
+    pub timeline: bool,
 }
 
 /// The `trace.sync` setting: when a `trace.jsonl` line is on disk, so that it survives the host
@@ -2538,6 +2543,10 @@ struct RawTraceConfig {
     /// [`parse_trace_records`] and are refused naming the field, rather than read as absent.
     #[serde(default, deserialize_with = "present_yaml_value")]
     records: Option<serde_norway::Value>,
+    /// Untyped so a quoted string, an integer and `timeline:` with nothing under it reach
+    /// [`parse_trace_timeline`] and are refused naming the field, rather than read as absent.
+    #[serde(default, deserialize_with = "present_yaml_value")]
+    timeline: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3332,7 +3341,8 @@ impl RawBlock for RawObservabilityConfig {
 }
 
 impl RawBlock for RawTraceConfig {
-    const KNOWN_KEYS: &'static [&'static str] = &["capture", "retain", "sync", "records"];
+    const KNOWN_KEYS: &'static [&'static str] =
+        &["capture", "retain", "sync", "records", "timeline"];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
     }
@@ -4336,11 +4346,13 @@ impl RuntimeManifest {
                 let retain = parse_trace_retain(raw_trace.retain)?;
                 let sync = parse_trace_sync(raw_trace.sync)?;
                 let records = parse_trace_records(raw_trace.records)?;
+                let timeline = parse_trace_timeline(raw_trace.timeline, records)?;
                 Ok::<_, RuntimeManifestError>(TraceConfig {
                     capture,
                     retain,
                     sync,
                     records,
+                    timeline,
                 })
             })
             .transpose()?;
@@ -6865,6 +6877,41 @@ fn parse_trace_records(
     })
 }
 
+/// Resolves `trace.timeline`: a YAML boolean. Absent is `false`. Anything else — a quoted
+/// string, a number, `timeline:` with nothing under it, a block, a list — is refused naming the
+/// field. `true` beside any `records` level other than `on_failure` is refused too: `full` and
+/// `light` already keep every timestamp in the session's `trace.jsonl`.
+fn parse_trace_timeline(
+    raw: Option<serde_norway::Value>,
+    records: TraceRecords,
+) -> Result<bool, RuntimeManifestError> {
+    let invalid = |message: String| RuntimeManifestError::InvalidTraceConfig {
+        field: "trace.timeline".into(),
+        message,
+    };
+    let timeline = match raw {
+        None => false,
+        Some(serde_norway::Value::Bool(timeline)) => timeline,
+        Some(other) => {
+            let shown = match &other {
+                serde_norway::Value::Null => String::new(),
+                serde_norway::Value::String(text) => text.clone(),
+                serde_norway::Value::Number(number) => number.to_string(),
+                other => format!("{other:?}"),
+            };
+            return Err(invalid(format!("must be true or false; got '{shown}'")));
+        }
+    };
+    if timeline && !records.is_on_failure() {
+        return Err(invalid(format!(
+            "'true' needs 'trace.records: on_failure', but trace.records is '{}'; 'full' and \
+             'light' already keep every timestamp in the session's trace.jsonl",
+            records.as_str()
+        )));
+    }
+    Ok(timeline)
+}
+
 fn parse_context_retain(
     raw: Option<serde_norway::Value>,
 ) -> Result<Option<ContextRetainConfig>, RuntimeManifestError> {
@@ -7597,6 +7644,7 @@ mod tests {
                     retain: None,
                     sync: None,
                     records: TraceRecords::Full,
+                    timeline: false,
                 })
             );
         }
@@ -8074,6 +8122,7 @@ mod tests {
                 retain: None,
                 sync: None,
                 records: TraceRecords::Light,
+                timeline: false,
             })
         );
         assert!(manifest.unknown_keys.is_empty());
@@ -8109,6 +8158,109 @@ mod tests {
         assert_eq!(typo.len(), 1, "{typo:?}");
         assert_eq!(typo[0].0, "recrods");
         assert_eq!(typo[0].2.as_deref(), Some("records"));
+    }
+
+    // ── timeline ─────────────────────────────────────────────────────────────
+
+    fn trace_timeline_of(block: &str) -> Result<bool, RuntimeManifestError> {
+        RuntimeManifest::from_yaml_str(&format!("name: cap\nversion: 0.0.1\ntrace:\n{block}"))
+            .map(|manifest| manifest.trace.unwrap().timeline)
+    }
+
+    #[test]
+    fn trace_timeline_absent_or_false_is_false_at_every_level() {
+        for records in [
+            "",
+            "  records: full\n",
+            "  records: light\n",
+            "  records: on_failure\n",
+        ] {
+            assert!(
+                !trace_timeline_of(&format!("  capture: meta\n{records}")).unwrap(),
+                "{records:?} without timeline"
+            );
+            assert!(
+                !trace_timeline_of(&format!("{records}  timeline: false\n")).unwrap(),
+                "{records:?} with timeline: false"
+            );
+        }
+    }
+
+    #[test]
+    fn trace_timeline_true_beside_on_failure_is_true() {
+        let manifest = RuntimeManifest::from_yaml_str(
+            "name: cap\nversion: 0.0.1\ntrace:\n  records: on_failure\n  timeline: true\n",
+        )
+        .expect("timeline: true beside on_failure parses");
+        assert_eq!(
+            manifest.trace,
+            Some(TraceConfig {
+                capture: TraceCapture::Meta,
+                retain: None,
+                sync: None,
+                records: TraceRecords::OnFailure,
+                timeline: true,
+            })
+        );
+        assert!(
+            manifest.unknown_keys.is_empty(),
+            "{:?}",
+            manifest.unknown_keys
+        );
+    }
+
+    #[test]
+    fn trace_timeline_true_without_on_failure_is_refused_naming_the_level() {
+        for (records, level) in [
+            ("  records: full\n", "full"),
+            ("  records: light\n", "light"),
+            ("  capture: meta\n", "full"),
+        ] {
+            match trace_timeline_of(&format!("{records}  timeline: true\n")) {
+                Err(RuntimeManifestError::InvalidTraceConfig { field, message }) => {
+                    assert_eq!(field, "trace.timeline", "{records:?}");
+                    assert!(message.contains("on_failure"), "{records:?}: {message}");
+                    assert!(
+                        message.contains(&format!("trace.records is '{level}'")),
+                        "{records:?}: {message}"
+                    );
+                    assert!(message.contains("trace.jsonl"), "{records:?}: {message}");
+                }
+                other => panic!("{records:?}: expected a trace.timeline refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trace_timeline_refuses_anything_but_a_boolean() {
+        for (line, shown) in [
+            ("  timeline: yes-please\n", "got 'yes-please'"),
+            ("  timeline: \"true\"\n", "got 'true'"),
+            ("  timeline: 3\n", "got '3'"),
+            ("  timeline:\n", "got ''"),
+            ("  timeline:\n    on: true\n", "Mapping"),
+            ("  timeline: [true]\n", "Sequence"),
+        ] {
+            match trace_timeline_of(&format!("  records: on_failure\n{line}")) {
+                Err(RuntimeManifestError::InvalidTraceConfig { field, message }) => {
+                    assert_eq!(field, "trace.timeline", "{line:?}");
+                    assert!(
+                        message.contains("must be true or false"),
+                        "{line:?}: {message}"
+                    );
+                    assert!(message.contains(shown), "{line:?}: {message}");
+                }
+                other => panic!("{line:?}: expected a trace.timeline refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trace_timeline_is_a_known_key() {
+        assert!(unknown_keys_of(
+            "name: cap\nversion: 0.1.0\ntrace:\n  records: on_failure\n  timeline: false\n"
+        )
+        .is_empty());
     }
 
     #[test]

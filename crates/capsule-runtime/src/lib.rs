@@ -91,6 +91,7 @@ pub(crate) mod instruction_files;
 pub(crate) mod interpreter_runtime;
 pub(crate) mod keep_working;
 pub mod lanes;
+pub mod launch_timeline;
 pub mod lifeline;
 pub mod limits;
 pub mod mac_token;
@@ -199,6 +200,7 @@ pub use interpreter_runtime::{
 };
 // Both pass the same host facts cache, and `session_start.host_facts` reports what a launch kept.
 pub use host_facts::{HostFactsCache, HostFactsReason, HostFactsSource, HostFactsUse};
+pub use launch_timeline::{append_timeline_line, TimelineLine, TIMELINE_FILE};
 pub use murmur_home::{usable_murmur_home, HomeUnusable, HOME_UNUSABLE_HINT};
 pub use namespace_probe::{MountAttempt, MountAttemptError, MountStep, NamespaceReading};
 pub use network_namespace::{

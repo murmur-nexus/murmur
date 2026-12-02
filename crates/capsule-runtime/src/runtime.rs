@@ -4185,6 +4185,12 @@ pub fn stage_session(
         return Err(RuntimeError::WorkdirPathRefused { refusal });
     }
 
+    // `trace.timeline: true`: where `session_end` appends this session's timeline line.
+    let trace_timeline = if request.trace.as_ref().is_some_and(|trace| trace.timeline) {
+        Some(crate::records_dir::records_dir_root()?)
+    } else {
+        None
+    };
     Ok(StagedSession {
         session_id,
         created_workdirs: crate::retention::created_workdirs(
@@ -4266,6 +4272,7 @@ pub fn stage_session(
             .as_ref()
             .map(|t| t.records)
             .unwrap_or_default(),
+        trace_timeline,
         held_bootstrap_log,
         host_probe,
         provider_tool_terms,
@@ -5070,6 +5077,7 @@ fn launch(
         let trace_capture = staged.trace_capture;
         let trace_sync = staged.trace_sync;
         let trace_records = staged.trace_records;
+        let trace_timeline = staged.trace_timeline.clone();
         // Retention inputs, taken before `staged` and `run_config` are moved into the agent loop.
         // Both are `None` on a capsule that declared no `retain:` block, and `None` deletes
         // nothing, ever.
@@ -5123,6 +5131,7 @@ fn launch(
             })?;
             trace.set_trace_sync(trace_sync);
             trace.set_trace_records(trace_records);
+            trace.set_timeline(trace_timeline);
             trace.set_call_deadlines(call_deadlines.clone());
             trace.set_member_requests(member_requests.clone());
             trace.set_network_requests(network_requests.clone());
@@ -6473,6 +6482,7 @@ fn launch(
         })?;
     trace.set_trace_sync(staged.trace_sync);
     trace.set_trace_records(staged.trace_records);
+    trace.set_timeline(staged.trace_timeline.clone());
     trace.set_spend_ceilings(spend.session_ceiling(), spend.machine_ceiling());
     trace.set_credential_source("none");
     trace.set_gateways(session_gateway_records);

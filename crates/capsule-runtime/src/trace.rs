@@ -35,6 +35,15 @@ pub(crate) struct TraceWriter {
     trace_records: murmur_artifact::TraceRecords,
     /// The records directory the trace is in, which its seal is written beside.
     records_root: WorkdirRoot,
+    /// `~/.murmur/records` under `trace.timeline: true`, where `session_end` appends this
+    /// session's line to `timeline.jsonl`. Set by [`Self::set_timeline`]; `None` appends nothing.
+    timeline: Option<std::path::PathBuf>,
+    /// The `timestamp` of the first `session_start` line written: the line's `started_ms`.
+    first_session_start_ms: Option<u64>,
+    /// The `timestamp` of the first `task_start` line written: the line's `task_started_ms`.
+    first_task_start_ms: Option<u64>,
+    /// The `timestamp` of the last `task_end` line written: the line's `ended_ms`.
+    last_task_end_ms: Option<u64>,
     /// What the seal written after `session_end` covered, for the OTel session span.
     sealed_head: Option<crate::record_seal::SealedHead>,
     session_id: String,
@@ -3061,6 +3070,10 @@ impl TraceWriter {
             trace_sync: None,
             trace_records: murmur_artifact::TraceRecords::Full,
             records_root: records_root.clone(),
+            timeline: None,
+            first_session_start_ms: None,
+            first_task_start_ms: None,
+            last_task_end_ms: None,
             sealed_head: None,
             session_id,
             capsule_name,
@@ -3224,6 +3237,13 @@ impl TraceWriter {
     /// `session_start` is written.
     pub(crate) fn set_trace_records(&mut self, records: murmur_artifact::TraceRecords) {
         self.trace_records = records;
+    }
+
+    /// `trace.timeline`: the records root (`~/.murmur/records`) whose `timeline.jsonl` gets this
+    /// session's line when `session_end` is written, or `None` to append nothing. Called before
+    /// `session_start` is written.
+    pub(crate) fn set_timeline(&mut self, records_root: Option<std::path::PathBuf>) {
+        self.timeline = records_root;
     }
 
     /// Records what `control:` declares for `session_start.control`.
@@ -3395,12 +3415,13 @@ impl TraceWriter {
                     Some(self.trace_records.as_str()),
                 ),
             };
+        let timestamp = timestamp_ms();
         let event = SessionStartEvent {
             event_type: "session_start",
             event_id: self.session_event_id.clone(),
             parent_id: None,
             session_id: self.session_id.clone(),
-            timestamp: timestamp_ms(),
+            timestamp,
             capsule_name: self.capsule_name.clone(),
             capsule_version: self.capsule_version.clone(),
             model: self.model.clone(),
@@ -3451,6 +3472,7 @@ impl TraceWriter {
         };
         self.write_event(&event).await?;
         self.session_started = true;
+        self.first_session_start_ms.get_or_insert(timestamp);
         // A firing from before the session frame existed — an `on-stage` hook's — hangs off it.
         self.write_latched().await
     }
@@ -4406,12 +4428,13 @@ impl TraceWriter {
         self.task_event_id = Some(event_id.clone());
         self.turn_event_id = None;
 
+        let timestamp = timestamp_ms();
         let event = TaskStartEvent {
             event_type: "task_start",
             event_id: event_id.clone(),
             parent_id: self.session_parent(),
             session_id: self.session_id.clone(),
-            timestamp: timestamp_ms(),
+            timestamp,
             task_id: task_id.to_string(),
             context_id: context_id.to_string(),
             source: source.to_string(),
@@ -4427,7 +4450,9 @@ impl TraceWriter {
             reference_task_ids: reference_task_ids.to_vec(),
             attachments,
         };
-        self.write_event(&event).await
+        self.write_event(&event).await?;
+        self.first_task_start_ms.get_or_insert(timestamp);
+        Ok(())
     }
 
     pub(crate) async fn write_task_end(
@@ -4447,12 +4472,13 @@ impl TraceWriter {
             .map(|t| t.elapsed().as_millis().try_into().unwrap_or(u64::MAX))
             .unwrap_or(0);
 
+        let timestamp = timestamp_ms();
         let event = TaskEndEvent {
             event_type: "task_end",
             event_id: new_event_id(),
             parent_id: self.task_parent(),
             session_id: self.session_id.clone(),
-            timestamp: timestamp_ms(),
+            timestamp,
             task_id: task_id.to_string(),
             exit_status: exit_status.to_string(),
             duration_ms,
@@ -4483,7 +4509,9 @@ impl TraceWriter {
         if let Some(status) = &self.session_status {
             status.task_ended();
         }
-        self.write_event(&event).await
+        self.write_event(&event).await?;
+        self.last_task_end_ms = Some(timestamp);
+        Ok(())
     }
 
     /// Record that a person stopped this task, at the point the loop stopped.
@@ -5308,12 +5336,13 @@ impl TraceWriter {
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
+        let timestamp = timestamp_ms();
         let event = SessionEndEvent {
             event_type: "session_end",
             event_id: new_event_id(),
             parent_id: self.session_parent(),
             session_id: self.session_id.clone(),
-            timestamp: timestamp_ms(),
+            timestamp,
             total_turns: self.total_turns,
             total_input_tokens: self.total_input_tokens,
             total_output_tokens: self.total_output_tokens,
@@ -5330,7 +5359,35 @@ impl TraceWriter {
         self.session_ended = true;
         self.sealed_head =
             crate::record_seal::seal_session_end(&self.records_root, &self.session_id);
+        self.append_timeline_line(timestamp, exit_status);
         Ok(())
+    }
+
+    /// Appends this session's line to `timeline.jsonl` under `trace.timeline: true`. A failure
+    /// prints one `W-RUN-021` warning and changes nothing else: the session has ended, and its
+    /// outcome is not the timeline's to decide.
+    fn append_timeline_line(&self, session_end_ms: u64, exit_status: &str) {
+        let Some(records_root) = &self.timeline else {
+            return;
+        };
+        let line = crate::launch_timeline::TimelineLine {
+            session_id: self.session_id.clone(),
+            capsule_name: self.capsule_name.clone(),
+            capsule_version: self.capsule_version.clone(),
+            started_ms: self.first_session_start_ms.unwrap_or(session_end_ms),
+            task_started_ms: self.first_task_start_ms,
+            ended_ms: self.last_task_end_ms.unwrap_or(session_end_ms),
+            exit_status: exit_status.to_string(),
+        };
+        if let Err(error) = crate::launch_timeline::append_timeline_line(records_root, &line) {
+            crate::runtime_err!(
+                "warning[{code}]: trace.timeline could not append the line for session {id} to \
+                 {error} ({link})",
+                code = murmur_artifact::W_RUN_021,
+                id = self.session_id,
+                link = murmur_artifact::runtime_warning_link(murmur_artifact::W_RUN_021),
+            );
+        }
     }
 
     /// What the seal written after `session_end` covered: the `session_end` line's hash and
@@ -9982,6 +10039,156 @@ mod tests {
             "output must be present under capture: content"
         );
         assert_eq!(e["output_bytes"], 60);
+    }
+
+    fn timeline_lines(root: &Path) -> Vec<crate::launch_timeline::TimelineLine> {
+        std::fs::read_to_string(root.join(crate::launch_timeline::TIMELINE_FILE))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn timestamp_of(events: &[Value], event_type: &str) -> u64 {
+        events
+            .iter()
+            .find(|e| e["event_type"] == event_type)
+            .unwrap_or_else(|| panic!("no {event_type}"))["timestamp"]
+            .as_u64()
+            .unwrap()
+    }
+
+    /// The line's timestamps are the ones the trace carries — the same `timestamp_ms()` value
+    /// written into each event — and its names are `session_start`'s.
+    #[tokio::test]
+    async fn trace_timeline_line_carries_the_traced_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = tempfile::tempdir().unwrap();
+        let mut w = make_writer(dir.path()).await;
+        w.set_timeline(Some(timeline.path().to_path_buf()));
+        w.write_session_start(None, None, Vec::new()).await.unwrap();
+        w.write_task_start("tsk_1", "ctx_1", "a2a", event_provenance(), 3, &[], &[])
+            .await
+            .unwrap();
+        w.write_task_end("tsk_1", "ok", 0, Vec::new(), None, None)
+            .await
+            .unwrap();
+        w.write_session_end("ok").await.unwrap();
+
+        let events = read_events(dir.path());
+        let start = events
+            .iter()
+            .find(|e| e["event_type"] == "session_start")
+            .unwrap();
+        let lines = timeline_lines(timeline.path());
+        assert_eq!(
+            lines,
+            vec![crate::launch_timeline::TimelineLine {
+                session_id: start["session_id"].as_str().unwrap().to_string(),
+                capsule_name: start["capsule_name"].as_str().unwrap().to_string(),
+                capsule_version: start["capsule_version"].as_str().unwrap().to_string(),
+                started_ms: timestamp_of(&events, "session_start"),
+                task_started_ms: Some(timestamp_of(&events, "task_start")),
+                ended_ms: timestamp_of(&events, "task_end"),
+                exit_status: "ok".to_string(),
+            }]
+        );
+    }
+
+    /// With no task, `task_started_ms` is `null` and `ended_ms` is `session_end`'s timestamp.
+    #[tokio::test]
+    async fn trace_timeline_without_a_task_ends_at_session_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = tempfile::tempdir().unwrap();
+        let mut w = make_writer(dir.path()).await;
+        w.set_timeline(Some(timeline.path().to_path_buf()));
+        w.write_session_start(None, None, Vec::new()).await.unwrap();
+        w.write_session_end("failed").await.unwrap();
+
+        let events = read_events(dir.path());
+        let lines = timeline_lines(timeline.path());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].task_started_ms, None);
+        assert_eq!(lines[0].started_ms, timestamp_of(&events, "session_start"));
+        assert_eq!(lines[0].ended_ms, timestamp_of(&events, "session_end"));
+        assert_eq!(lines[0].exit_status, "failed");
+        let raw = std::fs::read_to_string(timeline.path().join("timeline.jsonl")).unwrap();
+        assert!(raw.contains("\"task_started_ms\":null"), "{raw}");
+    }
+
+    /// Without `set_timeline` nothing is written beside the trace or anywhere else.
+    #[tokio::test]
+    async fn trace_timeline_unset_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = make_writer(dir.path()).await;
+        w.write_session_start(None, None, Vec::new()).await.unwrap();
+        w.write_session_end("ok").await.unwrap();
+        assert!(!dir.path().join("timeline.jsonl").exists());
+        w.set_timeline(None);
+        w.write_session_end_if_not_ended("ok").await.unwrap();
+        assert!(!dir.path().join("timeline.jsonl").exists());
+    }
+
+    /// `session_ended` guards the fallback ending, so a session writes at most one line.
+    #[tokio::test]
+    async fn trace_timeline_session_end_if_not_ended_adds_no_second_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = tempfile::tempdir().unwrap();
+        let mut w = make_writer(dir.path()).await;
+        w.set_timeline(Some(timeline.path().to_path_buf()));
+        w.write_session_start(None, None, Vec::new()).await.unwrap();
+        w.write_session_end("ok").await.unwrap();
+        w.write_session_end_if_not_ended("failed").await.unwrap();
+        let lines = timeline_lines(timeline.path());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].exit_status, "ok");
+    }
+
+    /// A timeline that cannot be appended to does not fail the ending: `session_end` is written
+    /// and sealed as without it.
+    #[tokio::test]
+    async fn trace_timeline_unwritable_root_leaves_the_ending_ok() {
+        let timeline = tempfile::tempdir().unwrap();
+        // A directory where the file belongs: `open_append` refuses it.
+        std::fs::create_dir(timeline.path().join("timeline.jsonl")).unwrap();
+        let entries = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // The same session without a timeline: what the ending writes and seals on this host.
+        let control = tempfile::tempdir().unwrap();
+        let mut w = make_writer(control.path()).await;
+        w.write_session_start(None, None, Vec::new()).await.unwrap();
+        w.write_session_end("ok").await.unwrap();
+        let control_sealed = w.sealed_head().map(|head| head.key_id.is_some());
+        assert!(control_sealed.is_some());
+        for root in [
+            timeline.path().to_path_buf(),
+            timeline.path().join("absent"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = make_writer(dir.path()).await;
+            w.set_timeline(Some(root.clone()));
+            w.write_session_start(None, None, Vec::new()).await.unwrap();
+            w.write_session_end("ok")
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", root.display()));
+            let events = read_events(dir.path());
+            assert_eq!(events.last().unwrap()["event_type"], "session_end");
+            assert_eq!(
+                w.sealed_head().map(|head| head.key_id.is_some()),
+                control_sealed,
+                "{}",
+                root.display()
+            );
+            assert_eq!(entries(dir.path()), entries(control.path()));
+        }
+        assert!(timeline.path().join("timeline.jsonl").is_dir());
+        assert!(!timeline.path().join("absent").exists());
     }
 
     #[tokio::test]
