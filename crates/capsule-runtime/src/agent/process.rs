@@ -2429,7 +2429,7 @@ mod tests {
     }
 
     /// The process prompt with an empty `omit`, written out in full, with and without a manifest
-    /// prompt: what it was before `context.capsule_block` existed.
+    /// prompt: the standard process block.
     #[test]
     fn capsule_block_default_process_prompt_is_byte_identical() {
         let facts = process_facts(false);

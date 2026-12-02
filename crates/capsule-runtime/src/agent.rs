@@ -6795,8 +6795,7 @@ mod tests {
     }
 
     /// The standard block of a capsule declaring nothing optional, with no member and no prompt,
-    /// written out in full: an empty `omit` renders exactly what the block rendered before
-    /// `context.capsule_block` existed.
+    /// written out in full: an empty `omit` renders the standard block.
     #[test]
     fn capsule_block_default_is_byte_identical_for_a_capsule_declaring_nothing() {
         assert_eq!(
