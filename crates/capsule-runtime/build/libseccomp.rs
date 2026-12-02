@@ -124,7 +124,7 @@ pub fn missing_message() -> String {
 error: building mur from source needs the libseccomp development files, because mur links libseccomp.
 The C linker cannot find libseccomp.so. Install the package for your distribution, then build again:
 
-  Debian, Ubuntu                          sudo apt-get install libseccomp-dev
+  Debian, Ubuntu                          sudo apt-get update && sudo apt-get install libseccomp-dev
   Fedora, RHEL, Rocky Linux, AlmaLinux    sudo dnf install libseccomp-devel
   openSUSE                                sudo zypper install libseccomp-devel
   Arch Linux                              sudo pacman -S libseccomp
@@ -311,7 +311,7 @@ mod tests {
         for wanted in [
             "libseccomp development files",
             "cannot find libseccomp.so",
-            "sudo apt-get install libseccomp-dev",
+            "sudo apt-get update && sudo apt-get install libseccomp-dev",
             "sudo dnf install libseccomp-devel",
             "sudo zypper install libseccomp-devel",
             "sudo pacman -S libseccomp",
