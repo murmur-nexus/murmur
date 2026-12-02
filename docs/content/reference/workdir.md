@@ -251,6 +251,8 @@ session ends unless a `mur run` under
 
 ```
 ~/.murmur/records/                                0700
+├── timeline.jsonl                                0600, only under trace.timeline: true
+├── timeline.jsonl.<number>                       0600, its one previous generation
 └── <workdir root without its leading />/         0700, each level
     ├── evr_<32 hex>.json                         0600, one per mur eval run whose baseline ran here
     └── <session-id>/                             0700, created at staging, kept after the session
@@ -267,6 +269,12 @@ session ends unless a `mur run` under
         ├── home/                                 0700, created at staging
         └── children/<capsule>-<16 hex>/          0700
 ```
+
+`timeline.jsonl` and its previous generation sit directly under `~/.murmur/records`, beside the
+records groups. They are not a session's record: each holds one line of timestamps per ended
+session of a capsule that sets [`trace.timeline: true`](manifest.md#trace-timeline).
+[`mur trace sweep`](cli.md#mur-trace-sweep) and [`trace.retain`](manifest.md#trace-retain) never
+touch them, and `mur run` under `on_failure` never removes them.
 
 The **workdir root** names the group a session's directory sits in:
 

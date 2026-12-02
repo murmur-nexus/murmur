@@ -162,6 +162,13 @@ pub const W_RUN_019: &str = "W-RUN-019";
 /// instead.
 pub const W_RUN_020: &str = "W-RUN-020";
 
+/// A session under `trace.timeline: true` could not append its line to
+/// `~/.murmur/records/timeline.jsonl` when its `session_end` was written: the records root could
+/// not be opened, the file is a link or not a regular file, the write failed or was short (a full
+/// disk), or the line would be longer than 1,024 bytes. That session has no timeline line; its
+/// outcome, exit status and record are unchanged. Printed once, by the session that failed.
+pub const W_RUN_021: &str = "W-RUN-021";
+
 /// Builds the doc link for a `W-RUN-*` code, e.g. `.../diagnostics/#w-run-001`.
 pub fn runtime_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -178,7 +185,7 @@ mod tests {
         let codes = [
             W_RUN_001, W_RUN_002, W_RUN_003, W_RUN_004, W_RUN_007, W_RUN_008, W_RUN_009, W_RUN_010,
             W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016, W_RUN_017, W_RUN_018,
-            W_RUN_019, W_RUN_020,
+            W_RUN_019, W_RUN_020, W_RUN_021,
         ];
         for code in codes {
             assert!(code.starts_with("W-RUN-"), "malformed code: {code}");

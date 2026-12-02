@@ -36,7 +36,9 @@
 //! `out/result_<task-id>.txt` and `out/compaction-summaries.jsonl`, the commands' `tmp/` and
 //! `home/`, and `children/<capsule>-<16 hex>/`, each delegated child's work folder. None of them is
 //! a runtime write inside the work folder, so none is declared here; [`crate::runtime_dir`],
-//! [`crate::records_dir`] and [`crate::temp_dir`] describe them.
+//! [`crate::records_dir`] and [`crate::temp_dir`] describe them. Nor is
+//! `~/.murmur/records/timeline.jsonl`, the launch timeline [`crate::launch_timeline`] appends to
+//! beside every records directory.
 //!
 //! # Adding an entry
 //!
@@ -209,6 +211,7 @@ mod tests {
         ("detached.rs", include_str!("detached.rs")),
         ("hooks.rs", include_str!("hooks.rs")),
         ("instruction_files.rs", include_str!("instruction_files.rs")),
+        ("launch_timeline.rs", include_str!("launch_timeline.rs")),
         ("manifest_files.rs", include_str!("manifest_files.rs")),
         ("murmur_md.rs", include_str!("murmur_md.rs")),
         ("otel.rs", include_str!("otel.rs")),
@@ -268,6 +271,7 @@ mod tests {
         ),
         ("SEED_CACHE_DIR", crate::build_cache::SEED_CACHE_DIR),
         ("SEED_TARGET_DIR", crate::build_cache::SEED_TARGET_DIR),
+        ("TIMELINE_FILE", crate::launch_timeline::TIMELINE_FILE),
     ];
 
     /// Entry names the scanner resolves that are deliberately not declared, each with the reason.
@@ -467,6 +471,7 @@ mod tests {
         ".open_append(",
         ".create_dir_all(",
         ".set_dir_mode(",
+        ".rename_noreplace(",
     ];
 
     /// The relative-path argument of every [`HELPER_WRITES`] call in `source`, as source text.
@@ -646,6 +651,10 @@ mod tests {
         // hold the build cache seed (`build_cache.rs`).
         "session_home_root",
         "session_cache_root",
+        // `~/.murmur/records` itself, the parent of every session's records directory, which
+        // holds `timeline.jsonl` and its one previous generation (`launch_timeline.rs`). It is
+        // inside no records directory and no work folder, and no capsule command is granted it.
+        "timeline_root",
     ];
 
     /// Every entry the runtime writes into the runtime directory, with what it is. The files a

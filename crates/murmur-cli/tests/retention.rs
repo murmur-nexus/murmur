@@ -2105,3 +2105,409 @@ fn trace_records_on_failure_concurrent_launches_keep_exactly_the_failed_record()
         shared.assert_only_the_failed_record("both in flight");
     }
 }
+
+// ── trace.timeline ───────────────────────────────────────────────────────────
+
+const TIMELINE: &str = "trace:\n  records: on_failure\n  timeline: true\n";
+
+/// The keys of a timeline line, in wire order.
+const TIMELINE_KEYS: [&str; 7] = [
+    "session_id",
+    "capsule_name",
+    "capsule_version",
+    "started_ms",
+    "task_started_ms",
+    "ended_ms",
+    "exit_status",
+];
+
+/// `$HOME/.murmur/records/timeline.jsonl` of a test's scratch home.
+fn timeline_path(home: &Path) -> PathBuf {
+    records_root(home).join("timeline.jsonl")
+}
+
+/// Every line of the timeline, each checked to be a whole line holding exactly the seven keys in
+/// wire order.
+fn timeline_lines(home: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(timeline_path(home)).unwrap();
+    assert!(text.ends_with('\n'), "{text:?}");
+    let mut sorted_keys: Vec<String> = TIMELINE_KEYS.iter().map(|k| k.to_string()).collect();
+    sorted_keys.sort();
+    text.lines()
+        .map(|line| {
+            let mut last = 0;
+            for key in TIMELINE_KEYS {
+                let needle = format!("\"{key}\":");
+                let at = line[last..]
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("{key} missing or out of order in {line}"))
+                    + last;
+                last = at + needle.len();
+            }
+            let value: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(keys_of(&value), sorted_keys, "{line}");
+            value
+        })
+        .collect()
+}
+
+fn ms(line: &Value, key: &str) -> u64 {
+    line[key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{key} is not a number in {line}"))
+}
+
+/// The last event of `event_type` in a session's trace.
+fn last_event_of<'a>(events: &'a [Value], event_type: &str) -> Option<&'a Value> {
+    events
+        .iter()
+        .rev()
+        .find(|event| event["event_type"] == event_type)
+}
+
+/// One failing run of `f`'s home and `--workdir` under `manifest`: its records directory, stdout
+/// and stderr.
+fn failing_run_with_stdout(f: &Fixture, manifest: &Path) -> (PathBuf, String, String) {
+    let before = sessions(&f.sessions_root());
+    let assert = run_manifest(&f.home, manifest, f.workdir.path(), &[]).failure();
+    let stderr = stderr_of(&assert);
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let after = sessions(&f.sessions_root());
+    let new: Vec<_> = after.iter().filter(|s| !before.contains(s)).collect();
+    assert_eq!(new.len(), 1, "{after:?}: {stderr}");
+    (f.sessions_root().join(new[0]), stdout, stderr)
+}
+
+/// A successful `on_failure` run under `trace.timeline: true` leaves exactly one file beneath the
+/// records root, `timeline.jsonl`, holding one line for it; a second run adds one more line and
+/// still no directory.
+#[test]
+fn trace_timeline_success_leaves_one_line_and_no_session_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(responses(2), TIMELINE);
+    let mut ids = Vec::new();
+    for launch in 0..2 {
+        let answer = f.project.path().join(format!("answer-{launch}.txt"));
+        let assert = f.run(&["--output", answer.to_str().unwrap()]).success();
+        let stderr = stderr_of(&assert);
+        let stdout = stdout_of(assert);
+        assert!(stdout.contains("status:  ok"), "{stdout}");
+        assert!(!stderr.contains("W-RUN-021"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(&answer).unwrap().trim_end(),
+            format!("reply {launch}")
+        );
+        ids.push(session_id_of(&stdout));
+
+        assert_eq!(
+            below_records_root(f.home.path()),
+            (1, 0),
+            "launch {launch}: {:?}",
+            records_size(&records_root(f.home.path())).entries
+        );
+        assert_eq!(
+            records_size(&records_root(f.home.path())).entries,
+            ["timeline.jsonl"]
+        );
+        let lines = timeline_lines(f.home.path());
+        assert_eq!(lines.len(), launch + 1, "{lines:?}");
+        let line = &lines[launch];
+        assert_eq!(line["session_id"], ids[launch], "{line}");
+        assert_eq!(line["capsule_name"], CAPSULE_NAME, "{line}");
+        assert_eq!(line["capsule_version"], "0.1.0", "{line}");
+        assert_eq!(line["exit_status"], "ok", "{line}");
+        let (started, task_started, ended) = (
+            ms(line, "started_ms"),
+            ms(line, "task_started_ms"),
+            ms(line, "ended_ms"),
+        );
+        assert!(started <= task_started && task_started <= ended, "{line}");
+        println!(
+            "timeline line: {}",
+            fs::read_to_string(timeline_path(f.home.path()))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+        );
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert!(sessions(&f.sessions_root()).is_empty());
+    let mode = fs::metadata(timeline_path(f.home.path()))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    drop(f.project);
+}
+
+/// A failed run keeps the record it keeps without `trace.timeline` — the same entries, events and
+/// `session_start` keys, sealed and verified — and writes one line carrying its failure status
+/// and the trace's own timestamps.
+#[test]
+fn trace_timeline_failure_keeps_the_record_and_writes_its_status() {
+    let f = Fixture::new(vec![FAILING_BODY.to_string(); 4], TIMELINE);
+    let plain_manifest = sibling_manifest(&f, "plain", ON_FAILURE);
+    let (plain, _, plain_stderr) = failing_run_with_stdout(&f, &plain_manifest);
+    assert!(
+        !timeline_path(f.home.path()).exists(),
+        "a run without trace.timeline writes no line"
+    );
+    let (kept, stdout, stderr) = failing_run_with_stdout(&f, &f.manifest);
+    assert!(stderr.contains("scripted failure"), "{stderr}");
+    assert!(plain_stderr.contains("scripted failure"), "{plain_stderr}");
+    assert!(stdout.contains("status:  failed"), "{stdout}");
+    assert!(!stderr.contains("W-RUN-021"), "{stderr}");
+
+    assert_eq!(record_entries(&kept), record_entries(&plain));
+    let events = trace_events(&kept);
+    let plain_events = trace_events(&plain);
+    let types = |events: &[Value]| -> Vec<String> {
+        events
+            .iter()
+            .map(|e| e["event_type"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(types(&events), types(&plain_events));
+    let start = event_of(&events, "session_start");
+    assert_eq!(
+        keys_of(start),
+        keys_of(event_of(&plain_events, "session_start"))
+    );
+    assert_eq!(start["trace_records"], "on_failure");
+    assert_sealed_and_verified(&f, &kept);
+    assert_sealed_and_verified(&f, &plain);
+
+    let lines = timeline_lines(f.home.path());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    let id = kept.file_name().unwrap().to_str().unwrap();
+    let session_end = event_of(&events, "session_end");
+    assert_eq!(line["session_id"], id, "{line}");
+    assert_eq!(line["session_id"], start["session_id"], "{line}");
+    assert_eq!(line["capsule_name"], start["capsule_name"], "{line}");
+    assert_eq!(line["capsule_version"], start["capsule_version"], "{line}");
+    assert_eq!(line["exit_status"], "failed", "{line}");
+    assert_eq!(line["exit_status"], session_end["exit_status"], "{line}");
+    assert_eq!(line["started_ms"], start["timestamp"], "{line}");
+    let task_started = last_event_of(&events, "task_start")
+        .map(|_| event_of(&events, "task_start")["timestamp"].clone())
+        .unwrap_or(Value::Null);
+    assert_eq!(line["task_started_ms"], task_started, "{line}");
+    let ended = last_event_of(&events, "task_end").unwrap_or(session_end)["timestamp"].clone();
+    assert_eq!(line["ended_ms"], ended, "{line}");
+    println!(
+        "timeline line: {}",
+        fs::read_to_string(timeline_path(f.home.path()))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+    );
+    drop(f.project);
+}
+
+/// With `trace.timeline: false` or the key absent, `on_failure` writes nothing at the records
+/// root: a success leaves nothing beneath it, a failure leaves its record and no timeline.
+#[test]
+fn trace_timeline_off_writes_no_file() {
+    for blocks in [
+        "trace:\n  records: on_failure\n  timeline: false\n",
+        ON_FAILURE,
+    ] {
+        let f = Fixture::new(responses(1), blocks);
+        let stdout = stdout_of(f.run(&[]).success());
+        assert!(stdout.contains("status:  ok"), "{blocks:?}: {stdout}");
+        assert_eq!(below_records_root(f.home.path()), (0, 0), "{blocks:?}");
+        drop(f.project);
+
+        let f = Fixture::new(vec![FAILING_BODY.to_string(); 2], blocks);
+        let (kept, _) = failing_run(&f, &f.manifest, &[]);
+        assert!(kept.join("trace.jsonl").is_file(), "{blocks:?}");
+        assert!(!timeline_path(f.home.path()).exists(), "{blocks:?}");
+        let root = records_root(f.home.path());
+        let at_root: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            at_root.iter().all(|name| root.join(name).is_dir()),
+            "{blocks:?}: {at_root:?}"
+        );
+        drop(f.project);
+    }
+}
+
+/// The line holds the seven keys and nothing else: neither the task text nor the model's reply
+/// nor any path of the launch reaches the file, for a success and a failure alike.
+#[test]
+fn trace_timeline_line_holds_no_task_text_or_model_output() {
+    const TASK_MARKER: &str = "TASK-MARKER-7f3c2a91";
+    const REPLY_MARKER: &str = "REPLY-MARKER-b81e4d07";
+    let f = Fixture::new(
+        vec![end_turn(REPLY_MARKER), FAILING_BODY.to_string()],
+        TIMELINE,
+    );
+    let answer = f.project.path().join("answer.txt");
+    let run = |extra: &[&str]| {
+        let mut cmd = Command::cargo_bin("mur").unwrap();
+        cmd.env("HOME", f.home.path());
+        cmd.args([
+            "run",
+            "--manifest",
+            f.manifest.to_str().unwrap(),
+            "--task",
+            &format!("{TASK_MARKER}: say something short."),
+            "--workdir",
+            f.workdir.path().to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        cmd.assert()
+    };
+    run(&["--output", answer.to_str().unwrap()]).success();
+    assert_eq!(
+        fs::read_to_string(&answer).unwrap().trim_end(),
+        REPLY_MARKER
+    );
+    run(&[]).failure();
+
+    let bytes = fs::read_to_string(timeline_path(f.home.path())).unwrap();
+    for absent in [
+        TASK_MARKER.to_string(),
+        REPLY_MARKER.to_string(),
+        "scripted failure".to_string(),
+        f.workdir.path().display().to_string(),
+        f.manifest.display().to_string(),
+        f.project.path().display().to_string(),
+        f.home.path().display().to_string(),
+    ] {
+        assert!(!bytes.contains(&absent), "{absent:?} in {bytes}");
+    }
+    let lines = timeline_lines(f.home.path());
+    assert_eq!(lines.len(), 2, "{bytes}");
+    assert_eq!(lines[0]["exit_status"], "ok");
+    assert_eq!(lines[1]["exit_status"], "failed");
+    drop(f.project);
+}
+
+/// Eight `on_failure` + `trace.timeline: true` launches started together in one `$HOME`, one of
+/// them failing, write one intact line each, with the ids each launch printed; the failed launch
+/// keeps its record and the successful ones keep none.
+#[test]
+fn trace_timeline_concurrent_launches_write_one_intact_line_each() {
+    const LAUNCHES: usize = 8;
+    let shared = SharedHome::new();
+    shared.warm_up();
+    let servers: Vec<common::ScriptedServer> = (0..LAUNCHES)
+        .map(|launch| {
+            if launch == 0 {
+                common::ScriptedServer::start(vec![FAILING_BODY.to_string(); 2])
+            } else {
+                common::ScriptedServer::start(responses(1))
+            }
+        })
+        .collect();
+    let manifests: Vec<PathBuf> = servers
+        .iter()
+        .enumerate()
+        .map(|(launch, server)| {
+            let dir = shared.projects.path().join(format!("launch-{launch}"));
+            fs::create_dir_all(&dir).unwrap();
+            write_manifest(&dir, CAPSULE_NAME, &server.endpoint, TIMELINE)
+        })
+        .collect();
+    let children: Vec<std::process::Child> = manifests
+        .iter()
+        .map(|manifest| shared.spawn(manifest))
+        .collect();
+    let outputs: Vec<std::process::Output> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+
+    let mut ok_ids = Vec::new();
+    for (launch, out) in outputs.iter().enumerate() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("W-RUN-021"), "launch {launch}: {stderr}");
+        if launch == 0 {
+            assert!(!out.status.success(), "the failing launch fails: {stdout}");
+        } else {
+            assert!(out.status.success(), "launch {launch}: {stderr}");
+            assert!(stdout.contains("status:  ok"), "launch {launch}: {stdout}");
+            ok_ids.push(session_id_of(&stdout));
+        }
+    }
+
+    let group = shared.group();
+    let kept = sessions(&group);
+    assert_eq!(kept.len(), 1, "only the failed record is kept: {kept:?}");
+    let failed_id = kept[0].clone();
+    let events = trace_events(&group.join(&failed_id));
+    assert_eq!(event_of(&events, "session_end")["exit_status"], "failed");
+
+    let lines = timeline_lines(shared.home.path());
+    assert_eq!(lines.len(), LAUNCHES, "{lines:?}");
+    let mut line_ids: Vec<String> = lines
+        .iter()
+        .map(|line| line["session_id"].as_str().unwrap().to_string())
+        .collect();
+    line_ids.sort();
+    let mut expected: Vec<String> = ok_ids.clone();
+    expected.push(failed_id.clone());
+    expected.sort();
+    assert_eq!(
+        line_ids, expected,
+        "one line per launch, with its printed id"
+    );
+    for line in &lines {
+        let expected_status = if line["session_id"] == failed_id.as_str() {
+            "failed"
+        } else {
+            "ok"
+        };
+        assert_eq!(line["exit_status"], expected_status, "{line}");
+        assert_eq!(line["capsule_name"], CAPSULE_NAME, "{line}");
+    }
+
+    // Beneath the records root: the timeline, the failed record and the chain above it.
+    let root = records_root(shared.home.path());
+    let failed_rel = group.join(&failed_id);
+    let failed_rel = failed_rel.strip_prefix(&root).unwrap();
+    for entry in records_size(&root).entries {
+        if entry == "timeline.jsonl" {
+            continue;
+        }
+        let rel = Path::new(entry.trim_end_matches('/'));
+        assert!(
+            failed_rel.starts_with(rel) || rel.starts_with(failed_rel),
+            "{entry} is neither the timeline, the failed record nor above it"
+        );
+    }
+    drop(servers);
+}
+
+/// `trace.timeline: true` beside a level other than `on_failure` is refused at parse, before
+/// anything is staged.
+#[test]
+fn trace_timeline_refuses_without_on_failure() {
+    let f = Fixture::new(responses(1), "trace:\n  records: light\n  timeline: true\n");
+    let assert = f.run(&[]).failure();
+    let stderr = stderr_of(&assert);
+    for expected in [
+        "E-MAN-003",
+        "invalid trace config for 'trace.timeline'",
+        "on_failure",
+        "light",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    let root = records_root(f.home.path());
+    assert!(
+        !root.exists() || below_records_root(f.home.path()) == (0, 0),
+        "{:?}",
+        records_size(&root).entries
+    );
+    assert!(runtime_sessions(&f).is_empty());
+    drop(f.project);
+}

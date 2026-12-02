@@ -1573,6 +1573,7 @@ has no compaction step. Under `transport: process`, `threshold`, `model`, `syste
 | `trace.retain.max_age` | duration | no | Age beyond which a session is removed, measured from the millisecond timestamp inside its own uuid-v7 `ses_` id. No file metadata is read. On an entry member, also the age beyond which an ended formation directory is removed, measured from its `frm_` id. |
 | `trace.sync` | `line`, or a duration | no | No default. When each line of `trace.jsonl` is synced to disk, so it survives the host going down. A duration is an integer, optionally suffixed `s`/`m`/`h`/`d`; a bare integer is seconds. `0` and any other value are refused with [`E-MAN-003`](diagnostics.md#e-man-003). Omitted, no sync call is made. See [Syncing the trace](#trace-sync). |
 | `trace.records` | `full \| light \| on_failure` | no | Default: `full`. How much each session keeps in its [records directory](workdir.md#records-directory) besides its events, and whether a `mur run` that succeeds keeps the directory at all. Any other value is refused with [`E-MAN-003`](diagnostics.md#e-man-003). See [Light records](#trace-records) and [Records only on failure](#trace-records-on-failure). |
+| `trace.timeline` | `true \| false` | no | Default: `false`. `true` appends one line of timestamps per ended session to `~/.murmur/records/timeline.jsonl`. Needs `trace.records: on_failure`; `true` beside `full`, `light` or an absent `trace.records`, and any value other than a YAML boolean, are refused with [`E-MAN-003`](diagnostics.md#e-man-003). See [Launch timeline](#trace-timeline). |
 
 | `trace.capture` | `inference` content hashes | `a2a_task_received.message_sha256` | `network_request` body hashes | `blobs/` | `tool_call.output` |
 |---|---|---|---|---|---|
@@ -1689,8 +1690,10 @@ What a `mur run` leaves on disk under each level, directories included:
 | `<session-id>/` with `trace.jsonl`, `trace.jsonl.seal`, `logs/`, `out/`, and `blobs/`, `hooks/`, `children/`, `completion.json`, `attachments/` when written | Kept | Kept, with the grant set as its digest | Removed | Kept, with `session_start.trace_records: "on_failure"` |
 | `<session-id>/home/` and `<session-id>/tmp/` | Kept | Removed when empty | Removed | Kept |
 | Without `--workdir`, the work folder `<manifest-dir>/workdir/<session-id>/` | Kept | Kept | Removed; `<manifest-dir>/workdir` stays | Kept |
+| `~/.murmur/records/timeline.jsonl` | — | — | One line for the session under [`trace.timeline: true`](#trace-timeline); absent otherwise | One line for the session under `trace.timeline: true`; absent otherwise |
 
-A `mur run` that succeeds under `on_failure` leaves nothing under `~/.murmur/records`.
+A `mur run` that succeeds under `on_failure` leaves nothing under `~/.murmur/records`, apart from
+its line in `timeline.jsonl` under `trace.timeline: true`.
 
 A run succeeds when all of these hold:
 
@@ -1754,12 +1757,60 @@ removed by [`mur trace sweep`](cli.md#mur-trace-sweep).
 | A `runtime: hook` entry with [`capabilities.filesystem.records: true`](#hook-capabilities) | Refused with `E-MAN-003`: `mur eval` reads the hook's `hooks/eval.jsonl` beside the trace after the session ends |
 | `trace.sync` | Independent. A host crash is a failure, and its synced record is kept. |
 | `trace.capture` | Independent. It sets what a kept record holds. |
-| `trace.retain` | Independent. It prunes kept records at a later launch. |
+| `trace.retain` | Independent. It prunes kept records at a later launch, and never touches `timeline.jsonl`. |
+| [`trace.timeline`](#trace-timeline) | Accepted only with `on_failure`. Each ended session appends one line of timestamps to `~/.murmur/records/timeline.jsonl`. |
 | `--workdir` | Never touched. Without it, the created work folder is removed with the record, so pass `--workdir` to keep what the capsule wrote. |
 | [`mur run --resume`](cli.md#mur-run) | Cannot continue a session whose record was removed |
 
 The refusal happens when the manifest is parsed, before anything is staged, and names every
 setting that caused it. `mur doctor` reports the same error.
+
+##### Launch timeline { #trace-timeline }
+
+`trace.timeline: true` beside `trace.records: on_failure` keeps the timing of every session
+without keeping its record. Each session that ends appends one line to
+`~/.murmur/records/timeline.jsonl`:
+
+```json
+{"session_id":"ses_0192aaaa00007000800000000000cafe","capsule_name":"retention-capsule","capsule_version":"0.1.0","started_ms":1764590000123,"task_started_ms":1764590000456,"ended_ms":1764590001789,"exit_status":"ok"}
+```
+
+| Key | Value |
+|---|---|
+| `session_id` | The session's id |
+| `capsule_name`, `capsule_version` | As `session_start` records them |
+| `started_ms` | The first `session_start` line's `timestamp`, in Unix milliseconds |
+| `task_started_ms` | The first `task_start` line's `timestamp`, or `null` when no task started |
+| `ended_ms` | The last `task_end` line's `timestamp` (the answer), or the `session_end` line's when no task ended |
+| `exit_status` | `session_end.exit_status`: `ok`, `failed`, `deadline_reached`, … |
+
+The line holds these seven keys and nothing else: no task text, no model output, no tool input or
+output, no path and nothing else from the session's data. Every key is always written. The schema
+is in [Launch timeline line](observability-schemas.md#timeline-line).
+
+| When | Line |
+|---|---|
+| The session writes `session_end`, whether it succeeded or failed | One, written before `mur run` removes a successful record |
+| The session is killed before `session_end`: `SIGKILL`, a second `SIGTERM`, the teardown deadline, a crash | None |
+| The launch is refused before its session started | None |
+
+A successful `mur run` therefore leaves its line and no session directory; a failed one leaves its
+record exactly as without `trace.timeline`, and a line carrying its failure status. A delegated
+child or a formation member writes its own line when its own manifest sets `trace.timeline: true`.
+
+| Property | Value |
+|---|---|
+| File | `~/.murmur/records/timeline.jsonl`, created `0600` by the first session that writes a line |
+| Write | One `write(2)` per line on a file opened `O_APPEND`. No lock and no `fsync`; concurrent launches never interleave or split a line |
+| Line size | At most 1,024 bytes, newline included. A longer line is not written |
+| Size cap | When the file is 64 MiB or larger as a session opens it, that session renames it to `timeline.jsonl.<number>`, removes every older `timeline.jsonl.<number>`, and appends to a new `timeline.jsonl` |
+| Kept | The active file and one previous generation: about 128 MiB at most |
+
+A session that cannot append its line — the records root cannot be opened, `timeline.jsonl` is a
+link or not a regular file, the disk is full, the line is too long — prints
+[`W-RUN-021`](diagnostics.md#w-run-021). Its outcome, exit status and record are unchanged.
+`timeline.jsonl` is not a session's record: [`mur trace sweep`](cli.md#mur-trace-sweep) and
+[`trace.retain`](#retention) never touch it.
 
 #### `lifecycle` { #field-lifecycle }
 

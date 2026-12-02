@@ -795,6 +795,9 @@ pub struct StagedSession {
     /// How much of the records directory this session keeps, from the manifest's
     /// `trace.records` ([`murmur_artifact::TraceRecords::Full`] when absent).
     pub(crate) trace_records: murmur_artifact::TraceRecords,
+    /// `~/.murmur/records` when the manifest sets `trace.timeline: true`, where `session_end`
+    /// appends this session's line to `timeline.jsonl`; `None` appends nothing.
+    pub(crate) trace_timeline: Option<std::path::PathBuf>,
     /// The session's `logs/bootstrap.log`, held in memory since the records directory was
     /// created: `Some` under `trace.records: on_failure`, until `launch` takes it.
     pub(crate) held_bootstrap_log: Option<crate::bootstrap_log::HeldBootstrapLog>,

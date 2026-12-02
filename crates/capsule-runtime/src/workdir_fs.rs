@@ -745,6 +745,57 @@ impl WorkdirRoot {
             .map_err(|errno| self.io(&rel, errno.into()))
     }
 
+    /// `(st_dev, st_ino)` of the entry at `rel` itself, from `fstatat(AT_SYMLINK_NOFOLLOW)` — a
+    /// link's own identity, never its target's — or `None` when it or a parent is absent. A link
+    /// at a parent is refused. Compared with [`fd_identity`] of a descriptor, it says whether `rel`
+    /// still names the file that descriptor was opened on.
+    pub fn entry_identity(
+        &self,
+        rel: impl AsRef<Path>,
+    ) -> Result<Option<(u64, u64)>, WorkdirError> {
+        let rel = rel.as_ref().to_string_lossy();
+        let (parent, name) = self.parent_of(&rel, WorkdirOperation::Read, false)?;
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(stat_identity(&stat))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(errno) => Err(self.io(&rel, errno.into())),
+        }
+    }
+
+    /// Renames the entry `from` to `to` by one no-replace rename between their parents'
+    /// descriptors — `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on
+    /// Darwin — so an existing `to` is never replaced: the call fails `AlreadyExists` instead, and
+    /// `NotFound` when `from` is absent. Neither last component is followed; a link at a parent
+    /// of either is refused.
+    pub fn rename_noreplace(
+        &self,
+        from: impl AsRef<Path>,
+        to: impl AsRef<Path>,
+    ) -> Result<(), WorkdirError> {
+        let from = from.as_ref().to_string_lossy();
+        let to = to.as_ref().to_string_lossy();
+        let op = WorkdirOperation::Write;
+        let (from_parent, from_name) = self.parent_of(&from, op, false)?;
+        let Some(from_parent) = from_parent else {
+            return Err(self.io(&from, std::io::ErrorKind::NotFound.into()));
+        };
+        let (to_parent, to_name) = self.parent_of(&to, op, false)?;
+        let Some(to_parent) = to_parent else {
+            return Err(self.io(&to, std::io::ErrorKind::NotFound.into()));
+        };
+        rustix::fs::renameat_with(
+            &from_parent,
+            from_name,
+            &to_parent,
+            to_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|errno| self.io(&from, errno.into()))
+    }
+
     /// Removes the directory `rel` only if it is empty: one `unlinkat(…, AT_REMOVEDIR)` from its
     /// parent's descriptor, which the kernel refuses (`ENOTEMPTY`) on a directory holding
     /// anything, so nothing beneath it is ever deleted. `Ok(())` when `rel` is absent. A link at
@@ -1173,8 +1224,14 @@ impl WorkdirRoot {
 
 /// `(st_dev, st_ino)` of the file `fd` names, from `fstat`.
 pub(crate) fn fd_identity(fd: impl AsFd) -> rustix::io::Result<(u64, u64)> {
-    let stat = rustix::fs::fstat(fd)?;
-    Ok((stat.st_dev as u64, stat.st_ino as u64))
+    Ok(stat_identity(&rustix::fs::fstat(fd)?))
+}
+
+/// `(st_dev, st_ino)` of `stat`, widened to `u64` on every platform.
+// Already `u64` on Linux; Darwin's `st_dev` is `i32`, so the casts are not removable there.
+#[allow(clippy::unnecessary_cast)]
+fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
 }
 
 #[cfg(test)]

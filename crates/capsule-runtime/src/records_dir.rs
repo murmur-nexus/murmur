@@ -706,6 +706,25 @@ mod tests {
         assert!(other.is_dir());
     }
 
+    /// The launch timeline and its previous generation sit directly under the records root as
+    /// regular files: the count ignores them and the sweep leaves them in place.
+    #[test]
+    fn records_dir_sweep_leaves_the_launch_timeline_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("records");
+        std::fs::create_dir_all(root.join("group")).unwrap();
+        std::fs::write(root.join("timeline.jsonl"), "{}\n").unwrap();
+        std::fs::write(root.join("timeline.jsonl.123"), "{}\n").unwrap();
+
+        assert_eq!(empty_records_dirs(&root), 1);
+        let swept = sweep_empty_records_dirs(&root).unwrap();
+        assert_eq!(swept.removed, 1);
+        assert!(swept.left.is_empty(), "{:?}", swept.left);
+        assert_eq!(tree(&root), ["timeline.jsonl", "timeline.jsonl.123"]);
+        assert_eq!(std::fs::read(root.join("timeline.jsonl")).unwrap(), b"{}\n");
+        assert_eq!(empty_records_dirs(&root), 0);
+    }
+
     /// The sweep removes exactly the empty chains, keeps sessions, files and links with
     /// everything they reach, and the count agrees with it before and after.
     #[test]

@@ -2247,6 +2247,26 @@ attachment's status never changes the record's verdict or the command's exit sta
 commands at `scoped` and `sealed` see the records directory read-only apart from `home/` and
 `tmp/`, so a contained capsule cannot write an attachment.
 
+## Launch timeline line { #timeline-line }
+
+`~/.murmur/records/timeline.jsonl` holds one JSON object per line, one line per ended session of a
+capsule that sets [`trace.timeline: true`](manifest.md#trace-timeline). Keys are written in this
+order, and every key is always present:
+
+| Key | Type | Value |
+|---|---|---|
+| `session_id` | string | The session's id, as `session_start.session_id` |
+| `capsule_name` | string | `session_start.capsule_name` |
+| `capsule_version` | string | `session_start.capsule_version` |
+| `started_ms` | integer | The first `session_start` line's `timestamp`, Unix milliseconds |
+| `task_started_ms` | integer or `null` | The first `task_start` line's `timestamp`; `null` when no task started |
+| `ended_ms` | integer | The last `task_end` line's `timestamp`, or the `session_end` line's when no task ended |
+| `exit_status` | string | `session_end.exit_status` |
+
+A line is neither chained nor sealed, and is at most 1,024 bytes, newline included. Lines from
+concurrent launches are in the order their sessions ended. The file, its size cap and its rotation
+are in [Launch timeline](manifest.md#trace-timeline).
+
 ## Task stream `artifact` frame { #task-stream-artifact-frame }
 
 The `artifact` frame on a capsule's event stream, and every other frame, is listed in
