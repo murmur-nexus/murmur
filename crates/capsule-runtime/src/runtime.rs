@@ -4178,6 +4178,48 @@ pub fn stage_session(
         inputs
     });
 
+    // After every runtime-provided tool manifest is written, so the tool array is the one the
+    // first model call sends, and before any trace exists: a trust notice in
+    // `context.capsule_block.omit` is refused while any input path can carry untrusted content.
+    // The tool clause reads the same array `launch_session` records as `tools_declared`.
+    let capsule_block_omit = request
+        .context
+        .as_ref()
+        .map(|context| context.capsule_block.omit.as_slice())
+        .unwrap_or_default();
+    if let (Some(inference), true) = (
+        request.inference.as_ref(),
+        capsule_block_omit.iter().any(|part| part.is_trust_notice()),
+    ) {
+        let untrusted_inputs = crate::capsule_block::UntrustedInputFacts {
+            process_transport: inference.transport == "process",
+            tools: agent::inventory::tool_names(&agent::inventory::build_tool_inventory(
+                &runtime_root,
+                inference.system_prompt_artifact.as_deref(),
+                &installed_artifacts,
+                staged_code_mode
+                    .as_ref()
+                    .and_then(crate::code_mode::offered_only_for)
+                    .as_deref(),
+            )),
+            hooks: request
+                .artifacts
+                .iter()
+                .filter(|artifact| artifact.runtime == ArtifactRuntime::Hook)
+                .map(|artifact| artifact.name.clone())
+                .collect(),
+            network_allow: !request.capability_policy.network_allow.is_empty(),
+            peer_fetch: !request.capability_policy.peer_fetch_allow.is_empty(),
+            task_acceptance: lifecycle.task_acceptance.clone(),
+            done_check: lifecycle.done_check.is_some(),
+            instruction_files: inference.instruction_files.is_some(),
+            threaded: lifecycle.conversation_mode == ConversationMode::Threaded,
+            resume: request.resume.is_some(),
+            formation_member: request.formation_member.is_some(),
+        };
+        crate::capsule_block::check_trust_notices(capsule_block_omit, &untrusted_inputs)?;
+    }
+
     // Every refusal latched while staging — including one a best-effort writer above swallowed,
     // such as `MURMUR.md` or an `on-stage` hook's manifest — fails the launch. No trace exists
     // yet to record it in.
@@ -4838,6 +4880,32 @@ fn launch(
             murmur_md::write_murmur_md(&runtime_root, &inputs);
             inputs
         });
+        // What `context.capsule_block.omit` leaves out of both transports' system prompts, and
+        // `session_start.capsule_block`, built from the same lines the agent loop renders.
+        let capsule_block_omit = staged
+            .context
+            .as_ref()
+            .map(|context| context.capsule_block.omit.clone())
+            .unwrap_or_default();
+        let capsule_block_record = murmur_md_inputs.as_ref().map(|inputs| {
+            let member = staged
+                .formation_member
+                .as_ref()
+                .map(|member| member.name().to_string());
+            let header =
+                (inference.transport != "process").then(|| crate::capsule_block::HttpHeader {
+                    name: &staged.capsule_name,
+                    version: &staged.capsule_version,
+                    member: member.as_deref(),
+                });
+            let lines = crate::capsule_block::capsule_block_lines(
+                header,
+                &inputs.facts,
+                staged.manifest_file_name.as_deref(),
+                &capsule_block_omit,
+            );
+            crate::capsule_block::CapsuleBlockRecord::new(&lines, &capsule_block_omit)
+        });
 
         sandbox::warn_for_enforcement_tier(
             shell_enforcement.tier,
@@ -5197,6 +5265,7 @@ fn launch(
             trace.set_formation_id(formation_id.as_ref());
             trace.set_formation_member(formation_member.as_deref());
             trace.set_instruction_files(instruction_files_for_trace.as_ref());
+            trace.set_capsule_block(capsule_block_record.clone());
             trace.set_build_cache(build_cache_for_trace);
             trace
                 .write_session_start(inference.max_turns, primary_limits, tools_declared)
@@ -5442,6 +5511,7 @@ fn launch(
                         runtime_dirs: staged.runtime_dirs.clone(),
                         records_root: records_root.clone(),
                         manifest_file_name: staged.manifest_file_name.clone(),
+                        capsule_block_omit: capsule_block_omit.clone(),
                         murmur_md: murmur_md_inputs,
                         tool_components,
                         process_driver: process_driver_for_state.clone(),
@@ -6562,6 +6632,7 @@ fn launch(
         runtime_dirs: staged.runtime_dirs.clone(),
         records_root: staged.records_root.clone(),
         manifest_file_name: staged.manifest_file_name.clone(),
+        capsule_block_omit: Vec::new(),
         murmur_md: None,
         tool_components: staged.tool_components,
         // A script capsule runs no agent loop, so nothing here would ever drive a harness.
@@ -9396,6 +9467,9 @@ pub(crate) struct CapsuleStoreState {
     pub(crate) records_root: WorkdirRoot,
     /// [`StagedSession::manifest_file_name`], which the `[Capsule]` notice names.
     pub(crate) manifest_file_name: Option<String>,
+    /// `context.capsule_block.omit`: the `[Capsule]` block parts both transports leave out of
+    /// the system prompt, in prompt order. Empty for the standard block and on the script path.
+    pub(crate) capsule_block_omit: Vec<murmur_artifact::CapsuleBlockPart>,
     /// [`StagedSession::murmur_md`], completed with the capsule URL: what a committed pull or
     /// removal rewrites `MURMUR.md` from, and the facts both transports' system prompts state.
     /// `None` on the script path, which writes no `MURMUR.md`.
@@ -19623,6 +19697,7 @@ inference:
                 None,
                 &inputs.facts,
                 staged.manifest_file_name.as_deref(),
+                &[],
             );
             for name in RUNTIME_OWNED {
                 assert!(!block.contains(name), "[Capsule] names {name}: {block}");
@@ -21084,6 +21159,7 @@ inference:
             .with_records(root.clone()),
             records_root: root.clone(),
             manifest_file_name: Some("murmur.yaml".to_string()),
+            capsule_block_omit: Vec::new(),
             murmur_md: Some(crate::murmur_md::test_inputs()),
             accessible_root: root,
             accessible_workdir: workdir,

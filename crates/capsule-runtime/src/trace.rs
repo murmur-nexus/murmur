@@ -73,6 +73,9 @@ pub(crate) struct TraceWriter {
     /// effect. Always written to `session_start` (as `null` when absent) so a trace records *that*
     /// a prompt was in effect and which one, even when the text itself is withheld.
     system_prompt_sha256: Option<String>,
+    /// What the session's `[Capsule]` block held. Set by [`Self::set_capsule_block`] before
+    /// `session_start` is written; `None` until then and for a session with no agent loop.
+    capsule_block: Option<crate::capsule_block::CapsuleBlockRecord>,
     /// Where the inference credential came from: `"config"`, `"environment"`, `"manifest"` or
     /// `"none"`. Set by [`Self::set_credential_source`] before `session_start` is written.
     credential_source: &'static str,
@@ -440,6 +443,11 @@ struct SessionStartEvent {
     /// prompt that actually went on the wire: this one names the prompt the operator wrote.
     /// Under `trace.capture: content` those resolved bytes are also the blob this hash names.
     system_prompt_sha256: Option<String>,
+    /// The `[Capsule]` block the model received: `standard` (whether the manifest omitted no
+    /// part), `received` (the parts in the system prompt, in prompt order) and `omitted` (the
+    /// manifest's `context.capsule_block.omit`, in canonical order). `null` for a session with no
+    /// agent loop. Always written, under every `trace.records` level.
+    capsule_block: Option<crate::capsule_block::CapsuleBlockRecord>,
     /// Where the inference credential this session attaches came from: `"config"`,
     /// `"environment"`, `"manifest"` or `"none"`. Never the value.
     credential_source: &'static str,
@@ -3085,6 +3093,7 @@ impl TraceWriter {
             blobs,
             system_prompt_source,
             system_prompt_sha256,
+            capsule_block: None,
             credential_source: "none",
             gateways: Vec::new(),
             control: None,
@@ -3327,6 +3336,15 @@ impl TraceWriter {
         });
     }
 
+    /// Records the session's `[Capsule]` block for `session_start.capsule_block`; `None` writes
+    /// `null`.
+    pub(crate) fn set_capsule_block(
+        &mut self,
+        record: Option<crate::capsule_block::CapsuleBlockRecord>,
+    ) {
+        self.capsule_block = record;
+    }
+
     /// Records what staging read for `inference.instruction_files` for
     /// `session_start.instruction_files`; `None` writes `null`.
     pub(crate) fn set_instruction_files(
@@ -3448,6 +3466,7 @@ impl TraceWriter {
             unconfined,
             system_prompt_source: self.system_prompt_source,
             system_prompt_sha256: self.system_prompt_sha256.clone(),
+            capsule_block: self.capsule_block.clone(),
             credential_source: self.credential_source,
             gateways: self.gateways.clone(),
             control: self.control.clone(),
@@ -8133,6 +8152,57 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// `capsule_block` sits directly after `system_prompt_sha256`, under every `trace.records`
+    /// level, with `standard`, `received` and `omitted` in that order.
+    #[tokio::test]
+    async fn session_start_capsule_block_follows_the_prompt_hash_under_every_records_level() {
+        use murmur_artifact::CapsuleBlockPart as P;
+        let record = crate::capsule_block::CapsuleBlockRecord {
+            standard: false,
+            received: vec!["limits", "untrusted_content_notice"],
+            omitted: vec![P::Name.wire_name(), P::MurmurMdNotice.wire_name()],
+        };
+        for records in [
+            murmur_artifact::TraceRecords::Full,
+            murmur_artifact::TraceRecords::Light,
+            murmur_artifact::TraceRecords::OnFailure,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = make_writer(dir.path()).await;
+            w.set_trace_records(records);
+            w.set_capsule_block(Some(record.clone()));
+            w.write_session_start(Some(1), None, Vec::new())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+            let raw = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+            let line = raw.lines().next().unwrap();
+            assert!(
+                line.contains(
+                    ",\"system_prompt_sha256\":null,\"capsule_block\":{\"standard\":false,\
+                     \"received\":[\"limits\",\"untrusted_content_notice\"],\
+                     \"omitted\":[\"name\",\"murmur_md_notice\"]},"
+                ),
+                "{records:?}: {line}"
+            );
+        }
+    }
+
+    /// A session with no agent loop (a script capsule) has no block: the key is written as
+    /// `null`, never left out.
+    #[tokio::test]
+    async fn session_start_capsule_block_is_null_for_a_session_with_no_agent_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = make_writer(dir.path()).await;
+        w.write_session_start(None, None, Vec::new()).await.unwrap();
+        w.flush().await.unwrap();
+        let e = &read_events(dir.path())[0];
+        assert!(
+            e.get("capsule_block").is_some_and(Value::is_null),
+            "capsule_block must be written as null, got {e}"
+        );
     }
 
     /// `session_start` never carries the prompt text. The hash is written in every capture

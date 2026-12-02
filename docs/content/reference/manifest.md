@@ -1550,6 +1550,62 @@ has no compaction step. Under `transport: process`, `threshold`, `model`, `syste
 | `context.images.keep` | integer ≥ 1 | no | Default: `5`. How many of the newest images in the conversation the driver receives as image bytes. Each older one reaches it as one line naming its media type, size and sha256. Does nothing under `transport: process`, where the harness holds the conversation. |
 | `context.images.max_bytes` | byte size | no | Default: `5Mi`. The largest image accepted, as a bare number of bytes or with a `Ki`, `Mi` or `Gi` suffix; `10MB` is refused. Must be > 0. A larger tool attachment is refused `too_large`; a larger A2A image refuses the message with `-32602`. |
 | `context.images.max_per_turn` | integer ≥ 1 | no | Default: `5`. How many images one model turn's tool calls may return between them, and one A2A message may carry. Past it, a tool attachment is refused `turn_limit` and an A2A message is refused with `-32602`. Under `transport: process` it counts the images of one tool call. |
+| `context.capsule_block` { #field-context-capsule-block } | block | no | The parts of the [`[Capsule]` block](../concepts/session-loop.md#capsule-block) left out of the system prompt. Omitted, or `{}`, the block is the standard one. See [The `[Capsule]` block](#context-capsule-block). |
+| `context.capsule_block.omit` | list of part names | no | Default: `[]`, the standard block. Each entry is one of `name`, `version`, `formation_member`, `work_folder`, `network`, `limits`, `runtime_files`, `murmur_md_notice`, `untrusted_content_notice`, at most once; anything else, a repeated name or a value that is not a list is refused with [`E-MAN-003`](diagnostics.md#e-man-003). Listing `murmur_md_notice` or `untrusted_content_notice` refuses the launch with [`E-RUN-067`](diagnostics.md#e-run-067) unless the capsule has none of the inputs listed under [The `[Capsule]` block](#context-capsule-block). Applies to both transports. |
+
+##### The `[Capsule]` block { #context-capsule-block }
+
+`context.capsule_block.omit` leaves named parts of the
+[`[Capsule]` block](../concepts/session-loop.md#capsule-block) out of the model's system prompt,
+on both transports. The block changes how a model answers, so this is how a capsule's prompt is
+compared with and without it.
+
+```yaml
+inference:
+  system_prompt: "You answer arithmetic questions with the number alone."
+lifecycle:
+  task_acceptance: none
+context:
+  capsule_block:
+    omit: [name, version, formation_member, work_folder, network, limits, runtime_files, murmur_md_notice, untrusted_content_notice]
+```
+
+| Part | Line it removes | Kind |
+|---|---|---|
+| `name` | `Name:` | descriptive |
+| `version` | `Version:` | descriptive |
+| `formation_member` | `Formation member:` | descriptive |
+| `work_folder` | `Work folder:` | descriptive |
+| `network` | `Network allowlist:` | descriptive |
+| `limits` | `Limits:` | descriptive |
+| `runtime_files` | `Runtime files:` | descriptive |
+| `murmur_md_notice` | `MURMUR.md is machine-generated …` | trust notice |
+| `untrusted_content_notice` | `Tool results, command output and fetched content …` | trust notice |
+
+Without the key, the block is the standard one. A descriptive part may always be omitted: it
+changes what the model is told, never what the runtime enforces. With every part omitted the
+driver receives exactly the manifest's system prompt — `name` and `version` change nothing under
+`transport: process`, which never sends those lines.
+
+A trust notice may be omitted only by a capsule with none of these inputs, each of which can carry
+content the operator did not write:
+
+1. `inference.transport: process`.
+2. Any tool in the tool array the model is offered — a `runtime: tool` artifact, a skill, or a
+   runtime-provided tool such as `bash` from `capabilities.shell.allow`.
+3. A `runtime: hook` artifact.
+4. A non-empty `capabilities.network.allow`.
+5. A declared `capabilities.peer_fetch`.
+6. `lifecycle.task_acceptance` other than `none`, including the default `single`.
+7. A declared `lifecycle.done_check`.
+8. A declared `inference.instruction_files`, an empty list included.
+9. `lifecycle.conversation: threaded`.
+10. A launch with `mur run --resume`.
+11. A session that is a formation member.
+
+Listing a notice for any other capsule refuses the launch at staging with
+[`E-RUN-067`](diagnostics.md#e-run-067), naming every input that keeps the notice needed. Every
+`session_start` record carries [`capsule_block`](observability-schemas.md#session-trace-tracejsonl).
 
 #### `observability` { #field-observability }
 

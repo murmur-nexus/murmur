@@ -122,6 +122,7 @@ pub const E_RUN_063: &str = "E-RUN-063"; // the unconfined stance was chosen whi
 pub const E_RUN_064: &str = "E-RUN-064"; // mur doctor: a transport: process capsule's harness is not logged in for this user, as its process driver reads its login check
 pub const E_RUN_065: &str = "E-RUN-065"; // a guest worker died or stopped answering mid-task: the task failed and the session ended
 pub const E_RUN_066: &str = "E-RUN-066"; // a guest worker could not be started, or answered with the wrong protocol
+pub const E_RUN_067: &str = "E-RUN-067"; // context.capsule_block.omit names a trust notice the capsule still needs: it has an input path that can carry untrusted content
 
 // Capability enforcement
 pub const E_CAP_001: &str = "E-CAP-001"; // capabilities.network.allow entry could not be parsed
@@ -999,6 +1000,15 @@ impl From<RuntimeError> for CliError {
                     murmur_artifact::diagnostic_link("E-RUN-062")
                 ),
             ),
+            error @ RuntimeError::CapsuleBlockNoticeRequired { .. } => CliError::with_hint(
+                E_RUN_067,
+                error.to_string(),
+                format!(
+                    "take the notice out of context.capsule_block.omit, or remove the inputs \
+                     named so no untrusted content can reach the model — see {}",
+                    murmur_artifact::diagnostic_link("E-RUN-067")
+                ),
+            ),
             error @ RuntimeError::GatewayArtifactDeclaresNoUpstreamAuth { .. } => {
                 CliError::with_hint(
                     E_RUN_025,
@@ -1857,6 +1867,31 @@ mod tests {
         );
         assert!(
             rendered.contains(&murmur_artifact::diagnostic_link("E-RUN-066")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn capsule_block_notice_required_maps_to_e_run_067_with_its_hint() {
+        let cli = CliError::from(RuntimeError::CapsuleBlockNoticeRequired {
+            notices: "untrusted_content_notice".to_string(),
+            reasons: "capabilities.network.allow is not empty".to_string(),
+        });
+        assert_eq!(cli.code, E_RUN_067);
+        let rendered = cli.to_string();
+        assert!(
+            rendered.starts_with(
+                "error[E-RUN-067]: context.capsule_block.omit names untrusted_content_notice, \
+                 which this capsule still needs: capabilities.network.allow is not empty"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("take the notice out of context.capsule_block.omit"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&murmur_artifact::diagnostic_link("E-RUN-067")),
             "{rendered}"
         );
     }

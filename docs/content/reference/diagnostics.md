@@ -165,6 +165,7 @@ section that explains it.
 | `E-RUN-064` | `mur doctor`: a `transport: process` harness is not logged in for this user, as its process driver reads its login check | [E-RUN-064](#e-run-064) |
 | `E-RUN-065` | A guest worker died or stopped answering mid-task: the task failed and the session ended | [E-RUN-065](#e-run-065) |
 | `E-RUN-066` | A guest worker could not be started, or answered with the wrong protocol | [E-RUN-066](#e-run-066) |
+| `E-RUN-067` | `context.capsule_block.omit` names a trust notice the capsule still needs: it has an input that can carry untrusted content | [E-RUN-067](#e-run-067) |
 | `E-TOP-001` | Tempo endpoint unreachable, or invalid `--window` format | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-002` | Tempo HTTP query failed (search or trace fetch) | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-003` | Tempo response JSON parse failure | [`mur topology`](cli.md#mur-topology) |
@@ -644,6 +645,26 @@ The message names the worker kind and the reason, and the limit reached in the
 
 **What to do:** check that the `mur` binary is intact and was not replaced by another version
 while the launch started. Reinstall `mur` if it was.
+
+### E-RUN-067 — a trust notice the capsule still needs { #e-run-067 }
+
+The manifest's [`context.capsule_block.omit`](manifest.md#context-capsule-block) lists
+`murmur_md_notice` or `untrusted_content_notice`, and the capsule has at least one input through
+which content the operator did not write can reach the model. Those notices tell the model that
+such content is data, so they stay while any such input exists. The launch is refused at staging,
+before the session starts and before any trace is written.
+
+```text
+error[E-RUN-067]: context.capsule_block.omit names untrusted_content_notice, which this capsule still needs: capabilities.network.allow is not empty; lifecycle.task_acceptance is single, so the door accepts a task from another caller
+  hint: take the notice out of context.capsule_block.omit, or remove the inputs named so no untrusted content can reach the model — see https://docs.murmur.nexus/reference/diagnostics/#e-run-067
+```
+
+The message names every omitted notice and every input that keeps it needed, each by the manifest
+key or flag that opens it. The full list of inputs is under
+[The `[Capsule]` block](manifest.md#context-capsule-block).
+
+**What to do:** take the notice out of `context.capsule_block.omit`, or remove every input the
+message names. Omitting only descriptive parts is never refused.
 
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 

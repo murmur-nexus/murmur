@@ -662,6 +662,7 @@ fn session_start_carries_resumed_from_and_context_id() {
         vec![
             "build_cache",
             "capabilities",
+            "capsule_block",
             "capsule_name",
             "capsule_version",
             "containment_achieved",

@@ -41,6 +41,7 @@ pub(crate) mod bus;
 pub use bootstrap_log::{append_bootstrap_log, HeldBootstrapLog};
 pub use bus::refuse_bus_import;
 pub(crate) mod cancel;
+pub(crate) mod capsule_block;
 pub(crate) mod capsule_facts;
 pub(crate) mod cgroup;
 pub mod child_launch;
