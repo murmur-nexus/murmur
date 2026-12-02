@@ -14,7 +14,7 @@ These packages are needed only to build from source on Linux; the prebuilt binar
 
 | Distribution | Command |
 |---|---|
-| Debian, Ubuntu | `sudo apt-get install build-essential libseccomp-dev` |
+| Debian, Ubuntu | `sudo apt-get update && sudo apt-get install build-essential libseccomp-dev` |
 | Fedora, RHEL, Rocky Linux, AlmaLinux | `sudo dnf install gcc libseccomp-devel` |
 | openSUSE | `sudo zypper install gcc libseccomp-devel` |
 | Arch Linux | `sudo pacman -S --needed base-devel libseccomp` |
