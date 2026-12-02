@@ -1479,6 +1479,7 @@ mod tests {
             seed_overflow_margin: murmur_artifact::DEFAULT_SEED_OVERFLOW_MARGIN,
             retain: None,
             images: murmur_artifact::ContextImagesConfig::default(),
+            capsule_block: murmur_artifact::CapsuleBlockConfig::default(),
         };
         assert_eq!(resolve_record_name(Some(&off), "capsule"), None);
 
@@ -1516,6 +1517,7 @@ mod tests {
             seed_overflow_margin: murmur_artifact::DEFAULT_SEED_OVERFLOW_MARGIN,
             retain: None,
             images: murmur_artifact::ContextImagesConfig::default(),
+            capsule_block: murmur_artifact::CapsuleBlockConfig::default(),
         };
         let undeclared = lifecycle(ConversationMode::Stateless, false);
         let stateless = lifecycle(ConversationMode::Stateless, true);

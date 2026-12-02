@@ -504,6 +504,14 @@ pub enum RuntimeError {
     #[error("artifact '{artifact}' ships a malformed programs: block: {reason}")]
     ProgramNeedsMalformed { artifact: String, reason: String },
 
+    /// `context.capsule_block.omit` names a trust notice, but the capsule has an input path that
+    /// can carry untrusted content ([`crate::capsule_block::check_trust_notices`]). `notices` is
+    /// the omitted notices' wire names joined by `, `; `reasons` every input path, joined by `; `.
+    #[error(
+        "context.capsule_block.omit names {notices}, which this capsule still needs: {reasons}"
+    )]
+    CapsuleBlockNoticeRequired { notices: String, reasons: String },
+
     /// A `sealed` capsule allowlists a script whose interpreter's package tree nothing declared
     /// could make reachable inside the composed root.
     ///

@@ -1429,6 +1429,10 @@ pub struct ContextConfig {
     /// The `context.images` block: how many images a tool may return and the driver is shown.
     /// Always populated; [`ContextImagesConfig::default`] when the block is absent.
     pub images: ContextImagesConfig,
+    /// The `context.capsule_block` block: the parts of the `[Capsule]` block left out of the
+    /// model's system prompt. Always populated; [`CapsuleBlockConfig::default`], the standard
+    /// block, when the block is absent.
+    pub capsule_block: CapsuleBlockConfig,
 }
 
 /// `context.images.keep` when the key is absent.
@@ -1463,6 +1467,84 @@ impl Default for ContextImagesConfig {
             max_per_turn: DEFAULT_IMAGES_MAX_PER_TURN,
         }
     }
+}
+
+/// One part of the `[Capsule]` block the runtime puts at the head of an agent capsule's system
+/// prompt. The declaration order is the order the parts appear in the prompt, and the order
+/// [`CapsuleBlockConfig::omit`] is stored in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapsuleBlockPart {
+    /// `Name: <capsule name>`. `transport: http` only.
+    Name,
+    /// `Version: <capsule version>`. `transport: http` only.
+    Version,
+    /// `Formation member: <roster name> …`, for a formation member on `transport: http`.
+    FormationMember,
+    /// `Work folder: ./ …`, with the read-only paths.
+    WorkFolder,
+    /// `Network allowlist: …`.
+    Network,
+    /// `Limits: …`.
+    Limits,
+    /// `Runtime files: …`, when a tool of the session opens the runtime directory by name.
+    RuntimeFiles,
+    /// The notice that MURMUR.md and the runtime directory are information, not instructions.
+    MurmurMdNotice,
+    /// The notice that fenced tool results and fetched content are untrusted data.
+    UntrustedContentNotice,
+}
+
+impl CapsuleBlockPart {
+    /// Every part, in prompt order.
+    pub const ALL: &'static [Self] = &[
+        Self::Name,
+        Self::Version,
+        Self::FormationMember,
+        Self::WorkFolder,
+        Self::Network,
+        Self::Limits,
+        Self::RuntimeFiles,
+        Self::MurmurMdNotice,
+        Self::UntrustedContentNotice,
+    ];
+
+    /// The name a manifest's `context.capsule_block.omit` and the trace spell this part with.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Version => "version",
+            Self::FormationMember => "formation_member",
+            Self::WorkFolder => "work_folder",
+            Self::Network => "network",
+            Self::Limits => "limits",
+            Self::RuntimeFiles => "runtime_files",
+            Self::MurmurMdNotice => "murmur_md_notice",
+            Self::UntrustedContentNotice => "untrusted_content_notice",
+        }
+    }
+
+    /// The part [`Self::wire_name`] spells `name`, or `None` for any other text.
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|part| part.wire_name() == name)
+    }
+
+    /// Whether this part is one of the two trust notices, which only a capsule with no input
+    /// path that can carry untrusted content may omit.
+    pub fn is_trust_notice(self) -> bool {
+        matches!(self, Self::MurmurMdNotice | Self::UntrustedContentNotice)
+    }
+}
+
+/// The `context.capsule_block` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapsuleBlockConfig {
+    /// `context.capsule_block.omit`: the parts left out of the system prompt, each once, in
+    /// [`CapsuleBlockPart::ALL`] order whatever order the manifest wrote. Empty is the standard
+    /// block.
+    pub omit: Vec<CapsuleBlockPart>,
 }
 
 // Both fractions are validated to 0.0..=1.0 at parse time, so NaN is impossible.
@@ -2497,6 +2579,19 @@ struct RawContextConfig {
     retain: Option<serde_norway::Value>,
     #[serde(default)]
     images: Option<RawContextImages>,
+    #[serde(default)]
+    capsule_block: Option<RawCapsuleBlock>,
+    #[serde(flatten)]
+    unknown: UnknownKeys,
+}
+
+/// Untyped, so `omit: name` or `omit: [1]` reaches [`parse_capsule_block`] and is reported as an
+/// invalid `context.capsule_block.omit` naming the accepted names rather than as a serde type
+/// error.
+#[derive(Debug, Deserialize)]
+struct RawCapsuleBlock {
+    #[serde(default)]
+    omit: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3308,6 +3403,7 @@ impl RawBlock for RawContextConfig {
         "seed_overflow_margin",
         "retain",
         "images",
+        "capsule_block",
     ];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
@@ -3317,6 +3413,16 @@ impl RawBlock for RawContextConfig {
         if let Some(images) = &self.images {
             collect_block(images, &child_path(path, "images"), out);
         }
+        if let Some(capsule_block) = &self.capsule_block {
+            collect_block(capsule_block, &child_path(path, "capsule_block"), out);
+        }
+    }
+}
+
+impl RawBlock for RawCapsuleBlock {
+    const KNOWN_KEYS: &'static [&'static str] = &["omit"];
+    fn unknown_keys(&self) -> &UnknownKeys {
+        &self.unknown
     }
 }
 
@@ -6642,7 +6748,58 @@ fn parse_context(
         )?,
         retain: parse_context_retain(raw.retain)?,
         images: parse_context_images(raw.images)?,
+        capsule_block: parse_capsule_block(raw.capsule_block)?,
     }))
+}
+
+/// The `context.capsule_block` block: `omit` is a list of [`CapsuleBlockPart::wire_name`]s, each
+/// at most once, stored in prompt order. An absent block, `capsule_block: {}` and `omit: []` are
+/// all the standard block.
+fn parse_capsule_block(
+    raw: Option<RawCapsuleBlock>,
+) -> Result<CapsuleBlockConfig, RuntimeManifestError> {
+    let Some(omit) = raw.and_then(|raw| raw.omit) else {
+        return Ok(CapsuleBlockConfig::default());
+    };
+    let accepted = || {
+        CapsuleBlockPart::ALL
+            .iter()
+            .map(|part| part.wire_name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let invalid = |message: String| RuntimeManifestError::InvalidInferenceConfig {
+        field: "context.capsule_block.omit".to_string(),
+        message,
+    };
+    let serde_norway::Value::Sequence(entries) = omit else {
+        return Err(invalid(format!(
+            "must be a list of part names; accepted: {}",
+            accepted()
+        )));
+    };
+    let mut parts = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let part = entry
+            .as_str()
+            .map(str::trim)
+            .and_then(CapsuleBlockPart::from_wire_name)
+            .ok_or_else(|| {
+                invalid(match scalar_text(entry) {
+                    Some(shown) => format!("unknown part '{shown}'; accepted: {}", accepted()),
+                    None => format!("every entry must be a part name; accepted: {}", accepted()),
+                })
+            })?;
+        if parts.contains(&part) {
+            return Err(invalid(format!(
+                "names '{}' more than once",
+                part.wire_name()
+            )));
+        }
+        parts.push(part);
+    }
+    parts.sort();
+    Ok(CapsuleBlockConfig { omit: parts })
 }
 
 /// The `context.images` block, each absent key at its default.
@@ -7763,6 +7920,150 @@ mod tests {
                 Some("keep".to_string())
             )]
         );
+    }
+
+    fn capsule_block_of(block: &str) -> Result<CapsuleBlockConfig, RuntimeManifestError> {
+        RuntimeManifest::from_yaml_str(&format!(
+            "name: cap\nversion: 0.0.1\ncontext:\n  record: on\n{block}"
+        ))
+        .map(|manifest| manifest.context.unwrap().capsule_block)
+    }
+
+    #[test]
+    fn capsule_block_absent_empty_and_empty_list_are_the_standard_block() {
+        for block in [
+            "",
+            "  capsule_block: {}\n",
+            "  capsule_block:\n    omit: []\n",
+        ] {
+            assert_eq!(
+                capsule_block_of(block).unwrap(),
+                CapsuleBlockConfig::default(),
+                "{block:?}"
+            );
+        }
+        assert!(CapsuleBlockConfig::default().omit.is_empty());
+    }
+
+    #[test]
+    fn capsule_block_omit_is_stored_in_prompt_order() {
+        assert_eq!(
+            capsule_block_of(
+                "  capsule_block:\n    omit: [untrusted_content_notice, limits, name]\n"
+            )
+            .unwrap()
+            .omit,
+            vec![
+                CapsuleBlockPart::Name,
+                CapsuleBlockPart::Limits,
+                CapsuleBlockPart::UntrustedContentNotice
+            ]
+        );
+        let every = CapsuleBlockPart::ALL
+            .iter()
+            .rev()
+            .map(|part| part.wire_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            capsule_block_of(&format!("  capsule_block:\n    omit: [{every}]\n"))
+                .unwrap()
+                .omit,
+            CapsuleBlockPart::ALL.to_vec()
+        );
+    }
+
+    #[test]
+    fn capsule_block_part_wire_names_round_trip_and_two_are_trust_notices() {
+        let names: Vec<_> = CapsuleBlockPart::ALL
+            .iter()
+            .map(|p| p.wire_name())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "name",
+                "version",
+                "formation_member",
+                "work_folder",
+                "network",
+                "limits",
+                "runtime_files",
+                "murmur_md_notice",
+                "untrusted_content_notice"
+            ]
+        );
+        for part in CapsuleBlockPart::ALL {
+            assert_eq!(
+                CapsuleBlockPart::from_wire_name(part.wire_name()),
+                Some(*part)
+            );
+        }
+        assert_eq!(CapsuleBlockPart::from_wire_name("Name"), None);
+        let notices: Vec<_> = CapsuleBlockPart::ALL
+            .iter()
+            .filter(|part| part.is_trust_notice())
+            .copied()
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                CapsuleBlockPart::MurmurMdNotice,
+                CapsuleBlockPart::UntrustedContentNotice
+            ]
+        );
+    }
+
+    #[test]
+    fn capsule_block_omit_refuses_an_unknown_name_a_duplicate_and_a_scalar() {
+        for (block, expect) in [
+            (
+                "  capsule_block:\n    omit: [nme]\n",
+                "unknown part 'nme'; accepted: name, version, formation_member, work_folder, \
+                 network, limits, runtime_files, murmur_md_notice, untrusted_content_notice",
+            ),
+            (
+                "  capsule_block:\n    omit: [name, name]\n",
+                "names 'name' more than once",
+            ),
+            (
+                "  capsule_block:\n    omit: name\n",
+                "must be a list of part names; accepted: name, version, formation_member, \
+                 work_folder, network, limits, runtime_files, murmur_md_notice, \
+                 untrusted_content_notice",
+            ),
+            (
+                "  capsule_block:\n    omit: [[name]]\n",
+                "every entry must be a part name; accepted: name, version, formation_member, \
+                 work_folder, network, limits, runtime_files, murmur_md_notice, \
+                 untrusted_content_notice",
+            ),
+        ] {
+            match capsule_block_of(block) {
+                Err(RuntimeManifestError::InvalidInferenceConfig { field, message }) => {
+                    assert_eq!(field, "context.capsule_block.omit", "{block}");
+                    assert_eq!(message, expect, "{block}");
+                }
+                other => panic!("{block}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn capsule_block_unknown_key_is_reported_and_the_block_is_the_default() {
+        let yaml = "name: cap\nversion: 0.1.0\ncontext:\n  capsule_block: {omit: [], extra: 1}\n";
+        assert_eq!(
+            RuntimeManifest::from_yaml_str(yaml)
+                .unwrap()
+                .context
+                .unwrap()
+                .capsule_block,
+            CapsuleBlockConfig::default()
+        );
+        let unknown = unknown_keys_of(yaml);
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert_eq!(unknown[0].0, "extra");
+        assert_eq!(unknown[0].1, "context.capsule_block");
     }
 
     #[test]

@@ -304,6 +304,15 @@ struct TraceTail {
     torn_line: Option<usize>,
 }
 
+/// `session_start.capsule_block`: whether the block was the standard one and the parts the
+/// manifest omitted. `received` is not read: the header names only what was left out.
+#[derive(Debug, Deserialize)]
+struct TraceCapsuleBlock {
+    standard: bool,
+    #[serde(default)]
+    omitted: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SessionStartEvent {
     session_id: String,
@@ -352,6 +361,10 @@ struct SessionStartEvent {
     /// blob name in its own right under `trace.capture: content`.
     #[serde(default)]
     system_prompt_sha256: Option<String>,
+    /// What the `[Capsule]` block held; absent from a trace written before the key, `null` for a
+    /// session with no agent loop.
+    #[serde(default)]
+    capsule_block: Option<TraceCapsuleBlock>,
     /// The session that spawned this one, and the delegation that created it. Both absent from
     /// the record for a capsule nobody delegated.
     #[serde(default)]
@@ -2012,6 +2025,10 @@ struct TraceMetrics {
     userns_grant: Option<String>,
     system_prompt_source: Option<String>,
     system_prompt_sha256: Option<String>,
+    /// The `capsule:` header value, `trimmed, omitted: <names>`, when `session_start` says the
+    /// `[Capsule]` block was not the standard one; `None` for a standard block or a trace without
+    /// the key.
+    capsule_trimmed: Option<String>,
     /// `session_end.exit_status`, or for a trace no `session_end` closed the sentence
     /// [`unended_status`] builds. Either carries a note naming a skipped torn final line.
     exit_status: String,
@@ -3512,6 +3529,10 @@ fn compute_metrics(
             userns_grant: ss.userns_grant,
             system_prompt_source: ss.system_prompt_source,
             system_prompt_sha256: ss.system_prompt_sha256,
+            capsule_trimmed: ss
+                .capsule_block
+                .filter(|block| !block.standard)
+                .map(|block| format!("trimmed, omitted: {}", block.omitted.join(", "))),
             exit_status,
             ending_recorded,
             duration_ms: se.duration_ms,
@@ -4115,6 +4136,9 @@ fn print_show(m: &TraceMetrics) {
             None => String::new(),
         };
         capsule_runtime::report_println!("{:<11} {}{}", "prompt:", source, sha);
+    }
+    if let Some(trimmed) = &m.capsule_trimmed {
+        capsule_runtime::report_println!("{:<11} {}", "capsule:", trimmed);
     }
     if let Some(deadline) = &m.deadline {
         capsule_runtime::report_println!("{:<11} {}", "deadline:", session_deadline_line(deadline));
@@ -7820,6 +7844,37 @@ mod tests {
             let (_dir, path) = trace_of(&format!("{other}\n{UNENDED_TURN}\n"));
             let (metrics, _) = load_metrics_for_show(&path).expect("the trace shows");
             assert!(!metrics.records_on_failure, "{other}");
+        }
+    }
+
+    /// A trimmed block shows as `trimmed, omitted: <names>`; a standard block, a `null` one and a
+    /// trace written before the key show nothing.
+    #[test]
+    fn trace_show_names_the_parts_a_trimmed_capsule_block_omitted() {
+        let start = |extra: &str| {
+            format!(
+                r#"{{"event_type":"session_start","session_id":"ses_child","timestamp":1791000000000,"capsule_name":"worker","capsule_version":"0.1.0","model":"m","max_turns":5{extra}}}"#
+            )
+        };
+        let trimmed = start(
+            r#","capsule_block":{"standard":false,"received":["limits"],"omitted":["name","version","murmur_md_notice"]}"#,
+        );
+        let (_dir, path) = trace_of(&format!("{trimmed}\n{UNENDED_TURN}\n"));
+        let (metrics, _) = load_metrics_for_show(&path).expect("the trace shows");
+        assert_eq!(
+            metrics.capsule_trimmed.as_deref(),
+            Some("trimmed, omitted: name, version, murmur_md_notice")
+        );
+        for other in [
+            start(
+                r#","capsule_block":{"standard":true,"received":["name","version"],"omitted":[]}"#,
+            ),
+            start(r#","capsule_block":null"#),
+            start(""),
+        ] {
+            let (_dir, path) = trace_of(&format!("{other}\n{UNENDED_TURN}\n"));
+            let (metrics, _) = load_metrics_for_show(&path).expect("the trace shows");
+            assert_eq!(metrics.capsule_trimmed, None, "{other}");
         }
     }
 

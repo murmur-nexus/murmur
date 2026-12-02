@@ -719,6 +719,23 @@ pub fn stage_agent_session_resuming(
     )
 }
 
+/// `stage_agent_session`, returning staging's refusal instead of panicking on it.
+pub fn try_stage_agent_session(
+    home: &TempDir,
+    project_dir: &Path,
+    manifest_path: &Path,
+) -> Result<StagedSession, capsule_runtime::RuntimeError> {
+    try_stage_agent_session_inner(
+        home,
+        project_dir,
+        manifest_path,
+        None,
+        None,
+        ContainmentClass::Advisory,
+        None,
+    )
+}
+
 fn stage_agent_session_inner(
     home: &TempDir,
     project_dir: &Path,
@@ -728,6 +745,27 @@ fn stage_agent_session_inner(
     floor: ContainmentClass,
     session_deadline: Option<capsule_runtime::session_status::SessionDeadline>,
 ) -> StagedSession {
+    try_stage_agent_session_inner(
+        home,
+        project_dir,
+        manifest_path,
+        resume,
+        workdir,
+        floor,
+        session_deadline,
+    )
+    .unwrap()
+}
+
+fn try_stage_agent_session_inner(
+    home: &TempDir,
+    project_dir: &Path,
+    manifest_path: &Path,
+    resume: Option<(PathBuf, String)>,
+    workdir: Option<PathBuf>,
+    floor: ContainmentClass,
+    session_deadline: Option<capsule_runtime::session_status::SessionDeadline>,
+) -> Result<StagedSession, capsule_runtime::RuntimeError> {
     let runtime_manifest = load_runtime_manifest(manifest_path).unwrap();
 
     redirect_home_away_from_the_developers();
@@ -811,7 +849,6 @@ fn stage_agent_session_inner(
             formation_member: None,
         },
     )
-    .unwrap()
 }
 
 /// The `max_output_tokens` every model in [`FIXTURE_DRIVER_MODELS`] declares.
