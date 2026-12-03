@@ -1079,11 +1079,18 @@ impl ProgramProbeRunner {
             stop,
         ) {
             Ok(run) => {
+                // A truncated run keeps its whole output in the log the shell tool wrote
+                // beneath the records root; it is read back through that root's descriptor.
                 let stdout = run
                     .result
                     .full_output_path
                     .as_deref()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .zip(enforcement.records_root())
+                    .and_then(|(path, records)| {
+                        let relative = Path::new(path).strip_prefix(records.path()).ok()?;
+                        let bytes = records.read_file(relative, u64::MAX).ok().flatten()?;
+                        Some(String::from_utf8_lossy(&bytes).into_owned())
+                    })
                     .unwrap_or(run.result.stdout);
                 let outcome = match run.stopped {
                     Some(_) => StepOutcome::TimedOut {
@@ -2423,6 +2430,47 @@ mod tests {
             entries(&home.join(".murmur").join("sessions")),
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[test]
+    fn a_command_past_the_output_cap_is_read_back_whole() {
+        under_scratch_home("inner_a_command_past_the_output_cap_is_read_back_whole");
+    }
+
+    #[test]
+    #[ignore = "run by a_command_past_the_output_cap_is_read_back_whole under a scratch HOME"]
+    fn inner_a_command_past_the_output_cap_is_read_back_whole() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let runner = ProgramProbeRunner::new(scoped_inputs(&["sh"]), HostProbe::probe());
+        let lines = crate::shell::MAX_SHELL_OUTPUT_BYTES / 8;
+        let command = ProbeCommand {
+            argv: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "i=0; while [ $i -lt {lines} ]; do echo \"line $i\"; i=$((i+1)); done; \
+                     echo last-line"
+                ),
+            ],
+            env: Vec::new(),
+            cwd: None,
+            timeout: Duration::from_secs(60),
+        };
+        let run = runner.run_command(None, &command, &ProbeWidening::default());
+        assert!(
+            matches!(run.outcome, StepOutcome::Exited { exit_code: 0, .. }),
+            "{:?}",
+            run.outcome
+        );
+        assert!(
+            run.stdout.len() > crate::shell::MAX_SHELL_OUTPUT_BYTES,
+            "{}",
+            run.stdout.len()
+        );
+        assert!(run.stdout.lines().any(|line| line == "line 0"));
+        assert!(run.stdout.lines().any(|line| line == "last-line"));
     }
 
     // The forced delegation failure exists only on Linux, the one platform with cgroup scopes.
