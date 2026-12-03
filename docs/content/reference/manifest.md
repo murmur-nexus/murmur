@@ -1879,6 +1879,8 @@ link or not a regular file, the disk is full, the line is too long — prints
 | `lifecycle.conversation` | `stateless \| threaded` | no | Absent: every task starts fresh and the record is kept. Whether tasks sharing a `contextId` accumulate history, and whether a declared `stateless` keeps the conversation record — see [`lifecycle.conversation`](#lifecycle-conversation). |
 | `lifecycle.max_task_reopens` | integer | no | Default: `1`. Maximum times an `on-task-end` hook (`commit_policy: reopen-task`) may reopen a single task. `0` is a valid explicit value and disables reopening. Reopening never grants turns past `inference.max_turns`; see [Task reopening](../concepts/session-loop.md#task-reopening-commit_policy-reopen-task). |
 | `lifecycle.shell_grace_secs` | integer | no | Default: not set — on `transport: http` a command runs in the foreground until it exits; on `transport: process` it moves to the background at the [bridged call bound](#bridged-call-bound). Seconds a shell command runs in the foreground before it is demoted to the background — see [`lifecycle.shell_grace_secs`](#lifecycle-shell-grace-secs). |
+| `lifecycle.shell_stall_secs` | integer | no | Default: not set — no command is watched. Seconds a shell command may go with no output, under 1 % of a CPU and no process started or ended before the trace records it as stalled — see [`lifecycle.shell_stall_secs`](#lifecycle-shell-stall-secs). Must be ≥ 1. Linux only. |
+| `lifecycle.shell_stall_stop_secs` | integer | no | Default: not set — a stalled command is only recorded. Seconds of no progress after which the runtime kills the command — see [`lifecycle.shell_stall_secs`](#lifecycle-shell-stall-secs). Needs `shell_stall_secs` and must be greater than it. |
 | `lifecycle.delegation_deadline_secs` | integer | no | Default: `600`. Seconds a delegated sub-capsule may run before it is ended, and a [`call-member`](runtime-provided-tools.md#call-member) call may spend offering a busy member the task and waiting for its answer — see [`lifecycle.delegation_deadline_secs`](#lifecycle-delegation-deadline-secs). |
 | `lifecycle.deadline_notice_secs` | integer | no | Default: five minutes, or a tenth of the deadline when that is shorter, and at least `1`. Seconds before a [`mur run --deadline`](cli.md#mur-run-deadline) at which the agent is told, once, that the session is about to end — see [The deadline notice](runtime-provided-tools.md#deadline-notice). `0` sends no notice. Must be ≥ 0. Inert without `--deadline`. |
 | `lifecycle.keep_working` | object | no | Absent: a task ends at its first turn end. Sends `message` after each turn end, up to `limit` times per task — see [`lifecycle.keep_working`](#lifecycle-keep-working). |
@@ -3158,6 +3160,8 @@ lifecycle:
   # conversation: absent — every task starts fresh and the record is kept; see lifecycle.conversation
   max_task_reopens: 1
   # shell_grace_secs: absent, so a shell command runs in the foreground until it exits
+  # shell_stall_secs: absent, so no shell command is watched for progress
+  # shell_stall_stop_secs: absent, so no command is stopped for making no progress
   delegation_deadline_secs: 600
   # keep_working: absent, so a task ends at its first turn end — see lifecycle.keep_working
   # done_check: absent, so a task ends when the model stops
@@ -3378,6 +3382,74 @@ seconds of the file can go with the machine.
 A demotion whose own record cannot be written does not fail the command or the session. The
 command runs, the turn keeps its handle, and the failure is announced on stderr — with the
 consequence that a later resume has nothing to find and that command's loss is never reported.
+
+### `lifecycle.shell_stall_secs` { #lifecycle-shell-stall-secs }
+
+How long a shell command may go without progress before the session's
+[`trace.jsonl`](observability-schemas.md#shell-stalled) records it as stalled, so a hung command
+can be told from a slow one. `lifecycle.shell_stall_stop_secs` also has the runtime stop a command
+that stays stalled.
+
+```yaml
+lifecycle:
+  shell_stall_secs: 600        # record a stall after 10 minutes without progress
+  shell_stall_stop_secs: 3600  # stop a command that has made no progress for an hour
+```
+
+| Setting | Not set (default) | `N` |
+|---|---|---|
+| `shell_stall_secs` | No command is watched. Nothing is read from `/proc` and the trace is unchanged | A command that makes no progress for `N` seconds gets a `shell_stalled` line with `action: "noted"` |
+| `shell_stall_stop_secs` | A stalled command keeps running until it exits or another bound ends it | A command that makes no progress for `N` seconds is killed with its processes. Needs `shell_stall_secs` and must be greater than it |
+
+`0` is refused for either key, and so is `shell_stall_stop_secs` without `shell_stall_secs` or not
+greater than it, each with [`E-MAN-003`](diagnostics.md#e-man-003) naming the key.
+
+The runtime samples each command every fifth of `shell_stall_secs`, at least every 5 seconds and at
+most every 250 milliseconds. The command's processes are the process it was started as, every
+process in its process group, and every process descended from it. An interval counts as progress
+when any of these happened in it:
+
+| Progress | Measured from |
+|---|---|
+| The command printed at least one byte on stdout or stderr | The runtime's pipe readers |
+| Its processes used more than 1 % of one CPU | `utime + stime + cutime + cstime` in each process's `/proc/<pid>/stat` |
+| A process started or ended | The set of pids and start times |
+
+Progress restarts the count. A build or test run doing work uses CPU and starts processes; a hung
+one uses almost none and starts nothing.
+
+What is written:
+
+| Event | Trace line |
+|---|---|
+| No progress for `shell_stall_secs` | `shell_stalled` with `action: "noted"`, each process with its state and the kernel function it waits in, read from `/proc/<pid>/wchan` |
+| Progress after a noted stall | `shell_stalled` with `action: "resumed"`. A later stall is noted again |
+| No progress for `shell_stall_stop_secs` | `SIGKILL` to the command's process group and to each of its processes outside it, then `shell_stalled` with `action: "stopped"` |
+
+A stopped command is recorded as stalled wherever its end is reported:
+
+| Command | Record |
+|---|---|
+| A foreground shell call | `stopped: "stalled"` and exit code `137` on its [`shell`](observability-schemas.md#shell) line. The tool result the model reads ends with a line saying the runtime stopped the command because it made no progress for `N` s, naming `lifecycle.shell_stall_stop_secs` |
+| A command moved to the background | `stopped: "stalled"` on its [`shell_completed`](observability-schemas.md#shell-completed) line, `status: "error"`, the same line in its completion, and the state `stalled` from [`background-command`](runtime-provided-tools.md#background-command) |
+| A [`lifecycle.done_check`](#lifecycle-done-check) run | Outcome `stopped`, as a cancelled run is recorded |
+
+Watched and not watched:
+
+| Command | Watched |
+|---|---|
+| A shell tool call, on `transport: http` and `transport: process` | Yes, in the foreground and after it moves to the background |
+| A plan `shell` step | Yes |
+| A `lifecycle.done_check` run | Yes |
+| A program a WASM tool starts through `murmur:process` | No |
+| A `transport: process` harness | No |
+
+A process that leaves both the command's process group and its process tree, such as a daemon
+that forks twice, is not followed. A host can hide wait channels from `mur`: the line then says so
+in `wait_unavailable` and gives the process's state alone.
+
+`/proc` is Linux's. On other hosts both keys are accepted and have no effect, and a session that
+sets them writes one warning to stderr and `logs/bootstrap.log` saying so.
 
 ### `lifecycle.delegation_deadline_secs` { #lifecycle-delegation-deadline-secs }
 

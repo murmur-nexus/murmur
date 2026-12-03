@@ -343,8 +343,8 @@ pub(crate) fn render_output_page(page: &OutputPage<'_>) -> ToolResult {
 /// is not among them: the work id names it, and the tool call that started it holds it.
 ///
 /// `waited` is the time a `wait` blocked, and `None` for the other operations. A found command is
-/// `Passed` whatever its exit code. The note carries an attributed resource limit and the output
-/// holders a foreground call would report, and is `None` when there is neither.
+/// `Passed` whatever its exit code. The note carries a stall stop, an attributed resource limit
+/// and the output holders a foreground call would report, and is `None` when there is none.
 pub(crate) fn render(
     snapshot: &CommandSnapshot,
     waited: Option<Duration>,
@@ -369,6 +369,11 @@ pub(crate) fn render(
             lines.push(format!("wait_error: {error}"));
         }
         metadata.push(("exit_code".to_string(), completion.exit_code.to_string()));
+        notes.extend(
+            completion
+                .stalled_after_secs
+                .map(crate::stall_watch::stall_stop_line),
+        );
         notes.extend(
             completion
                 .resource_limit
@@ -930,6 +935,7 @@ mod tests {
                     None,
                 ),
                 error: None,
+                stalled_after_secs: None,
             }),
             ..snapshot(b"tick 1\n", 7)
         }

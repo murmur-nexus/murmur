@@ -121,6 +121,10 @@ pub(crate) struct DetachedCompletion {
     pub provenance: TaskProvenance,
     /// Some only when the wait itself failed — distinct from the command exiting non-zero.
     pub error: Option<String>,
+    /// `lifecycle.shell_stall_stop_secs` when the runtime killed the command for making no
+    /// progress that long; `None` otherwise. Set by [`DetachedRegistry::complete`] from the stop
+    /// the registry sent.
+    pub stalled_after_secs: Option<u64>,
 }
 
 impl DetachedCompletion {
@@ -146,6 +150,10 @@ impl DetachedCompletion {
             self.output_path,
             self.output_bytes,
         );
+        if let Some(stop_secs) = self.stalled_after_secs {
+            text.push('\n');
+            text.push_str(&crate::stall_watch::stall_stop_line(stop_secs));
+        }
         if let Some(limit) = &self.resource_limit {
             text.push('\n');
             text.push_str(&crate::resources::resource_limit_line(limit));
@@ -166,10 +174,15 @@ impl DetachedCompletion {
     /// `"ok"` only for a command that ran to a clean exit with nothing attributed against it.
     ///
     /// A non-zero exit, a signal kill (which [`crate::shell`] reports as `128 + signal`), an
-    /// attributed resource limit and a wait that itself failed are all `"error"`: a failure is a
-    /// completion, and it is told apart from success by this field rather than by its prose.
+    /// attributed resource limit, a stall stop and a wait that itself failed are all `"error"`: a
+    /// failure is a completion, and it is told apart from success by this field rather than by
+    /// its prose.
     pub(crate) fn status(&self) -> &'static str {
-        if self.exit_code == 0 && self.error.is_none() && self.resource_limit.is_none() {
+        if self.exit_code == 0
+            && self.error.is_none()
+            && self.resource_limit.is_none()
+            && self.stalled_after_secs.is_none()
+        {
             "ok"
         } else {
             "error"
@@ -290,6 +303,9 @@ pub(crate) enum CommandState {
     Exited,
     /// Finished after a `stop` signalled it.
     Stopped,
+    /// Finished after the runtime killed it for making no progress for
+    /// `lifecycle.shell_stall_stop_secs`.
+    Stalled,
 }
 
 impl CommandState {
@@ -298,6 +314,17 @@ impl CommandState {
             Self::Running => "running",
             Self::Exited => "exited",
             Self::Stopped => "stopped",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    /// The state of an entry: `finished` or not, and what stopped it.
+    fn of(finished: bool, stalled: bool, stop_requested: bool) -> Self {
+        match (finished, stalled, stop_requested) {
+            (false, _, _) => Self::Running,
+            (true, true, _) => Self::Stalled,
+            (true, false, true) => Self::Stopped,
+            (true, false, false) => Self::Exited,
         }
     }
 }
@@ -517,6 +544,9 @@ struct DetachedEntry {
     leader_running: bool,
     /// Set when `stop` signalled the command, which makes a finished command `stopped`.
     stop_requested: bool,
+    /// `lifecycle.shell_stall_stop_secs` once a stall stop signalled the command, which makes a
+    /// finished command `stalled`.
+    stalled_after_secs: Option<u64>,
     /// Signals sent to the group by `stop` and `kill_running`.
     signals_sent: u32,
     finished: Option<DetachedCompletion>,
@@ -613,6 +643,7 @@ impl DetachedRegistry {
                 output,
                 leader_running: true,
                 stop_requested: false,
+                stalled_after_secs: None,
                 signals_sent: 0,
                 finished: None,
                 delivery: None,
@@ -633,7 +664,8 @@ impl DetachedRegistry {
 
     /// Records the completion on its entry and sends it to the task loop.
     ///
-    /// A command a `stop` reached has no resource limit attributed: the stop is why it ended.
+    /// A command a `stop` or a stall stop reached has no resource limit attributed: the stop is
+    /// why it ended. A stall stop is recorded as [`DetachedCompletion::stalled_after_secs`].
     ///
     /// The channel is unbounded, so the blocking thread that calls this never waits and needs no
     /// async context. A send that fails means the task loop is gone — the session is ending, and
@@ -642,9 +674,10 @@ impl DetachedRegistry {
         {
             let mut entries = self.lock();
             if let Some(entry) = entries.get_mut(&completion.work_id) {
-                if entry.stop_requested {
+                if entry.stop_requested || entry.stalled_after_secs.is_some() {
                     completion.resource_limit = None;
                 }
+                completion.stalled_after_secs = entry.stalled_after_secs;
                 entry.leader_running = false;
                 entry.finished = Some(completion.clone());
                 entry.phase.send_replace(Phase::Finished);
@@ -675,11 +708,11 @@ impl DetachedRegistry {
         if delivered_now {
             entry.delivery = Some(Delivery::BackgroundCommand);
         }
-        let state = match (&entry.finished, entry.stop_requested) {
-            (None, _) => CommandState::Running,
-            (Some(_), false) => CommandState::Exited,
-            (Some(_), true) => CommandState::Stopped,
-        };
+        let state = CommandState::of(
+            entry.finished.is_some(),
+            entry.stalled_after_secs.is_some(),
+            entry.stop_requested,
+        );
         let elapsed_ms = match &entry.finished {
             Some(completion) => completion.duration_ms,
             None => millis(entry.started.elapsed()),
@@ -709,11 +742,11 @@ impl DetachedRegistry {
     pub(crate) fn state_of(&self, work_id: &str) -> Option<(CommandState, Option<i32>)> {
         let entries = self.lock();
         let entry = entries.get(work_id)?;
-        let state = match (&entry.finished, entry.stop_requested) {
-            (None, _) => CommandState::Running,
-            (Some(_), false) => CommandState::Exited,
-            (Some(_), true) => CommandState::Stopped,
-        };
+        let state = CommandState::of(
+            entry.finished.is_some(),
+            entry.stalled_after_secs.is_some(),
+            entry.stop_requested,
+        );
         Some((
             state,
             entry
@@ -766,6 +799,26 @@ impl DetachedRegistry {
         if sent {
             entry.signals_sent += 1;
             entry.stop_requested = true;
+        }
+        sent
+    }
+
+    /// `SIGKILL` to `work_id`'s process group for a stall stop, if its leader is unreaped, under
+    /// the registry lock as [`Self::signal_stop`] sends; the entry then finishes `stalled`, with
+    /// `stop_secs` (`lifecycle.shell_stall_stop_secs`) recorded on its completion. `true` when
+    /// sent.
+    pub(crate) fn stop_stalled(&self, work_id: &str, stop_secs: u64) -> bool {
+        let mut entries = self.lock();
+        let Some(entry) = entries
+            .get_mut(work_id)
+            .filter(|entry| entry.leader_running)
+        else {
+            return false;
+        };
+        let sent = crate::formation_launch::signal_group(i64::from(entry.pgid), libc::SIGKILL);
+        if sent {
+            entry.signals_sent += 1;
+            entry.stalled_after_secs = Some(stop_secs);
         }
         sent
     }
@@ -1367,6 +1420,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: None,
+            stalled_after_secs: None,
         };
         let texts = [
             ("delegation outcome", outcome.message_text()),
@@ -1403,6 +1457,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: None,
+            stalled_after_secs: None,
         };
         let text = completion.message_text();
         let expected = crate::resources::resource_limit_line("cgroup_pids_max");
@@ -1437,6 +1492,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: Some("the wait failed".to_string()),
+            stalled_after_secs: None,
         };
         assert_eq!(
             completion.message_text(),
@@ -2085,6 +2141,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: None,
+            stalled_after_secs: None,
         }
     }
 

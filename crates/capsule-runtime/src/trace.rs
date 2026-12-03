@@ -949,6 +949,24 @@ struct ShellEvent {
     /// As on `tool_call`: the effect the shell tool call that ran this command was journaled as.
     #[serde(skip_serializing_if = "Option::is_none")]
     effect_id: Option<String>,
+    /// `"stalled"` when the runtime killed the command under `lifecycle.shell_stall_stop_secs`;
+    /// omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<&'static str>,
+}
+
+/// A shell command that made no progress for `lifecycle.shell_stall_secs`, made progress again,
+/// or was stopped for it: [`crate::stall_watch::ShellStalledLine`] under the fields every
+/// resource-plane line carries.
+#[derive(Serialize)]
+struct ShellStalledEvent<'a> {
+    event_type: &'static str,
+    event_id: String,
+    parent_id: Option<String>,
+    session_id: String,
+    timestamp: u64,
+    #[serde(flatten)]
+    line: &'a crate::stall_watch::ShellStalledLine,
 }
 
 /// A tool call the runtime is about to dispatch, written before the dispatch begins.
@@ -1078,6 +1096,10 @@ struct ShellCompletedEvent {
     /// [`Self::delivered_via`] is `"task"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     completion_task_id: Option<String>,
+    /// `"stalled"` when the runtime killed the command under `lifecycle.shell_stall_stop_secs`;
+    /// omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<&'static str>,
 }
 
 impl ShellCompletedEvent {
@@ -1106,6 +1128,7 @@ impl ShellCompletedEvent {
             status: completion.status().to_string(),
             delivered_via: delivery.as_str(),
             completion_task_id: completion_task_id.map(str::to_string),
+            stopped: completion.stalled_after_secs.map(|_| "stalled"),
         }
     }
 }
@@ -4050,6 +4073,7 @@ impl TraceWriter {
         duration_ms: u64,
         resource_limit: Option<String>,
         effect_id: Option<&str>,
+        stopped: Option<&'static str>,
     ) -> std::io::Result<()> {
         let event = ShellEvent {
             event_type: "shell",
@@ -4067,6 +4091,7 @@ impl TraceWriter {
             duration_ms,
             resource_limit,
             effect_id: effect_id.map(str::to_string),
+            stopped,
         };
         self.write_event(&event).await?;
         self.total_shell_calls = self.total_shell_calls.saturating_add(1);
@@ -5987,6 +6012,21 @@ impl ResourceTraceAppender {
         self.append(&event).await;
     }
 
+    /// Records one `shell_stalled`, hung off the session node, from a
+    /// [`crate::stall_watch`] thread, which has no async context. Failures are swallowed: the
+    /// command runs on, and is stopped when the setting says so, whether or not the line lands.
+    pub(crate) fn write_shell_stalled(&self, line: &crate::stall_watch::ShellStalledLine) {
+        let event = ShellStalledEvent {
+            event_type: "shell_stalled",
+            event_id: new_event_id(),
+            parent_id: Some(self.session_event_id.clone()),
+            session_id: self.session_id.clone(),
+            timestamp: timestamp_ms(),
+            line,
+        };
+        self.append_sync_if(&event, || true);
+    }
+
     /// Records `formation_ended`, hung off the session node. Failures are swallowed: a member
     /// whose trace cannot be written still winds down.
     pub(crate) async fn write_formation_ended(&self, formation_id: &crate::FormationId) {
@@ -6679,6 +6719,12 @@ impl ResourceTraceAppender {
     /// [`Self::append`] when `admit`, run with the trace held, returns `true`; returns what
     /// `admit` did. No other line lands between `admit` and this one.
     async fn append_if(&self, event: &impl Serialize, admit: impl FnOnce() -> bool) -> bool {
+        self.append_sync_if(event, admit)
+    }
+
+    /// The synchronous core of [`Self::append_if`]: it does no I/O that needs a runtime, so a
+    /// plain OS thread with no async context writes through it.
+    fn append_sync_if(&self, event: &impl Serialize, admit: impl FnOnce() -> bool) -> bool {
         let Ok(line) = serde_json::to_string(event) else {
             return admit();
         };
@@ -7667,6 +7713,7 @@ mod tests {
                 1,
                 None,
                 effect_id,
+                None,
             )
             .await
             .unwrap();
@@ -7708,6 +7755,7 @@ mod tests {
             1,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -7737,6 +7785,7 @@ mod tests {
             0,
             0,
             1,
+            None,
             None,
             None,
         )
@@ -9624,6 +9673,7 @@ mod tests {
             10,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -9728,6 +9778,7 @@ mod tests {
             3,
             0,
             2,
+            None,
             None,
             None,
         )
@@ -9878,6 +9929,7 @@ mod tests {
             4,
             0,
             1,
+            None,
             None,
             None,
         )
@@ -10817,6 +10869,7 @@ mod tests {
                 None,
             ),
             error: None,
+            stalled_after_secs: None,
         };
         w.write_session_start(None, None, Vec::new()).await.unwrap();
         w.flush().await.unwrap();
@@ -11107,6 +11160,7 @@ mod tests {
             3,
             0,
             2,
+            None,
             None,
             None,
         )

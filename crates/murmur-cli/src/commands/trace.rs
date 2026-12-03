@@ -690,6 +690,9 @@ struct ShellEvent {
     /// As on `tool_call`.
     #[serde(default)]
     effect_id: Option<String>,
+    /// `"stalled"` when the runtime killed the command under `lifecycle.shell_stall_stop_secs`.
+    #[serde(default)]
+    stopped: Option<String>,
 }
 
 /// A call the runtime journaled before dispatching it. Its outcome lines name the same
@@ -743,6 +746,115 @@ struct ShellCompletedEvent {
     duration_ms: u64,
     output_path: String,
     status: String,
+    /// `"stalled"` when the runtime killed the command under `lifecycle.shell_stall_stop_secs`.
+    #[serde(default)]
+    stopped: Option<String>,
+}
+
+/// A shell command that made no progress for `lifecycle.shell_stall_secs` (`noted`), made
+/// progress again (`resumed`), or was killed under `lifecycle.shell_stall_stop_secs` (`stopped`).
+#[derive(Debug, Deserialize)]
+struct ShellStalledEvent {
+    action: String,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    binary: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    age_ms: u64,
+    #[serde(default)]
+    quiet_ms: u64,
+    #[serde(default)]
+    cpu_ms: u64,
+    #[serde(default)]
+    output_bytes: u64,
+    #[serde(default)]
+    processes: Vec<StalledProcessEntry>,
+    #[serde(default)]
+    processes_omitted: u32,
+    #[serde(default)]
+    wait_unavailable: Option<String>,
+}
+
+/// One element of `shell_stalled.processes`.
+#[derive(Debug, Deserialize)]
+struct StalledProcessEntry {
+    pid: u32,
+    name: String,
+    state: String,
+    #[serde(default)]
+    wait: Option<String>,
+}
+
+impl ShellStalledEvent {
+    /// `<action>  <binary>  [<work id>]  age <d>  quiet <d>  cpu <d>  output <n> B`.
+    fn head(&self) -> String {
+        let mut row = format!("{}  {}", self.action, self.binary.as_deref().unwrap_or("—"));
+        if let Some(work_id) = &self.work_id {
+            row.push_str(&format!("  {}", fmt_id_short(work_id, 12)));
+        }
+        if let Some(pid) = self.pid {
+            row.push_str(&format!("  pid {pid}"));
+        }
+        row.push_str(&format!(
+            "  age {}  quiet {}  cpu {}  output {} B",
+            fmt_dur(self.age_ms),
+            fmt_dur(self.quiet_ms),
+            fmt_dur(self.cpu_ms),
+            self.output_bytes
+        ));
+        row
+    }
+
+    /// `<name> <state> <wait>` per process, `wait unavailable` for a waiting process whose wait
+    /// channel the host did not expose, nothing after the state for a running one.
+    fn process_parts(&self) -> Vec<String> {
+        let mut parts: Vec<String> = self
+            .processes
+            .iter()
+            .map(|process| {
+                let wait = match (&process.wait, process.state.as_str()) {
+                    (Some(wait), _) => format!(" {wait}"),
+                    (None, "running" | "zombie" | "dead") => String::new(),
+                    (None, _) => " wait unavailable".to_string(),
+                };
+                format!("{} ({}) {}{wait}", process.name, process.pid, process.state)
+            })
+            .collect();
+        if self.processes_omitted > 0 {
+            parts.push(format!("{} more", self.processes_omitted));
+        }
+        parts
+    }
+
+    /// The `trace show` rows: the head, then one indented row per process and the reason a wait
+    /// channel was unavailable.
+    fn show_rows(&self) -> Vec<String> {
+        std::iter::once(self.head())
+            .chain(
+                self.process_parts()
+                    .into_iter()
+                    .map(|part| format!("  {part}")),
+            )
+            .chain(
+                self.wait_unavailable
+                    .iter()
+                    .map(|reason| format!("  wait unavailable: {reason}")),
+            )
+            .collect()
+    }
+
+    /// The `trace steps` row: the head and every process on one line.
+    fn steps_row(&self) -> String {
+        let parts = self.process_parts();
+        if parts.is_empty() {
+            self.head()
+        } else {
+            format!("{}  {}", self.head(), parts.join(", "))
+        }
+    }
 }
 
 /// One answered `background-command` call on a demoted command.
@@ -1677,6 +1789,7 @@ enum TraceEvent {
     Shell(ShellEvent),
     ShellDetached(ShellDetachedEvent),
     ShellCompleted(ShellCompletedEvent),
+    ShellStalled(ShellStalledEvent),
     ShellAbandoned(ShellAbandonedEvent),
     ShellLost(ShellLostEvent),
     EffectStarted(EffectStartedEvent),
@@ -2082,6 +2195,10 @@ struct TraceMetrics {
     deadline_rows: Vec<String>,
     /// One row per `background_command` record, in file order.
     background_rows: Vec<String>,
+    /// [`ShellStalledEvent::show_rows`] per `shell_stalled` record, in file order.
+    stalled_rows: Vec<Vec<String>>,
+    /// `shell` and `shell_completed` records with `stopped: "stalled"`.
+    stalled_stops: u32,
     /// Every `task_failed` record, in file order — one per failing attempt.
     failures: Vec<TaskFailedEvent>,
     /// Every `task_reopened` record, in file order — one per `on-task-end` reopen.
@@ -3017,6 +3134,8 @@ fn compute_metrics(
     let mut spawner_ended: Option<SpawnerEndedEvent> = None;
     let mut deadline_rows: Vec<String> = Vec::new();
     let mut background_rows: Vec<String> = Vec::new();
+    let mut stalled_rows: Vec<Vec<String>> = Vec::new();
+    let mut stalled_stops = 0u32;
     let mut failures: Vec<TaskFailedEvent> = Vec::new();
     let mut reopens: Vec<ReopenRecord> = Vec::new();
     let mut continuations: Vec<TaskContinuedEvent> = Vec::new();
@@ -3144,6 +3263,7 @@ fn compute_metrics(
                 seen_shell_calls += 1;
                 shell_latencies.push(e.duration_ms);
                 *shell_exit_codes.entry(e.exit_code).or_insert(0) += 1;
+                stalled_stops += u32::from(e.stopped.as_deref() == Some("stalled"));
             }
             // A demoted command's exit code and duration exist only on its completion, so that
             // is where its latency and exit code are counted — once, as a foreground command is
@@ -3153,6 +3273,7 @@ fn compute_metrics(
             TraceEvent::ShellCompleted(e) => {
                 shell_latencies.push(e.duration_ms);
                 *shell_exit_codes.entry(e.exit_code).or_insert(0) += 1;
+                stalled_stops += u32::from(e.stopped.as_deref() == Some("stalled"));
             }
             TraceEvent::ShellDetached(_) => seen_shell_calls += 1,
             TraceEvent::ShellAbandoned(_) | TraceEvent::ShellLost(_) => {}
@@ -3160,6 +3281,7 @@ fn compute_metrics(
             // its outcome line.
             TraceEvent::EffectStarted(_) | TraceEvent::EffectsUnfinished(_) => {}
             TraceEvent::BackgroundCommand(e) => background_rows.push(background_command_row(&e)),
+            TraceEvent::ShellStalled(e) => stalled_rows.push(e.show_rows()),
             TraceEvent::Compaction(e) => {
                 compaction = Some(CompactionRecord {
                     turn: e.turn,
@@ -3567,6 +3689,8 @@ fn compute_metrics(
             deadline: ss.deadline,
             deadline_rows,
             background_rows,
+            stalled_rows,
+            stalled_stops,
             failures,
             reopens,
             continuations,
@@ -3825,6 +3949,11 @@ fn continued_line(continuations: &[TaskContinuedEvent]) -> Option<String> {
         "continued:  {}  ({answers} member answer(s), {outcomes} delegation outcome(s))",
         continuations.len()
     ))
+}
+
+/// `  stopped: <why>` for a command the runtime stopped, nothing otherwise.
+fn fmt_stopped(stopped: Option<&str>) -> String {
+    stopped.map_or_else(String::new, |why| format!("  stopped: {why}"))
 }
 
 fn fmt_dur(ms: u64) -> String {
@@ -4402,12 +4531,23 @@ fn print_show(m: &TraceMetrics) {
             "latency:    avg {}",
             fmt_opt_dur(m.avg_shell_latency_ms())
         );
+        if m.stalled_stops > 0 {
+            capsule_runtime::report_println!("stopped:    {} stalled", m.stalled_stops);
+        }
     }
     capsule_runtime::report_println!();
 
     if !m.background_rows.is_empty() {
         capsule_runtime::report_println!("── Background commands ──────────────────────────");
         for row in &m.background_rows {
+            capsule_runtime::report_println!("{row}");
+        }
+        capsule_runtime::report_println!();
+    }
+
+    if !m.stalled_rows.is_empty() {
+        capsule_runtime::report_println!("── Stalled commands ─────────────────────────────");
+        for row in m.stalled_rows.iter().flatten() {
             capsule_runtime::report_println!("{row}");
         }
         capsule_runtime::report_println!();
@@ -5639,10 +5779,11 @@ fn steps_row(record: &TraceRecord, verbose: bool) -> Option<String> {
             }
         ),
         TraceEvent::Shell(e) => format!(
-            "{}{}  exit {}  {}",
+            "{}{}  exit {}{}  {}",
             kind("shell"),
             e.binary.as_deref().unwrap_or("—"),
             e.exit_code,
+            fmt_stopped(e.stopped.as_deref()),
             fmt_dur(e.duration_ms)
         ),
         TraceEvent::ShellDetached(e) => format!(
@@ -5656,15 +5797,17 @@ fn steps_row(record: &TraceRecord, verbose: bool) -> Option<String> {
             )
         ),
         TraceEvent::ShellCompleted(e) => format!(
-            "{}{}  {}  exit {} {}  {}  {}",
+            "{}{}  {}  exit {} {}{}  {}  {}",
             kind("shell_completed"),
             e.binary.as_deref().unwrap_or("—"),
             fmt_id_short(&e.work_id, 12),
             e.exit_code,
             if e.status == "ok" { "✓" } else { "✗" },
+            fmt_stopped(e.stopped.as_deref()),
             fmt_dur(e.duration_ms),
             e.output_path
         ),
+        TraceEvent::ShellStalled(e) => format!("{}{}", kind("shell_stalled"), e.steps_row()),
         TraceEvent::ShellAbandoned(e) => format!(
             "{}{}  {}  still running after {}  result lost",
             kind("shell_abandoned"),
@@ -8178,6 +8321,81 @@ mod tests {
         assert_eq!(
             row(line),
             "shell_completed /usr/bin/bash  wrk_0a1b2c3d…  exit 0 ✓  42.0s  /home/test/.murmur/records/work/s/logs/wrk_0a1b2c3d4e5f6a7b.log"
+        );
+    }
+
+    const STALLED_NOTED: &str = r#"{"event_type":"shell_stalled","event_id":"evt_7","parent_id":"evt_1","session_id":"s","timestamp":7,"action":"noted","task_id":"tsk_1","binary":"/usr/bin/bash","command":"sleep 6","pid":4100,"age_ms":2400,"quiet_ms":2000,"cpu_ms":0,"output_bytes":0,"stall_secs":2,"processes":[{"pid":4100,"ppid":4000,"name":"bash","state":"sleeping","wait":"do_wait"},{"pid":4101,"ppid":4100,"name":"sleep","state":"sleeping","wait":null},{"pid":4102,"ppid":4100,"name":"spin","state":"running","wait":null}],"wait_unavailable":"the host did not expose /proc/<pid>/wchan to mur for pid 4101, so what those processes wait on is not known"}"#;
+
+    #[test]
+    fn shell_stalled_steps_row_names_the_action_age_cpu_and_each_process() {
+        assert_eq!(
+            row(STALLED_NOTED),
+            "shell_stalled noted  /usr/bin/bash  pid 4100  age 2.4s  quiet 2.0s  cpu 0ms  output 0 B  \
+             bash (4100) sleeping do_wait, sleep (4101) sleeping wait unavailable, spin (4102) running"
+        );
+        let resumed = r#"{"event_type":"shell_stalled","event_id":"evt_8","parent_id":"evt_1","session_id":"s","timestamp":8,"action":"resumed","task_id":null,"work_id":"wrk_0a1b2c3d4e5f6a7b","binary":"/usr/bin/bash","command":"sleep 6","pid":4100,"age_ms":4100,"quiet_ms":3600,"cpu_ms":10,"output_bytes":5,"stall_secs":2}"#;
+        assert_eq!(
+            row(resumed),
+            "shell_stalled resumed  /usr/bin/bash  wrk_0a1b2c3d…  pid 4100  age 4.1s  quiet 3.6s  cpu 10ms  output 5 B"
+        );
+    }
+
+    #[test]
+    fn shell_stalled_show_rows_list_each_process_and_why_a_wait_is_unknown() {
+        let event: ShellStalledEvent = match serde_json::from_str(STALLED_NOTED).unwrap() {
+            TraceEvent::ShellStalled(event) => event,
+            other => panic!("parsed as {other:?}"),
+        };
+        assert_eq!(
+            event.show_rows(),
+            [
+                "noted  /usr/bin/bash  pid 4100  age 2.4s  quiet 2.0s  cpu 0ms  output 0 B",
+                "  bash (4100) sleeping do_wait",
+                "  sleep (4101) sleeping wait unavailable",
+                "  spin (4102) running",
+                "  wait unavailable: the host did not expose /proc/<pid>/wchan to mur for pid 4101, so what those processes wait on is not known",
+            ]
+        );
+        let capped = STALLED_NOTED.replace(
+            r#""stall_secs":2"#,
+            r#""stall_secs":2,"processes_omitted":9"#,
+        );
+        let event: ShellStalledEvent = match serde_json::from_str(&capped).unwrap() {
+            TraceEvent::ShellStalled(event) => event,
+            other => panic!("parsed as {other:?}"),
+        };
+        assert_eq!(event.show_rows()[4], "  9 more");
+    }
+
+    #[test]
+    fn shell_stalled_records_and_stall_stops_reach_trace_show() {
+        let session_dir = tempfile::tempdir().unwrap();
+        let shell = r#"{"event_type":"shell","event_id":"evt_6","session_id":"s","timestamp":6,"turn":1,"task_id":"tsk_1","binary":"/usr/bin/bash","command":"sleep 30","exit_code":137,"stdout_bytes":0,"stderr_bytes":0,"duration_ms":3100,"stopped":"stalled"}"#;
+        let end = r#"{"event_type":"session_end","session_id":"ses_child","timestamp":1791000005000,"total_turns":1,"total_input_tokens":1,"total_output_tokens":1,"total_tool_calls":1,"total_shell_calls":1,"duration_ms":5000,"exit_status":"ok"}"#;
+        std::fs::write(
+            session_dir.path().join("trace.jsonl"),
+            format!("{UNENDED_START}\n{STALLED_NOTED}\n{shell}\n{end}\n"),
+        )
+        .unwrap();
+        let (metrics, _) = load_metrics(&session_dir.path().join("trace.jsonl")).unwrap();
+        assert_eq!(metrics.stalled_rows.len(), 1);
+        assert_eq!(metrics.stalled_rows[0][1], "  bash (4100) sleeping do_wait");
+        assert_eq!(metrics.stalled_stops, 1);
+    }
+
+    #[test]
+    fn shell_stalled_stop_shows_beside_the_exit_and_old_shell_rows_are_unchanged() {
+        let stopped = r#"{"event_type":"shell","event_id":"evt_6","session_id":"s","timestamp":6,"turn":1,"task_id":"tsk_1","binary":"/usr/bin/bash","command":"sleep 30","exit_code":137,"stdout_bytes":0,"stderr_bytes":0,"duration_ms":3100,"stopped":"stalled"}"#;
+        assert_eq!(
+            row(stopped),
+            "shell      /usr/bin/bash  exit 137  stopped: stalled  3.1s"
+        );
+        let old = r#"{"event_type":"shell","event_id":"evt_6","session_id":"s","timestamp":6,"turn":1,"task_id":"tsk_1","binary":"/usr/bin/bash","command":"echo hi","exit_code":0,"stdout_bytes":3,"stderr_bytes":0,"duration_ms":12}"#;
+        assert_eq!(row(old), "shell      /usr/bin/bash  exit 0  12ms");
+        let completed = r#"{"event_type":"shell_completed","event_id":"evt_2","session_id":"s","timestamp":2,"work_id":"wrk_0a1b2c3d4e5f6a7b","binary":"/usr/bin/bash","command":"sleep 30","exit_code":137,"duration_ms":3000,"output_path":"/r/logs/wrk_0a1b2c3d4e5f6a7b.log","output_bytes":40,"status":"error","delivered_via":"task","stopped":"stalled"}"#;
+        assert_eq!(
+            row(completed),
+            "shell_completed /usr/bin/bash  wrk_0a1b2c3d…  exit 137 ✗  stopped: stalled  3.0s  /r/logs/wrk_0a1b2c3d4e5f6a7b.log"
         );
     }
 
