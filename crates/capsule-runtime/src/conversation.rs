@@ -342,13 +342,15 @@ impl ConversationRecord {
         }
     }
 
-    /// Create the directory chain if it is missing and append one line.
+    /// Create the directory chain if it is missing and append one line, with every registered
+    /// credential value masked.
     ///
     /// Creation happens here rather than at staging so `context.record: off`, and a launch that
     /// never reaches a message, both leave nothing behind.
     fn append_line(&mut self, message: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_string(message)
+        let line = serde_json::to_string(message)
             .map_err(|err| format!("failed to encode the message: {err}"))?;
+        let mut line = crate::secret_mask::mask_json_line(&line).into_owned();
         line.push('\n');
 
         self.ensure_dirs()?;
@@ -418,7 +420,7 @@ impl ConversationRecord {
                 .map_err(|err| format!("{}: {err}", path.display()))?;
         } else {
             let mut contents = line;
-            contents.push_str(&existing);
+            contents.push_str(&mask_record_lines(&existing));
             crate::retention::StagedRewrite::stage_with_mode(
                 &path,
                 contents.as_bytes(),
@@ -439,6 +441,28 @@ impl ConversationRecord {
         }
         self.header_ensured = true;
         Ok(())
+    }
+}
+
+/// `raw` record lines with every registered credential value masked, for a whole-record rewrite.
+/// Line ends are kept as written.
+/// Each line is masked on its own, so a torn line's open string cannot swallow the next.
+pub(crate) fn mask_record_lines(raw: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let mut out: Option<String> = None;
+    let mut offset = 0;
+    for line in raw.split_inclusive('\n') {
+        if let Cow::Owned(masked) = crate::secret_mask::mask_json_line(line) {
+            let out = out.get_or_insert_with(|| raw[..offset].to_string());
+            out.push_str(&masked);
+        } else if let Some(out) = out.as_mut() {
+            out.push_str(line);
+        }
+        offset += line.len();
+    }
+    match out {
+        Some(out) => Cow::Owned(out),
+        None => Cow::Borrowed(raw),
     }
 }
 
@@ -701,6 +725,52 @@ mod tests {
 
     /// The capsule every record below is opened for, and therefore the name its header carries.
     const CAPSULE: &str = "capsule";
+
+    /// A line appended to the record, and every line of a record adopted by a whole rewrite, has
+    /// each registered credential value masked.
+    #[test]
+    fn appended_and_rewritten_lines_are_masked() {
+        let value = crate::secret_mask::registered_test_value("record");
+        let home = tempfile::tempdir().unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let root = home.path().join("conversations/shared");
+        let path = root.join("ctx_1").join(RECORD_FILE_NAME);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A headerless line from before masking, adopted by the first append of a capsule that
+        // owns its record.
+        std::fs::write(
+            &path,
+            format!("{}\n", message(&id_at(1), "user", &format!("old {value}"))),
+        )
+        .unwrap();
+        let mut record = ConversationRecord::open(
+            &root,
+            "ctx_1",
+            &crate::workdir_fs::WorkdirRoot::open(workdir.path()).unwrap(),
+            Some("capsule"),
+        )
+        .unwrap();
+        record.append(&[message(&id_at(2), "assistant", &format!("new {value}"))]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&value), "{text}");
+        assert_eq!(
+            text.matches(crate::secret_mask::MARKER).count(),
+            2,
+            "{text}"
+        );
+        for line in text.lines() {
+            serde_json::from_str::<Value>(line).expect("every line stays JSON");
+        }
+    }
+
+    #[test]
+    fn mask_record_lines_borrows_a_record_without_a_value() {
+        let raw = "{\"a\":\"x\"}\n{\"b\":1}\n";
+        assert!(matches!(
+            mask_record_lines(raw),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     fn message(id: &str, role: &str, text: &str) -> Value {
         json!({"role": role, "content": [{"type": "text", "text": text}], "id": id})

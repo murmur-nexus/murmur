@@ -196,6 +196,7 @@ nav:
       - Run Bundles: reference/run-bundle.md
       - Streaming Protocol: reference/streaming-protocol.md
       - Untrusted Fence: reference/untrusted-fence.md
+      - Credential Masking: reference/credential-masking.md
       - Default Artifacts: reference/default-artifacts.md
       - Installing Artifacts: reference/installing-artifacts.md
       - Artifact Index: reference/artifact-index.md

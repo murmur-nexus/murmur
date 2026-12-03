@@ -109,7 +109,10 @@ impl StreamEvent {
 /// One SSE event: an `id:` line for an event in the session's sequence, then one `data:` line
 /// holding a JSON-RPC response to `request_id` (already JSON) whose `result` is `result`. No
 /// event has an `event:` line: a v1.0 client reads every `data:` line as a JSON-RPC response.
+///
+/// Credential values inside `result`'s strings are masked.
 pub(crate) fn sse_event(id: Option<u64>, request_id: &str, result: &str) -> String {
+    let result = crate::secret_mask::mask_json_line(result);
     let id_line = id.map(|id| format!("id: {id}\n")).unwrap_or_default();
     format!("{id_line}data: {{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"result\":{result}}}\n\n")
 }
@@ -1007,6 +1010,17 @@ mod tests {
             json!({STREAM_EXTENSION_URI: {"frame": "capsule-closed"}})
         );
         assert!(message.get("contextId").is_none());
+    }
+
+    #[test]
+    fn sse_event_masks_a_credential_inside_the_result() {
+        let value = crate::secret_mask::registered_test_value("sse");
+        let result = json!({"artifact": {"content": format!("got {value}")}, "n": 1}).to_string();
+        let frame = sse_event(Some(1), "1", &result);
+        assert!(!frame.contains(&value), "{frame}");
+        let data = frame.strip_prefix("id: 1\ndata: ").unwrap().trim_end();
+        let parsed: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(parsed["result"]["artifact"]["content"], "got [redacted]");
     }
 
     #[test]

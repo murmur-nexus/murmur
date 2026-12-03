@@ -116,6 +116,9 @@ mur config set -g credentials.ANTHROPIC_API_KEY sk-ant-...
 # Set credentials.ANTHROPIC_API_KEY in ~/.murmur/config.yaml
 ```
 
+Every value under `credentials:` is replaced by `[redacted]` in what `mur` prints and what a
+session records — see [Credential Masking](credential-masking.md).
+
 #### Where `${NAME}` is read from { #credentials-precedence }
 
 | Situation | Key used | Re-read while the capsule runs |

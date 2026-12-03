@@ -25,6 +25,10 @@
 //! A closed reader is the end of the output, not a failure. A stdout write that fails for any
 //! other reason, such as `ENOSPC` on a redirect to a full disk, is recorded once and read back
 //! with [`stdout_failure`], so the command can be reported as failed after it has finished.
+//!
+//! Every line and document written here has each registered credential value replaced by
+//! [`crate::secret_mask::MARKER`], with one exception: [`credential_to_stdout`], whose line
+//! carries a door token printed for its one reader on purpose.
 
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -96,13 +100,16 @@ fn stdout_goes_to_stderr() -> bool {
     STDOUT_TO_STDERR.load(Ordering::Acquire)
 }
 
-/// Write `document` verbatim to the real standard output, whatever [`send_stdout_to_stderr`] set,
-/// with the same refusal handling as [`report_to_stdout`].
+/// Write the JSON `document` to the real standard output, whatever [`send_stdout_to_stderr`] set,
+/// with the same refusal handling as [`report_to_stdout`]. Credential values inside its strings
+/// are masked.
 pub fn document_to_stdout(document: &str) -> Emitted {
     if STDOUT_CLOSED.load(Ordering::Acquire) {
         return Emitted::Dropped;
     }
-    report_to(
+    // A JSON document: masked inside its strings only, so it stays valid JSON.
+    let document = crate::secret_mask::mask_json_line(document);
+    report_unmasked_to(
         &mut std::io::stdout().lock(),
         document.as_bytes(),
         &STDOUT_CLOSED,
@@ -121,12 +128,13 @@ pub fn to_stdout(line: &str) -> Emitted {
 
 /// [`to_stdout`] for a line that carries a credential, such as a door token. A line the stream
 /// refuses is [`Emitted::Dropped`], never appended to `logs/bootstrap.log`: a credential written
-/// into the session directory would outlive the one reader it was printed for.
+/// into the session directory would outlive the one reader it was printed for. The line is not
+/// masked.
 pub fn credential_to_stdout(line: &str) -> Emitted {
     if stdout_goes_to_stderr() {
-        return emit_to(&mut std::io::stderr().lock(), line, None);
+        return emit_unmasked_to(&mut std::io::stderr().lock(), line, None);
     }
-    emit_to(&mut std::io::stdout().lock(), line, None)
+    emit_unmasked_to(&mut std::io::stdout().lock(), line, None)
 }
 
 /// Write `line` and a newline to standard error.
@@ -148,11 +156,17 @@ pub fn raw_to_stdout(chunk: &str) -> Emitted {
 }
 
 /// [`to_stdout`]'s core, over any writer, so a test can hand it a stream that refuses writes.
+/// `line` is masked before it is written or falls back.
 pub(crate) fn emit_to<W: Write>(
     out: &mut W,
     line: &str,
     fallback: Option<&WorkdirRoot>,
 ) -> Emitted {
+    emit_unmasked_to(out, &crate::secret_mask::mask_text(line), fallback)
+}
+
+/// [`emit_to`] without masking, for [`credential_to_stdout`].
+fn emit_unmasked_to<W: Write>(out: &mut W, line: &str, fallback: Option<&WorkdirRoot>) -> Emitted {
     let written = out
         .write_all(line.as_bytes())
         .and_then(|()| out.write_all(b"\n"))
@@ -170,6 +184,8 @@ pub(crate) fn emit_raw_to<W: Write>(
     chunk: &str,
     fallback: Option<&WorkdirRoot>,
 ) -> Emitted {
+    let chunk = crate::secret_mask::mask_text(chunk);
+    let chunk = chunk.as_ref();
     let written = out.write_all(chunk.as_bytes()).and_then(|()| out.flush());
     match written {
         Ok(()) => Emitted::Written,
@@ -265,7 +281,18 @@ pub fn stdout_failure() -> Option<String> {
 /// stream without closing the process's own.
 ///
 /// `failure`, when given, receives the text of the first error that is not `BrokenPipe`.
+/// `bytes` are masked before they are written.
 pub(crate) fn report_to<W: Write>(
+    out: &mut W,
+    bytes: &[u8],
+    closed: &AtomicBool,
+    failure: Option<&Mutex<Option<String>>>,
+) -> Emitted {
+    report_unmasked_to(out, &crate::secret_mask::mask_bytes(bytes), closed, failure)
+}
+
+/// [`report_to`] without masking, for a document already masked.
+fn report_unmasked_to<W: Write>(
     out: &mut W,
     bytes: &[u8],
     closed: &AtomicBool,
@@ -366,6 +393,91 @@ mod tests {
             self.calls += 1;
             Err(Error::new(self.kind, "refused"))
         }
+    }
+
+    /// A fake credential value, assembled at run time, registered with the process mask.
+    fn registered_value(tag: &str) -> String {
+        let value = format!("diag-{tag}-{}", "v".repeat(14));
+        assert!(crate::secret_mask::register(&value));
+        value
+    }
+
+    #[test]
+    fn every_masked_write_path_prints_the_marker() {
+        let value = registered_value("paths");
+        let line = format!("token {value} end");
+
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(emit_to(&mut sink, &line, None), Emitted::Written);
+        assert_eq!(String::from_utf8(sink).unwrap(), "token [redacted] end\n");
+
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(
+            emit_raw_to(&mut sink, &format!("{line}\n"), None),
+            Emitted::Written
+        );
+        assert_eq!(String::from_utf8(sink).unwrap(), "token [redacted] end\n");
+
+        let mut sink: Vec<u8> = Vec::new();
+        let closed = AtomicBool::new(false);
+        assert_eq!(
+            report_to(&mut sink, line.as_bytes(), &closed, None),
+            Emitted::Written
+        );
+        assert_eq!(String::from_utf8(sink).unwrap(), "token [redacted] end");
+
+        // `document_to_stdout`'s path: masked inside the document's strings, then written as is.
+        let document = serde_json::json!({ "detail": line, "n": 1 }).to_string();
+        let masked = crate::secret_mask::mask_json_line(&document);
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(
+            report_unmasked_to(&mut sink, masked.as_bytes(), &closed, None),
+            Emitted::Written
+        );
+        let written: serde_json::Value = serde_json::from_slice(&sink).unwrap();
+        assert_eq!(written["detail"], "token [redacted] end");
+    }
+
+    #[test]
+    fn a_refused_line_falls_back_masked() {
+        let value = registered_value("fallback");
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let outcome = emit_to(
+            &mut Refusing::new(ErrorKind::BrokenPipe),
+            &format!("warning: {value}"),
+            Some(&WorkdirRoot::open(workdir.path()).unwrap()),
+        );
+        assert_eq!(outcome, Emitted::Logged);
+        let log = std::fs::read_to_string(workdir.path().join("logs").join("bootstrap.log"))
+            .expect("bootstrap.log was written");
+        assert_eq!(log, "warning: [redacted]\n");
+    }
+
+    #[test]
+    fn the_credential_path_writes_its_line_unchanged() {
+        let value = registered_value("door");
+        let line = format!("token: {value}");
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(emit_unmasked_to(&mut sink, &line, None), Emitted::Written);
+        assert_eq!(String::from_utf8(sink).unwrap(), format!("{line}\n"));
+        let source = include_str!("diagnostic.rs");
+        let body = source
+            .split_once("pub fn credential_to_stdout(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("credential_to_stdout is defined");
+        assert!(body.contains("emit_unmasked_to"));
+        assert!(!body.contains("emit_to("), "{body}");
+    }
+
+    #[test]
+    fn with_nothing_registered_every_line_is_byte_identical() {
+        let line = "session: ses_01 \u{2705} \r\n tail";
+        let mut sink: Vec<u8> = Vec::new();
+        emit_to(&mut sink, line, None);
+        emit_raw_to(&mut sink, line, None);
+        report_to(&mut sink, line.as_bytes(), &AtomicBool::new(false), None);
+        assert_eq!(sink, format!("{line}\n{line}{line}").into_bytes());
     }
 
     #[test]

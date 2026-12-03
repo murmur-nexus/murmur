@@ -475,6 +475,16 @@ pub(crate) fn run_run(
         .map_err(|error| fail(&session_id, &workdir, error, json))?;
     }
 
+    // Before the first warning below can print one: the manifest's literal keys, the values its
+    // `${NAME}` references and its secret-shaped `env.allow` names take from this environment.
+    capsule_runtime::secret_mask::register_manifest_secrets(
+        &capability_policy,
+        runtime_manifest
+            .artifacts
+            .iter()
+            .filter_map(|artifact| artifact.gateway.as_ref()?.api_key.as_ref()),
+    );
+
     // The one grant whose value murmur never sees: `capabilities.env.allow` hands a capsule a host
     // secret nothing here brokers. Emitted at this seam for the same reasons as the ignored-key
     // warning above — `--explain-scope` reports it without staging anything, `StageRequest` gains

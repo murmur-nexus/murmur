@@ -183,7 +183,10 @@ impl OutputFile {
         let Some(bytes) = answer else {
             return Ok(());
         };
-        self.write(&bytes).map_err(failed)
+        // A script capsule's own `out/result.txt` is its code's file; what reaches `--output` is
+        // masked either way.
+        self.write(&capsule_runtime::secret_mask::mask_bytes(&bytes))
+            .map_err(failed)
     }
 
     /// Writes `bytes` through a same-directory temporary file renamed over the name, in the held
@@ -586,6 +589,23 @@ mod tests {
         output.deliver(&d.records, &d.workdir, true).unwrap();
         assert!(!path.exists());
         no_temp_files(&d.out);
+    }
+
+    /// The answer `--output` writes has every registered credential value masked, from the
+    /// records directory and from a script capsule's work folder alike.
+    #[test]
+    fn deliver_masks_a_credential_in_the_answer() {
+        let value = format!("deliver-{}", "d".repeat(16));
+        assert!(capsule_runtime::secret_mask::register(&value));
+        let d = dirs();
+        std::fs::write(d.records.join(RESULT_FILE), format!("key {value}")).unwrap();
+        std::fs::write(d.workdir.join(RESULT_FILE), format!("script {value}")).unwrap();
+        let path = d.out.join("answer.txt");
+        let output = OutputFile::prepare(&path, None).unwrap();
+        output.deliver(&d.records, &d.workdir, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "key [redacted]");
+        output.deliver(&d.records, &d.workdir, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "script [redacted]");
     }
 
     #[test]

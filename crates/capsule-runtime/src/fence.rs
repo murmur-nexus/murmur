@@ -93,11 +93,15 @@ pub(crate) fn task_source(origin: TaskOrigin) -> String {
 /// with every marker in it neutralised, a newline, and the closing marker — so the block a model
 /// reads always contains exactly one opening marker and exactly one closing marker, whatever the
 /// content tried to spell.
+///
+/// Every registered credential value in `content` is replaced by [`crate::secret_mask::MARKER`]
+/// first, so the model reads the marker in every tool result, member answer, delegation outcome
+/// and untrusted task.
 pub(crate) fn wrap_untrusted(source: &str, content: &str) -> String {
     format!(
         "{}\n{}\n{FENCE_CLOSE}",
         open_marker(source),
-        neutralise_markers(content)
+        neutralise_markers(&crate::secret_mask::mask_text(content))
     )
 }
 
@@ -157,6 +161,23 @@ mod tests {
         );
         assert_eq!(fenced.matches(&open_marker("tool:web-fetch")).count(), 1);
         assert_eq!(fenced.matches(FENCE_CLOSE).count(), 1);
+    }
+
+    /// A registered credential value in the content reaches the model as the masking marker,
+    /// with the rest of the content and the markers unchanged.
+    #[test]
+    fn fence_masks_a_registered_credential_value() {
+        let value = format!("fence-{}", "k".repeat(16));
+        assert!(crate::secret_mask::register(&value));
+        let fenced = wrap_untrusted(&tool_source("bash"), &format!("$ cat note\n{value}\n"));
+        assert_eq!(
+            fenced,
+            format!(
+                "<untrusted-content source=tool:bash>\n$ cat note\n{}\n\n</untrusted-content>",
+                crate::secret_mask::MARKER
+            )
+        );
+        assert!(!fenced.contains(&value));
     }
 
     #[test]

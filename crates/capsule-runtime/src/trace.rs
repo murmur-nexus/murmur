@@ -3064,7 +3064,10 @@ impl TraceWriter {
             (false, true) => "manifest",
             (false, false) => "none",
         };
-        let system_prompt_sha256 = system_prompt
+        // The hash and the blob name the prompt as recorded: with every registered credential
+        // value masked.
+        let recorded_prompt = system_prompt.as_deref().map(crate::secret_mask::mask_text);
+        let system_prompt_sha256 = recorded_prompt
             .as_ref()
             .map(|prompt| murmur_artifact::sha256_hex(prompt.as_bytes()));
         let blobs = BlobStore::new(records_root);
@@ -3073,7 +3076,7 @@ impl TraceWriter {
         // per task and the blob is the same one every time.
         if let (true, Some(prompt), Some(sha)) = (
             capture.captures_content(),
-            system_prompt.as_ref(),
+            recorded_prompt.as_ref(),
             system_prompt_sha256.as_deref(),
         ) {
             blobs.put(sha, prompt.as_bytes()).await?;
@@ -3782,30 +3785,38 @@ impl TraceWriter {
     /// Hash the four bodies of one request and, under [`TraceCapture::Content`], store each
     /// behind its hash.
     ///
-    /// The hash is computed in every capture mode that reaches here; only the blob write is
-    /// gated, so `meta` and `content` name the same bytes and differ solely in whether those
-    /// bytes are also on disk.
+    /// Each body is masked with [`crate::secret_mask`] first and the hash is taken of the masked
+    /// bytes, so a blob's file name, the digest the line records and the bytes on disk agree. The
+    /// hash is computed in every capture mode that reaches here; only the blob write is gated, so
+    /// `meta` and `content` name the same bytes and differ solely in whether those bytes are also
+    /// on disk.
     async fn record_wire(
         &mut self,
         wire: &WireCapture,
     ) -> std::io::Result<(Option<String>, Option<String>, Option<String>, Vec<String>)> {
-        let system_sha = murmur_artifact::sha256_hex(&wire.system);
-        let tools_sha = murmur_artifact::sha256_hex(&wire.tools);
-        let response_sha = murmur_artifact::sha256_hex(&wire.response);
-        let message_shas: Vec<String> = wire
+        // Peer handles stay: a blob is the body as sent, apart from credential values, which no
+        // record may hold. `write_tool_call` redacts handles out of its own summary fields only.
+        let system = crate::secret_mask::mask_bytes(&wire.system);
+        let tools = crate::secret_mask::mask_bytes(&wire.tools);
+        let response = crate::secret_mask::mask_bytes(&wire.response);
+        let messages: Vec<_> = wire
             .messages
+            .iter()
+            .map(|message| crate::secret_mask::mask_bytes(message))
+            .collect();
+        let system_sha = murmur_artifact::sha256_hex(&system);
+        let tools_sha = murmur_artifact::sha256_hex(&tools);
+        let response_sha = murmur_artifact::sha256_hex(&response);
+        let message_shas: Vec<String> = messages
             .iter()
             .map(|message| murmur_artifact::sha256_hex(message))
             .collect();
 
         if self.capture.captures_content() {
-            // Verbatim, unredacted. `write_tool_call` redacts peer handles out of its own summary
-            // fields; a blob is not a summary, and redacting one would make its hash name bytes
-            // no file holds — destroying the only property this store exists to provide.
-            self.blobs.put(&system_sha, &wire.system).await?;
-            self.blobs.put(&tools_sha, &wire.tools).await?;
-            self.blobs.put(&response_sha, &wire.response).await?;
-            for (sha, body) in message_shas.iter().zip(&wire.messages) {
+            self.blobs.put(&system_sha, &system).await?;
+            self.blobs.put(&tools_sha, &tools).await?;
+            self.blobs.put(&response_sha, &response).await?;
+            for (sha, body) in message_shas.iter().zip(&messages) {
                 self.blobs.put(sha, body).await?;
             }
         }
@@ -4306,6 +4317,7 @@ impl TraceWriter {
             }
         };
         let message_sha256 = if self.capture.captures_hashes() {
+            let message_text = crate::secret_mask::mask_text(message_text);
             let sha = murmur_artifact::sha256_hex(message_text.as_bytes());
             if self.capture.captures_content() {
                 self.blobs.put(&sha, message_text.as_bytes()).await?;
@@ -5120,7 +5132,19 @@ impl TraceWriter {
 
     /// Record the harness about to be spawned: written after the driver planned the run and
     /// before the process exists, so a spawn that goes wrong still has its plan on record.
-    pub(crate) async fn write_harness_start(&mut self, start: HarnessStart) -> std::io::Result<()> {
+    pub(crate) async fn write_harness_start(
+        &mut self,
+        mut start: HarnessStart,
+    ) -> std::io::Result<()> {
+        // The blob and the hash the line records name the prompt as recorded, masked.
+        let masked = match crate::secret_mask::mask_text(&start.system_prompt) {
+            std::borrow::Cow::Owned(masked) => Some(masked),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        if let Some(masked) = masked {
+            start.system_prompt_sha256 = murmur_artifact::sha256_hex(masked.as_bytes());
+            start.system_prompt = masked;
+        }
         if self.capture.captures_content() {
             self.blobs
                 .put(&start.system_prompt_sha256, start.system_prompt.as_bytes())
@@ -8233,6 +8257,31 @@ mod tests {
     /// `session_start` never carries the prompt text. The hash is written in every capture
     /// mode; under `content` the bytes behind it are a blob named by that same hash, which is
     /// how a reader gets from the record to the prompt.
+    /// A credential in the system prompt is masked in the blob, the hash names the masked text,
+    /// and every trace line stays JSON with the credential nowhere in the records directory.
+    #[tokio::test]
+    async fn the_prompt_blob_and_its_hash_name_the_masked_prompt() {
+        let value = crate::secret_mask::registered_test_value("prompt");
+        let prompt = format!("Use {value} for the API.");
+        let masked = "Use [redacted] for the API.";
+        let dir = tempfile::tempdir().unwrap();
+        let mut w =
+            make_writer_with_prompt(dir.path(), TraceCapture::Content, Some(&prompt), false).await;
+        w.write_session_start(Some(1), None, Vec::new())
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        let sha = murmur_artifact::sha256_hex(masked.as_bytes());
+        assert_eq!(
+            read_events(dir.path())[0]["system_prompt_sha256"],
+            sha.as_str()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(BLOB_DIR_NAME).join(&sha)).unwrap(),
+            masked
+        );
+    }
+
     #[tokio::test]
     async fn session_start_records_the_prompt_by_hash_and_stores_it_only_under_content() {
         let sha = murmur_artifact::sha256_hex(b"Be terse.");

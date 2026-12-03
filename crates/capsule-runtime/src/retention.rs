@@ -644,7 +644,7 @@ pub(crate) fn stage_truncation(
 
     let mut contents = header_line(&header)?;
     for line in &lines[first_kept_index..] {
-        contents.push_str(line);
+        contents.push_str(&crate::secret_mask::mask_json_line(line));
         contents.push('\n');
     }
 
@@ -1075,6 +1075,23 @@ mod tests {
     }
 
     /// A `msg_` id whose uuid-v7 timestamp is exactly `ms`.
+    /// A truncation's rewrite masks every kept line.
+    #[test]
+    fn a_truncation_rewrite_masks_the_kept_lines() {
+        let value = crate::secret_mask::registered_test_value("truncate");
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_record(dir.path(), Some("capsule"), 4);
+        let raw = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("m4", &value);
+        std::fs::write(&path, raw).unwrap();
+        let (staged, _) = stage_truncation(&path, 2, "capsule", NOW).unwrap().unwrap();
+        staged.commit().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&value), "{text}");
+        assert!(text.contains(crate::secret_mask::MARKER), "{text}");
+    }
+
     fn msg(ms: u64, tail: u64) -> String {
         format!("msg_{ms:012x}{tail:020x}")
     }

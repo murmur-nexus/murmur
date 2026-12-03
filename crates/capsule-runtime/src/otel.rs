@@ -458,7 +458,7 @@ impl OtelEmitter {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let _ = writeln!(f, "[{ts}] {msg}");
+            let _ = writeln!(f, "[{ts}] {}", crate::secret_mask::mask_text(msg));
         }
     }
 }
@@ -584,6 +584,17 @@ fn parse_otlp_endpoint(endpoint: &str) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_otel_log_is_masked() {
+        let value = crate::secret_mask::registered_test_value("otel");
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkdirRoot::open(dir.path()).unwrap();
+        let emitter = OtelEmitter::new(None, &root, "c".to_string(), "0.1.0".to_string());
+        emitter.log_err(&format!("OTLP POST failed: {value}"));
+        let log = std::fs::read_to_string(dir.path().join("logs/otel.log")).unwrap();
+        assert!(log.ends_with("] OTLP POST failed: [redacted]\n"), "{log}");
+    }
 
     #[test]
     fn parse_traceparent_valid() {
