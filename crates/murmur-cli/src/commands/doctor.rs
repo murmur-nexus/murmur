@@ -2764,6 +2764,14 @@ fn check_project(
         read_runtime_manifest_text(&manifest_path).map_err(runtime_manifest_error_to_cli)?;
     let runtime_manifest =
         RuntimeManifest::from_yaml_str(&manifest_yaml).map_err(runtime_manifest_error_to_cli)?;
+    // Every value the manifest makes known is masked in what doctor prints from here on.
+    capsule_runtime::secret_mask::register_manifest_secrets(
+        &capability_policy_from_runtime_manifest(&runtime_manifest),
+        runtime_manifest
+            .artifacts
+            .iter()
+            .filter_map(|artifact| artifact.gateway.as_ref()?.api_key.as_ref()),
+    );
 
     // Keys this build does not recognize, in the same words and from the same emitter `mur run`
     // uses — an operator reaching for `mur doctor` to find out why a declaration did nothing is

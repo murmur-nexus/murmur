@@ -26,7 +26,7 @@ Each one appears only when the declaration in the second column is present.
 | `pull-artifact` | [`capabilities.install`](manifest.md#field-install), under `transport: http` | Installs a skill or tool into the running session, usable from the next turn, or lists what the capsule may pull — see [`pull-artifact`](#pull-artifact) |
 | `remove-artifact` | The same grant as `pull-artifact` | Takes out an artifact the session pulled — see [`remove-artifact`](#remove-artifact) |
 | `session-status` | [`capabilities.session_status.read`](manifest.md#capabilities-session-status), with an [`inference:`](manifest.md#field-inference) block, on both transports | Reports the time the session has run and has left, its turns, context, tokens and spend — see [`session-status`](#session-status) |
-| `background-command` | An [`inference:`](manifest.md#field-inference) block with either a non-empty [`capabilities.shell.allow`](manifest.md#shell-allow) and a [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs), or a [`code_mode.detach_after_secs`](manifest.md#code-mode), on both transports | Reports on, waits for or stops a shell command or a code mode call that moved to the background, by its work id — see [`background-command`](#background-command) |
+| `background-command` | An [`inference:`](manifest.md#field-inference) block with a non-empty [`capabilities.shell.allow`](manifest.md#shell-allow) on [`transport: process`](manifest.md#transport-process); on `transport: http`, a non-empty `capabilities.shell.allow` and a [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs); or a [`code_mode.detach_after_secs`](manifest.md#code-mode), on both transports | Reports on, waits for, reads the log of or stops a shell command or a code mode call that moved to the background, by its work id — see [`background-command`](#background-command) |
 
 Every one of their manifests carries `version: 0.0.0` and `runtime: tool`. They are not
 artifacts: none appears in `murmur.lock` or in `mur list`.
@@ -177,25 +177,32 @@ reached is described under [The deadline](cli.md#mur-run-deadline).
 
 ## `background-command` { #background-command }
 
-A shell command that runs past [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs)
-moves to the background, and its shell call returns a work id of the form `wrk_<hex>`. The tool is
-offered only to a capsule that sets `lifecycle.shell_grace_secs`; without it no command moves to
-the background on a clock. `background-command` takes that id:
+A shell command still running at its foreground bound moves to the background, and its shell
+call returns a work id of the form `wrk_<hex>`. The bound and whether the tool is offered depend on
+the transport:
+
+| Transport | A shell command moves to the background at | `background-command` offered | Longest `wait` |
+|---|---|---|---|
+| `http` | [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs); with none set, never | When `lifecycle.shell_grace_secs` is set | 600 seconds |
+| `process` | The [bridged call bound](manifest.md#bridged-call-bound), 45 seconds by default, or a `lifecycle.shell_grace_secs` below it | Always, with a shell tool | The bridged call bound |
+
+`background-command` takes that id:
 
 ```json
-{"type":"object","properties":{"operation":{"type":"string","enum":["status","wait","stop"]},"work_id":{"type":"string"},"wait_secs":{"type":"integer","minimum":0}},"required":["operation","work_id"]}
+{"type":"object","properties":{"operation":{"type":"string","enum":["status","wait","output","stop"]},"work_id":{"type":"string"},"wait_secs":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0}},"required":["operation","work_id"]}
 ```
 
 | `operation` | Behaviour |
 |---|---|
 | `status` | Returns at once |
-| `wait` | Returns when the command exits or after `wait_secs` seconds, whichever is first. `wait_secs` defaults to `600`; a larger value is taken as `600`, and `0` returns at once. A cancel of the task ends the wait at once, recorded as phase [`background_wait`](observability-schemas.md#task-canceled) |
+| `wait` | Returns when the command exits or after `wait_secs` seconds, whichever is first. `wait_secs` defaults to the longest `wait` in the table above; a larger value is taken as that, and `0` returns at once. A `wait` that returns with the command still running can be made again, so the total wait has no bound. A cancel of the task ends the wait at once, recorded as phase [`background_wait`](observability-schemas.md#task-canceled) |
+| `output` | Returns at most 16384 bytes of the command's log from byte `offset`, `0` when absent, ending on the last whole UTF-8 character in that window — see [Reading the log](#background-command-output) |
 | `stop` | Sends `SIGTERM` to the command's process group, `SIGKILL` 2 seconds later if the command has not exited, then waits up to 3 seconds more for it to finish. A command that already exited is sent nothing |
 
 A `stop` reaches the command and every process in its process group. A process that left the
 group, such as one started with `setsid`, is not reached; the session's end kills it.
 
-Each operation returns the same text, `Passed` whatever the command's exit code:
+`status`, `wait` and `stop` return the same text, `Passed` whatever the command's exit code:
 
 ```text
 work_id: wrk_0199a3f1c2d47e8ab5c6d7e8f9a0b1c2
@@ -214,20 +221,50 @@ output_shown: last 16384 bytes
 | Line | Value | Present |
 |---|---|---|
 | `work_id` | The work id | Always |
-| `state` | `running`, `exited`, or `stopped` for a command that ended after a `stop` reached it | Always |
+| `state` | `running`; `exited`; `stopped` for a command that ended after a `stop` reached it; `stalled` for one the runtime killed for making no progress for [`lifecycle.shell_stall_stop_secs`](manifest.md#lifecycle-shell-stall-secs) | Always |
 | `elapsed_secs` | Whole seconds from the command's start to now, or to its exit | Always |
 | `waited_secs` | Whole seconds this call waited | `wait` only |
-| `exit_code` | The exit code; `128 + signal` for a signal kill | `exited` and `stopped` |
-| `status` | `ok` for a zero exit with no resource limit and no wait error, `error` otherwise | `exited` and `stopped` |
+| `exit_code` | The exit code; `128 + signal` for a signal kill | `exited`, `stopped` and `stalled` |
+| `status` | `ok` for a zero exit with no resource limit, no stall stop and no wait error, `error` otherwise | `exited`, `stopped` and `stalled` |
 | `wait_error` | A failure in waiting for the command, or in writing its log | When there was one |
 | `output` | The absolute path of the command's log in the session's [records directory](workdir.md#records-directory), which holds all of its output | Always |
 | `output_bytes` | Bytes of output in the log so far | Always |
 | `output_shown` | `all`, or `last 16384 bytes` when the output is longer | Always |
 
-The output, both streams in the order read, follows a blank line. A
+The output, both streams in the order read, follows a blank line. A stall stop, a
 [resource limit](resource-limits.md#which-limit) the command was stopped by, and processes left
 holding its output, are reported in a note after the [untrusted fence](untrusted-fence.md), as on a foreground shell result. A
-stopped command has no resource limit attributed.
+`stopped` or `stalled` command has no resource limit attributed.
+
+### Reading the log { #background-command-output }
+
+`output` reads the log named on the `output` line, which keeps growing while the command runs and,
+after its `Exit code:` line, while processes it started still print. It works on a running and on a
+finished command, and does not count as reading the exit:
+
+```text
+work_id: wrk_0199a3f1c2d47e8ab5c6d7e8f9a0b1c2
+state: exited
+output: /home/dev/.murmur/records/home/dev/proj/ses_01k4m2y7xq8f9v3n5r7t9w1c2e/logs/wrk_0199a3f1c2d47e8ab5c6d7e8f9a0b1c2.log
+output_bytes: 48213
+offset: 16384
+next_offset: 32768
+
+<16384 bytes of the log>
+```
+
+| Line | Value |
+|---|---|
+| `work_id` | The work id |
+| `state` | As above |
+| `output` | The log's absolute path |
+| `output_bytes` | The log's length in bytes when it was read |
+| `offset` | The byte the page starts at |
+| `next_offset` | The byte after the page: the `offset` of the next page. Equals `output_bytes` once the page reaches the end |
+
+The page follows a blank line. A page ends on a whole UTF-8 character, so the pages read along
+`next_offset` from `0` to `output_bytes` are the log byte for byte. An `offset` at or past the end
+returns no page, and `next_offset` is `output_bytes`.
 
 A work id is valid for the rest of the session that issued it. An id from another session, a
 resumed one included, is unknown in this one. A command still running when the session ends is
@@ -243,8 +280,10 @@ Under `task_acceptance: queue` with `after_task: sleep`, a command that exits al
 | An id this session never issued | ``no background command with work id `<id>` in this session`` |
 | An id not of the form `wrk_<hex>` | Names the value and the form |
 | No `work_id` | Names `work_id` |
-| An `operation` outside `status`, `wait`, `stop` | Names the value and the accepted operations |
+| An `operation` outside `status`, `wait`, `output`, `stop` | Names the value and the accepted operations |
 | A `wait_secs` that is not a whole number of seconds | Names the value |
+| An `offset` that is not a whole number of bytes | Names the value |
+| `output` on a code mode work id | Says `output` reads a shell command's log |
 
 A refused call writes no record. Each answered call writes one
 [`background_command`](observability-schemas.md#background-command) record.
@@ -267,6 +306,7 @@ calls, or both. On a code mode work id the operations behave so:
 |---|---|
 | `status` | Returns at once |
 | `wait` | Returns when the call finishes or after `wait_secs` seconds, whichever is first, with the same `wait_secs` rules and cancel as for a shell command |
+| `output` | Refused: a code mode call has no log |
 | `stop` | Ends the code mode instance, which stops the call. A call that already finished is sent nothing |
 
 Each operation returns:

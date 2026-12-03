@@ -45,7 +45,11 @@ fn held() -> MutexGuard<'static, HashMap<PathBuf, Held>> {
 ///
 /// While the log is held the line is kept in memory, in order, instead; once it is discarded the
 /// line is dropped.
+///
+/// Every registered credential value in `message` is masked first.
 pub fn append_bootstrap_log(records_root: &WorkdirRoot, message: &str) {
+    let message = crate::secret_mask::mask_text(message);
+    let message = message.as_ref();
     {
         let mut held = held();
         match held.get_mut(records_root.path()) {
@@ -209,6 +213,14 @@ fn report_failure(failure: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_appended_line_is_masked() {
+        let value = crate::secret_mask::registered_test_value("bootlog");
+        let (dir, root) = records();
+        append_bootstrap_log(&root, &format!("warning: {value}"));
+        assert_eq!(log_of(&dir).unwrap(), "warning: [redacted]\n");
+    }
 
     fn records() -> (tempfile::TempDir, WorkdirRoot) {
         let dir = tempfile::tempdir().unwrap();

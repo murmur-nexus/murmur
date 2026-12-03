@@ -64,10 +64,10 @@ section that explains it.
 | `E-IO-002` | Permission denied on a host path (the host's own permissions, not a capsule capability) | — |
 | `E-IO-003` | General I/O error (read/write failure), including a write to standard output that failed for a reason other than its reader going away; also a `mur run --output` path or lifecycle refused before launch, and a completed task's answer that could not be written to the `--output` file | [Piped output](cli.md#piped-output), [`mur run --output`](cli.md#mur-run) |
 | `E-IO-004` | `HOME` is unset, relative, or names a directory in which `~/.murmur` cannot be created, so there is nowhere to keep a session's runtime and records directories | [E-IO-004](#e-io-004) |
-| `E-IO-005` | `mur build-cache add` was given a lockfile that is not a regular file, or a source that is not a Cargo target folder or lies inside `~/.murmur` | [E-IO-005](#e-io-005) |
+| `E-IO-005` | `mur build-cache add` was given a lockfile that is not a regular file, or a source that is not a Cargo target folder, lies inside `~/.murmur` or is larger than `--workdir-max-bytes` | [E-IO-005](#e-io-005) |
 | `E-MAN-001` | Missing required manifest field | — |
 | `E-MAN-002` | YAML syntax error in manifest | — |
-| `E-MAN-003` | Field type mismatch in manifest, or a structurally valid value the runtime rejects (artifact entry, inference config, capability config), a removed `inference.endpoint` or `inference.api_key`, a [`gateway.endpoint`](manifest.md#gateway-endpoint-validation) with userinfo, `${` or another rejected shape, a `gateway:` that writes both `api_key` and `keyless: true`, a malformed [`network.authentication`](manifest.md#field-network-authentication), a credential scope that names a retired door method, a `network.authentication` declared beside a non-empty `capabilities.spawn.allow`, a `lifecycle.queue_depth: 0` under `task_acceptance: queue`, a [`lifecycle.keep_working`](manifest.md#lifecycle-keep-working) block with a missing or blank `message` or a missing or zero `limit`, a [`lifecycle.done_check`](manifest.md#lifecycle-done-check) block with a missing or blank `command`, a `command` whose program `capabilities.shell.allow` does not list, a missing `limit` or a zero `timeout_secs`, a top-level `mur_version`, which is pinned as [`deploy.mur_version`](manifest.md#field-deploy), a `gateway.api_key: ${NAME}` that neither `credentials.NAME` in `~/.murmur/config.yaml` nor the environment variable `NAME` holds, an artifact name that is not `<scope>/<name>` where a full name is required, a scope on a `source:` entry, two `capabilities.spawn.allow` entries with one bare part, or a top-level `registry:` key | [E-MAN-003](#e-man-003) |
+| `E-MAN-003` | Field type mismatch in manifest, or a structurally valid value the runtime rejects (artifact entry, inference config, capability config), a removed `inference.endpoint` or `inference.api_key`, a [`gateway.endpoint`](manifest.md#gateway-endpoint-validation) with userinfo, `${` or another rejected shape, a `gateway:` that writes both `api_key` and `keyless: true`, a malformed [`network.authentication`](manifest.md#field-network-authentication), a credential scope that names a retired door method, a `network.authentication` declared beside a non-empty `capabilities.spawn.allow`, a `lifecycle.queue_depth: 0` under `task_acceptance: queue`, a [`lifecycle.shell_stall_secs`](manifest.md#lifecycle-shell-stall-secs) or `lifecycle.shell_stall_stop_secs` of `0`, a `shell_stall_stop_secs` without `shell_stall_secs` or not greater than it, a [`lifecycle.keep_working`](manifest.md#lifecycle-keep-working) block with a missing or blank `message` or a missing or zero `limit`, a [`lifecycle.done_check`](manifest.md#lifecycle-done-check) block with a missing or blank `command`, a `command` whose program `capabilities.shell.allow` does not list, a missing `limit` or a zero `timeout_secs`, a top-level `mur_version`, which is pinned as [`deploy.mur_version`](manifest.md#field-deploy), a `gateway.api_key: ${NAME}` that neither `credentials.NAME` in `~/.murmur/config.yaml` nor the environment variable `NAME` holds, an artifact name that is not `<scope>/<name>` where a full name is required, a scope on a `source:` entry, two `capabilities.spawn.allow` entries with one bare part, or a top-level `registry:` key | [E-MAN-003](#e-man-003) |
 | `E-MAN-004` | An invalid [`code_mode`](manifest.md#code-mode) block: a missing, blank or non-string `repl`, a `detach_after_secs` that is not a whole number of seconds, a `tools_visible` that is not `true` or `false`, a `repl` that names no `artifacts` entry or one declared with another runtime, `code_mode` in a script capsule, or a `repl` whose installed package declares a runtime other than `tool` | [E-MAN-004](#e-man-004) |
 | `E-NEW-001` | The generator agent produced no `out/murmur.yaml` | [`mur new`](cli.md#mur-new-task) |
 | `E-NEW-002` | The name given to `mur new --roster`, or a capsule name derived from it, is not an artifact name | [`mur new --roster`](cli.md#mur-new-roster) |
@@ -210,6 +210,7 @@ section that explains it.
 | `W-RUN-019` | `MURMUR_SUPERVISOR_WORKERS` is set to a value that is not a positive whole number | [W-RUN-019](#w-run-019) |
 | `W-RUN-020` | `mur doctor` found `cgroup.user_scope` set, and a launch here is not attached to the unit it names | [W-RUN-020](#w-run-020) |
 | `W-RUN-021` | `trace.timeline: true` could not append a session's line to `~/.murmur/records/timeline.jsonl` | [W-RUN-021](#w-run-021) |
+| `W-RUN-022` | `mur build-cache add` stored an entry whose dependency units were compiled from folders the lockfile's project does not read its dependencies from | [W-RUN-022](#w-run-022) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -549,8 +550,9 @@ error[E-IO-004]: HOME is not set, so there is no ~/.murmur to hold this session'
 | The target folder holds neither `CACHEDIR.TAG` nor `.rustc_info.json` | `mur build-cache add: <path> is not a Cargo target folder: it holds neither CACHEDIR.TAG nor .rustc_info.json, one of which Cargo writes into every target folder it uses` |
 | The target folder is not a directory | `mur build-cache add: <path> is not a Cargo target folder: it is not a directory` |
 | The target folder lies inside `~/.murmur` | `mur build-cache add: <path> is inside <murmur home>, where every session's records and home folder live, so it is never imported` |
+| The target folder holds more bytes than `--workdir-max-bytes` (default `10737418240`) | `mur build-cache add: <path> holds <n> bytes, more than the <max> bytes a capsule's work folder may hold (capabilities.resources.workdir_max_bytes), so no session could be seeded with it; pass --workdir-max-bytes <BYTES> with the value your capsules declare` |
 
-**What to do:** point `add` at the `Cargo.lock` of the project and at the target folder a host build of it wrote (`--target-dir`, or the project's `target/`).
+**What to do:** point `add` at the `Cargo.lock` of the project and at the target folder a host build of it wrote (`--target-dir`, or the project's `target/`). For a folder that is too large, pass the [`capabilities.resources.workdir_max_bytes`](resource-limits.md) your capsules declare as `--workdir-max-bytes`, or build fewer targets into it.
 
 ### E-RUN-006 — a harness binary was not found { #e-run-006 }
 
@@ -3959,11 +3961,12 @@ warning[W-RUN-014]: build cache entry <entry> matches this work folder's Cargo.l
 | The entry plus what the work folder and the session's `tmp/` and `home/` hold would pass [`capabilities.resources.workdir_max_bytes`](resource-limits.md) | `its <n> bytes and the <m> bytes the work folder and the session's tmp/ and home/ already hold pass capabilities.resources.workdir_max_bytes of <max> bytes` |
 | A file of the entry cannot be read | `cannot read <path>: <error>` |
 | The entry's `entry.json` cannot be read | `its record cannot be read: <reason>` |
+| The entry's dependency units were compiled from folders the work folder does not read its dependencies from ([sources check](cli.md#build-cache-checks)) | `it was built from dependency sources in <seed's folders> but this work folder reads its dependencies from <project's folder>, so Cargo would reuse none of its units` |
 | A write into the session's home folder failed | `copying into <path> failed: <error>` |
 
-Whatever was copied is removed, `CARGO_TARGET_DIR` is not set, and the session runs and builds without the seed. `session_start.build_cache` records the same reason with `outcome: "skipped"`.
+The size and sources checks run before anything is copied. Whatever was copied is removed, `CARGO_TARGET_DIR` is not set, and the session runs and builds without the seed. `session_start.build_cache` records the same reason with `outcome: "skipped"`.
 
-**What to do:** raise `capabilities.resources.workdir_max_bytes`, fix the entry's permissions, or add the entry again.
+**What to do:** raise `capabilities.resources.workdir_max_bytes`, fix the entry's permissions, or add the entry again. For a sources mismatch, build the seed in a clone whose `.cargo/config.toml` points at the same dependency folder as the work folder's, then add it again; [`mur build-cache check`](cli.md#mur-build-cache) shows both folders.
 
 ### W-RUN-015 — a granted program that cannot run in this capsule { #w-run-015 }
 
@@ -4152,6 +4155,23 @@ replace a link or other entry at `~/.murmur/records/timeline.jsonl` with nothing
 session creates the file. A line over 1,024 bytes comes from a capsule name or version that long;
 shorten it.
 
+
+### W-RUN-022 — a build cache entry built from other dependency sources { #w-run-022 }
+
+```text
+warning[W-RUN-022]: mur build-cache add: it was built from dependency sources in /home/alice/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f but the project at /home/alice/src/app reads its dependencies from /srv/vendor, so a capsule seeded with it gets no reused units: Cargo compiles every dependency again (https://docs.murmur.nexus/reference/diagnostics/#w-run-022)
+```
+
+**Fires when** [`mur build-cache add`](cli.md#mur-build-cache) reads, from the target folder's dep-info files, the folders its dependency units were compiled from, and none of them is the folder the `--lockfile`'s project reads its dependencies from ([sources check](cli.md#build-cache-checks)):
+
+| Seed's folders | Project's folder |
+|---|---|
+| A `directory` source | Another `directory` source, or Cargo's registry |
+| Cargo's registry | A `directory` source |
+
+The entry is stored all the same. A capsule whose work folder reads from another folder has it left out at staging with [`W-RUN-014`](#w-run-014).
+
+**What to do:** build the target folder in a clone whose `.cargo/config.toml` points at the folder the capsules' work folders read from, and add it again.
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 
 **Fires when:** `capabilities.shell.allow` is non-empty and the host resolves to the

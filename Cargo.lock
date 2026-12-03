@@ -237,6 +237,7 @@ dependencies = [
 name = "capsule-runtime"
 version = "0.14.0-dev"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "bytes",
  "chrono",

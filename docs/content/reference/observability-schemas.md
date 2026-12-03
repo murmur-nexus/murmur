@@ -48,6 +48,7 @@ terminates at `session_start`. The tree is session → task → turn → the tur
 | `control_change`, `control_refused` | The session node — written as the control surface answers, outside any turn |
 | `control_applied`, `tools_refreshed` | The task node, or the session node between tasks. Written just before the turn's own `inference` line |
 | `shell_completed`, `shell_abandoned` | The session node — by the time either lands, the turn that started the command is over |
+| `shell_stalled` | The session node — written from the thread that watches the command, outside any turn |
 | `shell_lost` | The `session_start` node of the session named in `session_id`, which is the session that started the command and not the one that wrote the line |
 | `resource_list`, `resource_read`, `peer_handle_mint`, `peer_handle_redeem`, `peer_file_fetch`, `delegation_start`, `delegation`, `member_call_busy`, `member_call_start`, `member_call`, `member_request`, `network_request` | The session node |
 | `plan_start` | The session node. Its `event_id` is the plan node |
@@ -113,7 +114,7 @@ before the first task begins
 | Key | Type | Notes |
 |---|---|---|
 | `outcome` | string | `"seeded"`: the entry was copied whole and every command of the session reads `CARGO_TARGET_DIR`. `"skipped"`: it could not be used ([`W-RUN-014`](diagnostics.md#w-run-014)) and nothing was copied |
-| `reason` | string \| null | Why the entry was skipped, the same text as the warning; `null` when seeded |
+| `reason` | string \| null | Why the entry was skipped, the same text as the warning; `null` when seeded. The causes, including an entry built from dependency folders the work folder does not read, are listed under [`W-RUN-014`](diagnostics.md#w-run-014) |
 | `lockfile_sha256` | string | SHA-256 of the work folder's `Cargo.lock`, the entry's key |
 | `entry` | string | The entry folder, `~/.murmur/build-cache/<sha256>`, as an absolute path |
 | `target_dir` | string \| null | The seed, `<records_dir>/home/.cache/cargo-target`, and the value of `CARGO_TARGET_DIR`; `null` when skipped. Removed when the session ends |
@@ -579,11 +580,14 @@ Skill calls are counted separately from tool calls: they never raise `total_tool
 | `duration_ms` | u64 | |
 | `resource_limit` | string | The `capabilities.resources` field this subprocess hit — `cpu_seconds`, `max_file_size_bytes`, `cgroup_memory_bytes` or `cgroup_pids_max`. Written only when the kernel's own evidence names exactly one limit, and omitted from the line otherwise — see [Which limit a subprocess hit](resource-limits.md#which-limit) |
 | `effect_id` | string | The [`effect_started`](#effect-started) line of the shell tool call that ran this command, the same id its `tool_call` carries. Absent for a command whose call was never journaled: a code mode program's call through `murmur:bus`, a script capsule's `invoke` |
+| `stopped` | string | `"stalled"` when the runtime killed the command for making no progress for [`lifecycle.shell_stall_stop_secs`](manifest.md#lifecycle-shell-stall-secs); `exit_code` is then `137`. Omitted otherwise |
 
 **`shell_detached`** — written when a command moves to the background, in place of that command's
 `shell` line: it outran
-[`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs), its task was canceled, or
-a `transport: process` harness stopped waiting for the call
+[`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs) or the
+[bridged call bound](manifest.md#bridged-call-bound), or its task was canceled. A command a
+`transport: process` harness stopped waiting for before the bound moves to the background with no
+`shell_detached` line; a `harness_note` records the call
 
 | Field | Type | Notes |
 |---|---|---|
@@ -592,13 +596,15 @@ a `transport: process` harness stopped waiting for the call
 | `work_id` | string | `wrk_` followed by a UUID v7 in undashed lowercase hex. The same id appears on this command's `shell_completed` or `shell_abandoned` line |
 | `binary` | string | As on `shell` |
 | `command` | string | As on `shell` |
-| `grace_ms` | u64, optional | The [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs) this command outran, in milliseconds. Absent when the capsule sets none: the command moved to the background because its task was canceled or a `transport: process` harness stopped waiting for the call |
+| `grace_ms` | u64, optional | The [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs) in force, in milliseconds. Absent when the capsule sets none |
+| `demoted_by` | string | What moved the command to the background: `"shell_grace_secs"`, `"call_limit"` (the [bridged call bound](manifest.md#bridged-call-bound)) or `"canceled"` (its task was canceled) |
+| `call_limit_ms` | u64, optional | The bridged call bound the command outran, in milliseconds. Present only for `demoted_by: "call_limit"` |
 
 A demoted command raises `total_shell_calls` and its task's `shell_calls` here, and its
 `shell_completed` line does not, so each shell command is counted exactly once whichever way it
 ran.
 
-**`shell_completed`** — written once per demoted command whose result reached the agent, at the
+**`shell_completed`**{ #shell-completed } — written once per demoted command whose result reached the agent, at the
 moment it did. Whichever delivery comes first writes the line:
 
 | Delivery | `delivered_via` | Written |
@@ -617,9 +623,51 @@ moment it did. Whichever delivery comes first writes the line:
 | `output_path` | string | The absolute path of the file holding the command's full stdout and stderr: `logs/<work_id>.log` in the session's [records directory](workdir.md#records-directory) |
 | `output_bytes` | u64 | Size of that file, header and `Exit code:` line included. `0` when it could not be written |
 | `resource_limit` | string | As on `shell`, and omitted on the same terms |
-| `status` | string | `"ok"` \| `"error"`. `"error"` for a non-zero exit, a signal kill, an attributed `resource_limit`, or a wait that itself failed |
+| `status` | string | `"ok"` \| `"error"`. `"error"` for a non-zero exit, a signal kill, an attributed `resource_limit`, a stall stop, or a wait that itself failed |
 | `delivered_via` | string | `"background_command"` \| `"task"`, as in the table above |
 | `completion_task_id` | string | The `task_id` of the `completion`-origin task this result was queued as, so a reader can join a command to the task that reported it. Present exactly when `delivered_via` is `"task"`. A queued task's own `task_start` or `task_rejected` says whether it ran |
+| `stopped` | string | As on `shell`. Omitted otherwise |
+
+**`shell_stalled`**{ #shell-stalled } — written only when
+[`lifecycle.shell_stall_secs`](manifest.md#lifecycle-shell-stall-secs) is set: when a shell command
+has gone that long with no output, under 1 % of a CPU and no process started or ended, when it
+makes progress again after that, and when
+[`lifecycle.shell_stall_stop_secs`](manifest.md#lifecycle-shell-stall-secs) stops it. A command
+gets at most one `noted` line per stall, followed by one `resumed`, one `stopped`, or nothing if it
+exits first; a command that stalls again after resuming is noted again.
+
+| Field | Type | Notes |
+|---|---|---|
+| `action` | string | `"noted"` (a stall began), `"resumed"` (progress after a noted stall) or `"stopped"` (`shell_stall_stop_secs` killed the command) |
+| `task_id` | string \| null | The task in scope when the command started. `null` when none was, as for a plan step outside a task |
+| `work_id` | string | The command's `shell_detached` `work_id`, once it moved to the background. Omitted for a command still in the foreground |
+| `binary` | string | As on `shell` |
+| `command` | string | As on `shell`. For a shell tool call, the same text its `shell` or `shell_detached` line carries |
+| `pid` | u32 | The process `mur` started for the command, which leads its process group. Where commands run in the session's own PID namespace, this is the runtime's relay into it, named after the `mur` thread that started it (such as `tokio-rt-worker`) and waiting in `do_wait`; the command is its child |
+| `age_ms` | u64 | Time since the command started |
+| `quiet_ms` | u64 | How long the command has made no progress. On `resumed`, how long the stall lasted |
+| `cpu_ms` | u64 | CPU time the command's processes used during that stretch |
+| `output_bytes` | u64 | Bytes the command has printed on stdout and stderr since it started |
+| `stall_secs` | u64 | `lifecycle.shell_stall_secs` |
+| `stop_secs` | u64 | `lifecycle.shell_stall_stop_secs`. Omitted when it is not set |
+| `processes` | array of object | On `noted` and `stopped`; omitted on `resumed`. The command's processes, the one `mur` started first and the rest by pid, at most 32. Keys below |
+| `processes_omitted` | u32 | How many processes the 32-process limit left out. Omitted when none were |
+| `wait_unavailable` | string | Present when a process that is not running had no readable wait channel: its `/proc/<pid>/wchan` read `0`, was empty or could not be read. Names the pids, says the host did not expose the file to `mur`, and gives the read error when there was one |
+
+Each `processes` object:
+
+| Key | Type | Notes |
+|---|---|---|
+| `pid` | u32 | |
+| `ppid` | u32 | |
+| `name` | string | The process name from `/proc/<pid>/stat` |
+| `state` | string | `"running"`, `"sleeping"`, `"disk_wait"`, `"stopped"`, `"tracing_stop"`, `"zombie"`, `"idle"` or `"dead"`; any other state is the kernel's own letter |
+| `wait` | string \| null | The kernel function the process waits in, from `/proc/<pid>/wchan`, such as `do_wait`, `pipe_read` or `hrtimer_nanosleep`. `null` for a running, zombie or dead process, and when the host did not expose it |
+
+The command's processes are the one `mur` started, every process in its process group, and every
+process descended from it; a test runner that puts each test in a process group of its own is
+covered by the last. A program a WASM tool starts through `murmur:process` and a
+`transport: process` harness are not watched.
 
 **`shell_abandoned`** — written once per demoted command the session ended without carrying its
 result back, whether it was still running when the session ended or finished while it was shutting
@@ -1072,11 +1120,11 @@ transports. A refused call writes none
 |---|---|---|
 | `task_id` | string | The task that made the call. Absent outside a task |
 | `work_id` | string | The `shell_detached` line's `work_id`, or the `code_mode_detach` line's |
-| `operation` | string | `"status"` \| `"wait"` \| `"stop"` |
+| `operation` | string | `"status"` \| `"wait"` \| `"output"` \| `"stop"` |
 | `state` | string | `"running"` \| `"exited"` \| `"stopped"` for a shell command, `"running"` \| `"finished"` \| `"stopped"` for a code mode call, as the call returned it |
-| `exit_code` | i32 | As on `shell_completed`. Present for a shell command's `"exited"` and `"stopped"` |
+| `exit_code` | i32 | As on `shell_completed`. Present for a shell command's `"exited"` and `"stopped"`. An `"output"` call does not count as reading the exit and writes no `shell_completed` |
 | `waited_ms` | u64 | How long a `wait` waited. Present on `"wait"` only |
-| `output_bytes` | u64 | Bytes of output in the command's log, as the call returned it. For a code mode call, the bytes of the call's own result text once it has finished, and `0` before |
+| `output_bytes` | u64 | Bytes of output in the command's log, as the call returned it; for `"output"`, the log's whole length. For a code mode call, the bytes of the call's own result text once it has finished, and `0` before |
 | `artifact` | string | The code mode artifact's full name. Present for a code mode work id only |
 
 ```json

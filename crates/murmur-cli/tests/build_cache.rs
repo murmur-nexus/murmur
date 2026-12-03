@@ -289,12 +289,59 @@ impl World {
         clone
     }
 
+    /// Gives `clone` a binary, `fixture-bin`, printing `dep_a::answer()`, and an integration
+    /// test that starts it through `CARGO_BIN_EXE_fixture-bin` and expects `42`.
+    fn add_program(&self, clone: &Path) {
+        let manifest = fs::read_to_string(clone.join("Cargo.toml")).unwrap();
+        fs::write(
+            clone.join("Cargo.toml"),
+            format!("{manifest}\n[[bin]]\nname = \"fixture-bin\"\npath = \"src/main.rs\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            clone.join("src/main.rs"),
+            "fn main() {\n    println!(\"{}\", dep_a::answer());\n}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(clone.join("tests")).unwrap();
+        fs::write(
+            clone.join("tests/spawn.rs"),
+            "#[test]\nfn the_program_prints_the_answer() {\n    let program = \
+             env!(\"CARGO_BIN_EXE_fixture-bin\");\n    let output = \
+             std::process::Command::new(program)\n        .output()\n        \
+             .unwrap_or_else(|error| panic!(\"cannot start {program}: {error}\"));\n    \
+             assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), \"42\");\n}\n",
+        )
+        .unwrap();
+    }
+
+    /// Rewrites `clone`'s `.cargo/config.toml` to replace crates-io with the directory source
+    /// `directory`.
+    fn point_at(&self, clone: &Path, directory: &Path) {
+        fs::write(
+            clone.join(".cargo/config.toml"),
+            format!(
+                "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+                 [source.vendored-sources]\ndirectory = \"{}\"\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+    }
+
     /// The operator's build: `cargo build` in `clone` on the host, with an empty `CARGO_HOME`,
     /// into `<base>/warm`, which it returns.
     fn operator_build(&self, clone: &Path) -> PathBuf {
+        self.operator_cargo(clone, &["build", "--offline", "--locked"])
+    }
+
+    /// `cargo <args> --target-dir <base>/warm` in `clone` on the host, with an empty
+    /// `CARGO_HOME`; returns the target folder.
+    fn operator_cargo(&self, clone: &Path, args: &[&str]) -> PathBuf {
         let warm = self.base.join("warm");
         let output = std::process::Command::new(self.sysroot.join("bin/cargo"))
-            .args(["build", "--offline", "--locked", "--target-dir"])
+            .args(args)
+            .arg("--target-dir")
             .arg(&warm)
             .current_dir(clone)
             .env_clear()
@@ -1049,5 +1096,635 @@ fn the_seed_is_removed_at_session_end_never_through_a_link_at_sealed() {
     removed_at_session_end_on(
         "the_seed_is_removed_at_session_end_never_through_a_link_at_sealed",
         "sealed",
+    );
+}
+
+// ── a program built into the seed runs from inside the capsule ────────────────────
+
+/// The first line of `cc <arg>`'s output.
+fn cc_prints(arg: &str) -> Option<PathBuf> {
+    let output = std::process::Command::new("cc").arg(arg).output().ok()?;
+    let line = stdout(&output).lines().next()?.trim().to_string();
+    (output.status.success() && line.starts_with('/')).then(|| PathBuf::from(line))
+}
+
+/// `shell.interpreter_runtime` for `cc` naming every folder linking a Rust program reads or
+/// executes from on this host: GCC's helper programs, its startup objects, the C library's
+/// folder and the toolchain's own linker, or `None` (printing `[SKIP-HOST]`) without `cc`.
+fn linker_runtime(test: &str, sysroot: &Path) -> Option<String> {
+    let found = [
+        cc_prints("-print-prog-name=collect2"),
+        cc_prints("-print-libgcc-file-name"),
+        cc_prints("-print-file-name=crt1.o"),
+    ];
+    let Some(dirs) = found
+        .iter()
+        .map(|path| {
+            path.as_ref()
+                .and_then(|path| path.parent())
+                .map(Path::to_path_buf)
+        })
+        .collect::<Option<Vec<PathBuf>>>()
+    else {
+        eprintln!("[SKIP-HOST] {test}: no cc to link a program with");
+        return None;
+    };
+    let rustlib = fs::read_dir(sysroot.join("lib/rustlib"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("bin"))
+        .filter(|bin| bin.is_dir());
+    let mut grants = dirs;
+    for bin in rustlib {
+        grants.push(bin.join("gcc-ld"));
+        grants.push(bin);
+    }
+    grants.retain(|dir| dir.is_dir());
+    grants.sort();
+    grants.dedup();
+    Some(format!(
+        "    interpreter_runtime:\n      - binary: cc\n        dirs:\n{}",
+        grants
+            .iter()
+            .map(|dir| format!(
+                "          - path: {}\n            list_dir: true\n",
+                dir.display()
+            ))
+            .collect::<String>()
+    ))
+}
+
+/// A program the operator built into the seed, and the integration test that starts it, run
+/// from inside a capsule working in the clone the seed was built from: the shape where Cargo
+/// finds the test binary Fresh, with the operator's own target folder written into it as
+/// `CARGO_BIN_EXE_fixture-bin`.
+#[test]
+fn a_program_built_into_the_seed_runs_from_inside_the_capsule() {
+    const TEST: &str = "a_program_built_into_the_seed_runs_from_inside_the_capsule";
+    if capsule_runtime::skip_without_egress_namespace(TEST) {
+        return;
+    }
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let Some(linker) = linker_runtime(TEST, &world.sysroot) else {
+        return;
+    };
+    let world = world.contained(
+        "advisory",
+        &["cc", "ld", "rustdoc"],
+        &format!("{linker}  filesystem:\n    workdir_exec: true\n"),
+    );
+    let clone_a = world.clone("clone-a", &lockfile(""));
+    world.add_program(&clone_a);
+    let warm = world.operator_cargo(&clone_a, &["test", "--offline", "--locked", "--no-run"]);
+    let entry = world.add(&clone_a, &warm);
+    let before = digest(&entry);
+
+    let test =
+        "export CARGO_HOME=$HOME/.cargo-home; cargo test -v --offline --locked 2>&1; echo exit=$?";
+    let program = "\"$CARGO_TARGET_DIR\"/debug/fixture-bin; echo exit=$?";
+    let (output, requests) = world.run(
+        Some(&clone_a),
+        vec![bash("t", test), bash("p", program)],
+        &[],
+    );
+    assert_ok(&output);
+    let report = session_start(&output)["build_cache"].clone();
+    assert_eq!(report["outcome"], "seeded", "{report}");
+    let tested = result(&requests, "t", &output);
+    let ran = result(&requests, "p", &output);
+    for text in [&tested, &ran] {
+        assert!(!text.contains("Permission denied"), "{text}");
+        assert!(!text.contains("os error 13"), "{text}");
+        assert!(has_line(text, "exit=0"), "{text}");
+    }
+    assert!(has_line(&tested, "Fresh dep-a v0.1.0"), "{tested}");
+    assert!(
+        tested
+            .lines()
+            .any(|line| line.trim().starts_with("test result: ok. 1 passed")),
+        "{tested}"
+    );
+    assert!(has_line(&ran, "42"), "{ran}");
+    assert_eq!(digest(&entry), before, "the store is unchanged");
+}
+
+// ── what a seed was built from is checked when it is added ────────────────────────
+
+/// `mur build-cache add --lockfile <clone>/Cargo.lock <warm>` with `extra` arguments.
+fn add_output(world: &World, clone: &Path, warm: &Path, extra: &[&str]) -> Output {
+    world
+        .mur()
+        .args(["build-cache", "add", "--lockfile"])
+        .arg(clone.join("Cargo.lock"))
+        .arg(warm)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn entry_record(entry: &Path) -> Value {
+    serde_json::from_slice(&fs::read(entry.join("entry.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn build_cache_add_records_the_dependency_folders_the_seed_was_built_from() {
+    const TEST: &str = "build_cache_add_records_the_dependency_folders_the_seed_was_built_from";
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let clone = world.clone("clone-a", &lockfile(""));
+    let warm = world.operator_build(&clone);
+    let output = add_output(&world, &clone, &warm, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("warning["), "{}", stderr(&output));
+    let key = sha256_hex(lockfile("").as_bytes());
+    let record = entry_record(&world.store().join(&key));
+    assert_eq!(
+        stdout(&output).trim(),
+        format!(
+            "added {key} ({} files, {} bytes) from {}",
+            record["files"],
+            record["bytes"],
+            warm.display()
+        )
+    );
+    for old in [
+        "lockfile_sha256",
+        "added_at",
+        "source",
+        "files",
+        "bytes",
+        "rustc",
+    ] {
+        assert!(record.get(old).is_some(), "{old}: {record}");
+    }
+    assert_eq!(record["project"], json!(clone.display().to_string()));
+    assert_eq!(
+        record["dependency_sources"],
+        json!([world.vendor.display().to_string()])
+    );
+    assert!(
+        record["dependency_units"].as_u64().unwrap() >= 1,
+        "{record}"
+    );
+}
+
+/// The one `warning[W-RUN-022]` line of `output`, which must name each of `folders`.
+fn assert_source_warning(output: &Output, folders: &[&Path]) {
+    let text = stderr(output);
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("warning["))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    let warning = warnings[0];
+    assert!(
+        warning.starts_with("warning[W-RUN-022]: mur build-cache add: "),
+        "{warning}"
+    );
+    for folder in folders {
+        assert!(
+            warning.contains(&folder.display().to_string()),
+            "{}: {warning}",
+            folder.display()
+        );
+    }
+    assert!(warning.contains("no reused units"), "{warning}");
+    assert!(
+        warning.ends_with("(https://docs.murmur.nexus/reference/diagnostics/#w-run-022)"),
+        "{warning}"
+    );
+}
+
+#[test]
+fn build_cache_add_warns_when_the_project_reads_its_dependencies_elsewhere() {
+    const TEST: &str = "build_cache_add_warns_when_the_project_reads_its_dependencies_elsewhere";
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let key = sha256_hex(lockfile("").as_bytes());
+
+    // Built from a registry folder, added for a project reading a vendored directory.
+    let registry = world
+        .base
+        .join("fake-cargo-home/registry/src/index.crates.io-0000000000000000");
+    fs::create_dir_all(&registry).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(world.vendor.join("dep-a"))
+        .arg(registry.join("dep-a-0.1.0"))
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let clone_r = world.clone("clone-r", &lockfile(""));
+    world.point_at(&clone_r, &registry);
+    let warm = world.operator_build(&clone_r);
+    world.point_at(&clone_r, &world.vendor);
+    let output = add_output(&world, &clone_r, &warm, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_source_warning(&output, &[&registry, &world.vendor]);
+    let record = entry_record(&world.store().join(&key));
+    assert_eq!(
+        record["dependency_sources"],
+        json!([registry.display().to_string()])
+    );
+
+    // Built from one vendored directory, added for a project reading another.
+    fs::remove_dir_all(&warm).unwrap();
+    let clone_v = world.clone("clone-v", &lockfile(""));
+    let warm = world.operator_build(&clone_v);
+    let vendor2 = world.base.join("vendor2");
+    world.point_at(&clone_v, &vendor2);
+    let output = add_output(&world, &clone_v, &warm, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_source_warning(&output, &[&world.vendor, &vendor2]);
+    assert!(world.store().join(&key).join("target").is_dir());
+}
+
+/// The bytes of every non-directory entry under `dir`, links not followed: what `add` measures.
+fn tree_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+#[test]
+fn build_cache_add_refuses_a_target_larger_than_a_work_folder_may_hold() {
+    const TEST: &str = "build_cache_add_refuses_a_target_larger_than_a_work_folder_may_hold";
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let clone = world.clone("clone-a", &lockfile(""));
+    let warm = world.operator_build(&clone);
+    world.add(&clone, &warm);
+    let before = digest(&world.store());
+    let partials = || {
+        fs::read_dir(world.store())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".partial-"))
+            .count()
+    };
+
+    let huge = world.base.join("huge");
+    fs::create_dir_all(&huge).unwrap();
+    fs::write(huge.join("CACHEDIR.TAG"), b"").unwrap();
+    fs::File::create(huge.join("big"))
+        .unwrap()
+        .set_len(10_737_418_241)
+        .unwrap();
+    let refused = |output: &Output, sizes: &[String]| {
+        let text = stderr(output);
+        assert!(!output.status.success(), "{text}");
+        assert!(
+            text.contains("error[E-IO-005]: mur build-cache add: "),
+            "{text}"
+        );
+        for words in sizes.iter().map(String::as_str).chain([
+            "capabilities.resources.workdir_max_bytes",
+            "--workdir-max-bytes",
+        ]) {
+            assert!(text.contains(words), "{words}: {text}");
+        }
+        assert_eq!(digest(&world.store()), before, "{text}");
+        assert_eq!(partials(), 0, "{text}");
+    };
+    let output = add_output(&world, &clone, &huge, &[]);
+    refused(
+        &output,
+        &[
+            "holds 10737418241 bytes".to_string(),
+            "the 10737418240 bytes".to_string(),
+        ],
+    );
+
+    let bytes = tree_bytes(&warm);
+    let output = add_output(&world, &clone, &warm, &["--workdir-max-bytes", "1000"]);
+    refused(
+        &output,
+        &[format!("holds {bytes} bytes"), "the 1000 bytes".to_string()],
+    );
+    let output = add_output(
+        &world,
+        &clone,
+        &warm,
+        &["--workdir-max-bytes", &(bytes - 1).to_string()],
+    );
+    refused(&output, &[format!("holds {bytes} bytes")]);
+
+    // A target exactly at the ceiling is stored.
+    let output = add_output(
+        &world,
+        &clone,
+        &warm,
+        &["--workdir-max-bytes", &bytes.to_string()],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+/// `mur build-cache check` in `dir` with `args`.
+fn check_output(world: &World, dir: &Path, args: &[&str]) -> Output {
+    world
+        .mur()
+        .current_dir(dir)
+        .args(["build-cache", "check"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn line_of<'a>(text: &'a str, label: &str) -> &'a str {
+    text.lines()
+        .find(|line| line.starts_with(label))
+        .unwrap_or_else(|| panic!("no {label} line: {text}"))
+}
+
+#[test]
+fn build_cache_check_reports_whether_an_entry_applies_to_a_work_folder() {
+    const TEST: &str = "build_cache_check_reports_whether_an_entry_applies_to_a_work_folder";
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let clone_a = world.clone("clone-a", &lockfile(""));
+    let clone_m = world.clone("clone-m", &lockfile(""));
+    let vendor2 = world.base.join("vendor2");
+    world.point_at(&clone_m, &vendor2);
+    let warm = world.operator_build(&clone_a);
+    let entry = world.add(&clone_a, &warm);
+    let record = entry_record(&entry);
+    let key = record["lockfile_sha256"].as_str().unwrap().to_string();
+    let store_before = digest(&world.store());
+    let clone_before = digest(&clone_a);
+    let vendor = world.vendor.display().to_string();
+
+    let argument = check_output(&world, &world.project, &[clone_a.to_str().unwrap()]);
+    let inside = check_output(&world, &clone_a, &[]);
+    for output in [&argument, &inside] {
+        let text = stdout(output);
+        assert!(output.status.success(), "{text}{}", stderr(output));
+        assert_eq!(
+            line_of(&text, "work folder:"),
+            format!("work folder: {}", clone_a.display())
+        );
+        assert_eq!(line_of(&text, "Cargo.lock:"), format!("Cargo.lock:  {key}"));
+        assert_eq!(
+            line_of(&text, "entry:"),
+            format!(
+                "entry:       {} ({} files, {} bytes, {})",
+                entry.display(),
+                record["files"],
+                record["bytes"],
+                record["rustc"].as_str().unwrap()
+            )
+        );
+        let size = line_of(&text, "size:");
+        for words in [
+            format!("{} bytes in the entry", record["bytes"]),
+            "of 10737418240 bytes".to_string(),
+            "capabilities.resources.workdir_max_bytes".to_string(),
+            "fits".to_string(),
+        ] {
+            assert!(size.contains(&words), "{words}: {size}");
+        }
+        assert_eq!(
+            line_of(&text, "sources:"),
+            format!(
+                "sources:     built from {vendor}; this work folder reads its dependencies from \
+                 {vendor}: they match"
+            )
+        );
+        let units = record["dependency_units"].as_u64().unwrap();
+        assert_eq!(
+            line_of(&text, "reuse:"),
+            format!(
+                "reuse:       {units} of {units} dependency units would be reused; workspace \
+                 members always rebuild"
+            )
+        );
+        assert!(
+            line_of(&text, "result:").contains("the entry applies"),
+            "{text}"
+        );
+    }
+    assert_eq!(stdout(&argument), stdout(&inside));
+
+    let output = check_output(&world, &clone_m, &[]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let sources = line_of(&text, "sources:");
+    assert!(sources.contains("no reused units"), "{sources}");
+    assert!(
+        sources.contains(&vendor2.display().to_string()),
+        "{sources}"
+    );
+    assert!(
+        line_of(&text, "reuse:").starts_with("reuse:       0 of "),
+        "{text}"
+    );
+    let result_line = line_of(&text, "result:");
+    assert!(result_line.contains("does not apply"), "{result_line}");
+    assert!(
+        result_line.contains(&vendor2.display().to_string()),
+        "{result_line}"
+    );
+
+    let output = check_output(&world, &clone_a, &["--workdir-max-bytes", "1000"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let size = line_of(&text, "size:");
+    for words in [
+        format!("{} bytes in the entry", record["bytes"]),
+        "of 1000 bytes".to_string(),
+        "capabilities.resources.workdir_max_bytes".to_string(),
+        "does not fit".to_string(),
+    ] {
+        assert!(size.contains(&words), "{words}: {size}");
+    }
+
+    let other_lock = lockfile("\n[[package]]\nname = \"dep-b\"\nversion = \"0.1.0\"\n");
+    let clone_n = world.clone("clone-n", &other_lock);
+    let output = check_output(&world, &clone_n, &[]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let other_key = sha256_hex(other_lock.as_bytes());
+    assert!(
+        line_of(&text, "entry:").contains("none for this Cargo.lock"),
+        "{text}"
+    );
+    assert!(line_of(&text, "result:").contains(&other_key), "{text}");
+
+    let no_lock = world.base.join("no-lock");
+    fs::create_dir_all(&no_lock).unwrap();
+    let output = check_output(&world, &no_lock, &[]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        line_of(&text, "Cargo.lock:").contains("none at the work folder's root"),
+        "{text}"
+    );
+
+    let missing = world.base.join("missing");
+    let output = check_output(&world, &world.project, &[missing.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("error[E-IO-001]: mur build-cache check: "),
+        "{}",
+        stderr(&output)
+    );
+
+    assert_eq!(digest(&world.store()), store_before);
+    assert_eq!(digest(&clone_a), clone_before);
+    assert!(!clone_a.join("target").exists());
+}
+
+/// The skipped report and `W-RUN-014` line of a run whose entry was left out, with `reason_has`
+/// in its reason; the command saw no seed.
+fn assert_left_out(output: &Output, requests: &[Value], entry: &Path, reason_has: &[String]) {
+    assert_ok(output);
+    let report = session_start(output)["build_cache"].clone();
+    assert_eq!(report["outcome"], "skipped", "{report}");
+    assert_eq!(report["target_dir"], Value::Null);
+    let reason = report["reason"].as_str().unwrap().to_string();
+    for words in reason_has {
+        assert!(reason.contains(words.as_str()), "{words}: {reason}");
+    }
+    let warning = format!(
+        "warning[W-RUN-014]: build cache entry {} matches this work folder's Cargo.lock but was \
+         not seeded: {reason}; this run builds without it \
+         (https://docs.murmur.nexus/reference/diagnostics/#w-run-014)",
+        entry.display()
+    );
+    assert!(has_line(&stderr(output), &warning), "{}", stderr(output));
+    let text = result(requests, "p", output);
+    assert!(has_line(&text, "CARGO_TARGET_DIR=unset"), "{text}");
+    assert!(has_line(&text, "seed-absent"), "{text}");
+    assert!(!records_dir(output)
+        .join("home/.cache/cargo-target")
+        .exists());
+}
+
+const PROBE: &str = "echo \"CARGO_TARGET_DIR=${CARGO_TARGET_DIR-unset}\"; if [ -e \"$HOME/.cache/cargo-target\" ]; then echo seed-present; else echo seed-absent; fi";
+
+#[test]
+fn a_seed_built_from_other_sources_is_left_out_with_w_run_014() {
+    const TEST: &str = "a_seed_built_from_other_sources_is_left_out_with_w_run_014";
+    if capsule_runtime::skip_without_egress_namespace(TEST) {
+        return;
+    }
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let world = world.contained("scoped", &[], "");
+    let clone_a = world.clone("clone-a", &lockfile(""));
+    let clone_m = world.clone("clone-m", &lockfile(""));
+    let vendor2 = world.base.join("vendor2");
+    world.point_at(&clone_m, &vendor2);
+    let warm = world.operator_build(&clone_a);
+    let entry = world.add(&clone_a, &warm);
+
+    let (output, requests) = world.run(Some(&clone_m), vec![bash("p", PROBE)], &[]);
+    assert_left_out(
+        &output,
+        &requests,
+        &entry,
+        &[
+            world.vendor.display().to_string(),
+            vendor2.display().to_string(),
+            "Cargo would reuse none of its units".to_string(),
+        ],
+    );
+}
+
+/// An entry recorded before sources were, and a work folder whose configuration cannot be told,
+/// are seeded as before; `check` says it could not tell, and `add` gives no warning.
+#[test]
+fn an_entry_or_a_config_that_cannot_be_told_is_seeded_as_before() {
+    const TEST: &str = "an_entry_or_a_config_that_cannot_be_told_is_seeded_as_before";
+    if capsule_runtime::skip_without_egress_namespace(TEST) {
+        return;
+    }
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let world = world.contained("scoped", &[], "");
+    let clone_a = world.clone("clone-a", &lockfile(""));
+    let clone_m = world.clone("clone-m", &lockfile(""));
+    world.point_at(&clone_m, &world.base.join("vendor2"));
+    let warm = world.operator_build(&clone_a);
+    let entry = world.add(&clone_a, &warm);
+    let seeded = |workdir: &Path| {
+        let (output, requests) = world.run(Some(workdir), vec![bash("p", PROBE)], &[]);
+        assert_ok(&output);
+        assert_eq!(
+            session_start(&output)["build_cache"]["outcome"],
+            "seeded",
+            "{}: {}",
+            workdir.display(),
+            stderr(&output)
+        );
+        let text = result(&requests, "p", &output);
+        assert!(has_line(&text, "seed-present"), "{text}");
+        assert!(
+            !stderr(&output).contains("W-RUN-014"),
+            "{}",
+            stderr(&output)
+        );
+    };
+
+    // An entry.json with no folders, as an earlier mur wrote it.
+    let mut record = entry_record(&entry);
+    for key in ["project", "dependency_sources", "dependency_units"] {
+        record.as_object_mut().unwrap().remove(key);
+    }
+    fs::write(
+        entry.join("entry.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    seeded(&clone_m);
+    let output = check_output(&world, &clone_m, &[]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(
+        line_of(&text, "sources:"),
+        "sources:     cannot tell: the entry predates source recording; run mur build-cache add \
+         again"
+    );
+
+    // An inline table, and a `.cargo` that is a link, cannot be told.
+    world.add(&clone_a, &warm);
+    let clone_u = world.clone("clone-u", &lockfile(""));
+    fs::write(
+        clone_u.join(".cargo/config.toml"),
+        "[source]\ncrates-io = { replace-with = \"vendored-sources\" }\n",
+    )
+    .unwrap();
+    let output = add_output(&world, &clone_u, &warm, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("warning["), "{}", stderr(&output));
+    seeded(&clone_u);
+    let clone_l = world.clone("clone-l", &lockfile(""));
+    fs::remove_dir_all(clone_l.join(".cargo")).unwrap();
+    std::os::unix::fs::symlink(clone_m.join(".cargo"), clone_l.join(".cargo")).unwrap();
+    seeded(&clone_l);
+    let output = check_output(&world, &clone_l, &[]);
+    let text = stdout(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(
+        line_of(&text, "sources:").starts_with("sources:     cannot tell: "),
+        "{text}"
     );
 }

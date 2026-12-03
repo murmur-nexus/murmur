@@ -1,19 +1,19 @@
 //! Shell commands that were moved out of the foreground and run on in the background.
 //!
 //! Every shell command starts in the foreground. One is demoted when it has not exited by the
-//! time a declared `lifecycle.shell_grace_secs` elapses, or when the call waiting on it is
-//! abandoned or its task is canceled: the turn gets a work id and carries on, the command keeps
-//! running on an OS thread of its own, and its output is written to a log in the session's
-//! records directory as it is read. With no `shell_grace_secs` a command is never demoted on a
-//! clock.
+//! time a declared `lifecycle.shell_grace_secs` elapses, or, for a call the process-transport tool
+//! bridge serves, the bridged call bound; or when the call waiting on it is abandoned or its task
+//! is canceled. The turn gets a work id and carries on, the command keeps running on an OS thread
+//! of its own, and its output is written to a log in the session's records directory as it is
+//! read. On `transport: http` with no `shell_grace_secs` a command is never demoted on a clock.
 //!
 //! The work id is an address. [`DetachedRegistry`] keeps every demoted command of the session,
 //! running or finished, and the runtime-provided `background-command` tool
-//! ([`crate::background_command`]), offered when `shell_grace_secs` is set, reads its state,
-//! waits for it or stops it by that id. When a
-//! command finishes, the runtime also enqueues a task on this capsule with
-//! [`crate::origin::TaskOrigin::Completion`] carrying the exit code and the log's path, unless
-//! the agent already read the exit through the tool.
+//! ([`crate::background_command`]), offered when `shell_grace_secs` is set or the session runs on
+//! `transport: process`, reads its state, waits for it, pages its log or stops it by that id. When
+//! a command finishes, the runtime also enqueues a task on this capsule with
+//! [`crate::origin::TaskOrigin::Completion`] carrying the exit code and the log's path, unless the
+//! agent already read the exit through the tool.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -121,6 +121,10 @@ pub(crate) struct DetachedCompletion {
     pub provenance: TaskProvenance,
     /// Some only when the wait itself failed — distinct from the command exiting non-zero.
     pub error: Option<String>,
+    /// `lifecycle.shell_stall_stop_secs` when the runtime killed the command for making no
+    /// progress that long; `None` otherwise. Set by [`DetachedRegistry::complete`] from the stop
+    /// the registry sent.
+    pub stalled_after_secs: Option<u64>,
 }
 
 impl DetachedCompletion {
@@ -146,6 +150,10 @@ impl DetachedCompletion {
             self.output_path,
             self.output_bytes,
         );
+        if let Some(stop_secs) = self.stalled_after_secs {
+            text.push('\n');
+            text.push_str(&crate::stall_watch::stall_stop_line(stop_secs));
+        }
         if let Some(limit) = &self.resource_limit {
             text.push('\n');
             text.push_str(&crate::resources::resource_limit_line(limit));
@@ -166,10 +174,15 @@ impl DetachedCompletion {
     /// `"ok"` only for a command that ran to a clean exit with nothing attributed against it.
     ///
     /// A non-zero exit, a signal kill (which [`crate::shell`] reports as `128 + signal`), an
-    /// attributed resource limit and a wait that itself failed are all `"error"`: a failure is a
-    /// completion, and it is told apart from success by this field rather than by its prose.
+    /// attributed resource limit, a stall stop and a wait that itself failed are all `"error"`: a
+    /// failure is a completion, and it is told apart from success by this field rather than by
+    /// its prose.
     pub(crate) fn status(&self) -> &'static str {
-        if self.exit_code == 0 && self.error.is_none() && self.resource_limit.is_none() {
+        if self.exit_code == 0
+            && self.error.is_none()
+            && self.resource_limit.is_none()
+            && self.stalled_after_secs.is_none()
+        {
             "ok"
         } else {
             "error"
@@ -178,21 +191,51 @@ impl DetachedCompletion {
 }
 
 /// What a dispatch reports back when its command was demoted rather than finished.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DetachedDispatchInfo {
     pub work_id: String,
     pub binary: String,
     pub command: String,
     /// The configured `lifecycle.shell_grace_secs` in milliseconds, recorded so a trace reader
     /// can see which setting was in force without consulting the manifest. `None` when the
-    /// session declares no grace, so the command was demoted by an abandoned call or a cancel.
+    /// session declares no grace.
     pub grace_ms: Option<u64>,
+    /// Which bound moved the command to the background.
+    pub demoted_by: DemotedBy,
+    /// The bridged call bound in milliseconds, for a command [`DemotedBy::CallLimit`] demoted;
+    /// `None` otherwise.
+    pub call_limit_ms: Option<u64>,
+}
+
+/// What moved a foreground shell command to the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DemotedBy {
+    /// It outran the declared `lifecycle.shell_grace_secs`.
+    ShellGrace,
+    /// It outran the bound murmur sets on a call the process-transport tool bridge serves.
+    CallLimit,
+    /// The harness closed the bridged call's connection.
+    Abandoned,
+    /// The task whose turn made the call was canceled.
+    Canceled,
+}
+
+impl DemotedBy {
+    /// `shell_detached.demoted_by`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ShellGrace => "shell_grace_secs",
+            Self::CallLimit => "call_limit",
+            Self::Abandoned => "abandoned",
+            Self::Canceled => "canceled",
+        }
+    }
 }
 
 /// The tool result a demoted command hands back to the turn. `delivered` is
 /// [`DetachPolicy::delivered`]: whether the completion can also reach the model as a later task.
-/// `tool_offered` is whether the session offers `background-command`, which it does exactly when
-/// `lifecycle.shell_grace_secs` is set; without it the text names no tool.
+/// `tool_offered` is [`DetachPolicy::tool_offered`]: whether the session offers
+/// `background-command`; without it the text names no tool.
 ///
 /// Constant size by construction for every combination: nothing here derives from the command,
 /// its arguments or its output, so no input can make the text the model reads grow. It names no
@@ -260,6 +303,9 @@ pub(crate) enum CommandState {
     Exited,
     /// Finished after a `stop` signalled it.
     Stopped,
+    /// Finished after the runtime killed it for making no progress for
+    /// `lifecycle.shell_stall_stop_secs`.
+    Stalled,
 }
 
 impl CommandState {
@@ -268,6 +314,17 @@ impl CommandState {
             Self::Running => "running",
             Self::Exited => "exited",
             Self::Stopped => "stopped",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    /// The state of an entry: `finished` or not, and what stopped it.
+    fn of(finished: bool, stalled: bool, stop_requested: bool) -> Self {
+        match (finished, stalled, stop_requested) {
+            (false, _, _) => Self::Running,
+            (true, true, _) => Self::Stalled,
+            (true, false, true) => Self::Stopped,
+            (true, false, false) => Self::Exited,
         }
     }
 }
@@ -301,9 +358,15 @@ impl Delivery {
 ///
 /// The last [`crate::shell::MAX_SHELL_OUTPUT_BYTES`] bytes of the section are also kept here, so
 /// a status read never opens the file.
+///
+/// The header and the output section reach the file through one
+/// [`crate::secret_mask::StreamMasker`], so a credential value is masked even when it arrives
+/// split across chunks; the kept tail is unmasked, and is masked where it is fenced for the model.
 pub(crate) struct LiveOutput {
     /// `None` once a write failed, or when the log could not be opened.
     file: Option<std::fs::File>,
+    /// `None` once the section has ended.
+    masker: Option<crate::secret_mask::StreamMasker>,
     tail: VecDeque<u8>,
     /// Bytes appended to the output section, counted whether or not they reached the file.
     section_bytes: u64,
@@ -323,6 +386,7 @@ impl LiveOutput {
     ) -> Self {
         let mut live = Self {
             file: None,
+            masker: Some(crate::secret_mask::stream_masker()),
             tail: VecDeque::new(),
             section_bytes: 0,
             write_error: None,
@@ -338,6 +402,19 @@ impl LiveOutput {
     }
 
     fn write(&mut self, bytes: &[u8]) {
+        match self.masker.as_mut() {
+            Some(masker) => {
+                let masked = masker.push(bytes);
+                self.write_out(&masked);
+            }
+            None => self.write_out(bytes),
+        }
+    }
+
+    fn write_out(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let Some(file) = self.file.as_mut() else {
             return;
         };
@@ -366,9 +443,89 @@ impl LiveOutput {
     /// Appends the `Exit code:` trailer and closes the log. Returns the first write failure, if
     /// any write to this log failed.
     pub(crate) fn finish(&mut self, exit_code: i32) -> Option<String> {
-        self.write(format!("\n\nExit code: {exit_code}\n").as_bytes());
+        if let Some(masker) = self.masker.take() {
+            self.write_out(&masker.finish());
+        }
+        self.write_out(format!("\n\nExit code: {exit_code}\n").as_bytes());
         self.file = None;
         self.write_error.clone()
+    }
+}
+
+/// Where the output of processes a shell command started goes once the command has exited and
+/// the call has stopped reading for it: appended to a log in the session's records directory, or
+/// read and dropped when there is no log.
+///
+/// The log gets `preamble` and then [`AFTER_EXIT_HEADING`] when it is opened, so the file the
+/// model is told about exists even before anything more is printed, and every later byte follows
+/// the heading in the order the reader threads append whole chunks.
+///
+/// Every byte reaches the file through one [`crate::secret_mask::StreamMasker`], whose held tail
+/// is written when the log is dropped.
+pub(crate) struct AfterExitLog {
+    /// `None` once a write failed, when the log could not be opened, and when there is no log.
+    file: Option<std::fs::File>,
+    masker: crate::secret_mask::StreamMasker,
+}
+
+/// The line in a shell command's log above the output its leftover processes printed after the
+/// command exited.
+pub(crate) const AFTER_EXIT_HEADING: &str =
+    "Output after exit, from processes the command started:\n";
+
+impl AfterExitLog {
+    /// Opens `relative` in `records_root` for appending and writes `preamble` and the heading. A
+    /// log that cannot be opened or written drops what follows; the processes keep running either
+    /// way.
+    pub(crate) fn open(
+        records_root: &crate::workdir_fs::WorkdirRoot,
+        relative: &str,
+        preamble: &str,
+    ) -> Self {
+        let file = records_root
+            .open_append(relative, crate::workdir_fs::DEFAULT_FILE_MODE)
+            .ok();
+        let mut log = Self {
+            file,
+            masker: crate::secret_mask::stream_masker(),
+        };
+        log.append(format!("{preamble}{AFTER_EXIT_HEADING}").as_bytes());
+        log
+    }
+
+    /// A sink with no log: every byte is dropped.
+    pub(crate) fn discard() -> Self {
+        Self {
+            file: None,
+            masker: crate::secret_mask::stream_masker(),
+        }
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) {
+        if self.file.is_none() {
+            return;
+        }
+        let masked = self.masker.push(bytes);
+        self.write_out(&masked);
+    }
+
+    fn write_out(&mut self, bytes: &[u8]) {
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(bytes).is_err() {
+                self.file = None;
+            }
+        }
+    }
+}
+
+impl Drop for AfterExitLog {
+    fn drop(&mut self) {
+        if self.file.is_none() {
+            return;
+        }
+        let masker = std::mem::replace(&mut self.masker, crate::secret_mask::stream_masker());
+        let rest = masker.finish();
+        self.write_out(&rest);
     }
 }
 
@@ -387,6 +544,9 @@ struct DetachedEntry {
     leader_running: bool,
     /// Set when `stop` signalled the command, which makes a finished command `stopped`.
     stop_requested: bool,
+    /// `lifecycle.shell_stall_stop_secs` once a stall stop signalled the command, which makes a
+    /// finished command `stalled`.
+    stalled_after_secs: Option<u64>,
     /// Signals sent to the group by `stop` and `kill_running`.
     signals_sent: u32,
     finished: Option<DetachedCompletion>,
@@ -483,6 +643,7 @@ impl DetachedRegistry {
                 output,
                 leader_running: true,
                 stop_requested: false,
+                stalled_after_secs: None,
                 signals_sent: 0,
                 finished: None,
                 delivery: None,
@@ -503,7 +664,8 @@ impl DetachedRegistry {
 
     /// Records the completion on its entry and sends it to the task loop.
     ///
-    /// A command a `stop` reached has no resource limit attributed: the stop is why it ended.
+    /// A command a `stop` or a stall stop reached has no resource limit attributed: the stop is
+    /// why it ended. A stall stop is recorded as [`DetachedCompletion::stalled_after_secs`].
     ///
     /// The channel is unbounded, so the blocking thread that calls this never waits and needs no
     /// async context. A send that fails means the task loop is gone — the session is ending, and
@@ -512,9 +674,10 @@ impl DetachedRegistry {
         {
             let mut entries = self.lock();
             if let Some(entry) = entries.get_mut(&completion.work_id) {
-                if entry.stop_requested {
+                if entry.stop_requested || entry.stalled_after_secs.is_some() {
                     completion.resource_limit = None;
                 }
+                completion.stalled_after_secs = entry.stalled_after_secs;
                 entry.leader_running = false;
                 entry.finished = Some(completion.clone());
                 entry.phase.send_replace(Phase::Finished);
@@ -545,11 +708,11 @@ impl DetachedRegistry {
         if delivered_now {
             entry.delivery = Some(Delivery::BackgroundCommand);
         }
-        let state = match (&entry.finished, entry.stop_requested) {
-            (None, _) => CommandState::Running,
-            (Some(_), false) => CommandState::Exited,
-            (Some(_), true) => CommandState::Stopped,
-        };
+        let state = CommandState::of(
+            entry.finished.is_some(),
+            entry.stalled_after_secs.is_some(),
+            entry.stop_requested,
+        );
         let elapsed_ms = match &entry.finished {
             Some(completion) => completion.duration_ms,
             None => millis(entry.started.elapsed()),
@@ -571,6 +734,26 @@ impl DetachedRegistry {
             tail,
             delivered_now,
         })
+    }
+
+    /// `work_id`'s state and, once finished, its exit code, or `None` for a work id this session
+    /// never issued. Unlike [`Self::read`], this claims no completion: reading a log is not
+    /// reading the exit.
+    pub(crate) fn state_of(&self, work_id: &str) -> Option<(CommandState, Option<i32>)> {
+        let entries = self.lock();
+        let entry = entries.get(work_id)?;
+        let state = CommandState::of(
+            entry.finished.is_some(),
+            entry.stalled_after_secs.is_some(),
+            entry.stop_requested,
+        );
+        Some((
+            state,
+            entry
+                .finished
+                .as_ref()
+                .map(|completion| completion.exit_code),
+        ))
     }
 
     /// Claims `work_id`'s completion for [`Delivery::Task`], under the same lock [`Self::read`]
@@ -616,6 +799,26 @@ impl DetachedRegistry {
         if sent {
             entry.signals_sent += 1;
             entry.stop_requested = true;
+        }
+        sent
+    }
+
+    /// `SIGKILL` to `work_id`'s process group for a stall stop, if its leader is unreaped, under
+    /// the registry lock as [`Self::signal_stop`] sends; the entry then finishes `stalled`, with
+    /// `stop_secs` (`lifecycle.shell_stall_stop_secs`) recorded on its completion. `true` when
+    /// sent.
+    pub(crate) fn stop_stalled(&self, work_id: &str, stop_secs: u64) -> bool {
+        let mut entries = self.lock();
+        let Some(entry) = entries
+            .get_mut(work_id)
+            .filter(|entry| entry.leader_running)
+        else {
+            return false;
+        };
+        let sent = crate::formation_launch::signal_group(i64::from(entry.pgid), libc::SIGKILL);
+        if sent {
+            entry.signals_sent += 1;
+            entry.stalled_after_secs = Some(stop_secs);
         }
         sent
     }
@@ -722,10 +925,18 @@ impl Drop for KillRunningOnDrop {
 /// keeps `plan.rs` and the script-capsule store state foreground-only: neither runs a task loop,
 /// so neither has anywhere to deliver a completion.
 pub(crate) struct DetachPolicy {
-    /// How long the command runs in the foreground before it is demoted: the declared
-    /// `lifecycle.shell_grace_secs`. `None` sets no deadline, so the command stays in the
-    /// foreground until it exits unless `abandoned` or `canceled` demotes it.
+    /// The declared `lifecycle.shell_grace_secs`: how long the command runs in the foreground
+    /// before it is demoted, unless `call_limit` is shorter. With neither set the command stays
+    /// in the foreground until it exits unless `abandoned` or `canceled` demotes it.
     pub grace: Option<Duration>,
+    /// The bound murmur sets on a call the process-transport tool bridge serves
+    /// ([`crate::agent::DEFAULT_BRIDGE_CALL_LIMIT`] or `MURMUR_BRIDGE_CALL_SECS`). Set only for a
+    /// call that arrived through the bridge; the foreground deadline is the earlier of this and
+    /// `grace`.
+    pub call_limit: Option<Duration>,
+    /// Whether the session offers `background-command`, which decides what
+    /// [`demotion_tool_result`] names.
+    pub tool_offered: bool,
     /// Whether the completion reaches the model as a later task, which only `task_acceptance:
     /// queue` with `after_task: sleep` does. Decides what [`demotion_tool_result`] tells it.
     pub delivered: bool,
@@ -772,6 +983,17 @@ impl AbandonSignal {
 }
 
 impl DetachPolicy {
+    /// How long the command runs in the foreground, and the bound that ends it: the earlier of
+    /// `grace` and `call_limit`, the grace on a tie. `None` when neither is set.
+    pub(crate) fn foreground_bound(&self) -> Option<(Duration, DemotedBy)> {
+        match (self.grace, self.call_limit) {
+            (Some(grace), Some(limit)) if limit < grace => Some((limit, DemotedBy::CallLimit)),
+            (Some(grace), _) => Some((grace, DemotedBy::ShellGrace)),
+            (None, Some(limit)) => Some((limit, DemotedBy::CallLimit)),
+            (None, None) => None,
+        }
+    }
+
     /// The provenance the completion task carries.
     pub(crate) fn completion_provenance(&self) -> TaskProvenance {
         TaskProvenance::derive(
@@ -1041,6 +1263,41 @@ mod tests {
         }
     }
 
+    /// A background command's log masks its `Command:` header and a value split across two
+    /// appended chunks, and every held byte reaches the file by the trailer.
+    #[test]
+    fn a_live_log_masks_a_value_split_across_chunks() {
+        let value = crate::secret_mask::registered_test_value("livelog");
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap();
+        let mut live = LiveOutput::open(&root, "logs/wrk_mask.log", &format!("echo {value}"));
+        let (head, tail) = value.split_at(7);
+        live.append(format!("out {head}").as_bytes());
+        live.append(format!("{tail} end").as_bytes());
+        assert_eq!(live.finish(0), None);
+        let text = std::fs::read_to_string(dir.path().join("logs/wrk_mask.log")).unwrap();
+        assert_eq!(
+            text,
+            "Command: echo [redacted]\n\nout [redacted] end\n\nExit code: 0\n"
+        );
+    }
+
+    /// Output appended after the command exited is masked, and the held tail is written when
+    /// the log is dropped.
+    #[test]
+    fn an_after_exit_log_masks_and_flushes_on_drop() {
+        let value = crate::secret_mask::registered_test_value("afterexit");
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap();
+        let mut log = AfterExitLog::open(&root, "logs/shell-1.log", "Command: x\n");
+        let (head, tail) = value.split_at(5);
+        log.append(head.as_bytes());
+        log.append(tail.as_bytes());
+        drop(log);
+        let text = std::fs::read_to_string(dir.path().join("logs/shell-1.log")).unwrap();
+        assert_eq!(text, format!("Command: x\n{AFTER_EXIT_HEADING}[redacted]"));
+    }
+
     /// The records directory [`crate::sandbox::test_runtime_dir`] creates under `base`.
     fn records_dir(base: &Path) -> PathBuf {
         base.join(crate::records_dir::RECORDS_DIR_NAME)
@@ -1089,6 +1346,8 @@ mod tests {
             enforcement,
             Some(DetachPolicy {
                 grace: grace.into(),
+                call_limit: None,
+                tool_offered: true,
                 delivered: true,
                 registry: Arc::clone(&registry),
                 command: script.to_string(),
@@ -1161,6 +1420,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: None,
+            stalled_after_secs: None,
         };
         let texts = [
             ("delegation outcome", outcome.message_text()),
@@ -1197,6 +1457,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: None,
+            stalled_after_secs: None,
         };
         let text = completion.message_text();
         let expected = crate::resources::resource_limit_line("cgroup_pids_max");
@@ -1231,6 +1492,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: Some("the wait failed".to_string()),
+            stalled_after_secs: None,
         };
         assert_eq!(
             completion.message_text(),
@@ -1293,16 +1555,19 @@ mod tests {
     }
 
     /// A demoted command that exits while a process it started still holds its output completes
-    /// anyway: the holder is killed, the completion says so, and the log has what was printed.
+    /// at its own exit plus the drain window: the holder keeps running, the completion says so
+    /// and names the log, and the holder's later output lands in that log after the `Exit code:`
+    /// trailer, below the heading.
     #[test]
-    fn a_demoted_command_completes_when_its_background_holders_are_killed() {
+    fn a_demoted_command_completes_while_its_background_holder_runs_on() {
         let workdir = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
-        let _sleeper = KillPidFileOnDrop(workdir.path().join("sleeper.pid"));
-        let (outcome, _registry, mut receiver) = detached_run(
+        let sleeper_guard = KillPidFileOnDrop(workdir.path().join("sleeper.pid"));
+        let (outcome, registry, mut receiver) = detached_run(
             workdir.path(),
             runtime.path(),
-            "sleep 2; sleep 300 & echo $! > sleeper.pid; echo started",
+            "sleep 2; ( sleep 3; echo LATE-LINE; exec sleep 300 ) & echo $! > sleeper.pid; \
+             echo started",
             Duration::from_secs(1),
         );
         let ShellOutcome::Detached(info) = outcome else {
@@ -1313,29 +1578,49 @@ mod tests {
         let completion = await_completion(&mut receiver);
         let waited = waiting.elapsed();
         assert!(
-            waited < Duration::from_secs(15),
+            waited < Duration::from_secs(6),
             "the completion took {waited:?}"
         );
         assert_eq!(completion.work_id, info.work_id);
         assert_eq!(completion.exit_code, 0);
         assert_eq!(
             completion.output_holders,
-            crate::shell::OutputHolders::Killed
+            crate::shell::OutputHolders::StillRunning {
+                log: Some(completion.output_path.clone())
+            }
         );
-        let note = crate::shell::OutputHolders::Killed.note().unwrap();
+        let note = completion.output_holders.note().unwrap();
+        assert!(!note.contains("killed"), "{note}");
         let text = completion.message_text();
         assert!(text.lines().any(|line| line == note), "{text}");
         assert!(text.ends_with("are not reproduced here."), "{text}");
-        let log = std::fs::read_to_string(&completion.output_path).unwrap();
-        assert!(log.contains("started"), "{log}");
+        assert_eq!(
+            registry.state_of(&info.work_id),
+            Some((CommandState::Exited, Some(0)))
+        );
 
         let sleeper = read_pid(&workdir.path().join("sleeper.pid"));
         assert!(
-            process_dead_within(sleeper, Duration::from_secs(2)),
-            "the background sleeper {sleeper} is still running"
+            !process_dead_within(sleeper, Duration::ZERO),
+            "the holder {sleeper} was stopped at the command's exit"
         );
-    }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let log = loop {
+            let log = std::fs::read_to_string(&completion.output_path).unwrap();
+            if log.contains("\nLATE-LINE\n") || Instant::now() > deadline {
+                break log;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let exit = log.find("Exit code: 0\n").expect("the trailer");
+        let heading = log.find(AFTER_EXIT_HEADING).expect("the heading");
+        let late = log.find("\nLATE-LINE\n").expect("the holder's later line");
+        assert!(log.contains("started"), "{log}");
+        assert!(exit < heading && heading < late, "{log}");
 
+        drop(sleeper_guard);
+        assert!(process_dead_within(sleeper, Duration::from_secs(2)));
+    }
     /// The whole argument of demotion: the call returns long before the command does, and the
     /// result turns up afterwards with the output on disk rather than in hand.
     #[test]
@@ -1794,7 +2079,10 @@ mod tests {
         let end = registry
             .wait(
                 &info.work_id,
-                crate::background_command::effective_wait(Some(30)),
+                crate::background_command::effective_wait(
+                    Some(30),
+                    crate::background_command::wait_cap(None),
+                ),
                 None,
             )
             .await;
@@ -1829,6 +2117,7 @@ mod tests {
             format!("/records/logs/{work_id}.log"),
             Arc::new(Mutex::new(LiveOutput {
                 file: None,
+                masker: None,
                 tail: VecDeque::new(),
                 section_bytes: 0,
                 write_error: None,
@@ -1852,6 +2141,7 @@ mod tests {
             context_id: "ctx_1".to_string(),
             provenance: completion_provenance(),
             error: None,
+            stalled_after_secs: None,
         }
     }
 
@@ -1961,7 +2251,10 @@ mod tests {
         let end = registry
             .wait(
                 &info.work_id,
-                crate::background_command::effective_wait(Some(1)),
+                crate::background_command::effective_wait(
+                    Some(1),
+                    crate::background_command::wait_cap(None),
+                ),
                 None,
             )
             .await;

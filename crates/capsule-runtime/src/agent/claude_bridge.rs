@@ -74,6 +74,34 @@ use crate::{
 /// is a call that hangs behind a long one.
 pub(super) const MAX_IN_FLIGHT_CALLS: usize = 16;
 
+/// How long a bridged call runs before murmur answers it, when [`BRIDGE_CALL_LIMIT_ENV`] does not
+/// set another value.
+///
+/// Below the harness's own limit on one tool call, about a minute for Claude Code, so murmur's
+/// answer always reaches the harness before the harness gives up on the call. A shell command
+/// still running at this bound moves to the background and the call returns its work id; a
+/// `background-command` `wait` on the bridge waits at most this long.
+pub(crate) const DEFAULT_BRIDGE_CALL_LIMIT: Duration = Duration::from_secs(45);
+
+/// Environment variable setting the bridged call bound for this process, in whole seconds, over
+/// [`DEFAULT_BRIDGE_CALL_LIMIT`]. A value that is not a positive integer is ignored.
+pub(crate) const BRIDGE_CALL_LIMIT_ENV: &str = "MURMUR_BRIDGE_CALL_SECS";
+
+/// The bridged call bound `value` sets: a positive whole number of seconds, surrounding
+/// whitespace allowed, or [`DEFAULT_BRIDGE_CALL_LIMIT`] for anything else, an absent value and `0`
+/// included.
+pub(crate) fn bridge_call_limit_from(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_BRIDGE_CALL_LIMIT, Duration::from_secs)
+}
+
+/// The bridged call bound this process runs with, read from [`BRIDGE_CALL_LIMIT_ENV`].
+pub(crate) fn bridge_call_limit() -> Duration {
+    bridge_call_limit_from(std::env::var(BRIDGE_CALL_LIMIT_ENV).ok().as_deref())
+}
+
 /// How many connections the bridge holds open at once. Further connections wait in the kernel's
 /// accept backlog. At most [`MAX_IN_FLIGHT_CALLS`] of them can be long-running; every other one
 /// is answered at once or dropped after [`REQUEST_READ_TIMEOUT`], so a waiting connection waits
@@ -96,10 +124,11 @@ fn at_capacity_text(limit: usize) -> String {
     )
 }
 
-/// Something the bridge saw that belongs in the trace as a `harness_note`.
+/// Something the bridge saw that belongs in the trace: a `harness_note`, or a demoted command's
+/// `shell_detached`.
 ///
 /// The bridge holds no trace writer, so these go to the task driving the harness, which writes
-/// [`BridgeNote::text`].
+/// [`BridgeNote::text`] for every note but [`BridgeNote::Demoted`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BridgeNote {
     /// The harness closed a call's connection before its response was written.
@@ -111,6 +140,9 @@ pub(super) enum BridgeNote {
     },
     /// A call was refused because [`MAX_IN_FLIGHT_CALLS`] calls were already running.
     AtCapacity { tool_name: String, limit: usize },
+    /// A bridged shell call returned with its command moved to the background. Written as
+    /// `shell_detached`, not as a `harness_note`.
+    Demoted(crate::detached::DetachedDispatchInfo),
 }
 
 impl BridgeNote {
@@ -134,6 +166,10 @@ impl BridgeNote {
                  into the call. A shell command still running is moved to the background, or, \
                  with no task to deliver its completion to, runs to the end with its result \
                  discarded; anything else still running finishes unobserved."
+            ),
+            BridgeNote::Demoted(info) => format!(
+                "The shell command {} was moved to the background.",
+                info.work_id
             ),
             BridgeNote::AtCapacity { tool_name, limit } => format!(
                 "The call to {tool_name} was refused because {limit} tool calls were already \
@@ -589,10 +625,13 @@ impl BridgeHandle {
                     () = peer_closed(&mut reader) => None,
                 };
                 match result {
-                    Some((result, report)) => {
+                    Some((result, report, detached)) => {
                         // Sent before the answer is written: the harness reports the call's
-                        // result only after reading the answer, so the report always reaches the
-                        // driving task ahead of that result.
+                        // result only after reading the answer, so the demotion and the report
+                        // always reach the driving task ahead of that result.
+                        if let Some(info) = detached {
+                            let _ = notes.send(BridgeNote::Demoted(info));
+                        }
                         if let Some(report) = report {
                             let _ = reports.send(report);
                         }
@@ -695,7 +734,8 @@ impl BridgeHandle {
     /// [`CapsuleStoreState::dispatch_bridged_tool_async`].
     ///
     /// Returns the result with the [`CallReport`] of a dispatched call whose tool named an
-    /// attachment or whose result was fenced.
+    /// attachment or whose result was fenced, and the demotion of a shell command the call moved
+    /// to the background.
     async fn dispatch_tool_call(
         &self,
         name: &str,
@@ -704,7 +744,11 @@ impl BridgeHandle {
         gate: &mpsc::UnboundedSender<GateAsk>,
         abandon: AbandonSignal,
         decided: &AtomicBool,
-    ) -> (Value, Option<CallReport>) {
+    ) -> (
+        Value,
+        Option<CallReport>,
+        Option<crate::detached::DetachedDispatchInfo>,
+    ) {
         // A refusal means nothing ran, and its trace line is written on the answering side. The
         // harness still reports the failure as a tool result of its own, which the event sink
         // records as a `tool_call` with `status: error`: this request carries no id tying it to
@@ -712,7 +756,7 @@ impl BridgeHandle {
         let refusal = ask_gate(gate, name, &input_json).await;
         decided.store(true, Ordering::SeqCst);
         if let Some(refusal) = refusal {
-            return (error_result(refusal), None);
+            return (error_result(refusal), None, None);
         }
 
         // The same decision point, for each program a WASM tool runs through `murmur:process`.
@@ -736,6 +780,7 @@ impl BridgeHandle {
             .await
         {
             Ok(mut outcome) => {
+                let detached = outcome.detached.take();
                 let is_error = !matches!(outcome.result.status, Status::Passed);
                 let attachments = std::mem::take(&mut outcome.result.attachments);
                 let fence_source = outcome.fence_source.take();
@@ -748,7 +793,7 @@ impl BridgeHandle {
                     .data
                     .or(outcome.result.summary)
                     .unwrap_or_else(|| "tool returned no data".to_string());
-                answer(
+                let (result, report) = answer(
                     store,
                     name,
                     input_json,
@@ -756,9 +801,14 @@ impl BridgeHandle {
                     is_error,
                     &attachments,
                     fence_source,
-                )
+                );
+                (result, report, detached)
             }
-            Err(err) => (error_result(format!("tool '{name}' failed: {err}")), None),
+            Err(err) => (
+                error_result(format!("tool '{name}' failed: {err}")),
+                None,
+                None,
+            ),
         }
     }
 }
@@ -894,6 +944,27 @@ async fn write_response_with_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Absent, empty, zero, negative, fractional and non-numeric values give the default; a
+    /// positive whole number gives that many seconds, whitespace around it allowed.
+    #[test]
+    fn bridge_call_limit_reads_whole_positive_seconds() {
+        assert_eq!(bridge_call_limit_from(None), Duration::from_secs(45));
+        assert_eq!(bridge_call_limit_from(Some("")), Duration::from_secs(45));
+        assert_eq!(bridge_call_limit_from(Some("2")), Duration::from_secs(2));
+        assert_eq!(
+            bridge_call_limit_from(Some(" 7 \n")),
+            Duration::from_secs(7)
+        );
+        for invalid in ["0", "-1", "abc", "2.5", " "] {
+            assert_eq!(
+                bridge_call_limit_from(Some(invalid)),
+                DEFAULT_BRIDGE_CALL_LIMIT,
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(BRIDGE_CALL_LIMIT_ENV, "MURMUR_BRIDGE_CALL_SECS");
+    }
 
     #[test]
     fn inventory_maps_to_mcp_tool_shape() {

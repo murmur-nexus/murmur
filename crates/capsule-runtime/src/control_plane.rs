@@ -164,7 +164,13 @@ impl InjectedSecrets {
     }
 
     /// Stores `value` for `name`. `Some(replaced)` when `name` is declared, `None` when it is not.
+    ///
+    /// A declared value of at least [`crate::secret_mask::MIN_MASKED_LEN`] bytes joins the
+    /// process-wide mask and stays in it after a forget.
     fn set(&self, name: &str, value: SecretValue) -> Option<bool> {
+        if self.declares(name) {
+            crate::secret_mask::register(value.expose());
+        }
         self.with_slot(name, |slot| slot.replace(value).is_some())
     }
 
@@ -1436,6 +1442,64 @@ mod tests {
         assert!(!verify_control_token(&key, SESSION, &token.to_uppercase()));
         let swapped = token.replacen("ctl1.", "pfh1.", 1);
         assert!(!verify_control_token(&key, SESSION, &swapped));
+    }
+
+    /// A value a controller injects joins the process-wide mask and stays in it after a forget,
+    /// since output echoing it may still follow.
+    #[test]
+    fn an_injected_secret_joins_the_process_mask() {
+        let value = format!("{MARKER}-{}", "i".repeat(12));
+        let store = InjectedSecrets::new(&["CARD_TOKEN".to_string()]);
+        assert_eq!(crate::secret_mask::mask_text(&value), value);
+        store
+            .set(
+                "CARD_TOKEN",
+                SecretValue::from_bytes(value.as_bytes().to_vec()),
+            )
+            .unwrap();
+        assert_eq!(store.value("CARD_TOKEN").as_deref(), Some(value.as_str()));
+        assert_eq!(
+            crate::secret_mask::mask_text(&format!("echo {value}")),
+            format!("echo {}", crate::secret_mask::MARKER)
+        );
+        store.forget("CARD_TOKEN").unwrap();
+        assert_eq!(
+            crate::secret_mask::mask_text(&value),
+            crate::secret_mask::MARKER
+        );
+    }
+
+    /// A value shorter than the masking minimum is stored and used, and never registered.
+    #[test]
+    fn a_short_injected_secret_is_used_but_not_registered() {
+        let short = "s".repeat(crate::secret_mask::MIN_MASKED_LEN - 1);
+        let store = InjectedSecrets::new(&["CARD_TOKEN".to_string()]);
+        store
+            .set(
+                "CARD_TOKEN",
+                SecretValue::from_bytes(short.as_bytes().to_vec()),
+            )
+            .unwrap();
+        assert_eq!(store.value("CARD_TOKEN").as_deref(), Some(short.as_str()));
+        let credential = crate::gateway_credential::GatewayCredential::injected(
+            "card-api",
+            "CARD_TOKEN",
+            Arc::new(store),
+        );
+        assert_eq!(credential.redact(&short), crate::secret_mask::MARKER);
+        assert_eq!(crate::secret_mask::mask_text(&short), short);
+    }
+
+    /// A value for an undeclared name is refused and not registered.
+    #[test]
+    fn an_undeclared_secret_is_not_registered() {
+        let value = format!("{MARKER}-{}", "u".repeat(12));
+        let store = InjectedSecrets::new(&["CARD_TOKEN".to_string()]);
+        assert_eq!(
+            store.set("OTHER", SecretValue::from_bytes(value.as_bytes().to_vec())),
+            None
+        );
+        assert_eq!(crate::secret_mask::mask_text(&value), value);
     }
 
     #[test]

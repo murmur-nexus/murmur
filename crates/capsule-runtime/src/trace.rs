@@ -949,6 +949,25 @@ struct ShellEvent {
     /// As on `tool_call`: the effect the shell tool call that ran this command was journaled as.
     #[serde(skip_serializing_if = "Option::is_none")]
     effect_id: Option<String>,
+    /// `"stalled"` when the runtime killed the command under `lifecycle.shell_stall_stop_secs`;
+    /// omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<&'static str>,
+}
+
+/// A shell command that made no progress for `lifecycle.shell_stall_secs`, made progress again,
+/// or was stopped for it: [`crate::stall_watch::ShellStalledLine`] under the fields every
+/// resource-plane line carries.
+#[derive(Serialize)]
+#[cfg(target_os = "linux")]
+struct ShellStalledEvent<'a> {
+    event_type: &'static str,
+    event_id: String,
+    parent_id: Option<String>,
+    session_id: String,
+    timestamp: u64,
+    #[serde(flatten)]
+    line: &'a crate::stall_watch::ShellStalledLine,
 }
 
 /// A tool call the runtime is about to dispatch, written before the dispatch begins.
@@ -1015,8 +1034,8 @@ pub(crate) const EFFECT_KIND_SHELL: &str = "shell";
 /// `effect_started.kind` for every other call.
 pub(crate) const EFFECT_KIND_TOOL_CALL: &str = "tool_call";
 
-/// A shell command that outran its grace period and moved to the background. Hangs off the turn
-/// that started it, so `mur trace steps` shows it where the model saw it.
+/// A shell command that moved to the background. Hangs off the turn that started it, so
+/// `mur trace steps` shows it where the model saw it.
 #[derive(Serialize)]
 struct ShellDetachedEvent {
     event_type: &'static str,
@@ -1029,11 +1048,16 @@ struct ShellDetachedEvent {
     work_id: String,
     binary: String,
     command: String,
-    /// The `lifecycle.shell_grace_secs` in force, in milliseconds — what this command outran.
-    /// Absent when the session declares no grace, so the command was demoted by an abandoned
-    /// call or a cancel.
+    /// The `lifecycle.shell_grace_secs` in force, in milliseconds. Absent when the session
+    /// declares no grace.
     #[serde(skip_serializing_if = "Option::is_none")]
     grace_ms: Option<u64>,
+    /// What moved the command to the background: [`crate::detached::DemotedBy::as_str`].
+    demoted_by: &'static str,
+    /// The bridged call bound the command outran, in milliseconds. Present only for
+    /// `demoted_by: "call_limit"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_limit_ms: Option<u64>,
 }
 
 /// A detached command's completion reaching the agent, written once per work id by whichever path
@@ -1073,6 +1097,10 @@ struct ShellCompletedEvent {
     /// [`Self::delivered_via`] is `"task"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     completion_task_id: Option<String>,
+    /// `"stalled"` when the runtime killed the command under `lifecycle.shell_stall_stop_secs`;
+    /// omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<&'static str>,
 }
 
 impl ShellCompletedEvent {
@@ -1101,6 +1129,7 @@ impl ShellCompletedEvent {
             status: completion.status().to_string(),
             delivered_via: delivery.as_str(),
             completion_task_id: completion_task_id.map(str::to_string),
+            stopped: completion.stalled_after_secs.map(|_| "stalled"),
         }
     }
 }
@@ -3059,7 +3088,10 @@ impl TraceWriter {
             (false, true) => "manifest",
             (false, false) => "none",
         };
-        let system_prompt_sha256 = system_prompt
+        // The hash and the blob name the prompt as recorded: with every registered credential
+        // value masked.
+        let recorded_prompt = system_prompt.as_deref().map(crate::secret_mask::mask_text);
+        let system_prompt_sha256 = recorded_prompt
             .as_ref()
             .map(|prompt| murmur_artifact::sha256_hex(prompt.as_bytes()));
         let blobs = BlobStore::new(records_root);
@@ -3068,7 +3100,7 @@ impl TraceWriter {
         // per task and the blob is the same one every time.
         if let (true, Some(prompt), Some(sha)) = (
             capture.captures_content(),
-            system_prompt.as_ref(),
+            recorded_prompt.as_ref(),
             system_prompt_sha256.as_deref(),
         ) {
             blobs.put(sha, prompt.as_bytes()).await?;
@@ -3777,30 +3809,38 @@ impl TraceWriter {
     /// Hash the four bodies of one request and, under [`TraceCapture::Content`], store each
     /// behind its hash.
     ///
-    /// The hash is computed in every capture mode that reaches here; only the blob write is
-    /// gated, so `meta` and `content` name the same bytes and differ solely in whether those
-    /// bytes are also on disk.
+    /// Each body is masked with [`crate::secret_mask`] first and the hash is taken of the masked
+    /// bytes, so a blob's file name, the digest the line records and the bytes on disk agree. The
+    /// hash is computed in every capture mode that reaches here; only the blob write is gated, so
+    /// `meta` and `content` name the same bytes and differ solely in whether those bytes are also
+    /// on disk.
     async fn record_wire(
         &mut self,
         wire: &WireCapture,
     ) -> std::io::Result<(Option<String>, Option<String>, Option<String>, Vec<String>)> {
-        let system_sha = murmur_artifact::sha256_hex(&wire.system);
-        let tools_sha = murmur_artifact::sha256_hex(&wire.tools);
-        let response_sha = murmur_artifact::sha256_hex(&wire.response);
-        let message_shas: Vec<String> = wire
+        // Peer handles stay: a blob is the body as sent, apart from credential values, which no
+        // record may hold. `write_tool_call` redacts handles out of its own summary fields only.
+        let system = crate::secret_mask::mask_bytes(&wire.system);
+        let tools = crate::secret_mask::mask_bytes(&wire.tools);
+        let response = crate::secret_mask::mask_bytes(&wire.response);
+        let messages: Vec<_> = wire
             .messages
+            .iter()
+            .map(|message| crate::secret_mask::mask_bytes(message))
+            .collect();
+        let system_sha = murmur_artifact::sha256_hex(&system);
+        let tools_sha = murmur_artifact::sha256_hex(&tools);
+        let response_sha = murmur_artifact::sha256_hex(&response);
+        let message_shas: Vec<String> = messages
             .iter()
             .map(|message| murmur_artifact::sha256_hex(message))
             .collect();
 
         if self.capture.captures_content() {
-            // Verbatim, unredacted. `write_tool_call` redacts peer handles out of its own summary
-            // fields; a blob is not a summary, and redacting one would make its hash name bytes
-            // no file holds — destroying the only property this store exists to provide.
-            self.blobs.put(&system_sha, &wire.system).await?;
-            self.blobs.put(&tools_sha, &wire.tools).await?;
-            self.blobs.put(&response_sha, &wire.response).await?;
-            for (sha, body) in message_shas.iter().zip(&wire.messages) {
+            self.blobs.put(&system_sha, &system).await?;
+            self.blobs.put(&tools_sha, &tools).await?;
+            self.blobs.put(&response_sha, &response).await?;
+            for (sha, body) in message_shas.iter().zip(&messages) {
                 self.blobs.put(sha, body).await?;
             }
         }
@@ -4034,6 +4074,7 @@ impl TraceWriter {
         duration_ms: u64,
         resource_limit: Option<String>,
         effect_id: Option<&str>,
+        stopped: Option<&'static str>,
     ) -> std::io::Result<()> {
         let event = ShellEvent {
             event_type: "shell",
@@ -4051,6 +4092,7 @@ impl TraceWriter {
             duration_ms,
             resource_limit,
             effect_id: effect_id.map(str::to_string),
+            stopped,
         };
         self.write_event(&event).await?;
         self.total_shell_calls = self.total_shell_calls.saturating_add(1);
@@ -4156,10 +4198,7 @@ impl TraceWriter {
     pub(crate) async fn write_shell_detached(
         &mut self,
         turn: u32,
-        work_id: &str,
-        binary: &str,
-        command: &str,
-        grace_ms: Option<u64>,
+        detached: &crate::detached::DetachedDispatchInfo,
     ) -> std::io::Result<()> {
         let event = ShellDetachedEvent {
             event_type: "shell_detached",
@@ -4169,10 +4208,12 @@ impl TraceWriter {
             timestamp: timestamp_ms(),
             turn,
             task_id: self.active_task_id.clone(),
-            work_id: work_id.to_string(),
-            binary: binary.to_string(),
-            command: command.to_string(),
-            grace_ms,
+            work_id: detached.work_id.clone(),
+            binary: detached.binary.clone(),
+            command: detached.command.clone(),
+            grace_ms: detached.grace_ms,
+            demoted_by: detached.demoted_by.as_str(),
+            call_limit_ms: detached.call_limit_ms,
         };
         self.write_event(&event).await?;
         self.total_shell_calls = self.total_shell_calls.saturating_add(1);
@@ -4302,6 +4343,7 @@ impl TraceWriter {
             }
         };
         let message_sha256 = if self.capture.captures_hashes() {
+            let message_text = crate::secret_mask::mask_text(message_text);
             let sha = murmur_artifact::sha256_hex(message_text.as_bytes());
             if self.capture.captures_content() {
                 self.blobs.put(&sha, message_text.as_bytes()).await?;
@@ -5116,7 +5158,19 @@ impl TraceWriter {
 
     /// Record the harness about to be spawned: written after the driver planned the run and
     /// before the process exists, so a spawn that goes wrong still has its plan on record.
-    pub(crate) async fn write_harness_start(&mut self, start: HarnessStart) -> std::io::Result<()> {
+    pub(crate) async fn write_harness_start(
+        &mut self,
+        mut start: HarnessStart,
+    ) -> std::io::Result<()> {
+        // The blob and the hash the line records name the prompt as recorded, masked.
+        let masked = match crate::secret_mask::mask_text(&start.system_prompt) {
+            std::borrow::Cow::Owned(masked) => Some(masked),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        if let Some(masked) = masked {
+            start.system_prompt_sha256 = murmur_artifact::sha256_hex(masked.as_bytes());
+            start.system_prompt = masked;
+        }
         if self.capture.captures_content() {
             self.blobs
                 .put(&start.system_prompt_sha256, start.system_prompt.as_bytes())
@@ -5959,6 +6013,22 @@ impl ResourceTraceAppender {
         self.append(&event).await;
     }
 
+    /// Records one `shell_stalled`, hung off the session node, from a
+    /// [`crate::stall_watch`] thread, which has no async context. Failures are swallowed: the
+    /// command runs on, and is stopped when the setting says so, whether or not the line lands.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_shell_stalled(&self, line: &crate::stall_watch::ShellStalledLine) {
+        let event = ShellStalledEvent {
+            event_type: "shell_stalled",
+            event_id: new_event_id(),
+            parent_id: Some(self.session_event_id.clone()),
+            session_id: self.session_id.clone(),
+            timestamp: timestamp_ms(),
+            line,
+        };
+        self.append_sync_if(&event, || true);
+    }
+
     /// Records `formation_ended`, hung off the session node. Failures are swallowed: a member
     /// whose trace cannot be written still winds down.
     pub(crate) async fn write_formation_ended(&self, formation_id: &crate::FormationId) {
@@ -6651,6 +6721,12 @@ impl ResourceTraceAppender {
     /// [`Self::append`] when `admit`, run with the trace held, returns `true`; returns what
     /// `admit` did. No other line lands between `admit` and this one.
     async fn append_if(&self, event: &impl Serialize, admit: impl FnOnce() -> bool) -> bool {
+        self.append_sync_if(event, admit)
+    }
+
+    /// The synchronous core of [`Self::append_if`]: it does no I/O that needs a runtime, so a
+    /// plain OS thread with no async context writes through it.
+    fn append_sync_if(&self, event: &impl Serialize, admit: impl FnOnce() -> bool) -> bool {
         let Ok(line) = serde_json::to_string(event) else {
             return admit();
         };
@@ -7148,6 +7224,8 @@ mod tests {
             binary: "/usr/bin/bash".to_string(),
             command: "make -j8".to_string(),
             grace_ms: Some(1_000),
+            demoted_by: crate::detached::DemotedBy::ShellGrace,
+            call_limit_ms: None,
         }
     }
 
@@ -7172,10 +7250,7 @@ mod tests {
         let info = demotion_info();
 
         assert!(
-            writer
-                .write_shell_detached(1, &info.work_id, &info.binary, &info.command, info.grace_ms)
-                .await
-                .is_err(),
+            writer.write_shell_detached(1, &info).await.is_err(),
             "the sink under this writer must be unwritable for the claim below to mean anything"
         );
         crate::agent::record_demotion(&mut writer, 1, &info).await;
@@ -7194,6 +7269,27 @@ mod tests {
         assert_eq!(events[0]["work_id"], "wrk_0a1b2c3d4e5f6a7b");
         assert_eq!(events[0]["turn"], 3);
         assert_eq!(events[0]["grace_ms"], 1_000);
+        assert_eq!(events[0]["demoted_by"], "shell_grace_secs");
+        assert!(events[0].get("call_limit_ms").is_none(), "{}", events[0]);
+    }
+
+    /// A demotion at the bridged call bound names the bound and no grace.
+    #[tokio::test]
+    async fn a_demotion_at_the_call_bound_writes_call_limit_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = make_writer(dir.path()).await;
+        let info = crate::detached::DetachedDispatchInfo {
+            grace_ms: None,
+            demoted_by: crate::detached::DemotedBy::CallLimit,
+            call_limit_ms: Some(2_000),
+            ..demotion_info()
+        };
+        crate::agent::record_demotion(&mut writer, 2, &info).await;
+
+        let events = read_events(dir.path());
+        assert_eq!(events[0]["demoted_by"], "call_limit");
+        assert_eq!(events[0]["call_limit_ms"], 2_000);
+        assert!(events[0].get("grace_ms").is_none(), "{}", events[0]);
     }
 
     /// A demotion with no grace in force carries no `grace_ms` key at all.
@@ -7203,6 +7299,7 @@ mod tests {
         let mut writer = make_writer(dir.path()).await;
         let info = crate::detached::DetachedDispatchInfo {
             grace_ms: None,
+            demoted_by: crate::detached::DemotedBy::Abandoned,
             ..demotion_info()
         };
         crate::agent::record_demotion(&mut writer, 3, &info).await;
@@ -7618,6 +7715,7 @@ mod tests {
                 1,
                 None,
                 effect_id,
+                None,
             )
             .await
             .unwrap();
@@ -7659,6 +7757,7 @@ mod tests {
             1,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -7688,6 +7787,7 @@ mod tests {
             0,
             0,
             1,
+            None,
             None,
             None,
         )
@@ -8208,6 +8308,31 @@ mod tests {
     /// `session_start` never carries the prompt text. The hash is written in every capture
     /// mode; under `content` the bytes behind it are a blob named by that same hash, which is
     /// how a reader gets from the record to the prompt.
+    /// A credential in the system prompt is masked in the blob, the hash names the masked text,
+    /// and every trace line stays JSON with the credential nowhere in the records directory.
+    #[tokio::test]
+    async fn the_prompt_blob_and_its_hash_name_the_masked_prompt() {
+        let value = crate::secret_mask::registered_test_value("prompt");
+        let prompt = format!("Use {value} for the API.");
+        let masked = "Use [redacted] for the API.";
+        let dir = tempfile::tempdir().unwrap();
+        let mut w =
+            make_writer_with_prompt(dir.path(), TraceCapture::Content, Some(&prompt), false).await;
+        w.write_session_start(Some(1), None, Vec::new())
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        let sha = murmur_artifact::sha256_hex(masked.as_bytes());
+        assert_eq!(
+            read_events(dir.path())[0]["system_prompt_sha256"],
+            sha.as_str()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(BLOB_DIR_NAME).join(&sha)).unwrap(),
+            masked
+        );
+    }
+
     #[tokio::test]
     async fn session_start_records_the_prompt_by_hash_and_stores_it_only_under_content() {
         let sha = murmur_artifact::sha256_hex(b"Be terse.");
@@ -9550,6 +9675,7 @@ mod tests {
             10,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -9654,6 +9780,7 @@ mod tests {
             3,
             0,
             2,
+            None,
             None,
             None,
         )
@@ -9804,6 +9931,7 @@ mod tests {
             4,
             0,
             1,
+            None,
             None,
             None,
         )
@@ -10743,6 +10871,7 @@ mod tests {
                 None,
             ),
             error: None,
+            stalled_after_secs: None,
         };
         w.write_session_start(None, None, Vec::new()).await.unwrap();
         w.flush().await.unwrap();
@@ -11033,6 +11162,7 @@ mod tests {
             3,
             0,
             2,
+            None,
             None,
             None,
         )

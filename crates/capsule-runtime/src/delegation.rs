@@ -617,6 +617,9 @@ pub fn write_completion(
 ) -> Result<(), String> {
     let body = serde_json::to_string_pretty(outcome)
         .map_err(|error| format!("failed to serialize the completion: {error}"))?;
+    // Masked inside string literals only, which a pretty-printed document never breaks across
+    // lines.
+    let body = crate::secret_mask::mask_json_line(&body);
     records_root
         .write_file(
             COMPLETION_FILE,
@@ -773,6 +776,20 @@ mod tests {
         CompletionAddress {
             url: "http://127.0.0.1:7777".to_string(),
         }
+    }
+
+    #[test]
+    fn completion_json_masks_a_credential_and_stays_json() {
+        let value = crate::secret_mask::registered_test_value("completion");
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkdirRoot::open(dir.path()).unwrap();
+        let mut reported = outcome();
+        reported.detail = Some(format!("failed with {value}"));
+        write_completion(&root, &reported).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(COMPLETION_FILE)).unwrap();
+        assert!(!text.contains(&value), "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["detail"], "failed with [redacted]");
     }
 
     fn outcome() -> DelegationOutcome {

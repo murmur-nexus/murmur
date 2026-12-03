@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     artifact_config::ARTIFACT_CONFIG_ENV,
-    detached::{DetachPolicy, DetachedDispatchInfo},
+    detached::{DemotedBy, DetachPolicy, DetachedDispatchInfo},
     types::CapabilityPolicy,
     workdir_fs::{WorkdirRoot, DEFAULT_FILE_MODE},
 };
@@ -151,58 +151,55 @@ pub(crate) struct ShellResult {
     /// Whether anything the command started was still holding its output once it exited, and
     /// what became of it.
     pub(crate) output_holders: OutputHolders,
+    /// Why the runtime killed the command before it exited on its own, or `None` when it did not.
+    pub(crate) stopped: Option<ForegroundStopReason>,
 }
 
 /// What held a shell command's stdout or stderr open after its own process exited.
 ///
 /// A command's pipes close only when every process holding a copy has exited or closed it, so a
 /// process the command started in the background without redirecting its output keeps the call's
-/// output open for as long as it runs. [`finish_output`] waits for the pipes for a bounded time
-/// and then decides which of these it was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// output open for as long as it runs. [`finish_output`] waits for the pipes for a bounded time;
+/// past it the call returns what was read and the holders keep running.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OutputHolders {
-    /// Both pipes reached EOF; nothing was killed.
+    /// Both pipes reached EOF.
     Closed,
-    /// Processes in the command's process group were still holding its output after
-    /// [`PIPE_DRAIN_AFTER_EXIT`] and were killed with `SIGKILL`.
-    Killed,
-    /// Something outside the command's process group still held its output
-    /// [`LEFTOVER_KILL_WAIT`] after the kill. The result has what was read before the call
-    /// returned; the holder runs until the session ends and kills it.
-    Escaped,
+    /// Processes the command started still held its output after [`PIPE_DRAIN_AFTER_EXIT`]. They
+    /// keep running, under the command's containment and in the session's scope, until they exit
+    /// or the session ends; what they print from then on is appended to `log`, the absolute path
+    /// of a log in the session's records directory, or dropped when `log` is `None`.
+    StillRunning { log: Option<String> },
 }
 
 impl OutputHolders {
-    /// The runtime note telling the model what happened to the holders, or `None` when there
-    /// were none. One line of fixed text, so it never grows with the command's output.
-    pub(crate) fn note(self) -> Option<String> {
-        const REDIRECT: &str = "A process meant to keep running in the background needs its \
-            output redirected away from the call, e.g. `server >server.log 2>&1 &`.";
+    /// The runtime note telling the model about the holders, or `None` when there were none. One
+    /// line whose only variable part is the log path the runtime chose, so it never grows with
+    /// the command's output.
+    pub(crate) fn note(&self) -> Option<String> {
         match self {
             Self::Closed => None,
-            Self::Killed => Some(format!(
-                "The command exited, but processes it started were still holding its output \
-                 after the wait and were killed. {REDIRECT}"
+            Self::StillRunning { log: Some(log) } => Some(format!(
+                "The command exited, but processes it started are still running and hold its \
+                 output; what they print from now on goes to {log}. They are stopped when the \
+                 session ends."
             )),
-            Self::Escaped => Some(format!(
-                "The command exited, but processes it started outside its process group still \
-                 hold its output; the result has what was read before the call returned, and \
-                 those processes keep running until the session ends. {REDIRECT}"
-            )),
+            Self::StillRunning { log: None } => Some(
+                "The command exited, but processes it started are still running and hold its \
+                 output; what they print from now on is not kept. They are stopped when the \
+                 session ends."
+                    .to_string(),
+            ),
         }
     }
 }
 
 /// How long a shell call waits, once the command's own process has exited, for its stdout and
-/// stderr to close before it kills what is still holding them.
+/// stderr to close before it returns with them still held.
 ///
 /// Background work that finishes and prints inside this window is returned as part of the
 /// call's output.
 const PIPE_DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
-
-/// How long a shell call keeps killing its process group and waiting for its pipes to close
-/// after [`PIPE_DRAIN_AFTER_EXIT`], before it returns with the pipes still held.
-pub(crate) const LEFTOVER_KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// How often [`OutputReaders`] is checked for EOF while a call waits on its pipes.
 const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -354,23 +351,23 @@ const DETACH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) const CANCELED_BEFORE_SPAWN: &str =
     "the task was canceled before this command started, so it was not run";
 
-/// Run a shell command, demoting it to the background if it outruns `detach`'s grace period, when
-/// the policy sets one.
+/// Run a shell command, demoting it to the background if it outruns `detach`'s foreground bound,
+/// when the policy sets one: the earlier of its grace and its bridged call bound.
 ///
 /// The command starts as the leader of a new process group, with `/dev/null` as its stdin. Once
 /// its own process has exited, the call waits at most [`PIPE_DRAIN_AFTER_EXIT`] — never past a
-/// grace deadline — for its stdout and stderr to close, then kills every process still in that
-/// group and waits at most [`LEFTOVER_KILL_WAIT`] more; see [`finish_output`]. A background
-/// process whose output is redirected away from the call holds neither pipe, so it never triggers
-/// the kill, but the kill takes the whole group, it included, when anything else in it does.
+/// foreground deadline — for its stdout and stderr to close, then returns what was read; see
+/// [`finish_output`]. Processes the command started that still hold a pipe keep running: what they
+/// print after that goes to a log in the records directory, `logs/shell-<ms>.log`, which the
+/// result names. The session's end stops them with every other process in its scope.
 ///
 /// With `detach: None` the child is waited for with a plain blocking wait and nothing is polled —
 /// the path `plan.rs` and the script-capsule store state take, because neither runs a task loop
 /// and so neither has anywhere to deliver a completion.
 ///
-/// With `detach: Some`, the child is polled until it exits, the grace deadline (if any) passes, or
-/// the policy's abandon or cancel signal is raised; a cancel already raised refuses the call
-/// before the spawn. On demotion the child, its two pipe readers and the metadata needed to
+/// With `detach: Some`, the child is polled until it exits, the foreground deadline (if any)
+/// passes, or the policy's abandon or cancel signal is raised; a cancel already raised refuses the
+/// call before the spawn. On demotion the child, its two pipe readers and the metadata needed to
 /// describe it all move to one plain OS thread — not a `spawn_blocking` task — so runtime teardown
 /// never waits on it. The session's end kills it with every other process the session started.
 ///
@@ -420,6 +417,8 @@ pub(crate) enum ForegroundStopReason {
     Canceled,
     /// It was still running at [`ForegroundStop::timeout`].
     TimedOut,
+    /// It made no progress for `lifecycle.shell_stall_stop_secs`; see [`crate::stall_watch`].
+    Stalled,
 }
 
 /// A command [`run_shell_until_stopped`] ran: its result, partial when `stopped` is set.
@@ -664,7 +663,27 @@ fn spawn_and_wait(
     // `wait_with_output` reads both pipes and waits in one uninterruptible step, so it cannot be
     // given a deadline. Draining each pipe on its own thread separates reading from waiting,
     // which is what lets the wait below be either blocking or polled.
-    let readers = OutputReaders::spawn(&mut child);
+    let output_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let readers = OutputReaders::spawn(&mut child, &output_bytes);
+
+    // Started only when the session sets `lifecycle.shell_stall_secs`: with no setting nothing is
+    // started and nothing under `/proc` is read.
+    let mut stall_watch = enforcement.stall_watch.as_ref().and_then(|config| {
+        let command = match &wait {
+            Wait::Detach(policy) if !policy.command.is_empty() => policy.command.clone(),
+            _ => watched_command_text(binary, args),
+        };
+        crate::stall_watch::StallWatch::start(
+            config,
+            crate::stall_watch::WatchedCommand {
+                pid: pgid,
+                started,
+                output_bytes: std::sync::Arc::clone(&output_bytes),
+                binary: resolved_binary.clone(),
+                command,
+            },
+        )
+    });
 
     // Demotion keeps the output in the records directory and points the agent at it. With no
     // records directory there is nowhere to keep it, so the command runs in the foreground.
@@ -676,10 +695,24 @@ fn spawn_and_wait(
 
     let mut stopped = None;
     let (status, drain_deadline) = match wait {
-        Wait::Blocking => {
-            let status = child.wait().map_err(|error| error.to_string())?;
-            (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT)
-        }
+        Wait::Blocking => match stall_watch.as_ref().filter(|watch| watch.stops()) {
+            None => {
+                let status = child.wait().map_err(|error| error.to_string())?;
+                (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT)
+            }
+            // Polled rather than blocked on, so a stall stop is seen while the leader is unreaped.
+            Some(watch) => loop {
+                if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                    break (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
+                }
+                if watch.stop_requested() {
+                    let status = kill_stalled(&mut child, pgid, watch)?;
+                    stopped = Some(ForegroundStopReason::Stalled);
+                    break (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
+                }
+                std::thread::sleep(DETACH_POLL_INTERVAL);
+            },
+        },
         Wait::Stop(stop) => {
             let deadline = started + stop.timeout;
             loop {
@@ -691,12 +724,22 @@ fn spawn_and_wait(
                     Some(ForegroundStopReason::Canceled)
                 } else if remaining.is_zero() {
                     Some(ForegroundStopReason::TimedOut)
+                } else if stall_watch
+                    .as_ref()
+                    .is_some_and(crate::stall_watch::StallWatch::stop_requested)
+                {
+                    Some(ForegroundStopReason::Stalled)
                 } else {
                     None
                 };
                 if let Some(reason) = reason {
                     // The leader is not reaped yet, so `pgid` still names this command's group.
                     crate::formation_launch::signal_group(i64::from(pgid), libc::SIGKILL);
+                    if reason == ForegroundStopReason::Stalled {
+                        if let Some(watch) = &stall_watch {
+                            watch.stall_kill_sent();
+                        }
+                    }
                     let status = child.wait().map_err(|error| error.to_string())?;
                     stopped = Some(reason);
                     break (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
@@ -705,8 +748,9 @@ fn spawn_and_wait(
             }
         }
         Wait::Detach(policy) => {
-            // No grace, no deadline: only the abandon and cancel signals demote.
-            let deadline = policy.grace.map(|grace| started + grace);
+            // No grace and no call bound, no deadline: only the abandon and cancel signals demote.
+            let bound = policy.foreground_bound();
+            let deadline = bound.map(|(bound, _)| started + bound);
             loop {
                 match child.try_wait().map_err(|error| error.to_string())? {
                     Some(status) => {
@@ -717,6 +761,17 @@ fn spawn_and_wait(
                         );
                     }
                     None => {
+                        if let Some(watch) =
+                            stall_watch.as_ref().filter(|watch| watch.stop_requested())
+                        {
+                            let status = kill_stalled(&mut child, pgid, watch)?;
+                            stopped = Some(ForegroundStopReason::Stalled);
+                            let drain = Instant::now() + PIPE_DRAIN_AFTER_EXIT;
+                            break (
+                                status,
+                                deadline.map_or(drain, |deadline| drain.min(deadline)),
+                            );
+                        }
                         let remaining = deadline
                             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
                         // A caller that stopped waiting gets the same demotion the deadline
@@ -734,10 +789,16 @@ fn spawn_and_wait(
                         if let Some(signal) = canceled {
                             signal.note_phase(crate::cancel::PHASE_SHELL);
                         }
-                        if remaining.is_some_and(|remaining| remaining.is_zero())
-                            || abandoned
-                            || canceled.is_some()
-                        {
+                        let demoted_by = if canceled.is_some() {
+                            Some(DemotedBy::Canceled)
+                        } else if abandoned {
+                            Some(DemotedBy::Abandoned)
+                        } else if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                            bound.map(|(_, by)| by)
+                        } else {
+                            None
+                        };
+                        if let Some(demoted_by) = demoted_by {
                             // A zero grace demotes here, at the first poll after the spawn.
                             let records_root = records_root
                                 .expect("a detach policy is kept only with a records root")
@@ -747,6 +808,7 @@ fn spawn_and_wait(
                                 readers,
                                 DemotionContext {
                                     policy,
+                                    demoted_by,
                                     records_root,
                                     invoked_binary: binary.to_string(),
                                     resolved_binary,
@@ -756,6 +818,7 @@ fn spawn_and_wait(
                                     cgroup_scope: enforcement.cgroup_scope.clone(),
                                     cgroup_counters_before,
                                     cgroup_occupancy,
+                                    stall_watch: stall_watch.take(),
                                 },
                             );
                             return Ok((ShellOutcome::Detached(detached), None));
@@ -768,10 +831,12 @@ fn spawn_and_wait(
             }
         }
     };
-    let (stdout_bytes, stderr_bytes, output_holders) = finish_output(readers, pgid, drain_deadline);
+    // The leader is reaped: the watch scans nothing from here on.
+    drop(stall_watch);
+    let (stdout_bytes, stderr_bytes, held) = finish_output(readers, drain_deadline);
     let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
 
-    // After `finish_output`, so forks refused while the holders were still running are in the
+    // After `finish_output`, so forks refused while the call waited on the holders are in the
     // delta. A command this call killed hit no limit.
     let resource_limit_hit = classify_resource_limit(
         &status,
@@ -787,6 +852,9 @@ fn spawn_and_wait(
     let mut stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     let mut truncated = false;
     let mut full_output_path = None;
+    // One stem per call: the truncated-output log and the leftover processes' later output share
+    // the file.
+    let log_stem = format!("shell-{}", crate::trace::timestamp_ms());
 
     if stdout_bytes.len() > MAX_SHELL_OUTPUT_BYTES || stderr_bytes.len() > MAX_SHELL_OUTPUT_BYTES {
         truncated = true;
@@ -803,7 +871,7 @@ fn spawn_and_wait(
         if let Some(records_root) = records_root {
             full_output_path = Some(write_shell_output_log(
                 records_root,
-                &format!("shell-{}", crate::trace::timestamp_ms()),
+                &log_stem,
                 binary,
                 args,
                 exit_code,
@@ -812,6 +880,37 @@ fn spawn_and_wait(
             )?);
         }
     }
+
+    let output_holders = match held {
+        None => OutputHolders::Closed,
+        Some(held) => match records_root {
+            Some(records_root) => {
+                let log = crate::detached::output_path_for(records_root, &log_stem);
+                // Below the truncated-output sections when this call wrote them, else under a
+                // header of its own.
+                let preamble = if full_output_path.is_some() {
+                    "\n".to_string()
+                } else {
+                    format!(
+                        "Command: {}\nExit code: {exit_code}\n\n",
+                        log_command_line(binary, args)
+                    )
+                };
+                held.run_on(crate::detached::AfterExitLog::open(
+                    records_root,
+                    &log.relative,
+                    &preamble,
+                ));
+                OutputHolders::StillRunning {
+                    log: Some(log.path),
+                }
+            }
+            None => {
+                held.run_on(crate::detached::AfterExitLog::discard());
+                OutputHolders::StillRunning { log: None }
+            }
+        },
+    };
 
     Ok((
         ShellOutcome::Finished(ShellResult {
@@ -824,9 +923,31 @@ fn spawn_and_wait(
             full_output_path,
             resource_limit_hit,
             output_holders,
+            stopped,
         }),
         stopped,
     ))
+}
+
+/// Kills a foreground command its stall watch asked to stop: `SIGKILL` to its process group while
+/// its leader is unreaped, as [`Wait::Stop`] kills, then reaps it.
+fn kill_stalled(
+    child: &mut std::process::Child,
+    pgid: i32,
+    watch: &crate::stall_watch::StallWatch,
+) -> Result<std::process::ExitStatus, ShellExecError> {
+    crate::formation_launch::signal_group(i64::from(pgid), libc::SIGKILL);
+    watch.stall_kill_sent();
+    Ok(child.wait().map_err(|error| error.to_string())?)
+}
+
+/// The command text a stall watch names for a command with no model-written text: the `-c` body
+/// of the interpreter form, as a shell tool call's `shell` line carries it, else the arguments.
+fn watched_command_text(binary: &str, args: &[&str]) -> String {
+    match args {
+        ["-c", script, ..] if is_shell_interpreter(binary) => (*script).to_string(),
+        _ => args.join(" "),
+    }
 }
 
 /// [`run_shell`] with no demotion: the command runs to completion in the foreground.
@@ -885,6 +1006,9 @@ enum PipeSink {
     /// Read and dropped: the call has answered. A holder that writes forever neither costs memory
     /// nor gets `SIGPIPE`.
     Discard,
+    /// Appended to the log of what the command's leftover processes print after it exited, or
+    /// dropped when there is none; see [`HeldReaders::run_on`].
+    AfterExit(std::sync::Arc<std::sync::Mutex<crate::detached::AfterExitLog>>),
 }
 
 /// One pipe's reading thread and where it puts what it reads.
@@ -899,7 +1023,12 @@ fn lock_sink(sink: &std::sync::Mutex<PipeSink>) -> std::sync::MutexGuard<'_, Pip
 }
 
 impl PipeReader {
-    fn spawn(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+    /// Starts reading `pipe`, adding the size of every chunk read to `read_bytes` whatever the
+    /// sink does with it.
+    fn spawn(
+        mut pipe: impl std::io::Read + Send + 'static,
+        read_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         let sink = std::sync::Arc::new(std::sync::Mutex::new(PipeSink::Buffer(Vec::new())));
         let thread = {
             let sink = std::sync::Arc::clone(&sink);
@@ -908,14 +1037,26 @@ impl PipeReader {
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) => break,
-                        Ok(read) => match &mut *lock_sink(&sink) {
-                            PipeSink::Buffer(buffer) => buffer.extend_from_slice(&chunk[..read]),
-                            PipeSink::Live(output) => output
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .append(&chunk[..read]),
-                            PipeSink::Discard => {}
-                        },
+                        Ok(read) => {
+                            read_bytes.fetch_add(
+                                u64::try_from(read).unwrap_or(u64::MAX),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            match &mut *lock_sink(&sink) {
+                                PipeSink::Buffer(buffer) => {
+                                    buffer.extend_from_slice(&chunk[..read]);
+                                }
+                                PipeSink::Live(output) => output
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .append(&chunk[..read]),
+                                PipeSink::AfterExit(log) => log
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .append(&chunk[..read]),
+                                PipeSink::Discard => {}
+                            }
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                         // A read error loses whatever was not yet read and keeps what was; there
                         // is no better outcome available, and failing the whole call over it
@@ -933,7 +1074,7 @@ impl PipeReader {
     fn take(self) -> Vec<u8> {
         let taken = match std::mem::replace(&mut *lock_sink(&self.sink), PipeSink::Discard) {
             PipeSink::Buffer(buffer) => buffer,
-            PipeSink::Live(_) | PipeSink::Discard => Vec::new(),
+            PipeSink::Live(_) | PipeSink::Discard | PipeSink::AfterExit(_) => Vec::new(),
         };
         if self.thread.is_finished() && self.thread.join().is_err() {
             return Vec::new();
@@ -943,10 +1084,20 @@ impl PipeReader {
 }
 
 impl OutputReaders {
-    fn spawn(child: &mut std::process::Child) -> Self {
+    /// Starts both readers, each adding what it reads to `read_bytes`.
+    fn spawn(
+        child: &mut std::process::Child,
+        read_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         Self {
-            stdout: child.stdout.take().map(PipeReader::spawn),
-            stderr: child.stderr.take().map(PipeReader::spawn),
+            stdout: child
+                .stdout
+                .take()
+                .map(|pipe| PipeReader::spawn(pipe, std::sync::Arc::clone(read_bytes))),
+            stderr: child
+                .stderr
+                .take()
+                .map(|pipe| PipeReader::spawn(pipe, std::sync::Arc::clone(read_bytes))),
         }
     }
 
@@ -1002,61 +1153,80 @@ impl OutputReaders {
         let take = |reader: Option<PipeReader>| reader.map(PipeReader::take).unwrap_or_default();
         (take(self.stdout), take(self.stderr))
     }
+
+    /// `(stdout, stderr)` as buffered so far, and the readers, still reading, each into an empty
+    /// buffer from here on. A reader that was appending to a demoted command's log stops at the
+    /// switch, so nothing more lands in the log's output section.
+    fn hold(self) -> (Vec<u8>, Vec<u8>, HeldReaders) {
+        let swap = |reader: &Option<PipeReader>| match reader {
+            Some(reader) => {
+                match std::mem::replace(&mut *lock_sink(&reader.sink), PipeSink::Buffer(Vec::new()))
+                {
+                    PipeSink::Buffer(buffer) => buffer,
+                    PipeSink::Live(_) | PipeSink::Discard | PipeSink::AfterExit(_) => Vec::new(),
+                }
+            }
+            None => Vec::new(),
+        };
+        let (stdout, stderr) = (swap(&self.stdout), swap(&self.stderr));
+        (stdout, stderr, HeldReaders(self))
+    }
 }
 
-/// `(stdout, stderr)` of a command whose own process has exited, and what was left holding them.
-///
-/// Waits for both pipes until `drain_deadline`. If they are still open then, signals the
-/// command's process group `pgid` with `SIGKILL` until the group is gone, and waits for the pipes
-/// at most [`LEFTOVER_KILL_WAIT`] more. Signalling stops at the first `kill` that fails: the
-/// group's number stays reserved only while the group has members, so once it is gone the number
-/// may name an unrelated group. A holder that left the group (`setsid`, `setpgid`) is beyond this
-/// kill; its pipe is given up on and the session's end kills it.
-fn finish_output(
-    readers: OutputReaders,
-    pgid: i32,
-    drain_deadline: Instant,
-) -> (Vec<u8>, Vec<u8>, OutputHolders) {
-    if readers.wait_for_eof(drain_deadline) {
-        let (stdout, stderr) = readers.take();
-        return (stdout, stderr, OutputHolders::Closed);
-    }
+/// The pipe readers of a command whose output was still held once the call stopped waiting for
+/// it, reading into buffers until [`Self::run_on`] gives them a log.
+struct HeldReaders(OutputReaders);
 
-    let give_up = Instant::now() + LEFTOVER_KILL_WAIT;
-    let mut group_alive = true;
-    let mut killed = false;
-    let closed = loop {
-        if group_alive {
-            // Refuses a `pgid` of 0 or 1, which would name `mur`'s own group or every process.
-            if crate::formation_launch::signal_group(i64::from(pgid), libc::SIGKILL) {
-                killed = true;
-            } else {
-                group_alive = false;
+impl HeldReaders {
+    /// Moves both readers onto `log`: what each has buffered since [`OutputReaders::hold`] is
+    /// appended, stdout's then stderr's, and from then on each appends every chunk it reads until
+    /// its pipe closes, which happens when the last process holding it exits or the session's end
+    /// stops it. The reader threads are detached here and outlive the call.
+    fn run_on(self, log: crate::detached::AfterExitLog) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(log));
+        let readers = [&self.0.stdout, &self.0.stderr];
+        let mut sinks: Vec<_> = readers
+            .into_iter()
+            .flatten()
+            .map(|reader| lock_sink(&reader.sink))
+            .collect();
+        let mut writer = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for sink in &mut sinks {
+            if let PipeSink::Buffer(buffer) = std::mem::replace(
+                &mut **sink,
+                PipeSink::AfterExit(std::sync::Arc::clone(&log)),
+            ) {
+                writer.append(&buffer);
             }
         }
-        if readers.at_eof() {
-            break true;
-        }
-        let remaining = give_up.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break false;
-        }
-        std::thread::sleep(remaining.min(PIPE_POLL_INTERVAL));
-    };
+    }
+}
 
-    let (stdout, stderr) = readers.take();
-    let holders = match (closed, killed) {
-        (true, true) => OutputHolders::Killed,
-        // The pipes closed on their own just after a zero-length window.
-        (true, false) => OutputHolders::Closed,
-        (false, _) => OutputHolders::Escaped,
-    };
-    (stdout, stderr, holders)
+/// `(stdout, stderr)` of a command whose own process has exited, and its readers when something
+/// still holds a pipe.
+///
+/// Waits for both pipes until `drain_deadline`. Nothing is signalled: a process the command
+/// started that still holds a pipe then keeps running, and the readers come back held so the
+/// caller can send what it prints later to a log.
+fn finish_output(
+    readers: OutputReaders,
+    drain_deadline: Instant,
+) -> (Vec<u8>, Vec<u8>, Option<HeldReaders>) {
+    if readers.wait_for_eof(drain_deadline) {
+        let (stdout, stderr) = readers.take();
+        return (stdout, stderr, None);
+    }
+    let (stdout, stderr, held) = readers.hold();
+    (stdout, stderr, Some(held))
 }
 
 /// Everything the background thread needs to describe the command it is finishing.
 struct DemotionContext {
     policy: DetachPolicy,
+    /// The bound that moved the command to the background.
+    demoted_by: DemotedBy,
     /// The session's records directory, where the command's log goes and which the completion
     /// names it in.
     records_root: WorkdirRoot,
@@ -1067,13 +1237,16 @@ struct DemotionContext {
     resolved_binary: String,
     args: Vec<String>,
     started: Instant,
-    /// The command's process group, which [`finish_output`] kills if it is still holding the
-    /// command's output after it exits.
+    /// The command's process group, which `background-command stop` signals while the command's
+    /// own process is unreaped.
     pgid: i32,
     cgroup_scope: Option<std::sync::Arc<crate::cgroup::CgroupScope>>,
     cgroup_counters_before: Option<crate::cgroup::CgroupEventCounters>,
     /// The command's stay in the scope, held on the background thread until it exits.
     cgroup_occupancy: Option<crate::cgroup::ScopeOccupancy>,
+    /// The command's stall watch, when the session sets `lifecycle.shell_stall_secs`. It keeps
+    /// watching on the background thread until the leader exits.
+    stall_watch: Option<crate::stall_watch::StallWatch>,
 }
 
 /// Hand a still-running command to a thread of its own and return the handle for it.
@@ -1086,8 +1259,10 @@ struct DemotionContext {
 /// The thread observes the command's own process exiting with `waitid(WNOWAIT)`, tells the
 /// registry, and only then reaps it: a group is signalled only while its leader is unreaped. It
 /// then finishes the output the way a foreground call does: [`finish_output`] waits at most
-/// [`PIPE_DRAIN_AFTER_EXIT`] for its pipes and then kills what is still holding them, so the
-/// completion arrives even when the command left background processes writing to its output.
+/// [`PIPE_DRAIN_AFTER_EXIT`] for its pipes, the `Exit code:` trailer is written, and processes
+/// still holding a pipe keep running with what they print appended to the same log below
+/// [`crate::detached::AFTER_EXIT_HEADING`]. The completion is recorded at the command's own exit
+/// plus that window, whatever the leftover processes do.
 fn demote(
     mut child: std::process::Child,
     readers: OutputReaders,
@@ -1102,6 +1277,12 @@ fn demote(
             .policy
             .grace
             .map(|grace| grace.as_millis().try_into().unwrap_or(u64::MAX)),
+        demoted_by: context.demoted_by,
+        call_limit_ms: context
+            .policy
+            .call_limit
+            .filter(|_| context.demoted_by == DemotedBy::CallLimit)
+            .map(|limit| limit.as_millis().try_into().unwrap_or(u64::MAX)),
     };
 
     let arg_refs: Vec<&str> = context.args.iter().map(String::as_str).collect();
@@ -1137,6 +1318,9 @@ fn demote(
         log.path.clone(),
         std::sync::Arc::clone(&output),
     );
+    if let Some(watch) = &context.stall_watch {
+        watch.demoted(&work_id, &context.policy.registry);
+    }
 
     let provenance = context.policy.completion_provenance();
     let DemotionContext {
@@ -1148,16 +1332,18 @@ fn demote(
         cgroup_scope,
         cgroup_counters_before,
         cgroup_occupancy,
+        stall_watch,
         ..
     } = context;
 
     std::thread::spawn(move || {
         let observed = wait_for_exit_unreaped(pgid);
+        // Before the reap: the watch never scans a pid that could already name another process.
+        drop(stall_watch);
         policy.registry.leader_exited(&work_id);
         let waited = child.wait();
         let exited_at_ms = crate::trace::timestamp_ms();
-        let (_, _, output_holders) =
-            finish_output(readers, pgid, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
+        let (_, _, held) = finish_output(readers, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
         let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
 
         let (exit_code, resource_limit, mut error) = match waited {
@@ -1186,6 +1372,19 @@ fn demote(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .finish(exit_code);
+        let output_holders = match held {
+            None => OutputHolders::Closed,
+            Some(held) => {
+                held.run_on(crate::detached::AfterExitLog::open(
+                    &records_root,
+                    &log.relative,
+                    "\n",
+                ));
+                OutputHolders::StillRunning {
+                    log: Some(log.path.clone()),
+                }
+            }
+        };
         if let Some(failure) = write_error {
             error = Some(match error {
                 Some(existing) => format!("{existing}; {failure}"),
@@ -1214,6 +1413,8 @@ fn demote(
                 context_id: policy.context_id.clone(),
                 provenance,
                 error,
+                // Filled in by the registry, which knows whether a stall stop reached the command.
+                stalled_after_secs: None,
             });
     });
 
@@ -1813,6 +2014,7 @@ fn write_shell_output_log(
     let content = format!(
         "Command: {command}\nExit code: {exit_code}\n\nStdout:\n{stdout}\n\nStderr:\n{stderr}\n"
     );
+    let content = crate::secret_mask::mask_text(&content);
 
     records_root
         .write_file(&log.relative, content.as_bytes(), DEFAULT_FILE_MODE)
@@ -3226,6 +3428,8 @@ mod tests {
                 .with_runtime_dir(crate::sandbox::test_runtime_dir(runtime.path()), None),
             Some(DetachPolicy {
                 grace,
+                call_limit: None,
+                tool_offered: true,
                 delivered: true,
                 registry: Arc::clone(&registry),
                 command: "sleep 5".to_string(),
@@ -3275,6 +3479,8 @@ mod tests {
         use crate::origin::{TaskOrigin, TaskProvenance};
         crate::detached::DetachPolicy {
             grace,
+            call_limit: None,
+            tool_offered: true,
             delivered: true,
             registry: std::sync::Arc::clone(registry),
             command: command.to_string(),
@@ -3604,10 +3810,72 @@ mod tests {
             .unwrap_or_else(|_| panic!("the shell call did not return within 30 s"))
     }
 
+    /// Waits up to `limit` for the file at `path` to hold `needle`, and returns what it holds.
+    fn file_holds_within(path: &Path, needle: &str, limit: Duration) -> String {
+        let deadline = Instant::now() + limit;
+        loop {
+            let text = fs::read_to_string(path).unwrap_or_default();
+            if text.contains(needle) || Instant::now() >= deadline {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The script both holder tests run: a holder that keeps the call's stdout, prints a line two
+    /// seconds after the command exits and then runs on with its pid in `sleeper.pid`.
+    const HOLDER_SCRIPT: &str =
+        "( sleep 2; echo LATE-LINE; exec sleep 300 ) & echo $! > sleeper.pid; echo started";
+
+    /// The holder's later line as it lands in the log, a line of its own; the log's `Command:`
+    /// line also holds the text.
+    const LATE_LINE: &str = "\nLATE-LINE\n";
+
+    /// What every holder test checks once its call has returned: the call returned inside the
+    /// drain window plus a margin, the holder is still running, the note names the log and kills
+    /// nothing, and the holder's later line lands in that log under the heading.
+    fn assert_holder_runs_on(result: &ShellResult, elapsed: Duration, workdir: &Path) {
+        assert!(
+            elapsed < PIPE_DRAIN_AFTER_EXIT + Duration::from_secs(3),
+            "the call took {elapsed:?}"
+        );
+        assert!(result.stdout.contains("started"), "{result:?}");
+        assert!(!result.stdout.contains("LATE-LINE"), "{result:?}");
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        let sleeper = read_pid(&workdir.join("sleeper.pid"));
+        assert!(
+            !process_dead_within(sleeper, Duration::ZERO),
+            "the holder {sleeper} was stopped when the call returned"
+        );
+        let OutputHolders::StillRunning { log: Some(log) } = &result.output_holders else {
+            panic!("the holder is reported running with a log: {result:?}");
+        };
+        let note = result.output_holders.note().unwrap();
+        assert!(note.contains(log.as_str()), "{note}");
+        assert!(note.contains("still running"), "{note}");
+        assert!(note.contains("stopped when the session ends"), "{note}");
+        assert!(!note.contains("killed"), "{note}");
+        let text = file_holds_within(Path::new(log), LATE_LINE, Duration::from_secs(10));
+        let heading = text
+            .find(crate::detached::AFTER_EXIT_HEADING)
+            .unwrap_or_else(|| panic!("no heading in {log}:\n{text}"));
+        let late = text
+            .find(LATE_LINE)
+            .unwrap_or_else(|| panic!("the holder's later line is not in {log}:\n{text}"));
+        assert!(heading < late, "{text}");
+        assert!(text.starts_with("Command: bash -c "), "{text}");
+        assert!(text.contains("Exit code: 0\n"), "{text}");
+        assert!(
+            !process_dead_within(sleeper, Duration::ZERO),
+            "the holder {sleeper} stopped after printing"
+        );
+    }
+
     /// A command that exits while a process it started in the background still holds its stdout
-    /// returns well inside its grace period, and the holder is killed.
+    /// returns well inside its grace period; the holder keeps running and what it prints later
+    /// goes to the log the result names. The test's guard stops it, as the session's end would.
     #[test]
-    fn a_background_holder_does_not_hold_a_graced_call() {
+    fn a_background_holder_outlives_a_graced_call_and_prints_to_the_named_log() {
         use std::sync::Arc;
 
         use crate::{
@@ -3617,17 +3885,16 @@ mod tests {
 
         let temp = tempdir().unwrap();
         let runtime = tempdir().unwrap();
-        let _sleeper = KillPidFileOnDrop(temp.path().join("sleeper.pid"));
+        let sleeper_guard = KillPidFileOnDrop(temp.path().join("sleeper.pid"));
         let workdir = temp.path().to_path_buf();
         let runtime_base = runtime.path().to_path_buf();
-        let script = "sleep 300 & echo $! > sleeper.pid; echo started";
 
         let started = Instant::now();
         let outcome = returns_within_30_s(move || {
             let (registry, _reports) = DetachedRegistry::new();
             run_shell(
                 "bash",
-                &["-c", script],
+                &["-c", HOLDER_SCRIPT],
                 &[],
                 &crate::workdir_fs::WorkdirRoot::open(&workdir).unwrap(),
                 &CapabilityPolicy {
@@ -3638,9 +3905,11 @@ mod tests {
                     .with_runtime_dir(crate::sandbox::test_runtime_dir(&runtime_base), None),
                 Some(DetachPolicy {
                     grace: Some(Duration::from_secs(5)),
+                    call_limit: None,
+                    tool_offered: true,
                     delivered: true,
                     registry: Arc::clone(&registry),
-                    command: script.to_string(),
+                    command: HOLDER_SCRIPT.to_string(),
                     context_id: "ctx_holder_test".to_string(),
                     provenance: Some(TaskProvenance::derive(TaskOrigin::User, None)),
                     abandoned: None,
@@ -3654,32 +3923,25 @@ mod tests {
         let ShellOutcome::Finished(result) = outcome else {
             panic!("a command that exits at once must finish, got {outcome:?}");
         };
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "the call took {elapsed:?}, past its 5 s grace"
-        );
-        assert!(result.stdout.contains("started"), "{result:?}");
-        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_holder_runs_on(&result, elapsed, temp.path());
         let sleeper = read_pid(&temp.path().join("sleeper.pid"));
-        assert!(
-            process_dead_within(sleeper, Duration::from_secs(2)),
-            "the background sleeper {sleeper} is still running"
-        );
+        drop(sleeper_guard);
+        assert!(process_dead_within(sleeper, Duration::from_secs(2)));
     }
 
     /// The same holder on the path with no grace period, which plan shell steps and the
     /// script-capsule store state take.
     #[test]
-    fn a_background_holder_does_not_hold_an_ungraced_call() {
+    fn a_background_holder_outlives_an_ungraced_call_and_prints_to_the_named_log() {
         let temp = tempdir().unwrap();
-        let _sleeper = KillPidFileOnDrop(temp.path().join("sleeper.pid"));
+        let sleeper_guard = KillPidFileOnDrop(temp.path().join("sleeper.pid"));
         let workdir = temp.path().to_path_buf();
 
         let started = Instant::now();
         let result = returns_within_30_s(move || {
             execute_shell(
                 "bash",
-                &["-c", "sleep 300 & echo $! > sleeper.pid; echo started"],
+                &["-c", HOLDER_SCRIPT],
                 &[],
                 &crate::workdir_fs::WorkdirRoot::open(&workdir).unwrap(),
                 &CapabilityPolicy {
@@ -3692,18 +3954,48 @@ mod tests {
         });
         let elapsed = started.elapsed();
 
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the call took {elapsed:?}"
-        );
-        assert!(result.stdout.contains("started"), "{result:?}");
-        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_holder_runs_on(&result, elapsed, temp.path());
         let sleeper = read_pid(&temp.path().join("sleeper.pid"));
-        assert!(
-            process_dead_within(sleeper, Duration::from_secs(2)),
-            "the background sleeper {sleeper} is still running"
+        drop(sleeper_guard);
+        assert!(process_dead_within(sleeper, Duration::from_secs(2)));
+    }
+
+    /// A command whose output passed the cap writes its truncated-output log; a holder's later
+    /// output is appended to that same file, below its sections.
+    #[test]
+    fn a_holder_of_a_truncated_call_appends_below_the_output_sections() {
+        let temp = tempdir().unwrap();
+        let sleeper_guard = KillPidFileOnDrop(temp.path().join("sleeper.pid"));
+        let script = format!("seq 1 20000; {HOLDER_SCRIPT}");
+        let result = execute_shell(
+            "bash",
+            &["-c", &script],
+            &[],
+            &crate::workdir_fs::WorkdirRoot::open(temp.path()).unwrap(),
+            &CapabilityPolicy {
+                shell_allow: vec!["bash".to_string()],
+                ..CapabilityPolicy::default()
+            },
+            &ShellEnforcement::environment_only().with_test_session_dirs(),
+        )
+        .expect("a declared binary runs");
+        assert!(result.truncated, "{result:?}");
+        let full = result.full_output_path.clone().expect("a truncated log");
+        assert_eq!(
+            result.output_holders,
+            OutputHolders::StillRunning {
+                log: Some(full.clone())
+            }
         );
-        assert_eq!(result.output_holders, OutputHolders::Killed);
+        let text = file_holds_within(Path::new(&full), LATE_LINE, Duration::from_secs(10));
+        let stderr = text.find("\n\nStderr:\n").expect("the sections come first");
+        let heading = text
+            .find(crate::detached::AFTER_EXIT_HEADING)
+            .expect("the heading follows");
+        assert!(stderr < heading, "{text}");
+        assert!(text.contains("20000\n"), "{text}");
+        assert!(text[heading..].contains(LATE_LINE), "{text}");
+        drop(sleeper_guard);
     }
 
     /// Background work that prints and exits inside the drain window is part of the output, and
@@ -3735,6 +4027,8 @@ mod tests {
                 .with_runtime_dir(crate::sandbox::test_runtime_dir(runtime.path()), None),
             Some(DetachPolicy {
                 grace: Some(Duration::from_secs(5)),
+                call_limit: None,
+                tool_offered: true,
                 delivered: true,
                 registry: Arc::clone(&registry),
                 command: script.to_string(),
@@ -3755,11 +4049,11 @@ mod tests {
         assert!(OutputHolders::Closed.note().is_none());
     }
 
-    /// A holder that left the command's process group cannot be killed by the call. The call
-    /// returns anyway, with what it read, and says the holder is still running.
+    /// A holder that left the command's process group is reported as any holder is: the call
+    /// returns inside the drain window with what it read and says the holder is still running.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_holder_outside_the_process_group_is_reported_not_waited_for() {
+    fn a_holder_outside_the_process_group_runs_on_like_any_holder() {
         use std::sync::Arc;
 
         use crate::{
@@ -3791,6 +4085,8 @@ mod tests {
                     .with_runtime_dir(crate::sandbox::test_runtime_dir(&runtime_base), None),
                 Some(DetachPolicy {
                     grace: Some(Duration::from_secs(5)),
+                    call_limit: None,
+                    tool_offered: true,
                     delivered: true,
                     registry: Arc::clone(&registry),
                     command: script.to_string(),
@@ -3807,14 +4103,20 @@ mod tests {
         let ShellOutcome::Finished(result) = outcome else {
             panic!("a command that exits at once must finish, got {outcome:?}");
         };
-        let bound = Duration::from_secs(5) + LEFTOVER_KILL_WAIT + Duration::from_secs(2);
+        let bound = PIPE_DRAIN_AFTER_EXIT + Duration::from_secs(3);
         assert!(elapsed < bound, "the call took {elapsed:?}, past {bound:?}");
         assert_eq!(result.stdout.trim(), "started", "{result:?}");
-        assert_eq!(result.output_holders, OutputHolders::Escaped);
+        assert!(
+            matches!(
+                result.output_holders,
+                OutputHolders::StillRunning { log: Some(_) }
+            ),
+            "{result:?}"
+        );
         let escaped = read_pid(&pid_file);
         assert!(
             !process_dead_within(escaped, Duration::ZERO),
-            "a holder outside the process group is not the call's to kill"
+            "the call stops no holder"
         );
         drop(escaped_guard);
         assert!(process_dead_within(escaped, Duration::from_secs(2)));

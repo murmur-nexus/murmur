@@ -2528,6 +2528,11 @@ pub(crate) struct ShellEnforcement {
     /// Either way every descriptor from 3 up is close-on-exec at `execve`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fd_hygiene_fallback: bool,
+    /// `lifecycle.shell_stall_secs` and `lifecycle.shell_stall_stop_secs`, attached once the
+    /// session's trace appender exists. `None` when the capsule sets no `shell_stall_secs`: then
+    /// no command is watched and nothing under `/proc` is read for it. See
+    /// [`crate::stall_watch`].
+    pub(crate) stall_watch: Option<crate::stall_watch::StallWatchConfig>,
 }
 
 /// What a `transport: process` harness is granted beyond every command: the host paths the
@@ -2664,6 +2669,7 @@ impl ShellEnforcement {
             host_paths: policy.host_paths.clone(),
             host_path_read_only_binds,
             fd_hygiene_fallback: false,
+            stall_watch: None,
         })
     }
 
@@ -2997,6 +3003,7 @@ impl ShellEnforcement {
             host_paths: Vec::new(),
             host_path_read_only_binds: Vec::new(),
             fd_hygiene_fallback: false,
+            stall_watch: None,
         }
     }
 
@@ -3007,6 +3014,16 @@ impl ShellEnforcement {
     pub(crate) fn with_test_session_dirs(self) -> Self {
         let base = tempfile::tempdir().unwrap().keep();
         self.with_runtime_dir(test_runtime_dir(&base), None)
+    }
+
+    /// This enforcement watching every shell command it spawns for progress, as `config` says;
+    /// `None` watches nothing.
+    pub(crate) fn with_stall_watch(
+        mut self,
+        config: Option<crate::stall_watch::StallWatchConfig>,
+    ) -> Self {
+        self.stall_watch = config;
+        self
     }
 
     /// Run this enforcement's commands in `session_netns` rather than in a namespace of its own.
@@ -4120,6 +4137,67 @@ fn landlock_device_grants(tier: EnforcementTier) -> Vec<CapsuleDeviceGrant> {
             .collect(),
         _ => CAPSULE_DEVICE_GRANTS.to_vec(),
     }
+}
+
+/// Adds `enforcement`'s Landlock ruleset to `command`'s `pre_exec`, alone: no namespace, cgroup,
+/// seccomp filter or `/tmp` mapping. The rules are the ones [`prepare_enforcement`] installs on
+/// `KernelFull` from the same fields: the workdir's rights on `accessible_workdir`, the grants,
+/// the tier's devices and each host path, with `temp_dir` and `home_dir` taking the session
+/// temporary and home folders' rules and `/proc` read and listed.
+///
+/// What `mur __capsule-class-check` narrows a command to inside a capsule, whose own seccomp
+/// filter refuses the namespaces a full enforcement creates. Landlock only narrows, so the
+/// result is never wider than the process already is.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn narrow_with_landlock(
+    command: &mut std::process::Command,
+    enforcement: &ShellEnforcement,
+    accessible_workdir: &Path,
+    temp_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let open = |path: &Path| linux_enforce::open_host_path(path).map(Arc::new);
+    let temp_dir_fd = temp_dir.map(open).transpose()?;
+    let home_dir_fd = home_dir.map(open).transpose()?;
+    let host_path_fds = enforcement
+        .host_paths
+        .iter()
+        .map(|host_path| {
+            open(&host_path.path).map(|fd| {
+                (
+                    fd,
+                    host_path.access == crate::host_paths::HostPathAccess::ReadWrite,
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let proc_fd = linux_enforce::open_host_path(Path::new("/proc")).ok();
+    let fds = linux_enforce::open_landlock_fds(linux_enforce::LandlockFdRequest {
+        accessible_workdir,
+        landlock_grants: &enforcement.landlock_grants,
+        device_grants: &landlock_device_grants(enforcement.tier),
+        workdir_exec: enforcement.workdir_exec,
+        abi: enforcement.landlock_abi,
+        sealed: None,
+        temp_dir_fd,
+        home_dir_fd,
+        runtime_dir_fd: None,
+        records_dir_fd: None,
+        host_path_fds,
+    })?;
+    // SAFETY: the closure runs in the forked child before `execve`. It performs only the Landlock
+    // ruleset syscalls `apply_landlock_scope` makes against descriptors opened above in the
+    // parent, as `prepare_enforcement`'s own `pre_exec` does; its error path formats a message,
+    // which `prepare_enforcement`'s closure does too.
+    unsafe {
+        command.pre_exec(move || {
+            linux_enforce::apply_landlock_scope(&fds, proc_fd.as_ref())
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))
+        });
+    }
+    Ok(())
 }
 
 /// The `/tmp` mapping of one `MountNamespace` spawn: the folder held by `folder_fd` bound over
@@ -5860,7 +5938,7 @@ mod linux_enforce {
     /// `crate::proc_view::mount_private_proc`: `ReadFile | ReadDir` beneath it, never `Execute`
     /// and never a write right. `None` when the view is the host's, which then keeps no rule and
     /// every open beneath `/proc` is refused.
-    fn apply_landlock_scope(
+    pub(super) fn apply_landlock_scope(
         fds: &LandlockChildFds,
         proc_fd: Option<&OwnedFd>,
     ) -> Result<(), String> {
@@ -12582,6 +12660,8 @@ export UV_CACHE_DIR="$PWD/.uv-cache" UV_PYTHON_DOWNLOADS=never
             &enforcement,
             Some(DetachPolicy {
                 grace: Some(std::time::Duration::ZERO),
+                call_limit: None,
+                tool_offered: true,
                 delivered: true,
                 registry: Arc::clone(&registry),
                 command: "-l 127.0.0.1 8080".to_string(),

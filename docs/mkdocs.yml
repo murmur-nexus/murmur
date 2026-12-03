@@ -198,6 +198,7 @@ nav:
       - Streaming Protocol: reference/streaming-protocol.md
       - Untrusted Fence: reference/untrusted-fence.md
       - Murmur Artifacts: reference/murmur-artifacts.md
+      - Credential Masking: reference/credential-masking.md
       - Installing Artifacts: reference/installing-artifacts.md
       - Artifact Index: reference/artifact-index.md
       - WIT Interfaces: reference/wit-interfaces.md

@@ -224,27 +224,30 @@ pub enum PlannedCall<'a> {
 /// Run the plan at `plan_path`. Its shell steps get a network namespace of their own, released
 /// when the plan ends.
 pub fn execute(plan_path: &Path, ctx: &SchedulerContext<'_>) -> ExecutionReport {
-    execute_with_netns(plan_path, ctx, None)
+    execute_with_netns(plan_path, ctx, None, None)
 }
 
 /// [`execute`] for a plan submitted inside a session: its shell steps run in that session's
 /// network namespace, so they reach a server the session's own commands started, and the plan
-/// leaves the namespace to the session when it ends.
+/// leaves the namespace to the session when it ends. `stall_watch` is the session's
+/// `lifecycle.shell_stall_secs` watch, which its shell steps run under as its own commands do.
 pub(crate) fn execute_in_session(
     plan_path: &Path,
     ctx: &SchedulerContext<'_>,
     session_netns: Arc<SessionNetns>,
+    stall_watch: Option<crate::stall_watch::StallWatchConfig>,
 ) -> ExecutionReport {
-    execute_with_netns(plan_path, ctx, Some(session_netns))
+    execute_with_netns(plan_path, ctx, Some(session_netns), stall_watch)
 }
 
 fn execute_with_netns(
     plan_path: &Path,
     ctx: &SchedulerContext<'_>,
     session_netns: Option<Arc<SessionNetns>>,
+    stall_watch: Option<crate::stall_watch::StallWatchConfig>,
 ) -> ExecutionReport {
     let started = Instant::now();
-    match execute_inner(plan_path, ctx, started, session_netns) {
+    match execute_inner(plan_path, ctx, started, session_netns, stall_watch) {
         Ok(report) => report,
         // The only failures that reach here are a plan file that could not be read or parsed, so
         // there is no DAG to have described and no plan node for the summary to hang off.
@@ -285,6 +288,7 @@ fn execute_inner(
     ctx: &SchedulerContext<'_>,
     started: Instant,
     session_netns: Option<Arc<SessionNetns>>,
+    stall_watch: Option<crate::stall_watch::StallWatchConfig>,
 ) -> Result<ExecutionReport, (String, String)> {
     // Read through the runtime directory's root, never by path, from the directory no capsule
     // command can write: the plan that runs is the plan that was validated.
@@ -418,6 +422,7 @@ fn execute_inner(
                     .with_host_bounding(cgroup_scope, workdir_guard)
                     .with_runtime_dir(ctx.runtime_dir.clone(), None)
                     .with_temp_mapping(temp_mapping)
+                    .with_stall_watch(stall_watch)
             }
             Err(error) => {
                 let error =
@@ -1956,7 +1961,7 @@ mod tests {
             }),
         );
 
-        let report = execute_in_session(&plan, &ctx, Arc::clone(&session.session_netns));
+        let report = execute_in_session(&plan, &ctx, Arc::clone(&session.session_netns), None);
         println!(
             "plan completed: {}; step {} {:?} output {:?} error {:?}; session namespaces \
              created: {}",
@@ -1986,6 +1991,86 @@ mod tests {
         )
         .expect("the session outlives the plan it submitted");
         assert_eq!(after.exit_code, 0);
+        session.end_session();
+    }
+
+    /// A plan submitted inside a session runs its shell steps under the session's
+    /// `lifecycle.shell_stall_secs` watch: a step that makes no progress is noted, and one still
+    /// stalled at `shell_stall_stop_secs` is killed and fails with the kill's exit code.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plan_shell_step_stalled_past_the_stop_is_noted_and_stopped() {
+        if crate::cgroup::skip_without_host_support(
+            "plan::tests::a_plan_shell_step_stalled_past_the_stop_is_noted_and_stopped",
+        ) {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let policy = CapabilityPolicy {
+            shell_allow: vec!["bash".to_string(), "sleep".to_string()],
+            ..CapabilityPolicy::default()
+        };
+        let session = sandbox::ShellEnforcement::resolve_declared(
+            &policy,
+            murmur_artifact::ContainmentClass::Scoped,
+            sandbox::HostProbe::probe(),
+        )
+        .unwrap()
+        .with_test_session_dirs();
+        let records = session.records_root().unwrap().clone();
+        let appender = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::trace::ResourceTraceAppender::open(
+                &records,
+                "ses_plan_stall".to_string(),
+                "evt_plan_stall".to_string(),
+            ))
+            .unwrap();
+        let stall_watch = crate::stall_watch::StallWatchConfig::new(1, Some(2))
+            .with_trace(Some(Arc::new(appender)));
+
+        let invoke = |_name: &str, _input: ToolInput| Ok(tool_result(ToolStatus::Passed, None));
+        let mut ctx = test_ctx(dir.path().to_path_buf(), &invoke);
+        ctx.capability_policy.shell_allow = policy.shell_allow.clone();
+        let plan = write_plan(
+            dir.path(),
+            json!({
+                "id": "p",
+                "steps": [{"id": "hang", "shell": "bash -c 'sleep 30; true'"}]
+            }),
+        );
+        let started = Instant::now();
+        let report = execute_in_session(
+            &plan,
+            &ctx,
+            Arc::clone(&session.session_netns),
+            Some(stall_watch),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            report.results[0].status,
+            StepStatus::Failed,
+            "{:?}",
+            report.results
+        );
+        assert_eq!(report.results[0].error.as_deref(), Some("exit code 137"));
+
+        let actions: Vec<String> = std::fs::read_to_string(records.path().join("trace.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["event_type"] == "shell_stalled")
+            .map(|line| {
+                assert_eq!(line["command"], "sleep 30; true", "{line}");
+                line["action"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(actions, ["noted", "stopped"]);
         session.end_session();
     }
 

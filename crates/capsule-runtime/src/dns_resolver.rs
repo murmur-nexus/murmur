@@ -327,7 +327,13 @@ pub(crate) fn shared() -> Option<&'static DnsResolver> {
 }
 
 /// One name, resolved by the process's resolver, for a caller that is not async.
+///
+/// An address literal is answered from its text before the resolver is built, so it reaches its
+/// address in a process that cannot read `/etc/resolv.conf`, as a capsule below `sealed` cannot.
 pub(crate) fn resolve(name: &str) -> Resolution {
+    if let Ok(address) = name.parse::<IpAddr>() {
+        return Resolution::Resolved(vec![address]);
+    }
     match shared() {
         Some(resolver) => resolver.resolve(name),
         None => Resolution::DidNotAnswer(NoAnswer::ResolverUnavailable),

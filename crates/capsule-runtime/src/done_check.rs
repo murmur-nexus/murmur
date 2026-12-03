@@ -18,7 +18,8 @@ pub(crate) enum DoneCheckOutcome {
     Failed,
     /// Killed by the runtime at `lifecycle.done_check.timeout_secs`.
     TimedOut,
-    /// Killed because the task's cancel was raised: a person's cancel or the session deadline.
+    /// Killed because the task's cancel was raised (a person's cancel or the session deadline),
+    /// or because it made no progress for `lifecycle.shell_stall_stop_secs`.
     Stopped,
     /// The command could not be started.
     NotStarted,
@@ -173,7 +174,10 @@ impl DoneCheckReport {
         };
         let result = run.result;
         let (outcome, exit_code) = match run.stopped {
-            Some(ForegroundStopReason::Canceled) => (DoneCheckOutcome::Stopped, None),
+            // A stall stop is a stopped run, not a timeout: `timeout_secs` did not end it.
+            Some(ForegroundStopReason::Canceled | ForegroundStopReason::Stalled) => {
+                (DoneCheckOutcome::Stopped, None)
+            }
             Some(ForegroundStopReason::TimedOut) => (DoneCheckOutcome::TimedOut, None),
             None if result.exit_code == 0 => (DoneCheckOutcome::Passed, Some(0)),
             None => (DoneCheckOutcome::Failed, Some(result.exit_code)),

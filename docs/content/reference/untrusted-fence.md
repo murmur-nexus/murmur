@@ -12,6 +12,9 @@ fence is for and where it sits among the runtime's other boundaries.
 No surface strips it. The bytes a model received are the bytes the A2A stream, the conversation
 record and the session trace report.
 
+Fenced content has every known credential value replaced by `[redacted]` before it is wrapped, so
+the model reads the marker — see [Credential Masking](credential-masking.md#what-the-model-reads).
+
 ---
 
 ## Grammar

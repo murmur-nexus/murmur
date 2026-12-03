@@ -1880,7 +1880,9 @@ link or not a regular file, the disk is full, the line is too long — prints
 | `lifecycle.input_timeout_secs` | integer | no | Maximum seconds to wait for a `SendMessage` reply after a tool component calls `request-input`, or to a driver's [safety checks](wit-interfaces.md#safety-checks) on a tool call. Absent means wait indefinitely — see [`lifecycle.input_timeout_secs`](#lifecycle-input-timeout-secs). |
 | `lifecycle.conversation` | `stateless \| threaded` | no | Absent: every task starts fresh and the record is kept. Whether tasks sharing a `contextId` accumulate history, and whether a declared `stateless` keeps the conversation record — see [`lifecycle.conversation`](#lifecycle-conversation). |
 | `lifecycle.max_task_reopens` | integer | no | Default: `1`. Maximum times an `on-task-end` hook (`commit_policy: reopen-task`) may reopen a single task. `0` is a valid explicit value and disables reopening. Reopening never grants turns past `inference.max_turns`; see [Task reopening](../concepts/session-loop.md#task-reopening-commit_policy-reopen-task). |
-| `lifecycle.shell_grace_secs` | integer | no | Default: not set — a command runs in the foreground until it exits. Seconds a shell command runs in the foreground before it is demoted to the background — see [`lifecycle.shell_grace_secs`](#lifecycle-shell-grace-secs). |
+| `lifecycle.shell_grace_secs` | integer | no | Default: not set — on `transport: http` a command runs in the foreground until it exits; on `transport: process` it moves to the background at the [bridged call bound](#bridged-call-bound). Seconds a shell command runs in the foreground before it is demoted to the background — see [`lifecycle.shell_grace_secs`](#lifecycle-shell-grace-secs). |
+| `lifecycle.shell_stall_secs` | integer | no | Default: not set — no command is watched. Seconds a shell command may go with no output, under 1 % of a CPU and no process started or ended before the trace records it as stalled — see [`lifecycle.shell_stall_secs`](#lifecycle-shell-stall-secs). Must be ≥ 1. Linux only. |
+| `lifecycle.shell_stall_stop_secs` | integer | no | Default: not set — a stalled command is only recorded. Seconds of no progress after which the runtime kills the command — see [`lifecycle.shell_stall_secs`](#lifecycle-shell-stall-secs). Needs `shell_stall_secs` and must be greater than it. |
 | `lifecycle.delegation_deadline_secs` | integer | no | Default: `600`. Seconds a delegated sub-capsule may run before it is ended, and a [`call-member`](runtime-provided-tools.md#call-member) call may spend offering a busy member the task and waiting for its answer — see [`lifecycle.delegation_deadline_secs`](#lifecycle-delegation-deadline-secs). |
 | `lifecycle.deadline_notice_secs` | integer | no | Default: five minutes, or a tenth of the deadline when that is shorter, and at least `1`. Seconds before a [`mur run --deadline`](cli.md#mur-run-deadline) at which the agent is told, once, that the session is about to end — see [The deadline notice](runtime-provided-tools.md#deadline-notice). `0` sends no notice. Must be ≥ 0. Inert without `--deadline`. |
 | `lifecycle.keep_working` | object | no | Absent: a task ends at its first turn end. Sends `message` after each turn end, up to `limit` times per task — see [`lifecycle.keep_working`](#lifecycle-keep-working). |
@@ -3160,6 +3162,8 @@ lifecycle:
   # conversation: absent — every task starts fresh and the record is kept; see lifecycle.conversation
   max_task_reopens: 1
   # shell_grace_secs: absent, so a shell command runs in the foreground until it exits
+  # shell_stall_secs: absent, so no shell command is watched for progress
+  # shell_stall_stop_secs: absent, so no command is stopped for making no progress
   delegation_deadline_secs: 600
   # keep_working: absent, so a task ends at its first turn end — see lifecycle.keep_working
   # done_check: absent, so a task ends when the model stops
@@ -3224,19 +3228,19 @@ See [request-input WIT import](wit-interfaces.md#murmurtasktask) and
 How long a shell command runs in the foreground before the runtime moves it to the background.
 Every command starts in the foreground.
 
-| Value | Behaviour |
-|---|---|
-| not set (default) | A command runs in the foreground until it exits, and its output returns to the turn. The [`background-command`](runtime-provided-tools.md#background-command) tool is not offered. |
-| `N` (positive integer) | A command exiting within `N` seconds returns its output to the turn. One that runs longer moves to the background. |
-| `0` | The first check after the spawn moves the command to the background, unless it has already exited by then. |
+| Value | `transport: http` | `transport: process` |
+|---|---|---|
+| not set (default) | A command runs in the foreground until it exits, and its output returns to the turn. The [`background-command`](runtime-provided-tools.md#background-command) tool is not offered. | A command moves to the background at the [bridged call bound](#bridged-call-bound). `background-command` is offered. |
+| `N` (positive integer) | A command exiting within `N` seconds returns its output to the turn. One that runs longer moves to the background. | As on http for an `N` below the bridged call bound; an `N` above it is capped at the bound. |
+| `0` | The first check after the spawn moves the command to the background, unless it has already exited by then. | The same |
 
 Whatever the value, a command still in the foreground also moves to the background when its task
 is canceled, or when a `transport: process` harness stops waiting for the call.
 
 A backgrounded command hands the turn a work id of the form `wrk_<hex>` and the fact that it is
-still running. The work id is valid for the rest of the session. With `shell_grace_secs` set, the
-runtime-provided [`background-command`](runtime-provided-tools.md#background-command) tool takes it
-and reports the command's state and output so far, waits for it to exit, or stops it.
+still running. The work id is valid for the rest of the session. Where `background-command` is
+offered, it takes the id and reports the command's state and output so far, waits for it to exit,
+reads its whole log in pages, or stops it.
 
 From the moment it moves to the background, the command's stdout and stderr are written to
 `logs/<work_id>.log` in the session's [records directory](workdir.md#records-directory) as they
@@ -3253,11 +3257,14 @@ Exit code: <n>
 The `Exit code:` line is appended when the command exits. A foreground command whose output passed
 16 KiB writes `logs/shell-<ms>.log` instead, once, with `Stdout:` and `Stderr:` sections.
 
+Output that processes the command started print after its exit is appended below the `Exit code:`
+line; see [When a command exits while something it started holds its output](#shell-output-holders).
+
 How the exit reaches the agent:
 
 | Lifecycle | Delivery |
 |---|---|
-| `shell_grace_secs` set | `background-command` returns the exit code, `status` and the last 16 KiB of output once the command has exited |
+| `background-command` offered: `shell_grace_secs` set, or `transport: process` | `background-command` returns the exit code, `status` and the last 16 KiB of output once the command has exited; its `output` operation reads the whole log |
 | `task_acceptance: queue` with `after_task: sleep` | Also a task with [origin](../concepts/access-control.md#task-origin-and-trust-class) `completion` in the `bg` lane, carrying the work id, the exit code and the log's path. Not enqueued when `background-command` already returned the exit |
 
 A non-zero exit, a signal kill and a [resource limit](resource-limits.md#which-limit) are told
@@ -3269,43 +3276,52 @@ A task that ends while background commands are still running names them in its A
 [`metadata.murmur.runningCommands`](agent-card.md#no-answer-metadata), and in the `running_commands`
 field of its `task_end` record. The session's end kills them.
 
+#### The bridged call bound { #bridged-call-bound }
+
+On `transport: process` every tool call reaches murmur through the tool bridge, and the harness
+gives up on a call that takes longer than its own limit, about a minute for Claude Code. Murmur
+answers every bridged call within a bound of its own, below that limit:
+
+| Setting | Value |
+|---|---|
+| Default | 45 seconds |
+| Changed by | [`MURMUR_BRIDGE_CALL_SECS`](roost-api.md#environment-variables), whole seconds, read once when the session starts |
+| A shell command still running at the bound | Moves to the background; the call returns its work id |
+| A `background-command` `wait` | Waits at most the bound; `wait_secs` defaults to it |
+
+The capsule's system prompt and `MURMUR.md` state the bound in force as the time after which a
+shell command moves to the background.
+
 #### When a command exits while something it started holds its output { #shell-output-holders }
 
 Each shell command starts as the leader of its own process group, with `/dev/null` as its stdin.
 A process it starts in the background with `&` stays in that group and, unless its output is
 redirected, holds the call's stdout and stderr open after the command itself has exited. Once the
-command's own process exits, the call:
+command's own process exits, the call waits up to 1 second for its stdout and stderr to close, and
+never past the end of its foreground bound. Output a background process prints and exits within
+that second is part of the result.
 
-1. Waits up to 1 second for its stdout and stderr to close, and never past the end of a
-   `lifecycle.shell_grace_secs` window. Output a background process prints and exits within that
-   second is part of the result.
-2. Kills every process still in the command's process group with `SIGKILL`, if the output is
-   still open, and returns what was read, including what the dying processes wrote.
-3. Stops waiting 2 seconds after the kill if the output is still open, and returns what was read
-   by then.
+If the output is still open then, the call returns what was read, and the processes holding it
+keep running, on every transport:
 
-A command that moved to the background is finished the same way when it exits, so its exit is
-recorded even when it left processes holding its output.
-
-When step 2 or 3 is reached, the model reads a note after the output saying what happened:
-
-| Holder | Note |
+| | Behaviour |
 |---|---|
-| Processes in the command's process group | They were still holding the output and were killed |
-| A process that left the group, such as one started with `setsid` | It still holds the output and keeps running until the session ends, which kills it |
+| The processes | Keep running under the command's containment, in the session's cgroup scope, until they exit or the session ends |
+| What they print later | Appended to a log in the session's [records directory](workdir.md#records-directory), below the line `Output after exit, from processes the command started:` |
+| The log, foreground command | `logs/shell-<ms>.log`, below the `Stdout:` and `Stderr:` sections when the command's output passed 16 KiB, else below a `Command:` and an `Exit code:` line |
+| The log, backgrounded command | The command's own `logs/<work_id>.log`, below its `Exit code:` line |
+| The model | Reads a note after the output saying the processes are still running, naming the log, and that the session's end stops them |
+| A backgrounded command's exit | Recorded at its own exit plus the 1 second, so a `background-command` `wait` returns then |
 
-A process meant to keep running after its call returns redirects its output away from the call:
+A process meant to keep running after its call returns can also redirect its output away from the
+call:
 
 ```bash
 server >server.log 2>&1 &
 ```
 
 It holds neither pipe, so the call returns as soon as the command exits and later calls in the
-same session can reach it. The session's end kills it with everything else the session started.
-
-The kill in step 2 takes the whole process group. If one command starts a redirected server and
-also leaves another process holding its output, the server is killed with it, so redirect every
-background process a command starts.
+same session can reach it. The session's end stops it with everything else the session started.
 
 #### When a session ends with a command still running
 
@@ -3368,6 +3384,74 @@ seconds of the file can go with the machine.
 A demotion whose own record cannot be written does not fail the command or the session. The
 command runs, the turn keeps its handle, and the failure is announced on stderr — with the
 consequence that a later resume has nothing to find and that command's loss is never reported.
+
+### `lifecycle.shell_stall_secs` { #lifecycle-shell-stall-secs }
+
+How long a shell command may go without progress before the session's
+[`trace.jsonl`](observability-schemas.md#shell-stalled) records it as stalled, so a hung command
+can be told from a slow one. `lifecycle.shell_stall_stop_secs` also has the runtime stop a command
+that stays stalled.
+
+```yaml
+lifecycle:
+  shell_stall_secs: 600        # record a stall after 10 minutes without progress
+  shell_stall_stop_secs: 3600  # stop a command that has made no progress for an hour
+```
+
+| Setting | Not set (default) | `N` |
+|---|---|---|
+| `shell_stall_secs` | No command is watched. Nothing is read from `/proc` and the trace is unchanged | A command that makes no progress for `N` seconds gets a `shell_stalled` line with `action: "noted"` |
+| `shell_stall_stop_secs` | A stalled command keeps running until it exits or another bound ends it | A command that makes no progress for `N` seconds is killed with its processes. Needs `shell_stall_secs` and must be greater than it |
+
+`0` is refused for either key, and so is `shell_stall_stop_secs` without `shell_stall_secs` or not
+greater than it, each with [`E-MAN-003`](diagnostics.md#e-man-003) naming the key.
+
+The runtime samples each command every fifth of `shell_stall_secs`, at least every 5 seconds and at
+most every 250 milliseconds. The command's processes are the process it was started as, every
+process in its process group, and every process descended from it. An interval counts as progress
+when any of these happened in it:
+
+| Progress | Measured from |
+|---|---|
+| The command printed at least one byte on stdout or stderr | The runtime's pipe readers |
+| Its processes used more than 1 % of one CPU | `utime + stime + cutime + cstime` in each process's `/proc/<pid>/stat` |
+| A process started or ended | The set of pids and start times |
+
+Progress restarts the count. A build or test run doing work uses CPU and starts processes; a hung
+one uses almost none and starts nothing.
+
+What is written:
+
+| Event | Trace line |
+|---|---|
+| No progress for `shell_stall_secs` | `shell_stalled` with `action: "noted"`, each process with its state and the kernel function it waits in, read from `/proc/<pid>/wchan` |
+| Progress after a noted stall | `shell_stalled` with `action: "resumed"`. A later stall is noted again |
+| No progress for `shell_stall_stop_secs` | `SIGKILL` to the command's process group and to each of its processes outside it, then `shell_stalled` with `action: "stopped"` |
+
+A stopped command is recorded as stalled wherever its end is reported:
+
+| Command | Record |
+|---|---|
+| A foreground shell call | `stopped: "stalled"` and exit code `137` on its [`shell`](observability-schemas.md#shell) line. The tool result the model reads ends with a line saying the runtime stopped the command because it made no progress for `N` s, naming `lifecycle.shell_stall_stop_secs` |
+| A command moved to the background | `stopped: "stalled"` on its [`shell_completed`](observability-schemas.md#shell-completed) line, `status: "error"`, the same line in its completion, and the state `stalled` from [`background-command`](runtime-provided-tools.md#background-command) |
+| A [`lifecycle.done_check`](#lifecycle-done-check) run | Outcome `stopped`, as a cancelled run is recorded |
+
+Watched and not watched:
+
+| Command | Watched |
+|---|---|
+| A shell tool call, on `transport: http` and `transport: process` | Yes, in the foreground and after it moves to the background |
+| A plan `shell` step | Yes |
+| A `lifecycle.done_check` run | Yes |
+| A program a WASM tool starts through `murmur:process` | No |
+| A `transport: process` harness | No |
+
+A process that leaves both the command's process group and its process tree, such as a daemon
+that forks twice, is not followed. A host can hide wait channels from `mur`: the line then says so
+in `wait_unavailable` and gives the process's state alone.
+
+`/proc` is Linux's. On other hosts both keys are accepted and have no effect, and a session that
+sets them writes one warning to stderr and `logs/bootstrap.log` saying so.
 
 ### `lifecycle.delegation_deadline_secs` { #lifecycle-delegation-deadline-secs }
 

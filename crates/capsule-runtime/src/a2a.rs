@@ -231,6 +231,7 @@ impl JsonRpcResponse {
 
     /// [`Self::into_http_response`], listing `extensions` in [`A2A_EXTENSIONS_HEADER`] when the
     /// response is a `result`. An error echoes nothing: a refused request used no extension.
+    /// Credential values inside the body's strings are masked.
     pub(crate) fn into_http_response_echoing(self, extensions: &[&str]) -> String {
         let echo = if self.error.is_none() {
             extensions_echo(extensions)
@@ -238,6 +239,7 @@ impl JsonRpcResponse {
             String::new()
         };
         let body = serde_json::to_string(&self).unwrap_or_else(|_| "{}".to_string());
+        let body = crate::secret_mask::mask_json_line(&body);
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{echo}\r\n{}",
             body.len(),
@@ -2234,6 +2236,26 @@ pub(crate) const SOURCE_DETACHED_LOST: &str = "detached_lost";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The JSON-RPC response body is masked inside its strings, and `content-length` counts the
+    /// masked body.
+    #[test]
+    fn a_json_rpc_response_masks_a_credential_in_its_body() {
+        let value = crate::secret_mask::registered_test_value("jsonrpc");
+        let response = JsonRpcResponse::ok(
+            Value::from(1),
+            serde_json::json!({"text": format!("echo {value}")}),
+        )
+        .into_http_response();
+        assert!(!response.contains(&value), "{response}");
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.contains(&format!("content-length: {}", body.len())),
+            "{head}"
+        );
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["result"]["text"], "echo [redacted]");
+    }
 
     fn make_registry() -> TaskRegistry {
         TaskRegistry::new(1, TaskAcceptance::Single)

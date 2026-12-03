@@ -1,6 +1,6 @@
 //! The runtime-provided `background-command` tool: the state of a shell command that was moved
-//! to the background, a wait for it, or a stop of it, named by the work id its shell call
-//! returned.
+//! to the background, a wait for it, a page of its log, or a stop of it, named by the work id its
+//! shell call returned.
 //!
 //! The commands themselves are kept by [`crate::detached::DetachedRegistry`]; this module holds
 //! what the model reads: the description, the input schema, the input parser and the result.
@@ -16,7 +16,9 @@ use crate::{
 /// The runtime-provided tool an agent capsule has when it can run a shell command.
 pub const BACKGROUND_COMMAND_TOOL: &str = "background-command";
 
-/// The longest one `wait` blocks, in seconds, and what it blocks for when `wait_secs` is absent.
+/// The longest one `wait` blocks, in seconds, and what it blocks for when `wait_secs` is absent,
+/// for a call that does not arrive through the process-transport tool bridge. A bridged call's
+/// cap is the bridged call bound instead; see [`wait_cap`].
 pub const MAX_WAIT_SECS: u64 = 600;
 
 /// How long `stop` waits after `SIGTERM` before it sends `SIGKILL`.
@@ -26,16 +28,24 @@ pub(crate) const STOP_TERM_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const STOP_KILL_WAIT: Duration = Duration::from_secs(3);
 
 /// `background-command`'s input schema.
-pub const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"operation":{"type":"string","enum":["status","wait","stop"]},"work_id":{"type":"string"},"wait_secs":{"type":"integer","minimum":0}},"required":["operation","work_id"]}"#;
+pub const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"operation":{"type":"string","enum":["status","wait","output","stop"]},"work_id":{"type":"string"},"wait_secs":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0}},"required":["operation","work_id"]}"#;
 
-/// `background-command`'s description, the same on both transports, for what the capsule has:
-/// `shell`, shell commands demoted on a clock, and `code_mode_tool`, the code mode tool whose calls
-/// can be moved to the background. A capsule with shell demotion alone is described by
-/// [`shell_description`].
-pub fn description(shell: bool, code_mode_tool: Option<&str>) -> String {
+/// The longest one `wait` blocks: `bridged_call_limit` for a call the process-transport tool
+/// bridge serves, whose harness gives up on a call that takes longer, and [`MAX_WAIT_SECS`]
+/// otherwise.
+pub fn wait_cap(bridged_call_limit: Option<Duration>) -> Duration {
+    bridged_call_limit.unwrap_or(Duration::from_secs(MAX_WAIT_SECS))
+}
+
+/// `background-command`'s description for what the capsule has: `shell`, shell commands that can
+/// be moved to the background, and `code_mode_tool`, the code mode tool whose calls can be.
+/// `wait_cap` is [`wait_cap`]'s value for the session: the bridged call bound on
+/// `transport: process`, [`MAX_WAIT_SECS`] on `transport: http`. A capsule with shell demotion
+/// alone is described by [`shell_description`].
+pub fn description(shell: bool, code_mode_tool: Option<&str>, wait_cap: Duration) -> String {
     match (shell, code_mode_tool) {
-        (_, None) => shell_description(),
-        (false, Some(tool)) => code_mode_description(tool),
+        (_, None) => shell_description(wait_cap),
+        (false, Some(tool)) => code_mode_description(tool, wait_cap),
         (true, Some(tool)) => format!(
             "{} It also reports on, waits for, or stops a call to the '{tool}' tool that was \
              moved to the background, named by the work id that call returned: `wait` returns \
@@ -43,46 +53,54 @@ pub fn description(shell: bool, code_mode_tool: Option<&str>) -> String {
              which stops the call; every value the instance holds is lost, and the next call to \
              '{tool}' starts a new instance. For such a call each operation returns its state \
              (running, finished or stopped), the seconds since it started and, once finished, \
-             the call's own status and result; a call still running at the session's end is \
-             stopped.",
-            shell_description()
+             the call's own status and result; `output` reads a shell command's log and is \
+             refused for such a call; a call still running at the session's end is stopped.",
+            shell_description(wait_cap)
         ),
     }
 }
 
 /// The description of a capsule whose calls to the code mode tool `tool` can be moved to the
 /// background, and which demotes no shell command.
-fn code_mode_description(tool: &str) -> String {
+fn code_mode_description(tool: &str, wait_cap: Duration) -> String {
+    let cap = wait_cap.as_secs();
     format!(
         "Reports on, waits for, or stops a call to the '{tool}' tool that was moved to the \
          background, named by the work id ({WORK_ID_PREFIX}…) that call returned. `operation` is \
-         `status`, `wait` or `stop`. `status` returns at once. `wait` returns once the call \
-         finishes or after `wait_secs` seconds, whichever is first; `wait_secs` defaults to \
-         {MAX_WAIT_SECS}, which is also the most it can be. `stop` ends the code mode instance \
-         the call runs in, which stops the call; every value the instance holds is lost, and the \
-         next call to '{tool}' starts a new instance. Each operation returns the call's state \
-         (running, finished or stopped) and the seconds since it started; a finished call's \
-         status and result follow. A work id is valid for the rest of the session that issued \
-         it; a call still running at the session's end is stopped."
+         `status`, `wait` or `stop`; `output` reads a shell command's log and is refused for such \
+         a call. `status` returns at once. `wait` returns once the call finishes or after \
+         `wait_secs` seconds, whichever is first; `wait_secs` defaults to {cap}, which is also \
+         the most it can be. `stop` ends the code mode instance the call runs in, which stops \
+         the call; every value the instance holds is lost, and the next call to '{tool}' starts \
+         a new instance. Each operation returns the call's state (running, finished or stopped) \
+         and the seconds since it started; a finished call's status and result follow. A work \
+         id is valid for the rest of the session that issued it; a call still running at the \
+         session's end is stopped."
     )
 }
 
-/// The description of a capsule whose shell commands are demoted on a clock and which has no
-/// code mode tool.
-fn shell_description() -> String {
+/// The description of a capsule whose shell commands can be moved to the background and which
+/// has no code mode tool.
+fn shell_description(wait_cap: Duration) -> String {
     format!(
-        "Reports on, waits for, or stops a shell command that was moved to the background, named \
-         by the work id ({WORK_ID_PREFIX}…) its shell call returned. `operation` is `status`, \
-         `wait` or `stop`. `status` returns at once. `wait` returns once the command exits or \
-         after `wait_secs` seconds, whichever is first; `wait_secs` defaults to {MAX_WAIT_SECS}, \
-         which is also the most it can be. `stop` sends SIGTERM to the command and every process \
-         in its process group, SIGKILL {term} seconds later to any still running, and returns \
-         once the command has exited; a process that left the group is not reached and ends \
-         with the session. Each operation returns the command's state (running, exited or \
-         stopped), its exit code once it has one, the seconds since it started, and the last \
-         {MAX_SHELL_OUTPUT_BYTES} bytes of its combined stdout and stderr, with the path of the \
-         file in the session's records that holds all of it. A work id is valid for the rest of \
-         the session that issued it; a command still running at the session's end is killed.",
+        "Reports on, waits for, reads the log of, or stops a shell command that was moved to the \
+         background, named by the work id ({WORK_ID_PREFIX}…) its shell call returned. \
+         `operation` is `status`, `wait`, `output` or `stop`. `status` returns at once. `wait` \
+         returns once the command exits or after `wait_secs` seconds, whichever is first; \
+         `wait_secs` defaults to {cap}, which is also the most it can be, and a `wait` that \
+         returns with the command still running can be made again. `output` returns at most \
+         {MAX_SHELL_OUTPUT_BYTES} bytes of the command's log from byte `offset` (default 0), \
+         ending on a whole UTF-8 character, with `output_bytes`, the log's length, and \
+         `next_offset`, where the next page starts. `stop` sends SIGTERM to the command and every \
+         process in its process group, SIGKILL {term} seconds later to any still running, and \
+         returns once the command has exited; a process that left the group is not reached and \
+         ends with the session. `status`, `wait` and `stop` return the command's state \
+         (running, exited or stopped), its exit code once it has one, the seconds since it \
+         started, and the last {MAX_SHELL_OUTPUT_BYTES} bytes of its combined stdout and stderr, \
+         with the path of the file in the session's records that holds all of it. A work id is \
+         valid for the rest of the session that issued it; a command still running at the \
+         session's end is killed.",
+        cap = wait_cap.as_secs(),
         term = STOP_TERM_GRACE.as_secs(),
     )
 }
@@ -92,16 +110,19 @@ fn shell_description() -> String {
 pub(crate) enum Operation {
     Status,
     Wait,
+    /// A page of a shell command's log, from [`Request::offset`].
+    Output,
     Stop,
 }
 
 impl Operation {
-    const ALL: [Self; 3] = [Self::Status, Self::Wait, Self::Stop];
+    const ALL: [Self; 4] = [Self::Status, Self::Wait, Self::Output, Self::Stop];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Status => "status",
             Self::Wait => "wait",
+            Self::Output => "output",
             Self::Stop => "stop",
         }
     }
@@ -114,6 +135,8 @@ pub(crate) struct Request {
     pub work_id: String,
     /// Read only by [`Operation::Wait`].
     pub wait_secs: Option<u64>,
+    /// Read only by [`Operation::Output`]: the log byte the page starts at, `0` when absent.
+    pub offset: Option<u64>,
 }
 
 /// The accepted operations, as a refusal names them.
@@ -173,10 +196,20 @@ pub(crate) fn parse_request(
             )
         })?),
     };
+    let offset = match args.get("offset") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            format!(
+                "'{BACKGROUND_COMMAND_TOOL}' got `offset` {value}; `offset` is a whole number of \
+                 bytes, 0 or more"
+            )
+        })?),
+    };
     Ok(Request {
         operation,
         work_id,
         wait_secs,
+        offset,
     })
 }
 
@@ -200,10 +233,106 @@ pub(crate) fn not_available() -> String {
     format!("'{BACKGROUND_COMMAND_TOOL}': background commands are not available in this session")
 }
 
-/// How long a `wait` blocks: `wait_secs`, at most [`MAX_WAIT_SECS`], which is also what an
+/// The refusal for `output` on a code mode work id.
+pub(crate) fn output_is_for_shell_commands(work_id: &str) -> String {
+    format!(
+        "'{BACKGROUND_COMMAND_TOOL}': `output` reads a shell command's log, and `{work_id}` names \
+         a call to the code mode tool, which has none"
+    )
+}
+
+/// How long a `wait` blocks: `wait_secs`, at most `cap` ([`wait_cap`]), which is also what an
 /// absent `wait_secs` gives.
-pub fn effective_wait(wait_secs: Option<u64>) -> Duration {
-    Duration::from_secs(wait_secs.unwrap_or(MAX_WAIT_SECS).min(MAX_WAIT_SECS))
+pub fn effective_wait(wait_secs: Option<u64>, cap: Duration) -> Duration {
+    match wait_secs {
+        Some(secs) => Duration::from_secs(secs).min(cap),
+        None => cap,
+    }
+}
+
+/// How many bytes of `window`, a stretch of a log read from a page's first byte, the page keeps:
+/// all of them, less a UTF-8 character the window cuts short at its end, so the next page starts
+/// on that character's first byte. A window that is nothing but one cut character is kept whole,
+/// so a page always moves the offset forward.
+pub(crate) fn utf8_page_len(window: &[u8]) -> usize {
+    let len = window.len();
+    // The last character starts within its last four bytes: skip back over continuation bytes.
+    let Some(start) = (len.saturating_sub(4)..len)
+        .rev()
+        .find(|index| window[*index] & 0b1100_0000 != 0b1000_0000)
+    else {
+        return len;
+    };
+    let lead = window[start];
+    let width = match lead {
+        byte if byte & 0b1000_0000 == 0 => 1,
+        byte if byte & 0b1110_0000 == 0b1100_0000 => 2,
+        byte if byte & 0b1111_0000 == 0b1110_0000 => 3,
+        byte if byte & 0b1111_1000 == 0b1111_0000 => 4,
+        _ => 1,
+    };
+    if len - start >= width || start == 0 {
+        len
+    } else {
+        start
+    }
+}
+
+/// One page of a shell command's log, as `output` reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct OutputPage<'a> {
+    pub work_id: &'a str,
+    pub state: CommandState,
+    /// The log's absolute path.
+    pub output_path: &'a str,
+    /// The log's length when it was read.
+    pub output_bytes: u64,
+    /// The byte the page starts at, as asked.
+    pub offset: u64,
+    /// The page's bytes, already cut by [`utf8_page_len`].
+    pub page: &'a [u8],
+}
+
+/// The tool result for an `output` call.
+///
+/// The lines are `work_id`, `state`, `output` (the log's path), `output_bytes` (its length),
+/// `offset` and `next_offset`, then a blank line and the page; an empty page adds neither. An
+/// `offset` at or past the end gives an empty page whose `next_offset` is `output_bytes`.
+pub(crate) fn render_output_page(page: &OutputPage<'_>) -> ToolResult {
+    let next_offset = if page.page.is_empty() {
+        page.output_bytes
+    } else {
+        page.offset + page.page.len() as u64
+    };
+    let mut data = [
+        format!("work_id: {}", page.work_id),
+        format!("state: {}", page.state.as_str()),
+        format!("output: {}", page.output_path),
+        format!("output_bytes: {}", page.output_bytes),
+        format!("offset: {}", page.offset),
+        format!("next_offset: {next_offset}"),
+    ]
+    .join("\n");
+    if !page.page.is_empty() {
+        data.push_str("\n\n");
+        data.push_str(&String::from_utf8_lossy(page.page));
+    }
+    ToolResult {
+        status: Status::Passed,
+        summary: Some(format!(
+            "{} log bytes {}..{next_offset} of {}",
+            page.work_id, page.offset, page.output_bytes
+        )),
+        data: Some(data),
+        data_path: None,
+        truncated: next_offset < page.output_bytes,
+        metadata: vec![
+            ("work_id".to_string(), page.work_id.to_string()),
+            ("state".to_string(), page.state.as_str().to_string()),
+            ("next_offset".to_string(), next_offset.to_string()),
+        ],
+        attachments: Vec::new(),
+    }
 }
 
 /// The tool result for `snapshot`, and the runtime note that goes after the fence.
@@ -214,8 +343,8 @@ pub fn effective_wait(wait_secs: Option<u64>) -> Duration {
 /// is not among them: the work id names it, and the tool call that started it holds it.
 ///
 /// `waited` is the time a `wait` blocked, and `None` for the other operations. A found command is
-/// `Passed` whatever its exit code. The note carries an attributed resource limit and the output
-/// holders a foreground call would report, and is `None` when there is neither.
+/// `Passed` whatever its exit code. The note carries a stall stop, an attributed resource limit
+/// and the output holders a foreground call would report, and is `None` when there is none.
 pub(crate) fn render(
     snapshot: &CommandSnapshot,
     waited: Option<Duration>,
@@ -240,6 +369,11 @@ pub(crate) fn render(
             lines.push(format!("wait_error: {error}"));
         }
         metadata.push(("exit_code".to_string(), completion.exit_code.to_string()));
+        notes.extend(
+            completion
+                .stalled_after_secs
+                .map(crate::stall_watch::stall_stop_line),
+        );
         notes.extend(
             completion
                 .resource_limit
@@ -408,24 +542,50 @@ mod tests {
 
     use serde_json::json;
 
-    /// The text a capsule with shell demotion and no code mode is offered, byte for byte.
+    const HTTP_CAP: Duration = Duration::from_secs(MAX_WAIT_SECS);
+
+    /// The text an http capsule with shell demotion and no code mode is offered, byte for byte.
     const SHELL_ONLY_DESCRIPTION: &str =
-        "Reports on, waits for, or stops a shell command that was \
-        moved to the background, named by the work id (wrk_…) its shell call returned. \
-        `operation` is `status`, `wait` or `stop`. `status` returns at once. `wait` returns once \
-        the command exits or after `wait_secs` seconds, whichever is first; `wait_secs` defaults \
-        to 600, which is also the most it can be. `stop` sends SIGTERM to the command and every \
-        process in its process group, SIGKILL 2 seconds later to any still running, and returns \
-        once the command has exited; a process that left the group is not reached and ends with \
-        the session. Each operation returns the command's state (running, exited or stopped), \
-        its exit code once it has one, the seconds since it started, and the last 16384 bytes of \
-        its combined stdout and stderr, with the path of the file in the session's records that \
-        holds all of it. A work id is valid for the rest of the session that issued it; a \
-        command still running at the session's end is killed.";
+        "Reports on, waits for, reads the log of, or stops a shell \
+        command that was moved to the background, named by the work id (wrk_…) its shell call \
+        returned. `operation` is `status`, `wait`, `output` or `stop`. `status` returns at once. \
+        `wait` returns once the command exits or after `wait_secs` seconds, whichever is first; \
+        `wait_secs` defaults to 600, which is also the most it can be, and a `wait` that returns \
+        with the command still running can be made again. `output` returns at most 16384 bytes \
+        of the command's log from byte `offset` (default 0), ending on a whole UTF-8 character, \
+        with `output_bytes`, the log's length, and `next_offset`, where the next page starts. \
+        `stop` sends SIGTERM to the command and every process in its process group, SIGKILL 2 \
+        seconds later to any still running, and returns once the command has exited; a process \
+        that left the group is not reached and ends with the session. `status`, `wait` and \
+        `stop` return the command's state (running, exited or stopped), its exit code once it \
+        has one, the seconds since it started, and the last 16384 bytes of its combined stdout \
+        and stderr, with the path of the file in the session's records that holds all of it. A \
+        work id is valid for the rest of the session that issued it; a command still running at \
+        the session's end is killed.";
 
     #[test]
-    fn background_command_shell_only_description_is_unchanged() {
-        assert_eq!(description(true, None), SHELL_ONLY_DESCRIPTION);
+    fn background_command_shell_only_description_is_pinned() {
+        assert_eq!(description(true, None, HTTP_CAP), SHELL_ONLY_DESCRIPTION);
+    }
+
+    /// On `transport: process` the bridged call bound is both the default and the longest wait,
+    /// and every other sentence is the http text's.
+    #[test]
+    fn background_command_process_description_states_the_bound_as_the_wait_cap() {
+        let process = description(true, None, Duration::from_secs(45));
+        assert!(
+            process.contains("`wait_secs` defaults to 45, which is also the most it can be"),
+            "{process}"
+        );
+        assert_eq!(
+            process.replace("defaults to 45,", "defaults to 600,"),
+            SHELL_ONLY_DESCRIPTION
+        );
+        let code_mode = description(false, Some("counter-tool"), Duration::from_secs(2));
+        assert!(
+            code_mode.contains("`wait_secs` defaults to 2,"),
+            "{code_mode}"
+        );
     }
 
     #[test]
@@ -444,8 +604,8 @@ mod tests {
     /// call, and nothing about when or why to use it.
     #[test]
     fn background_command_code_mode_descriptions_state_facts_only() {
-        let code_mode = description(false, Some("counter-tool"));
-        let combined = description(true, Some("counter-tool"));
+        let code_mode = description(false, Some("counter-tool"), HTTP_CAP);
+        let combined = description(true, Some("counter-tool"), HTTP_CAP);
         assert!(combined.starts_with(SHELL_ONLY_DESCRIPTION), "{combined}");
         for text in [&code_mode, &combined] {
             for fact in [
@@ -454,6 +614,7 @@ mod tests {
                 "every value the instance holds is lost",
                 "starts a new instance",
                 "running, finished or stopped",
+                "`output` reads a shell command's log",
             ] {
                 assert!(text.contains(fact), "{fact} missing: {text}");
             }
@@ -541,10 +702,13 @@ mod tests {
     /// why to use it.
     #[test]
     fn the_description_states_operations_and_limits_only() {
-        let description = description(true, None);
+        let description = description(true, None, HTTP_CAP);
         for fact in [
             "`status`",
             "`wait`",
+            "`output`",
+            "`offset`",
+            "`next_offset`",
             "`stop`",
             "wrk_",
             "600",
@@ -564,24 +728,38 @@ mod tests {
         }
     }
 
-    /// The schema parses, offers the three operations and requires `operation` and `work_id`.
+    /// The schema parses, offers the four operations, requires `operation` and `work_id`, and
+    /// takes `wait_secs` and `offset` as optional whole numbers.
     #[test]
-    fn the_input_schema_names_the_three_operations() {
+    fn the_input_schema_names_the_four_operations() {
         let schema: serde_json::Value = serde_json::from_str(INPUT_SCHEMA).unwrap();
         assert_eq!(
             schema["properties"]["operation"]["enum"],
-            json!(["status", "wait", "stop"])
+            json!(["status", "wait", "output", "stop"])
         );
         assert_eq!(schema["required"], json!(["operation", "work_id"]));
         assert_eq!(schema["properties"]["wait_secs"]["minimum"], json!(0));
+        assert_eq!(schema["properties"]["offset"]["type"], json!("integer"));
+        assert_eq!(schema["properties"]["offset"]["minimum"], json!(0));
     }
 
     #[test]
     fn wait_secs_is_capped_at_the_runtime_limit() {
-        assert_eq!(effective_wait(None), Duration::from_secs(600));
-        assert_eq!(effective_wait(Some(0)), Duration::ZERO);
-        assert_eq!(effective_wait(Some(30)), Duration::from_secs(30));
-        assert_eq!(effective_wait(Some(100_000)), Duration::from_secs(600));
+        let cap = wait_cap(None);
+        assert_eq!(cap, Duration::from_secs(600));
+        assert_eq!(effective_wait(None, cap), Duration::from_secs(600));
+        assert_eq!(effective_wait(Some(0), cap), Duration::ZERO);
+        assert_eq!(effective_wait(Some(30), cap), Duration::from_secs(30));
+        assert_eq!(effective_wait(Some(100_000), cap), Duration::from_secs(600));
+    }
+
+    /// A bridged call's wait is capped at the bridged call bound, which is also its default.
+    #[test]
+    fn wait_secs_on_the_bridge_is_capped_at_the_call_bound() {
+        let cap = wait_cap(Some(Duration::from_secs(2)));
+        assert_eq!(effective_wait(None, cap), Duration::from_secs(2));
+        assert_eq!(effective_wait(Some(600), cap), Duration::from_secs(2));
+        assert_eq!(effective_wait(Some(1), cap), Duration::from_secs(1));
     }
 
     fn parse(args: serde_json::Value) -> Result<Request, String> {
@@ -596,6 +774,16 @@ mod tests {
                 operation: Operation::Wait,
                 work_id: "wrk_0a1b".to_string(),
                 wait_secs: Some(5),
+                offset: None,
+            })
+        );
+        assert_eq!(
+            parse(json!({"operation": "output", "work_id": "wrk_0a1b", "offset": 16384})),
+            Ok(Request {
+                operation: Operation::Output,
+                work_id: "wrk_0a1b".to_string(),
+                wait_secs: None,
+                offset: Some(16_384),
             })
         );
         let refused = |args: serde_json::Value| parse(args).unwrap_err();
@@ -613,12 +801,87 @@ mod tests {
         assert!(missing.contains("`work_id`"), "{missing}");
         let restart = refused(json!({"operation": "restart", "work_id": "wrk_0a1b"}));
         assert!(
-            restart.contains("\"restart\"") && restart.contains("`status`, `wait`, `stop`"),
+            restart.contains("\"restart\"")
+                && restart.contains("`status`, `wait`, `output`, `stop`"),
             "{restart}"
         );
         let negative =
             refused(json!({"operation": "wait", "work_id": "wrk_0a1b", "wait_secs": -1}));
         assert!(negative.contains("-1"), "{negative}");
+        let offset = refused(json!({"operation": "output", "work_id": "wrk_0a1b", "offset": -5}));
+        assert!(offset.contains("`offset` -5"), "{offset}");
+    }
+
+    /// Paging a log of multi-byte characters along `next_offset` with a window that cuts
+    /// characters at every size gives pages that each decode whole and that together are the log,
+    /// byte for byte.
+    #[test]
+    fn background_command_output_pages_never_split_a_character_and_lose_no_byte() {
+        let log: Vec<u8> = "aé€😀b".repeat(3_000).into_bytes();
+        for window in [1usize, 2, 3, 4, 5, 7, 16_384] {
+            let mut offset = 0usize;
+            let mut joined = Vec::new();
+            let mut pages = 0;
+            while offset < log.len() {
+                let end = (offset + window).min(log.len());
+                let take = utf8_page_len(&log[offset..end]);
+                assert!(take > 0, "no progress at {offset} with window {window}");
+                let page = &log[offset..offset + take];
+                if window >= 4 {
+                    assert!(std::str::from_utf8(page).is_ok(), "split at {offset}");
+                }
+                joined.extend_from_slice(page);
+                offset += take;
+                pages += 1;
+            }
+            assert_eq!(joined, log, "window {window}");
+            assert!(pages >= log.len() / window.max(1) / 2, "window {window}");
+        }
+        // A window ending inside `😀` stops before it.
+        let emoji = "ab😀".as_bytes();
+        assert_eq!(utf8_page_len(&emoji[..4]), 2);
+        assert_eq!(utf8_page_len(emoji), emoji.len());
+        // Bytes that are no character at all still move the page forward.
+        assert_eq!(utf8_page_len(&[0xF0]), 1);
+        assert_eq!(utf8_page_len(&[0x80, 0x80]), 2);
+    }
+
+    /// An `output` result names the log, its length and the next offset, then the page; an offset
+    /// past the end gives an empty page whose next offset is the log's length.
+    #[test]
+    fn background_command_output_renders_its_lines_and_page() {
+        let result = render_output_page(&OutputPage {
+            work_id: "wrk_0a1b",
+            state: CommandState::Running,
+            output_path: "/records/logs/wrk_0a1b.log",
+            output_bytes: 100,
+            offset: 10,
+            page: b"hello",
+        });
+        assert_eq!(
+            result.data.as_deref(),
+            Some(
+                "work_id: wrk_0a1b\nstate: running\noutput: /records/logs/wrk_0a1b.log\n\
+                 output_bytes: 100\noffset: 10\nnext_offset: 15\n\nhello"
+            )
+        );
+        assert!(matches!(result.status, Status::Passed));
+        let past = render_output_page(&OutputPage {
+            work_id: "wrk_0a1b",
+            state: CommandState::Exited,
+            output_path: "/records/logs/wrk_0a1b.log",
+            output_bytes: 100,
+            offset: 500,
+            page: b"",
+        });
+        assert_eq!(
+            past.data.as_deref(),
+            Some(
+                "work_id: wrk_0a1b\nstate: exited\noutput: /records/logs/wrk_0a1b.log\n\
+                 output_bytes: 100\noffset: 500\nnext_offset: 100"
+            )
+        );
+        assert!(output_is_for_shell_commands("wrk_0a").contains("shell command's log"));
     }
 
     fn snapshot(tail: &[u8], output_bytes: u64) -> CommandSnapshot {
@@ -672,6 +935,7 @@ mod tests {
                     None,
                 ),
                 error: None,
+                stalled_after_secs: None,
             }),
             ..snapshot(b"tick 1\n", 7)
         }

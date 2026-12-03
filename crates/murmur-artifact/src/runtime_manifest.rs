@@ -72,6 +72,18 @@ pub struct LifecycleConfig {
     /// hands the turn a handle, keeps running, and reports back later as a `completion`-origin
     /// task. `0` demotes at the first poll after the spawn, so effectively every command detaches.
     pub shell_grace_secs: Option<u64>,
+    /// How long a shell command may go without progress before the session's trace records it as
+    /// stalled. `None` when not declared: no command is watched and nothing about stalls is
+    /// written. With a value, each shell command the capsule runs is sampled from `/proc`; one
+    /// that prints nothing, uses under 1 % of a CPU and starts or ends no process for this long
+    /// gets a `shell_stalled` line naming its processes and what each waits on. Never `0`.
+    /// Linux only: elsewhere the key is accepted and has no effect.
+    pub shell_stall_secs: Option<u64>,
+    /// How long a command may stay stalled, counted from its last progress, before the runtime
+    /// kills it with its processes and records it as stopped `"stalled"`. `None` when not
+    /// declared: a stalled command is only noted. Requires [`Self::shell_stall_secs`] and must be
+    /// greater than it.
+    pub shell_stall_stop_secs: Option<u64>,
     /// The single bound on a delegation, covering both waits one can have: how long a sub-capsule
     /// started by `delegate-task` is watched, and how long a plan `capsule` step waits for its
     /// answer. Defaults to 600 seconds. Absent is a ceiling rather than an absence: a capsule that
@@ -189,6 +201,8 @@ impl Default for LifecycleConfig {
             conversation_declared: false,
             max_task_reopens: 1,
             shell_grace_secs: None,
+            shell_stall_secs: None,
+            shell_stall_stop_secs: None,
             delegation_deadline_secs: 600,
             deadline_notice_secs: None,
             keep_working: None,
@@ -2255,6 +2269,28 @@ pub enum RuntimeManifestError {
         MANIFEST_FILENAME
     )]
     QueueWithoutRoom,
+    /// `lifecycle.shell_stall_secs` or `lifecycle.shell_stall_stop_secs` set to `0`.
+    #[error(
+        "{}: invalid lifecycle config for 'lifecycle.{field}': 0 is not a duration; declare at \
+         least 1 second, or leave the key out to watch no command",
+        MANIFEST_FILENAME
+    )]
+    ShellStallZero { field: &'static str },
+    /// `lifecycle.shell_stall_stop_secs` without `lifecycle.shell_stall_secs`.
+    #[error(
+        "{}: invalid lifecycle config for 'lifecycle.shell_stall_stop_secs': it needs \
+         lifecycle.shell_stall_secs, which decides when a command counts as stalled",
+        MANIFEST_FILENAME
+    )]
+    ShellStallStopWithoutStall,
+    /// `lifecycle.shell_stall_stop_secs` not greater than `lifecycle.shell_stall_secs`.
+    #[error(
+        "{}: invalid lifecycle config for 'lifecycle.shell_stall_stop_secs': {stop_secs} must be \
+         greater than lifecycle.shell_stall_secs ({stall_secs}), so a stall is noted before the \
+         command is stopped",
+        MANIFEST_FILENAME
+    )]
+    ShellStallStopNotAfterStall { stall_secs: u64, stop_secs: u64 },
     /// A top-level `mur_version` key, whatever its value. The message names the replacement so a
     /// surface that prints only the message still points at it.
     #[error(
@@ -2494,6 +2530,10 @@ struct RawLifecycleConfig {
     max_task_reopens: Option<u32>,
     #[serde(default)]
     shell_grace_secs: Option<u64>,
+    #[serde(default)]
+    shell_stall_secs: Option<u64>,
+    #[serde(default)]
+    shell_stall_stop_secs: Option<u64>,
     #[serde(default)]
     delegation_deadline_secs: Option<u64>,
     #[serde(default)]
@@ -3318,6 +3358,35 @@ fn parse_done_check(
     })
 }
 
+/// Refuses a `lifecycle.shell_stall_secs` / `lifecycle.shell_stall_stop_secs` pair that cannot
+/// describe a watch: a `0`, a stop with no stall, or a stop that would come before the stall is
+/// noted.
+fn check_shell_stall(
+    stall_secs: Option<u64>,
+    stop_secs: Option<u64>,
+) -> Result<(), RuntimeManifestError> {
+    if stall_secs == Some(0) {
+        return Err(RuntimeManifestError::ShellStallZero {
+            field: "shell_stall_secs",
+        });
+    }
+    if stop_secs == Some(0) {
+        return Err(RuntimeManifestError::ShellStallZero {
+            field: "shell_stall_stop_secs",
+        });
+    }
+    match (stall_secs, stop_secs) {
+        (None, Some(_)) => Err(RuntimeManifestError::ShellStallStopWithoutStall),
+        (Some(stall_secs), Some(stop_secs)) if stop_secs <= stall_secs => {
+            Err(RuntimeManifestError::ShellStallStopNotAfterStall {
+                stall_secs,
+                stop_secs,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 impl RawBlock for RawLifecycleConfig {
     const KNOWN_KEYS: &'static [&'static str] = &[
         "task_acceptance",
@@ -3327,6 +3396,8 @@ impl RawBlock for RawLifecycleConfig {
         "conversation",
         "max_task_reopens",
         "shell_grace_secs",
+        "shell_stall_secs",
+        "shell_stall_stop_secs",
         "delegation_deadline_secs",
         "deadline_notice_secs",
         "keep_working",
@@ -4490,6 +4561,8 @@ impl RuntimeManifest {
                     conversation_mode: raw_lc.conversation.unwrap_or(defaults.conversation_mode),
                     max_task_reopens: raw_lc.max_task_reopens.unwrap_or(defaults.max_task_reopens),
                     shell_grace_secs: raw_lc.shell_grace_secs,
+                    shell_stall_secs: raw_lc.shell_stall_secs,
+                    shell_stall_stop_secs: raw_lc.shell_stall_stop_secs,
                     delegation_deadline_secs: raw_lc
                         .delegation_deadline_secs
                         .unwrap_or(defaults.delegation_deadline_secs),
@@ -4506,11 +4579,11 @@ impl RuntimeManifest {
                         })
                         .transpose()?,
                 };
-                if lifecycle.queue_has_room() {
-                    Ok(lifecycle)
-                } else {
-                    Err(RuntimeManifestError::QueueWithoutRoom)
+                if !lifecycle.queue_has_room() {
+                    return Err(RuntimeManifestError::QueueWithoutRoom);
                 }
+                check_shell_stall(lifecycle.shell_stall_secs, lifecycle.shell_stall_stop_secs)?;
+                Ok(lifecycle)
             })
             .transpose()?;
 
@@ -13641,6 +13714,139 @@ context:
     #[test]
     fn lifecycle_deadline_notice_secs_is_a_known_key() {
         assert!(RawLifecycleConfig::KNOWN_KEYS.contains(&"deadline_notice_secs"));
+    }
+
+    fn lifecycle_stall(block: &str) -> Result<RuntimeManifest, RuntimeManifestError> {
+        RuntimeManifest::from_yaml_str(&format!(
+            "name: cap\nversion: 0.0.1\nartifacts: []\nlifecycle:\n{block}"
+        ))
+    }
+
+    #[test]
+    fn lifecycle_shell_stall_keys_lower_the_declared_values() {
+        let lifecycle = lifecycle_stall("  shell_stall_secs: 600\n  shell_stall_stop_secs: 3600\n")
+            .unwrap()
+            .lifecycle
+            .unwrap();
+        assert_eq!(lifecycle.shell_stall_secs, Some(600));
+        assert_eq!(lifecycle.shell_stall_stop_secs, Some(3600));
+        assert_eq!(lifecycle.shell_grace_secs, None);
+
+        let noted_only = lifecycle_stall("  shell_stall_secs: 2\n")
+            .unwrap()
+            .lifecycle
+            .unwrap();
+        assert_eq!(noted_only.shell_stall_secs, Some(2));
+        assert_eq!(noted_only.shell_stall_stop_secs, None);
+    }
+
+    #[test]
+    fn lifecycle_shell_stall_keys_are_unset_by_default() {
+        assert_eq!(LifecycleConfig::default().shell_stall_secs, None);
+        assert_eq!(LifecycleConfig::default().shell_stall_stop_secs, None);
+        let without_key = lifecycle_stall("  queue_depth: 3\n")
+            .unwrap()
+            .lifecycle
+            .unwrap();
+        assert_eq!(without_key.shell_stall_secs, None);
+        assert_eq!(without_key.shell_stall_stop_secs, None);
+        let without_block =
+            RuntimeManifest::from_yaml_str("name: cap\nversion: 0.0.1\nartifacts: []\n").unwrap();
+        assert_eq!(without_block.effective_lifecycle().shell_stall_secs, None);
+        assert_eq!(
+            without_block.effective_lifecycle().shell_stall_stop_secs,
+            None
+        );
+    }
+
+    #[test]
+    fn lifecycle_shell_stall_keys_are_known_keys() {
+        assert!(RawLifecycleConfig::KNOWN_KEYS.contains(&"shell_stall_secs"));
+        assert!(RawLifecycleConfig::KNOWN_KEYS.contains(&"shell_stall_stop_secs"));
+        assert!(unknown_keys_of(
+            "name: cap\nversion: 0.1.0\nlifecycle:\n  shell_stall_secs: 5\n  shell_stall_stop_secs: 9\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn lifecycle_shell_stall_secs_zero_is_refused_naming_the_field() {
+        let error = lifecycle_stall("  shell_stall_secs: 0\n").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RuntimeManifestError::ShellStallZero {
+                    field: "shell_stall_secs"
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("lifecycle.shell_stall_secs"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_shell_stall_stop_secs_zero_is_refused_naming_the_field() {
+        let error =
+            lifecycle_stall("  shell_stall_secs: 5\n  shell_stall_stop_secs: 0\n").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RuntimeManifestError::ShellStallZero {
+                    field: "shell_stall_stop_secs"
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("lifecycle.shell_stall_stop_secs"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_shell_stall_stop_secs_without_shell_stall_secs_is_refused() {
+        let error = lifecycle_stall("  shell_stall_stop_secs: 60\n").unwrap_err();
+        assert!(
+            matches!(error, RuntimeManifestError::ShellStallStopWithoutStall),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("lifecycle.shell_stall_stop_secs"),
+            "{message}"
+        );
+        assert!(message.contains("lifecycle.shell_stall_secs"), "{message}");
+    }
+
+    #[test]
+    fn lifecycle_shell_stall_stop_secs_not_after_shell_stall_secs_is_refused() {
+        for block in [
+            "  shell_stall_secs: 60\n  shell_stall_stop_secs: 60\n",
+            "  shell_stall_secs: 60\n  shell_stall_stop_secs: 30\n",
+        ] {
+            let error = lifecycle_stall(block).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RuntimeManifestError::ShellStallStopNotAfterStall { stall_secs: 60, .. }
+                ),
+                "{block}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("lifecycle.shell_stall_stop_secs"),
+                "{message}"
+            );
+            assert!(
+                message.contains("greater than lifecycle.shell_stall_secs (60)"),
+                "{message}"
+            );
+        }
     }
 
     fn lifecycle_with_keep_working(block: &str) -> Result<RuntimeManifest, RuntimeManifestError> {

@@ -2,6 +2,7 @@ pub(crate) mod beta;
 pub(crate) mod build;
 pub(crate) mod build_cache;
 pub(crate) mod cancel;
+pub(crate) mod capsule_class_check;
 pub(crate) mod cgroup;
 pub(crate) mod config_cmd;
 pub(crate) mod control;
@@ -173,6 +174,11 @@ pub(crate) fn runtime_manifest_error_to_cli(error: RuntimeManifestError) -> CliE
         }
         error @ RuntimeManifestError::QueueWithoutRoom => {
             CliError::with_hint(E_MAN_003, error.to_string(), QUEUE_WITHOUT_ROOM_HINT)
+        }
+        error @ (RuntimeManifestError::ShellStallZero { .. }
+        | RuntimeManifestError::ShellStallStopWithoutStall
+        | RuntimeManifestError::ShellStallStopNotAfterStall { .. }) => {
+            CliError::new(E_MAN_003, error.to_string())
         }
         error @ RuntimeManifestError::TopLevelMurVersion => {
             CliError::with_hint(E_MAN_003, error.to_string(), TOP_LEVEL_MUR_VERSION_HINT)
