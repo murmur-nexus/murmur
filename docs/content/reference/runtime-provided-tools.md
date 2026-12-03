@@ -221,20 +221,20 @@ output_shown: last 16384 bytes
 | Line | Value | Present |
 |---|---|---|
 | `work_id` | The work id | Always |
-| `state` | `running`, `exited`, or `stopped` for a command that ended after a `stop` reached it | Always |
+| `state` | `running`; `exited`; `stopped` for a command that ended after a `stop` reached it; `stalled` for one the runtime killed for making no progress for [`lifecycle.shell_stall_stop_secs`](manifest.md#lifecycle-shell-stall-secs) | Always |
 | `elapsed_secs` | Whole seconds from the command's start to now, or to its exit | Always |
 | `waited_secs` | Whole seconds this call waited | `wait` only |
-| `exit_code` | The exit code; `128 + signal` for a signal kill | `exited` and `stopped` |
-| `status` | `ok` for a zero exit with no resource limit and no wait error, `error` otherwise | `exited` and `stopped` |
+| `exit_code` | The exit code; `128 + signal` for a signal kill | `exited`, `stopped` and `stalled` |
+| `status` | `ok` for a zero exit with no resource limit, no stall stop and no wait error, `error` otherwise | `exited`, `stopped` and `stalled` |
 | `wait_error` | A failure in waiting for the command, or in writing its log | When there was one |
 | `output` | The absolute path of the command's log in the session's [records directory](workdir.md#records-directory), which holds all of its output | Always |
 | `output_bytes` | Bytes of output in the log so far | Always |
 | `output_shown` | `all`, or `last 16384 bytes` when the output is longer | Always |
 
-The output, both streams in the order read, follows a blank line. A
+The output, both streams in the order read, follows a blank line. A stall stop, a
 [resource limit](resource-limits.md#which-limit) the command was stopped by, and processes left
 holding its output, are reported in a note after the [untrusted fence](untrusted-fence.md), as on a foreground shell result. A
-stopped command has no resource limit attributed.
+`stopped` or `stalled` command has no resource limit attributed.
 
 ### Reading the log { #background-command-output }
 

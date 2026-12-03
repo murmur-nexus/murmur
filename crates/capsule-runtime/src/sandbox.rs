@@ -2528,6 +2528,11 @@ pub(crate) struct ShellEnforcement {
     /// Either way every descriptor from 3 up is close-on-exec at `execve`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fd_hygiene_fallback: bool,
+    /// `lifecycle.shell_stall_secs` and `lifecycle.shell_stall_stop_secs`, attached once the
+    /// session's trace appender exists. `None` when the capsule sets no `shell_stall_secs`: then
+    /// no command is watched and nothing under `/proc` is read for it. See
+    /// [`crate::stall_watch`].
+    pub(crate) stall_watch: Option<crate::stall_watch::StallWatchConfig>,
 }
 
 /// What a `transport: process` harness is granted beyond every command: the host paths the
@@ -2664,6 +2669,7 @@ impl ShellEnforcement {
             host_paths: policy.host_paths.clone(),
             host_path_read_only_binds,
             fd_hygiene_fallback: false,
+            stall_watch: None,
         })
     }
 
@@ -2997,6 +3003,7 @@ impl ShellEnforcement {
             host_paths: Vec::new(),
             host_path_read_only_binds: Vec::new(),
             fd_hygiene_fallback: false,
+            stall_watch: None,
         }
     }
 
@@ -3007,6 +3014,16 @@ impl ShellEnforcement {
     pub(crate) fn with_test_session_dirs(self) -> Self {
         let base = tempfile::tempdir().unwrap().keep();
         self.with_runtime_dir(test_runtime_dir(&base), None)
+    }
+
+    /// This enforcement watching every shell command it spawns for progress, as `config` says;
+    /// `None` watches nothing.
+    pub(crate) fn with_stall_watch(
+        mut self,
+        config: Option<crate::stall_watch::StallWatchConfig>,
+    ) -> Self {
+        self.stall_watch = config;
+        self
     }
 
     /// Run this enforcement's commands in `session_netns` rather than in a namespace of its own.

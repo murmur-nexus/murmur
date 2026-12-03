@@ -716,6 +716,9 @@ pub(crate) struct ShellDispatchInfo {
     /// names exactly one. Carried alongside `exit_code` rather than folded into it because a
     /// signal-killed process has no exit code to fold it into.
     pub resource_limit: Option<String>,
+    /// `Some("stalled")` when the runtime killed the command under
+    /// `lifecycle.shell_stall_stop_secs`, as the `shell` line's `stopped`; `None` otherwise.
+    pub stopped: Option<&'static str>,
 }
 
 /// What is about to run, resolved by the runtime from the tool name and its input. The hook

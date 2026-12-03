@@ -3802,6 +3802,7 @@ pub(crate) async fn observe_dispatched_call(
                 shell.duration_ms,
                 shell.resource_limit.clone(),
                 call.effect_id,
+                shell.stopped,
             )
             .await
             .map_err(trace_failed)?;

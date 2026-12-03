@@ -1983,3 +1983,134 @@ fn a_call_killed_mid_run_is_reported_unfinished_on_every_resume() {
         );
     }
 }
+
+/// Stages and runs an agent session whose model makes one `bash` call with `command` and then
+/// ends its turn, under `lifecycle`. Returns the scripted server, the home, the records directory
+/// and the trace.
+fn run_one_bash_call(
+    command: &str,
+    lifecycle: &str,
+) -> (ScriptedServer, TempDir, PathBuf, Vec<Value>) {
+    let server = ScriptedServer::start(vec![
+        bash_call("msg_1", "toolu_quiet", command),
+        end_turn("msg_2", "The command ended."),
+    ]);
+    let home = tempfile::tempdir().unwrap();
+    let artifact_dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let driver_artifact = create_driver_artifact(
+        artifact_dir.path(),
+        DRIVER_ANTHROPIC_NAME,
+        &fixture_path("drivers/anthropic/driver/murmur-driver-anthropic.wasm"),
+    );
+    common::publish_local(&home, &driver_artifact).success();
+    let manifest_path = create_agent_project_with_lifecycle(
+        project.path(),
+        &server.endpoint,
+        DRIVER_ANTHROPIC_NAME,
+        &["bash", "sleep"],
+        lifecycle,
+    );
+    let staged = stage_agent_session(&home, project.path(), &manifest_path);
+    fs::write(staged.accessible_workdir.join("task.md"), "Wait a while.").unwrap();
+    let launched = launch_session(staged, |_| {}).expect("agent launch should succeed");
+    let events = trace_events(&launched.records_dir);
+    (server, home, launched.records_dir, events)
+}
+
+/// A command that prints nothing, uses no CPU and starts nothing for `lifecycle.shell_stall_secs`
+/// is named in the session's trace with its processes, hung off the session node, under the task
+/// that ran it, with the command text its `shell` line carries.
+#[test]
+fn a_stalled_shell_command_is_named_in_the_trace() {
+    if common::skip_without_host_support("a_stalled_shell_command_is_named_in_the_trace") {
+        return;
+    }
+    let (_server, home, records_dir, events) =
+        run_one_bash_call("sleep 6", "lifecycle:\n  shell_stall_secs: 2\n");
+
+    let session_start = events_of_type(&events, "session_start");
+    let task_start = events_of_type(&events, "task_start");
+    let shell = events_of_type(&events, "shell");
+    let stalled = events_of_type(&events, "shell_stalled");
+    assert_eq!(shell.len(), 1, "{events:#?}");
+    let noted: Vec<&&Value> = stalled
+        .iter()
+        .filter(|line| line["action"] == "noted")
+        .collect();
+    assert_eq!(noted.len(), 1, "{stalled:#?}");
+    let line = noted[0];
+    eprintln!("shell_stalled line:\n{line}");
+    assert_eq!(line["parent_id"], session_start[0]["event_id"], "{line}");
+    assert_eq!(line["task_id"], task_start[0]["task_id"], "{line}");
+    assert_eq!(line["command"], shell[0]["command"], "{line}");
+    assert_eq!(line["command"], "sleep 6");
+    assert_eq!(line["binary"], shell[0]["binary"], "{line}");
+    assert!(line["quiet_ms"].as_u64().unwrap() >= 2000, "{line}");
+    assert_eq!(line["stall_secs"], 2);
+    assert!(!line["processes"].as_array().unwrap().is_empty(), "{line}");
+    assert!(
+        stalled.iter().all(|line| line["action"] != "stopped"),
+        "{stalled:#?}"
+    );
+    assert_eq!(shell[0]["exit_code"], 0);
+    assert!(shell[0].get("stopped").is_none(), "{}", shell[0]);
+
+    let show = mur_trace(&home, "show", &records_dir);
+    eprintln!("mur trace show:\n{show}");
+    assert!(show.contains("── Stalled commands"), "{show}");
+    assert!(show.contains("noted  "), "{show}");
+    assert!(show.contains(" sleep ("), "{show}");
+}
+
+/// A command still stalled at `lifecycle.shell_stall_stop_secs` is killed: its `shell` line and
+/// the tool result the model reads say it was stopped as stalled, and the session goes on.
+#[test]
+fn a_stalled_shell_command_is_stopped_and_the_model_is_told() {
+    if common::skip_without_host_support("a_stalled_shell_command_is_stopped_and_the_model_is_told")
+    {
+        return;
+    }
+    let (server, _home, _records_dir, events) = run_one_bash_call(
+        "sleep 30",
+        "lifecycle:\n  shell_stall_secs: 1\n  shell_stall_stop_secs: 3\n",
+    );
+
+    let shell = events_of_type(&events, "shell");
+    assert_eq!(shell.len(), 1, "{events:#?}");
+    // The command's own duration, not the test's wall time: staging and compiling the driver
+    // under host load are not the stop's to bound.
+    let duration_ms = shell[0]["duration_ms"].as_u64().unwrap();
+    assert!(
+        duration_ms < 25_000,
+        "the stalled command was not stopped: {}",
+        shell[0]
+    );
+    assert_eq!(shell[0]["exit_code"], 137, "{}", shell[0]);
+    assert_eq!(shell[0]["stopped"], "stalled", "{}", shell[0]);
+    assert!(shell[0].get("resource_limit").is_none(), "{}", shell[0]);
+
+    let actions: Vec<&str> = events_of_type(&events, "shell_stalled")
+        .iter()
+        .map(|line| line["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["noted", "stopped"]);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "both turns ran");
+    let result = tool_result_text(
+        find_tool_result_block(&requests[1], "toolu_quiet").expect("the call has a result"),
+    );
+    assert!(
+        result.contains(
+            "The runtime stopped this command because it made no progress (no output, almost no \
+             CPU, no process started or ended) for 3 s, lifecycle.shell_stall_stop_secs."
+        ),
+        "{result}"
+    );
+    assert!(result.contains("Exit code: 137"), "{result}");
+
+    let session_end = events_of_type(&events, "session_end");
+    assert_eq!(session_end.len(), 1);
+    assert_eq!(session_end[0]["exit_status"], "ok", "{}", session_end[0]);
+}

@@ -151,6 +151,8 @@ pub(crate) struct ShellResult {
     /// Whether anything the command started was still holding its output once it exited, and
     /// what became of it.
     pub(crate) output_holders: OutputHolders,
+    /// Why the runtime killed the command before it exited on its own, or `None` when it did not.
+    pub(crate) stopped: Option<ForegroundStopReason>,
 }
 
 /// What held a shell command's stdout or stderr open after its own process exited.
@@ -415,6 +417,8 @@ pub(crate) enum ForegroundStopReason {
     Canceled,
     /// It was still running at [`ForegroundStop::timeout`].
     TimedOut,
+    /// It made no progress for `lifecycle.shell_stall_stop_secs`; see [`crate::stall_watch`].
+    Stalled,
 }
 
 /// A command [`run_shell_until_stopped`] ran: its result, partial when `stopped` is set.
@@ -659,7 +663,27 @@ fn spawn_and_wait(
     // `wait_with_output` reads both pipes and waits in one uninterruptible step, so it cannot be
     // given a deadline. Draining each pipe on its own thread separates reading from waiting,
     // which is what lets the wait below be either blocking or polled.
-    let readers = OutputReaders::spawn(&mut child);
+    let output_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let readers = OutputReaders::spawn(&mut child, &output_bytes);
+
+    // Started only when the session sets `lifecycle.shell_stall_secs`: with no setting nothing is
+    // started and nothing under `/proc` is read.
+    let mut stall_watch = enforcement.stall_watch.as_ref().and_then(|config| {
+        let command = match &wait {
+            Wait::Detach(policy) if !policy.command.is_empty() => policy.command.clone(),
+            _ => watched_command_text(binary, args),
+        };
+        crate::stall_watch::StallWatch::start(
+            config,
+            crate::stall_watch::WatchedCommand {
+                pid: pgid,
+                started,
+                output_bytes: std::sync::Arc::clone(&output_bytes),
+                binary: resolved_binary.clone(),
+                command,
+            },
+        )
+    });
 
     // Demotion keeps the output in the records directory and points the agent at it. With no
     // records directory there is nowhere to keep it, so the command runs in the foreground.
@@ -671,10 +695,24 @@ fn spawn_and_wait(
 
     let mut stopped = None;
     let (status, drain_deadline) = match wait {
-        Wait::Blocking => {
-            let status = child.wait().map_err(|error| error.to_string())?;
-            (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT)
-        }
+        Wait::Blocking => match stall_watch.as_ref().filter(|watch| watch.stops()) {
+            None => {
+                let status = child.wait().map_err(|error| error.to_string())?;
+                (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT)
+            }
+            // Polled rather than blocked on, so a stall stop is seen while the leader is unreaped.
+            Some(watch) => loop {
+                if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                    break (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
+                }
+                if watch.stop_requested() {
+                    let status = kill_stalled(&mut child, pgid, watch)?;
+                    stopped = Some(ForegroundStopReason::Stalled);
+                    break (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
+                }
+                std::thread::sleep(DETACH_POLL_INTERVAL);
+            },
+        },
         Wait::Stop(stop) => {
             let deadline = started + stop.timeout;
             loop {
@@ -686,12 +724,22 @@ fn spawn_and_wait(
                     Some(ForegroundStopReason::Canceled)
                 } else if remaining.is_zero() {
                     Some(ForegroundStopReason::TimedOut)
+                } else if stall_watch
+                    .as_ref()
+                    .is_some_and(crate::stall_watch::StallWatch::stop_requested)
+                {
+                    Some(ForegroundStopReason::Stalled)
                 } else {
                     None
                 };
                 if let Some(reason) = reason {
                     // The leader is not reaped yet, so `pgid` still names this command's group.
                     crate::formation_launch::signal_group(i64::from(pgid), libc::SIGKILL);
+                    if reason == ForegroundStopReason::Stalled {
+                        if let Some(watch) = &stall_watch {
+                            watch.stall_kill_sent();
+                        }
+                    }
                     let status = child.wait().map_err(|error| error.to_string())?;
                     stopped = Some(reason);
                     break (status, Instant::now() + PIPE_DRAIN_AFTER_EXIT);
@@ -713,6 +761,17 @@ fn spawn_and_wait(
                         );
                     }
                     None => {
+                        if let Some(watch) =
+                            stall_watch.as_ref().filter(|watch| watch.stop_requested())
+                        {
+                            let status = kill_stalled(&mut child, pgid, watch)?;
+                            stopped = Some(ForegroundStopReason::Stalled);
+                            let drain = Instant::now() + PIPE_DRAIN_AFTER_EXIT;
+                            break (
+                                status,
+                                deadline.map_or(drain, |deadline| drain.min(deadline)),
+                            );
+                        }
                         let remaining = deadline
                             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
                         // A caller that stopped waiting gets the same demotion the deadline
@@ -759,6 +818,7 @@ fn spawn_and_wait(
                                     cgroup_scope: enforcement.cgroup_scope.clone(),
                                     cgroup_counters_before,
                                     cgroup_occupancy,
+                                    stall_watch: stall_watch.take(),
                                 },
                             );
                             return Ok((ShellOutcome::Detached(detached), None));
@@ -771,6 +831,8 @@ fn spawn_and_wait(
             }
         }
     };
+    // The leader is reaped: the watch scans nothing from here on.
+    drop(stall_watch);
     let (stdout_bytes, stderr_bytes, held) = finish_output(readers, drain_deadline);
     let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
 
@@ -861,9 +923,31 @@ fn spawn_and_wait(
             full_output_path,
             resource_limit_hit,
             output_holders,
+            stopped,
         }),
         stopped,
     ))
+}
+
+/// Kills a foreground command its stall watch asked to stop: `SIGKILL` to its process group while
+/// its leader is unreaped, as [`Wait::Stop`] kills, then reaps it.
+fn kill_stalled(
+    child: &mut std::process::Child,
+    pgid: i32,
+    watch: &crate::stall_watch::StallWatch,
+) -> Result<std::process::ExitStatus, ShellExecError> {
+    crate::formation_launch::signal_group(i64::from(pgid), libc::SIGKILL);
+    watch.stall_kill_sent();
+    Ok(child.wait().map_err(|error| error.to_string())?)
+}
+
+/// The command text a stall watch names for a command with no model-written text: the `-c` body
+/// of the interpreter form, as a shell tool call's `shell` line carries it, else the arguments.
+fn watched_command_text(binary: &str, args: &[&str]) -> String {
+    match args {
+        ["-c", script, ..] if is_shell_interpreter(binary) => (*script).to_string(),
+        _ => args.join(" "),
+    }
 }
 
 /// [`run_shell`] with no demotion: the command runs to completion in the foreground.
@@ -939,7 +1023,12 @@ fn lock_sink(sink: &std::sync::Mutex<PipeSink>) -> std::sync::MutexGuard<'_, Pip
 }
 
 impl PipeReader {
-    fn spawn(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+    /// Starts reading `pipe`, adding the size of every chunk read to `read_bytes` whatever the
+    /// sink does with it.
+    fn spawn(
+        mut pipe: impl std::io::Read + Send + 'static,
+        read_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         let sink = std::sync::Arc::new(std::sync::Mutex::new(PipeSink::Buffer(Vec::new())));
         let thread = {
             let sink = std::sync::Arc::clone(&sink);
@@ -948,18 +1037,26 @@ impl PipeReader {
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) => break,
-                        Ok(read) => match &mut *lock_sink(&sink) {
-                            PipeSink::Buffer(buffer) => buffer.extend_from_slice(&chunk[..read]),
-                            PipeSink::Live(output) => output
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .append(&chunk[..read]),
-                            PipeSink::AfterExit(log) => log
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .append(&chunk[..read]),
-                            PipeSink::Discard => {}
-                        },
+                        Ok(read) => {
+                            read_bytes.fetch_add(
+                                u64::try_from(read).unwrap_or(u64::MAX),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            match &mut *lock_sink(&sink) {
+                                PipeSink::Buffer(buffer) => {
+                                    buffer.extend_from_slice(&chunk[..read]);
+                                }
+                                PipeSink::Live(output) => output
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .append(&chunk[..read]),
+                                PipeSink::AfterExit(log) => log
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .append(&chunk[..read]),
+                                PipeSink::Discard => {}
+                            }
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                         // A read error loses whatever was not yet read and keeps what was; there
                         // is no better outcome available, and failing the whole call over it
@@ -987,10 +1084,20 @@ impl PipeReader {
 }
 
 impl OutputReaders {
-    fn spawn(child: &mut std::process::Child) -> Self {
+    /// Starts both readers, each adding what it reads to `read_bytes`.
+    fn spawn(
+        child: &mut std::process::Child,
+        read_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         Self {
-            stdout: child.stdout.take().map(PipeReader::spawn),
-            stderr: child.stderr.take().map(PipeReader::spawn),
+            stdout: child
+                .stdout
+                .take()
+                .map(|pipe| PipeReader::spawn(pipe, std::sync::Arc::clone(read_bytes))),
+            stderr: child
+                .stderr
+                .take()
+                .map(|pipe| PipeReader::spawn(pipe, std::sync::Arc::clone(read_bytes))),
         }
     }
 
@@ -1137,6 +1244,9 @@ struct DemotionContext {
     cgroup_counters_before: Option<crate::cgroup::CgroupEventCounters>,
     /// The command's stay in the scope, held on the background thread until it exits.
     cgroup_occupancy: Option<crate::cgroup::ScopeOccupancy>,
+    /// The command's stall watch, when the session sets `lifecycle.shell_stall_secs`. It keeps
+    /// watching on the background thread until the leader exits.
+    stall_watch: Option<crate::stall_watch::StallWatch>,
 }
 
 /// Hand a still-running command to a thread of its own and return the handle for it.
@@ -1208,6 +1318,9 @@ fn demote(
         log.path.clone(),
         std::sync::Arc::clone(&output),
     );
+    if let Some(watch) = &context.stall_watch {
+        watch.demoted(&work_id, &context.policy.registry);
+    }
 
     let provenance = context.policy.completion_provenance();
     let DemotionContext {
@@ -1219,11 +1332,14 @@ fn demote(
         cgroup_scope,
         cgroup_counters_before,
         cgroup_occupancy,
+        stall_watch,
         ..
     } = context;
 
     std::thread::spawn(move || {
         let observed = wait_for_exit_unreaped(pgid);
+        // Before the reap: the watch never scans a pid that could already name another process.
+        drop(stall_watch);
         policy.registry.leader_exited(&work_id);
         let waited = child.wait();
         let exited_at_ms = crate::trace::timestamp_ms();
@@ -1297,6 +1413,8 @@ fn demote(
                 context_id: policy.context_id.clone(),
                 provenance,
                 error,
+                // Filled in by the registry, which knows whether a stall stop reached the command.
+                stalled_after_secs: None,
             });
     });
 

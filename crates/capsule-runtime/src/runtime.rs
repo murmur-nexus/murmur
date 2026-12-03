@@ -5322,6 +5322,30 @@ fn launch(
             .await
             .ok()
             .map(std::sync::Arc::new);
+            // Every shell command this session's enforcement spawns is watched for progress when
+            // the capsule sets `lifecycle.shell_stall_secs`. A watch thread writes through the
+            // concurrent appender, which it reaches without the loop's writer; with no appender
+            // the stop still works and no line is written.
+            let shell_enforcement_for_state = shell_enforcement_for_state.with_stall_watch(
+                crate::stall_watch::StallWatchConfig::from_lifecycle(&effective_lifecycle).map(
+                    |config| {
+                        config
+                            .with_trace(resource_trace.clone())
+                            .with_session_status(Arc::clone(&session_status))
+                    },
+                ),
+            );
+            #[cfg(not(target_os = "linux"))]
+            if shell_enforcement_for_state.stall_watch.is_some() {
+                crate::runtime_err!(
+                    "[capsule-runtime] warning: {}",
+                    crate::stall_watch::PLATFORM_WARNING
+                );
+                crate::bootstrap_log::append_bootstrap_log(
+                    &records_root,
+                    &format!("warning: {}", crate::stall_watch::PLATFORM_WARNING),
+                );
+            }
             // The credential records a rotation or rejection through the same kind of handle, and
             // for the same reason: the gateway sends from a task the loop's writer cannot reach,
             // and the record should land when the request does.
@@ -13386,6 +13410,8 @@ impl CapsuleStoreState {
                 cancel: cancel.clone(),
                 live: Arc::clone(&self.live_delegations),
             });
+        // The plan's shell steps are this session's commands, watched as its own are.
+        let plan_stall_watch = self.shell_enforcement.stall_watch.clone();
         let mut scheduling = tokio::task::spawn_blocking(move || {
             let gate_step = move |call: &crate::plan::PlannedCall<'_>| -> Option<String> {
                 if !gates {
@@ -13438,7 +13464,7 @@ impl CapsuleStoreState {
                     .as_ref()
                     .map(|task| task as &dyn crate::plan::PlanTask),
             };
-            crate::plan::execute_in_session(&plan_path, &ctx, session_netns)
+            crate::plan::execute_in_session(&plan_path, &ctx, session_netns, plan_stall_watch)
         });
 
         let mut requests_open = true;
@@ -15167,6 +15193,7 @@ fn dispatch_shell_tool(
         detach,
     ) {
         Ok(ShellOutcome::Finished(result)) => {
+            let stalled = result.stopped == Some(crate::shell::ForegroundStopReason::Stalled);
             let shell = ShellDispatchInfo {
                 // `name` is the invoked binary (each `capabilities.shell.allow` entry is
                 // exposed as its own tool), resolved to a path by `execute_shell`.
@@ -15182,16 +15209,26 @@ fn dispatch_shell_tool(
                 stderr_bytes: result.stderr.len() as u64,
                 duration_ms: result.duration_ms,
                 resource_limit: result.resource_limit_hit.clone(),
+                stopped: stalled.then_some("stalled"),
             };
             // A note rather than part of `data`: inside the fence it would read exactly like
             // output the command could have printed itself. One line per thing to report. The
             // held-port lines drain the session's pending records, so a bind a backgrounded
             // server, a plan step or a `murmur:process` program made shows on this result.
-            let notes: Vec<String> = result
-                .resource_limit_hit
-                .as_deref()
-                .map(crate::resources::resource_limit_line)
+            let stall_stop_line = enforcement
+                .stall_watch
+                .as_ref()
+                .and_then(|watch| watch.stop_secs)
+                .filter(|_| stalled)
+                .map(crate::stall_watch::stall_stop_line);
+            let notes: Vec<String> = stall_stop_line
                 .into_iter()
+                .chain(
+                    result
+                        .resource_limit_hit
+                        .as_deref()
+                        .map(crate::resources::resource_limit_line),
+                )
                 .chain(result.output_holders.note())
                 .chain(enforcement.take_held_port_lines())
                 .collect();
@@ -15284,12 +15321,17 @@ fn shell_result_to_tool_result(result: ShellResult) -> murmur::tool::run::ToolRe
         metadata.push(("resource_limit".to_string(), limit.clone()));
     }
 
+    let summary = if result.stopped == Some(crate::shell::ForegroundStopReason::Stalled) {
+        format!(
+            "Shell command stopped as stalled (exit code {})",
+            result.exit_code
+        )
+    } else {
+        format!("Shell command exited with code {}", result.exit_code)
+    };
     murmur::tool::run::ToolResult {
         status: murmur::tool::run::Status::Passed,
-        summary: Some(format!(
-            "Shell command exited with code {}",
-            result.exit_code
-        )),
+        summary: Some(summary),
         data: Some(data),
         data_path: None,
         truncated: result.truncated,
@@ -24520,6 +24562,7 @@ inference:
             full_output_path: None,
             resource_limit_hit: None,
             output_holders: crate::shell::OutputHolders::Closed,
+            stopped: None,
         }
     }
 
@@ -25532,6 +25575,7 @@ inference:
             stderr_bytes: 0,
             duration_ms: 1,
             resource_limit: None,
+            stopped: None,
         };
         let shapes: Vec<DispatchOutcome> = vec![
             DispatchOutcome::tool(tool_result_with(Some("stdout line"), Some("ran ok"))),
@@ -25674,6 +25718,7 @@ inference:
                     shell.stderr_bytes,
                     shell.duration_ms,
                     shell.resource_limit.clone(),
+                    None,
                     None,
                 )
                 .await
