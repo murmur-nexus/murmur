@@ -21,7 +21,7 @@ fn mask_with(values: &[&str]) -> SecretMask {
     mask
 }
 
-// ── S1: a registered value becomes the marker and nothing else changes ───────
+// ── a registered value becomes the marker and nothing else changes ───────
 
 #[test]
 fn every_occurrence_becomes_the_marker_with_surrounding_bytes_unchanged() {
@@ -125,7 +125,7 @@ fn mask_bytes_handles_bytes_that_are_not_utf8() {
     );
 }
 
-// ── S2: minimum length and values inside other text ──────────────────────────
+// ── minimum length and values inside other text ──────────────────────────
 
 #[test]
 fn an_eleven_byte_value_is_not_registered_and_a_twelve_byte_one_is() {
@@ -160,7 +160,7 @@ fn a_value_inside_a_longer_word_and_a_url_is_masked_in_place() {
     );
 }
 
-// ── S3: values split across lines, and streams ───────────────────────────────
+// ── values split across lines, and streams ───────────────────────────────
 
 #[test]
 fn a_value_broken_by_line_breaks_becomes_one_marker() {
@@ -284,7 +284,7 @@ fn stream_masker_with_nothing_registered_holds_nothing() {
     assert!(masker.finish().is_empty());
 }
 
-// ── S4: JSON lines stay valid JSON ───────────────────────────────────────────
+// ── JSON lines stay valid JSON ───────────────────────────────────────────
 
 fn keys_in_order(line: &str) -> Vec<String> {
     let value: serde_json::Value = serde_json::from_str(line).expect("masked line parses");

@@ -94,7 +94,7 @@ fn the_page_has_a_masked_and_a_not_masked_section() {
         "What is sent upstream",
         "A transformed value",
         "all-digit",
-        "Records written before masking existed",
+        "A record already on disk",
     ] {
         assert!(not_masked.contains(case), "what-is-not-masked lists {case}");
     }

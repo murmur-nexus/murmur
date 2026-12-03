@@ -84,4 +84,4 @@ its environment, and a gateway still sends the real key upstream.
 | Image blobs | Stored as received |
 | What is sent upstream | Provider requests, gateway requests and OTLP exports carry what they carry |
 | A `network_request` body's digest under `trace.capture: meta` | Taken over the body as it passed; no blob is written |
-| Records written before masking existed | Masking applies when a record is written |
+| A record already on disk | Masking applies when a record is written, so earlier records are not rewritten |

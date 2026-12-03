@@ -327,7 +327,7 @@ fn probe_entry(endpoint: &str) -> String {
 const INFERENCE: &str =
     "inference:\n  transport: http\n  model: test-model\n  driver:\n    artifact: local/murmur-driver-anthropic\n";
 
-// ── S5 ──────────────────────────────────────────────────────────────────────
+// ── a command echoes config, gateway and env.allow secrets ───────────────────
 
 /// A config token and an `env.allow` secret that a command prints from a work-folder file are
 /// masked in every record and in `mur run`'s output, while the provider still receives its key.
@@ -451,7 +451,7 @@ fn a_config_token_and_an_env_secret_echoed_by_a_command_are_masked_everywhere() 
     eprintln!("mur run printed:\n{}", run.context());
 }
 
-// ── S6 ──────────────────────────────────────────────────────────────────────
+// ── the tool gets the real value, its output is masked ──────────────────────
 
 /// An upstream answering `200` with the `Authorization` it received echoed only when that is
 /// `Bearer <key>`, else `401`.
@@ -576,7 +576,7 @@ fn a_granted_env_secret_reaches_the_guest_and_no_record() {
     assert_blobs_named_by_their_digest(&run.records_dir());
 }
 
-// ── S8 ──────────────────────────────────────────────────────────────────────
+// ── errors and doctor never print a value ──────────────────────────────────
 
 /// A `credentials:` written as one scalar is reported as a config problem without the scalar.
 #[test]
