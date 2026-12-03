@@ -2209,7 +2209,7 @@ mod tests {
         let started = Instant::now();
         let (failure, _) = refused(
             Some(&format!(
-                r#"{{"formation_id":"{{formation}}","session_id":"ses_standin","url":"localhost:{port}"}}"#
+                r#"{{"formation_id":"{{formation}}","session_id":"ses_standin","url":"127.0.0.1:{port}"}}"#
             )),
             deadline,
         );
@@ -2218,7 +2218,7 @@ mod tests {
             MemberFailureReason::DoorDidNotAnswer {
                 url, session_id, ..
             } => {
-                assert_eq!(url, &format!("http://localhost:{port}"));
+                assert_eq!(url, &format!("http://127.0.0.1:{port}"));
                 assert_eq!(session_id, "ses_standin");
             }
             // One deadline covers the readiness line and the door, so a stand-in that is not
@@ -2376,8 +2376,10 @@ mod tests {
         let (port, served) = door_naming_another_session_first();
         let dir = tempfile::tempdir().unwrap();
         let options = options(LIVENESS_BOUND);
+        // The door's address literal: a name such as `localhost` is looked up through
+        // `/etc/resolv.conf`, which a capsule below `sealed` cannot read.
         let line = format!(
-            r#"{{"formation_id":"{}","session_id":"ses_standin","url":"localhost:{port}"}}"#,
+            r#"{{"formation_id":"{}","session_id":"ses_standin","url":"127.0.0.1:{port}"}}"#,
             options.formation_id
         );
         std::env::set_var(
@@ -2420,7 +2422,7 @@ mod tests {
     #[test]
     fn a_door_counts_as_ready_only_when_it_answers_as_the_reported_session() {
         let port = door("ses_somebody_else", Duration::ZERO);
-        let probed = crate::running::probe_door_session_id(&format!("localhost:{port}"), None);
+        let probed = crate::running::probe_door_session_id(&format!("127.0.0.1:{port}"), None);
         match door_answers_as(probed, "ses_standin") {
             Err(why) => assert!(
                 why.contains("the door answers as session ses_somebody_else"),
@@ -2454,7 +2456,7 @@ mod tests {
         let other = FormationId::mint();
         let (failure, id) = refused(
             Some(&format!(
-                r#"{{"formation_id":"{}","session_id":"ses_standin","url":"localhost:1"}}"#,
+                r#"{{"formation_id":"{}","session_id":"ses_standin","url":"127.0.0.1:1"}}"#,
                 other.as_str()
             )),
             Duration::from_secs(10),
@@ -2472,7 +2474,7 @@ mod tests {
         assert_reaped(&failure);
 
         let (failure, id) = refused(
-            Some(r#"{"session_id":"ses_standin","url":"localhost:1"}"#),
+            Some(r#"{"session_id":"ses_standin","url":"127.0.0.1:1"}"#),
             Duration::from_secs(10),
         );
         assert!(failure
@@ -2502,7 +2504,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let options = options(Duration::from_secs(20));
         let line = format!(
-            r#"{{"formation_id":"{}","session_id":"ses_standin","url":"localhost:{port}"}}"#,
+            r#"{{"formation_id":"{}","session_id":"ses_standin","url":"127.0.0.1:{port}"}}"#,
             options.formation_id
         );
         std::env::set_var(
@@ -2515,7 +2517,7 @@ mod tests {
         assert_eq!(formation.peers().len(), 1);
         let peer = &formation.peers()[0];
         assert_eq!(peer.session_id, "ses_standin");
-        assert_eq!(peer.url, format!("http://localhost:{port}"));
+        assert_eq!(peer.url, format!("http://127.0.0.1:{port}"));
         assert_eq!(formation.callees_of("planner"), ["coder"]);
         assert!(formation.callees_of("coder").is_empty());
         let pid = peer.pid;
@@ -2546,7 +2548,7 @@ mod tests {
         let mut options = options(Duration::from_secs(20));
         options.stop_grace = Duration::from_millis(600);
         let line = format!(
-            r#"{{"formation_id":"{}","session_id":"ses_standin","url":"localhost:{port}"}}"#,
+            r#"{{"formation_id":"{}","session_id":"ses_standin","url":"127.0.0.1:{port}"}}"#,
             options.formation_id
         );
         let script = dir.path().join("mur");
@@ -2587,7 +2589,7 @@ mod tests {
         let id = options.formation_id.clone();
         let line = |session: &str, port: u16| {
             format!(
-                r#"{{"formation_id":"{id}","session_id":"{session}","url":"localhost:{port}"}}"#
+                r#"{{"formation_id":"{id}","session_id":"{session}","url":"127.0.0.1:{port}"}}"#
             )
         };
         let out = dir.path().display().to_string();
@@ -2689,14 +2691,14 @@ mod tests {
             addresses(&coder[1]),
             [(
                 "reviewer".to_string(),
-                format!("http://localhost:{reviewer_port}")
+                format!("http://127.0.0.1:{reviewer_port}")
             )]
         );
         assert_eq!(
             addresses(&planner[1]),
             [(
                 "coder".to_string(),
-                format!("http://localhost:{coder_port}")
+                format!("http://127.0.0.1:{coder_port}")
             )]
         );
 
@@ -2778,7 +2780,7 @@ mod tests {
             version: "1.2.0".to_string(),
             pid: 1,
             session_id: "ses_x".to_string(),
-            url: "http://localhost:1".to_string(),
+            url: "http://127.0.0.1:1".to_string(),
             workdir: PathBuf::from("/home/u/.murmur/formations/frm_x/coder"),
             door_token: Some(DoorToken::new("mdt1.secretpayload.mac".to_string())),
         };

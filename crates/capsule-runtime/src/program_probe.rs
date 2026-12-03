@@ -704,7 +704,8 @@ pub fn classify(facts: &StaticFacts, outcome: Option<&StepOutcome>) -> Classifie
 /// before those words (a line may open with the refusing program's own path, as in
 /// `/usr/bin/ld: cannot open <path>: Permission denied`), and whether it was refused execution
 /// (gcc's `cannot execute '<path>'`) rather than reading.
-fn denied_host_path(stderr: &str) -> Option<(PathBuf, bool)> {
+#[must_use]
+pub fn denied_host_path(stderr: &str) -> Option<(PathBuf, bool)> {
     stderr.lines().find_map(|line| {
         let denied_at = line.to_ascii_lowercase().find("permission denied")?;
         let before = &line[..denied_at];
@@ -770,6 +771,47 @@ fn missing_helper(lower: &str, shell_allow: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// A command [`ProgramProbeRunner::run_command`] runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeCommand {
+    /// The program and its arguments. The program is a bare `shell.allow` name or an absolute
+    /// path [`ProbeWidening::programs`] names.
+    pub argv: Vec<String>,
+    /// Set in the command's environment after the capsule's own, as a capsule shell call's
+    /// overrides are.
+    pub env: Vec<(String, String)>,
+    /// The folder the program starts in, when it is not the work folder: reached through
+    /// `sh -c 'cd -- "$0" && exec "$@"'`, so `sh` must be in `shell.allow`.
+    pub cwd: Option<PathBuf>,
+    pub timeout: Duration,
+}
+
+/// What a command is given beyond the capsule's policy. Each part reaches the kernel through the
+/// rule the runtime already issues for that kind of grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeWidening {
+    /// Absolute paths added to `capabilities.shell.allow`: each gets the read and execute grant on
+    /// its own file and its `DT_NEEDED` closure that an allowed program gets.
+    pub programs: Vec<PathBuf>,
+    /// Folders lent as `host_paths` entries are, read or read-write.
+    pub host_paths: Vec<crate::host_paths::HostPath>,
+    /// Single files made readable, never writable or executable: the file grant the TLS trust
+    /// store is given.
+    pub read_files: Vec<PathBuf>,
+    /// `capabilities.filesystem.workdir_exec: true`: the work folder and the temporary folder
+    /// executable.
+    pub workdir_exec: bool,
+}
+
+/// What [`ProgramProbeRunner::run_command`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRun {
+    pub outcome: StepOutcome,
+    /// Everything the command printed on stdout, read from the full-output log when the shell
+    /// tool's cap cut it.
+    pub stdout: String,
 }
 
 /// What [`ProgramProbeRunner::new`] needs: the capsule's policy as a launch here would start
@@ -885,6 +927,64 @@ impl ProgramProbeRunner {
         }
     }
 
+    /// A runner that prepares nothing, for [`Self::narrow`] alone: inside a capsule, whose seccomp
+    /// filter refuses the namespaces and whose cgroup refuses the scope a prepared runner makes.
+    /// Every probe and [`Self::run_command`] of it is [`ProbeCause::NoSandbox`].
+    #[must_use]
+    pub fn unprepared(mut inputs: ProbeInputs, host_probe: HostProbe) -> Self {
+        inputs.policy.containment_floor = inputs.declared_floor;
+        let placement = crate::runtime_dir::runtime_dir_placement(&inputs.workdir).ok();
+        let decision = ContainmentDecision::decide(
+            host_probe.tier(),
+            inputs.declared_floor,
+            inputs.policy.workdir_exec_allowed,
+            false,
+        );
+        let temp_mapping = crate::temp_dir::TempMapping::NotMapped(
+            crate::temp_dir::NotMappedReason::NoMountNamespace,
+        );
+        Self {
+            inputs,
+            host_probe,
+            decision,
+            placement,
+            temp_mapping,
+            prepared: Err(NoSandbox {
+                code: None,
+                reason: "this runner only narrows commands; it prepares no sandbox".to_string(),
+                hint: SANDBOX_UNPREPARED_GRANT.to_string(),
+            }),
+            refused: Mutex::new(None),
+        }
+    }
+
+    /// Narrows `command` to the Landlock rules a `scoped` launch of the capsule installs for its
+    /// policy with `widening` added, derived as [`Self::run_command`] derives them, with
+    /// `work_folder` as the accessible root and `temp_dir` and `home_dir` writable as a session's
+    /// temporary and home folders are. Nothing else of the capsule's enforcement is added.
+    #[cfg(target_os = "linux")]
+    pub fn narrow(
+        &self,
+        command: &mut std::process::Command,
+        work_folder: &Path,
+        widening: &ProbeWidening,
+        temp_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        let policy = self.widened_policy(widening);
+        let decision = ContainmentDecision::decide(
+            EnforcementTier::KernelFull,
+            self.inputs.declared_floor,
+            policy.workdir_exec_allowed,
+            false,
+        );
+        let enforcement = ShellEnforcement::resolve(&policy, &decision, self.host_probe.clone())
+            .map_err(|reason| {
+                format!("the capsule's enforcement could not be resolved: {reason}")
+            })?;
+        crate::sandbox::narrow_with_landlock(command, &enforcement, work_folder, temp_dir, home_dir)
+    }
+
     /// The class the probes run under.
     #[must_use]
     pub fn containment(&self) -> ContainmentClass {
@@ -908,6 +1008,111 @@ impl ProgramProbeRunner {
     #[must_use]
     pub fn environment_only(&self) -> bool {
         self.decision.applied_tier() == EnforcementTier::EnvironmentOnly
+    }
+
+    /// Runs `command` with `work_folder` (the scratch work folder when `None`) as its accessible
+    /// root, under the capsule's policy with `widening` added, through the shell tool's own spawn
+    /// path. Nothing else it started is killed: commands may run on several threads at once.
+    pub fn run_command(
+        &self,
+        work_folder: Option<&Path>,
+        command: &ProbeCommand,
+        widening: &ProbeWidening,
+    ) -> CommandRun {
+        let not_run = |outcome: StepOutcome| CommandRun {
+            outcome,
+            stdout: String::new(),
+        };
+        let prepared = match &self.prepared {
+            Ok(prepared) => prepared,
+            Err(refusal) => return not_run(refusal.outcome()),
+        };
+        let opened;
+        let work = match work_folder {
+            Some(folder) => match WorkdirRoot::open(folder) {
+                Ok(root) => {
+                    opened = root;
+                    &opened
+                }
+                Err(error) => {
+                    return not_run(StepOutcome::NotStarted {
+                        message: format!("the work folder {}: {error}", folder.display()),
+                    })
+                }
+            },
+            None => &prepared.work,
+        };
+        let policy = self.widened_policy(widening);
+        let enforcement = match self.enforcement(&policy) {
+            Ok(enforcement) => enforcement,
+            Err(refusal) => return not_run(refusal.outcome()),
+        };
+        let argv: Vec<String> = match &command.cwd {
+            Some(cwd) => [
+                "sh".to_string(),
+                "-c".to_string(),
+                "cd -- \"$0\" && exec \"$@\"".to_string(),
+                cwd.display().to_string(),
+            ]
+            .into_iter()
+            .chain(command.argv.iter().cloned())
+            .collect(),
+            None => command.argv.clone(),
+        };
+        let Some((binary, args)) = argv.split_first() else {
+            return not_run(StepOutcome::NotStarted {
+                message: "the command is empty".to_string(),
+            });
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let stop = crate::shell::ForegroundStop {
+            canceled: crate::cancel::CancelSignal::new(),
+            timeout: command.timeout,
+        };
+        match crate::shell::run_shell_until_stopped(
+            binary,
+            &args,
+            &command.env,
+            work,
+            &policy,
+            &enforcement,
+            stop,
+        ) {
+            Ok(run) => {
+                // A truncated run keeps its whole output in the log the shell tool wrote
+                // beneath the records root; it is read back through that root's descriptor.
+                let stdout = run
+                    .result
+                    .full_output_path
+                    .as_deref()
+                    .zip(enforcement.records_root())
+                    .and_then(|(path, records)| {
+                        let relative = Path::new(path).strip_prefix(records.path()).ok()?;
+                        let bytes = records.read_file(relative, u64::MAX).ok().flatten()?;
+                        Some(String::from_utf8_lossy(&bytes).into_owned())
+                    })
+                    .unwrap_or(run.result.stdout);
+                let outcome = match run.stopped {
+                    Some(_) => StepOutcome::TimedOut {
+                        timeout: command.timeout,
+                        stderr: run.result.stderr,
+                    },
+                    None => StepOutcome::Exited {
+                        exit_code: run.result.exit_code,
+                        stderr: run.result.stderr,
+                    },
+                };
+                CommandRun { outcome, stdout }
+            }
+            Err(crate::shell::ShellExecError::SealedRootConstructionFailed { detail }) => {
+                not_run(StepOutcome::NoSandbox {
+                    code: Some(E_RUN_014),
+                    reason: format!("the sealed composed root could not be built: {detail}"),
+                    hint: SANDBOX_UNPREPARED_GRANT.to_string(),
+                })
+            }
+            Err(crate::shell::ShellExecError::Failed(message)) => not_run(spawn_failure(message)),
+        }
     }
 
     /// Probes every spec, in order. When a spawn is refused for want of a sandbox, every program
@@ -1077,6 +1282,40 @@ impl ProgramProbeRunner {
         if !policy.shell_allow.iter().any(|allowed| allowed == program) {
             policy.shell_allow.push(program.to_string());
         }
+        self.derive(policy)
+    }
+
+    /// The capsule's policy with `widening` added, derived as [`Self::probe_policy`] derives.
+    fn widened_policy(&self, widening: &ProbeWidening) -> CapabilityPolicy {
+        let mut policy = self.inputs.policy.clone();
+        for program in &widening.programs {
+            let program = program.display().to_string();
+            if !policy.shell_allow.contains(&program) {
+                policy.shell_allow.push(program);
+            }
+        }
+        policy
+            .host_paths
+            .extend(widening.host_paths.iter().cloned());
+        policy.workdir_exec_allowed |= widening.workdir_exec;
+        let mut policy = self.derive(policy);
+        policy
+            .shell_trust_store
+            .extend(
+                widening
+                    .read_files
+                    .iter()
+                    .map(|path| crate::trust_store::TrustStorePath {
+                        path: std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
+                        directory: false,
+                    }),
+            );
+        policy
+    }
+
+    /// `policy` with every staging-time field derived through the functions `stage_session`
+    /// calls, in its order.
+    fn derive(&self, mut policy: CapabilityPolicy) -> CapabilityPolicy {
         let Some(placement) = &self.placement else {
             return policy;
         };
@@ -2191,6 +2430,47 @@ mod tests {
             entries(&home.join(".murmur").join("sessions")),
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[test]
+    fn a_command_past_the_output_cap_is_read_back_whole() {
+        under_scratch_home("inner_a_command_past_the_output_cap_is_read_back_whole");
+    }
+
+    #[test]
+    #[ignore = "run by a_command_past_the_output_cap_is_read_back_whole under a scratch HOME"]
+    fn inner_a_command_past_the_output_cap_is_read_back_whole() {
+        if !crate::murmur_home::in_scratch_home() {
+            return;
+        }
+        let runner = ProgramProbeRunner::new(scoped_inputs(&["sh"]), HostProbe::probe());
+        let lines = crate::shell::MAX_SHELL_OUTPUT_BYTES / 8;
+        let command = ProbeCommand {
+            argv: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "i=0; while [ $i -lt {lines} ]; do echo \"line $i\"; i=$((i+1)); done; \
+                     echo last-line"
+                ),
+            ],
+            env: Vec::new(),
+            cwd: None,
+            timeout: Duration::from_secs(60),
+        };
+        let run = runner.run_command(None, &command, &ProbeWidening::default());
+        assert!(
+            matches!(run.outcome, StepOutcome::Exited { exit_code: 0, .. }),
+            "{:?}",
+            run.outcome
+        );
+        assert!(
+            run.stdout.len() > crate::shell::MAX_SHELL_OUTPUT_BYTES,
+            "{}",
+            run.stdout.len()
+        );
+        assert!(run.stdout.lines().any(|line| line == "line 0"));
+        assert!(run.stdout.lines().any(|line| line == "last-line"));
     }
 
     // The forced delegation failure exists only on Linux, the one platform with cgroup scopes.

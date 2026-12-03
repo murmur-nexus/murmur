@@ -21,14 +21,14 @@ format = "murmur.test-class-rules/1"
 
 [classes.capsule]
 needs = """\
-Nothing a contained Murmur capsule withholds from its commands: it creates no namespace, writes \
-no cgroup, binds no AF_UNIX socket file, reaches no systemd user manager, needs no network \
-beyond loopback and no real $HOME."""
+Only what a capsule manifest can grant: it passes as a command inside a contained Murmur capsule \
+whose manifest is the reference .config/capsule-class.yaml (default containment, no network, \
+workdir_exec, nothing lent through host_paths, the shell.allow programs that file names)."""
 checked_by = """\
-Run under the capsule-shaped construction (systemd-run --user with RestrictNamespaces=yes, \
-NoNewPrivileges=yes, PrivateNetwork=yes, an empty HOME and XDG_RUNTIME_DIR, no session bus, no \
-Delegate=yes), then `test-classes.py audit <junit.xml> --class capsule`: every test passes and \
-none prints a host-skip line."""
+`mur __capsule-class-check --nextest-list <cargo nextest list --profile class-capsule \
+--message-format json>` runs every test under the reference capsule's limits as `mur run` applies \
+them on the host (or narrowed to them inside a capsule) and prints PASS; a refused test is named \
+with the access it was denied."""
 
 [classes.isolation]
 needs = """\
