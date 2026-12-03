@@ -12582,6 +12582,8 @@ export UV_CACHE_DIR="$PWD/.uv-cache" UV_PYTHON_DOWNLOADS=never
             &enforcement,
             Some(DetachPolicy {
                 grace: Some(std::time::Duration::ZERO),
+                call_limit: None,
+                tool_offered: true,
                 delivered: true,
                 registry: Arc::clone(&registry),
                 command: "-l 127.0.0.1 8080".to_string(),

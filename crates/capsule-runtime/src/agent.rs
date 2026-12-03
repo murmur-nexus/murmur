@@ -1,4 +1,5 @@
 mod claude_bridge;
+pub(crate) use claude_bridge::{bridge_call_limit, DEFAULT_BRIDGE_CALL_LIMIT};
 pub(crate) mod inventory;
 pub(crate) mod process;
 mod process_a2a;
@@ -4107,16 +4108,7 @@ pub(crate) async fn record_demotion(
     turn: u32,
     detached: &DetachedDispatchInfo,
 ) {
-    let Err(error) = trace
-        .write_shell_detached(
-            turn,
-            &detached.work_id,
-            &detached.binary,
-            &detached.command,
-            detached.grace_ms,
-        )
-        .await
-    else {
+    let Err(error) = trace.write_shell_detached(turn, detached).await else {
         return;
     };
     crate::runtime_err!(
@@ -6742,7 +6734,13 @@ mod tests {
             shell_grace_secs: Some(30),
             ..murmur_artifact::LifecycleConfig::default()
         };
-        CapsuleFacts::resolve(&policy, &inference, &lifecycle, Vec::new())
+        CapsuleFacts::resolve(
+            &policy,
+            &inference,
+            &lifecycle,
+            Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
+        )
     }
 
     /// A capsule declaring nothing optional.
@@ -6919,6 +6917,7 @@ mod tests {
             &inference,
             &murmur_artifact::LifecycleConfig::default(),
             Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         let prompt =
             build_augmented_system_prompt("my-capsule", "1.0.0", None, None, &facts, None, &[]);
@@ -7133,6 +7132,7 @@ mod tests {
             &crate::capsule_facts::test_http_inference(),
             &murmur_artifact::LifecycleConfig::default(),
             tools,
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         let line = runtime_files_line(&facts, manifest_file);
         if let Some(line) = &line {

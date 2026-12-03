@@ -144,7 +144,17 @@ Two kinds of entry reach the model this way:
 
 Murmur runs the harness's tool calls concurrently, up to the [concurrent tool call limit](#step-7-know-the-three-fixed-limits), so a long shell command does not hold up the other calls the harness makes while it runs.
 
-If the harness stops waiting for a call and closes its connection, a shell command that call started moves to the background at once, whether or not [lifecycle.shell_grace_secs](../reference/manifest.md#lifecycle-shell-grace-secs) is set: the agent can read it through [`background-command`](../reference/runtime-provided-tools.md#background-command) when `lifecycle.shell_grace_secs` is set, and its result also arrives later as a `completion` task. `trace.jsonl` records a `harness_note` for the call.
+Murmur answers every call within the [bridged call bound](../reference/manifest.md#bridged-call-bound), 45 seconds unless [`MURMUR_BRIDGE_CALL_SECS`](../reference/roost-api.md#environment-variables) sets another, which is below the harness's own limit on one call. A shell command still running at the bound moves to the background, and the call returns its work id. The agent then follows it with [`background-command`](../reference/runtime-provided-tools.md#background-command), which a capsule with a shell tool always has on this transport:
+
+| Operation | What it does |
+|---|---|
+| `wait` | Returns once the command exits, or at the bound with the command still running; it can be called again and again, so a build or test run of any length is followed to its end |
+| `output` | Reads the command's whole log in pages of up to 16 KiB, by byte offset |
+| `status`, `stop` | Report on the command, or stop it |
+
+A [lifecycle.shell_grace_secs](../reference/manifest.md#lifecycle-shell-grace-secs) below the bound moves commands to the background sooner; one above it is capped at the bound.
+
+If the harness stops waiting for a call before the bound and closes its connection, a shell command that call started moves to the background at once; its result arrives later as a `completion` task under `after_task: sleep`, and `trace.jsonl` records a `harness_note` for the call.
 
 Every call the harness makes is checked before it runs, in the same order as on `transport: http`:
 
@@ -288,7 +298,6 @@ lifecycle:
   task_acceptance: queue
   queue_depth: 8
   after_task: sleep
-  shell_grace_secs: 600
   conversation: threaded
 ```
 
