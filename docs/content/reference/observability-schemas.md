@@ -582,8 +582,10 @@ Skill calls are counted separately from tool calls: they never raise `total_tool
 
 **`shell_detached`** — written when a command moves to the background, in place of that command's
 `shell` line: it outran
-[`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs), its task was canceled, or
-a `transport: process` harness stopped waiting for the call
+[`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs) or the
+[bridged call bound](manifest.md#bridged-call-bound), or its task was canceled. A command a
+`transport: process` harness stopped waiting for before the bound moves to the background with no
+`shell_detached` line; a `harness_note` records the call
 
 | Field | Type | Notes |
 |---|---|---|
@@ -592,7 +594,9 @@ a `transport: process` harness stopped waiting for the call
 | `work_id` | string | `wrk_` followed by a UUID v7 in undashed lowercase hex. The same id appears on this command's `shell_completed` or `shell_abandoned` line |
 | `binary` | string | As on `shell` |
 | `command` | string | As on `shell` |
-| `grace_ms` | u64, optional | The [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs) this command outran, in milliseconds. Absent when the capsule sets none: the command moved to the background because its task was canceled or a `transport: process` harness stopped waiting for the call |
+| `grace_ms` | u64, optional | The [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs) in force, in milliseconds. Absent when the capsule sets none |
+| `demoted_by` | string | What moved the command to the background: `"shell_grace_secs"`, `"call_limit"` (the [bridged call bound](manifest.md#bridged-call-bound)) or `"canceled"` (its task was canceled) |
+| `call_limit_ms` | u64, optional | The bridged call bound the command outran, in milliseconds. Present only for `demoted_by: "call_limit"` |
 
 A demoted command raises `total_shell_calls` and its task's `shell_calls` here, and its
 `shell_completed` line does not, so each shell command is counted exactly once whichever way it
@@ -1072,11 +1076,11 @@ transports. A refused call writes none
 |---|---|---|
 | `task_id` | string | The task that made the call. Absent outside a task |
 | `work_id` | string | The `shell_detached` line's `work_id`, or the `code_mode_detach` line's |
-| `operation` | string | `"status"` \| `"wait"` \| `"stop"` |
+| `operation` | string | `"status"` \| `"wait"` \| `"output"` \| `"stop"` |
 | `state` | string | `"running"` \| `"exited"` \| `"stopped"` for a shell command, `"running"` \| `"finished"` \| `"stopped"` for a code mode call, as the call returned it |
-| `exit_code` | i32 | As on `shell_completed`. Present for a shell command's `"exited"` and `"stopped"` |
+| `exit_code` | i32 | As on `shell_completed`. Present for a shell command's `"exited"` and `"stopped"`. An `"output"` call does not count as reading the exit and writes no `shell_completed` |
 | `waited_ms` | u64 | How long a `wait` waited. Present on `"wait"` only |
-| `output_bytes` | u64 | Bytes of output in the command's log, as the call returned it. For a code mode call, the bytes of the call's own result text once it has finished, and `0` before |
+| `output_bytes` | u64 | Bytes of output in the command's log, as the call returned it; for `"output"`, the log's whole length. For a code mode call, the bytes of the call's own result text once it has finished, and `0` before |
 | `artifact` | string | The code mode artifact's full name. Present for a code mode work id only |
 
 ```json

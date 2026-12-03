@@ -105,6 +105,9 @@ struct Built {
     home_off_tmp: bool,
     /// Declares `capabilities.session_status`, which the `quota` profile's bridged calls need.
     session_status: bool,
+    /// Names `capabilities.env.allow` declares beyond `HOME`, `PATH` and
+    /// `FIXTURE_HARNESS_PROFILE`.
+    env_allow: Vec<String>,
 }
 
 impl Built {
@@ -122,7 +125,14 @@ impl Built {
             shell_grace_secs: None,
             home_off_tmp: false,
             session_status: false,
+            env_allow: Vec::new(),
         }
+    }
+
+    /// Also declare `names` under `capabilities.env.allow`.
+    fn env_allow(mut self, names: &[&str]) -> Self {
+        self.env_allow = names.iter().map(|name| name.to_string()).collect();
+        self
     }
 
     fn with_hook(mut self, name: &str, binding: &str, wasm: Vec<u8>) -> Self {
@@ -264,12 +274,18 @@ impl Built {
             .map(|secs| format!("lifecycle:\n  shell_grace_secs: {secs}\n"))
             .unwrap_or_default();
 
+        let env_allow = ["HOME", "PATH", "FIXTURE_HARNESS_PROFILE"]
+            .into_iter()
+            .map(str::to_string)
+            .chain(self.env_allow)
+            .collect::<Vec<_>>()
+            .join(", ");
         let manifest = project.path().join("murmur.yaml");
         fs::write(
             &manifest,
             format!(
                 "name: process-runner\nversion: 0.1.0\nartifacts:\n{entries}\
-                 capabilities:\n  env:\n    allow: [HOME, PATH, FIXTURE_HARNESS_PROFILE]\n{shell}\
+                 capabilities:\n  env:\n    allow: [{env_allow}]\n{shell}\
                  {session_status}inference:\n  transport: process\n  driver:\n    artifact: {DRIVER}\n{config}\
                  {command}{model}{max_turns}{lifecycle}"
             ),
@@ -355,6 +371,30 @@ impl Capsule {
             self.bin_dir.display(),
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
         )
+    }
+
+    /// `mur precompile` on every artifact the capsule publishes, the driver and the echo tool, so
+    /// a deadline counts from a warm start.
+    fn precompile_driver(&self) {
+        let zips: Vec<PathBuf> = fs::read_dir(self._artifacts.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".mur.zip"))
+            .collect();
+        assert!(
+            !zips.is_empty(),
+            "no artifacts in {:?}",
+            self._artifacts.path()
+        );
+        let output = Command::cargo_bin("mur")
+            .unwrap()
+            .env("HOME", self.home.path())
+            .current_dir(self.project.path())
+            .arg("precompile")
+            .args(&zips)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 
     fn trace_show(&self, records_dir: &Path) -> String {
@@ -626,6 +666,339 @@ fn s14_a_long_shell_call_does_not_hold_up_a_second_tool_call() {
         duration(c1) >= 4000,
         "the shell call ran for its grace period: {calls:#?}"
     );
+}
+
+// ── S16: a long command on the bridge ─────────────────────────────────────────
+
+/// The bridged call bound every S16 and S17 run sets.
+const BRIDGE_BOUND: (&str, &str) = ("MURMUR_BRIDGE_CALL_SECS", "2");
+
+/// The text of the answer the profile kept in `name`: the first content item of the JSON-RPC
+/// response's result.
+fn answer_text(run: &Run, name: &str) -> String {
+    let path = common::find_file(&run.workdir, name)
+        .unwrap_or_else(|| panic!("no {name} under {:?}\n{}", run.workdir, run.text));
+    let raw = fs::read_to_string(&path).unwrap();
+    let value: Value = serde_json::from_str(raw.trim())
+        .unwrap_or_else(|error| panic!("{name} is not JSON ({error}): {raw}"));
+    value["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{name} has no text: {raw}"))
+        .to_string()
+}
+
+/// A fenced tool result's content, between the opening marker's line and the closing marker.
+fn fenced_body(text: &str) -> &str {
+    let (_, rest) = text
+        .split_once('\n')
+        .unwrap_or_else(|| panic!("not fenced: {text}"));
+    let end = rest
+        .rfind("\n</untrusted-content>")
+        .unwrap_or_else(|| panic!("not fenced: {text}"));
+    &rest[..end]
+}
+
+fn line_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{key}: ")))
+}
+
+/// The profile's `page-<n>.answer` files in order, as `(next_offset, output_bytes, page)`.
+fn pages(run: &Run) -> Vec<(u64, u64, String)> {
+    (1..)
+        .map_while(|n| {
+            common::find_file(&run.workdir, &format!("page-{n}.answer"))?;
+            let text = answer_text(run, &format!("page-{n}.answer"));
+            let body = fenced_body(&text).to_string();
+            let next = line_value(&body, "next_offset").unwrap().parse().unwrap();
+            let total = line_value(&body, "output_bytes").unwrap().parse().unwrap();
+            let page = body
+                .split_once("\n\n")
+                .map(|(_, page)| page.to_string())
+                .unwrap_or_default();
+            Some((next, total, page))
+        })
+        .collect()
+}
+
+/// S1, S2 and S3 on one run of the default manifest: a command that runs four times the bound
+/// returns its work id at the bound, `background-command wait` returns before the bound again and
+/// again until it has exited, and `output` pages the whole log.
+#[test]
+fn s16_a_long_command_moves_to_the_background_at_the_bound_and_is_waited_for_and_read() {
+    const TEST: &str =
+        "s16_a_long_command_moves_to_the_background_at_the_bound_and_is_waited_for_and_read";
+    if common::skip_without_host_support(TEST) {
+        return;
+    }
+    let capsule = Built::new().with_tool().shell(&["bash"]).build();
+    let run = capsule.run("long-command", &[BRIDGE_BOUND]).succeeded();
+    assert!(run.result().contains("LONG-RESULT"), "{}", run.text);
+
+    // S1: offered by default, returned at the bound with its work id.
+    let start = run.one("harness_start");
+    let tools = start["bridge_tools"].as_array().unwrap();
+    assert!(
+        tools.iter().any(|tool| tool == "background-command"),
+        "{start}"
+    );
+    let call = run
+        .of_type("tool_call")
+        .into_iter()
+        .find(|call| call["tool_call_id"] == "c1")
+        .unwrap_or_else(|| panic!("no c1 tool_call\n{}", run.text));
+    let duration = call["duration_ms"].as_u64().unwrap();
+    assert!(duration < 4000, "the bash call took {duration} ms: {call}");
+    let first = answer_text(&run, "long-c1.answer");
+    let work_id = regex_work_id(&first);
+    assert!(first.contains("still running"), "{first}");
+    assert!(first.contains("background-command"), "{first}");
+    let detached = run.one("shell_detached");
+    println!("S1 shell_detached: {detached}");
+    assert_eq!(detached["work_id"], work_id.as_str());
+    assert_eq!(detached["demoted_by"], "call_limit");
+    assert_eq!(detached["call_limit_ms"], 2000);
+    assert!(detached.get("grace_ms").is_none(), "{detached}");
+
+    // S2: waits capped at the bound, repeated until the exit.
+    let lines = run.of_type("background_command");
+    for line in &lines {
+        println!("S2/S3 background_command: {line}");
+    }
+    let waits: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["operation"] == "wait")
+        .collect();
+    let running: Vec<&&Value> = waits
+        .iter()
+        .filter(|line| line["state"] == "running")
+        .collect();
+    assert!(running.len() >= 2, "{waits:#?}");
+    for wait in &running {
+        assert!(wait["waited_ms"].as_u64().unwrap() <= 3000, "{wait}");
+    }
+    let exited: Vec<&&Value> = waits
+        .iter()
+        .filter(|line| line["state"] == "exited")
+        .collect();
+    assert_eq!(exited.len(), 1, "{waits:#?}");
+    assert_eq!(exited[0]["exit_code"], 3);
+    let waited: u64 = waits
+        .iter()
+        .map(|line| line["waited_ms"].as_u64().unwrap())
+        .sum();
+    assert!(waited > 2000, "the waits sum to {waited} ms");
+    for n in 1..=waits.len() {
+        let text = answer_text(&run, &format!("wait-{n}.answer"));
+        let secs: u64 = line_value(fenced_body(&text), "waited_secs")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(secs <= 2, "{text}");
+    }
+    let list =
+        fs::read_to_string(common::find_file(&run.workdir, "tools-list.answer").unwrap()).unwrap();
+    let list: Value = serde_json::from_str(list.trim()).unwrap();
+    let description = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("background-command"))
+        })
+        .unwrap_or_else(|| panic!("no background-command in {list}"))["description"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        description.contains("`wait_secs` defaults to 2, which is also the most it can be"),
+        "{description}"
+    );
+
+    // S3: the final wait's tail, and the pages joined against the log.
+    let last_wait = answer_text(&run, &format!("wait-{}.answer", waits.len()));
+    let last = fenced_body(&last_wait);
+    assert_eq!(line_value(last, "exit_code"), Some("3"), "{last}");
+    assert_eq!(line_value(last, "status"), Some("error"), "{last}");
+    assert_eq!(
+        line_value(last, "output_shown"),
+        Some("last 16384 bytes"),
+        "{last}"
+    );
+    assert!(last.trim_end().ends_with("LONG-END"), "{last}");
+    let pages = pages(&run);
+    assert!(pages.len() >= 3, "{} pages", pages.len());
+    let (_, total, _) = pages.last().unwrap().clone();
+    assert_eq!(pages.last().unwrap().0, total);
+    for (_, _, page) in &pages {
+        assert!(page.len() <= 16_384, "{}", page.len());
+    }
+    let joined: String = pages.iter().map(|(_, _, page)| page.as_str()).collect();
+    let log = fs::read_to_string(run.records_dir.join(format!("logs/{work_id}.log"))).unwrap();
+    assert_eq!(joined.len() as u64, total);
+    assert!(joined == log, "the pages joined differ from the log");
+    for needle in ["LONG-START", "LONG-END", "Exit code: 3"] {
+        assert!(log.contains(needle), "{needle} missing from the log");
+    }
+    let outputs = lines
+        .iter()
+        .filter(|line| line["operation"] == "output")
+        .count();
+    assert_eq!(outputs, pages.len());
+}
+
+fn regex_work_id(text: &str) -> String {
+    let start = text
+        .find("wrk_")
+        .unwrap_or_else(|| panic!("no work id in {text}"));
+    text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
+// ── S17: background jobs ──────────────────────────────────────────────────────
+
+/// S4: background jobs holding a command's output are not killed when it exits. The call
+/// returns at the exit plus the drain window, says the jobs run on and names their log; a job
+/// finishes its work after the call, its later output lands in that log, and the session's end
+/// stops the one that never ends.
+#[test]
+fn s17_background_jobs_outlive_their_command_and_end_with_the_session() {
+    const TEST: &str = "s17_background_jobs_outlive_their_command_and_end_with_the_session";
+    if common::skip_without_host_support(TEST) {
+        return;
+    }
+    let capsule = Built::new().with_tool().shell(&["bash"]).build();
+    let run = capsule.run("background-job", &[BRIDGE_BOUND]).succeeded();
+    assert!(run.result().contains("BG-RESULT"), "{}", run.text);
+
+    let call = run
+        .of_type("tool_call")
+        .into_iter()
+        .find(|call| call["tool_call_id"] == "c1")
+        .unwrap_or_else(|| panic!("no c1 tool_call\n{}", run.text));
+    let duration = call["duration_ms"].as_u64().unwrap();
+    assert!(duration < 3000, "the call took {duration} ms: {call}");
+    assert_eq!(call["status"], "ok", "{call}");
+    assert!(run.of_type("shell_detached").is_empty(), "{}", run.text);
+
+    let answer = answer_text(&run, "bg-c1.answer");
+    println!("S4 answer: {answer}");
+    assert!(answer.contains("FIRST-DONE"), "{answer}");
+    assert!(answer.contains("still running"), "{answer}");
+    assert!(!answer.contains("killed"), "{answer}");
+    let start = answer
+        .find("goes to ")
+        .map(|at| at + "goes to ".len())
+        .unwrap_or_else(|| panic!("no log named: {answer}"));
+    let log_path: String = answer[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace())
+        .collect::<String>()
+        .trim_end_matches('.')
+        .to_string();
+    assert!(log_path.contains("/logs/shell-"), "{log_path}");
+
+    let late = common::find_file(&run.workdir, "late.txt")
+        .unwrap_or_else(|| panic!("the job wrote no late.txt under {:?}", run.workdir));
+    assert_eq!(fs::read_to_string(late).unwrap().trim(), "done");
+    let log = fs::read_to_string(&log_path).unwrap();
+    println!("S4 log {log_path}:\n{log}");
+    assert!(log.contains("LATE-LINE"), "{log}");
+    assert!(
+        log.contains("Output after exit, from processes the command started:"),
+        "{log}"
+    );
+    common::find_file(&run.workdir, "forever.pid").expect("the never-ending job wrote its pid");
+    common::assert_nothing_runs_in_within(&run.workdir, Duration::from_secs(5));
+}
+
+/// S5: a never-ending background job ends with the session at its deadline.
+#[test]
+fn s17_a_never_ending_job_ends_with_the_session_at_its_deadline() {
+    const TEST: &str = "s17_a_never_ending_job_ends_with_the_session_at_its_deadline";
+    if common::skip_without_host_support(TEST) {
+        return;
+    }
+    let capsule = Built::new().with_tool().shell(&["bash"]).build();
+    capsule.precompile_driver();
+    let started = Instant::now();
+    let run = capsule.run_with("forever-job", &[BRIDGE_BOUND], &["--deadline", "6"]);
+    let elapsed = started.elapsed();
+    println!("S5: mur run returned after {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "{elapsed:?}\n{}",
+        run.text
+    );
+    assert!(run.text.contains("deadline_reached"), "{}", run.text);
+    common::find_file(&run.workdir, "forever.pid").expect("the never-ending job wrote its pid");
+    common::assert_nothing_runs_in_within(&run.workdir, Duration::from_secs(5));
+}
+
+/// S6: a command that outlives the bound runs on under the containment it started with: after
+/// its call has returned it can read nothing outside its grants, write nothing there, and run no
+/// program outside `shell.allow`.
+#[test]
+fn s17_a_command_past_the_bound_keeps_its_containment() {
+    const TEST: &str = "s17_a_command_past_the_bound_keeps_its_containment";
+    if common::skip_without_host_support(TEST)
+        || capsule_runtime::skip_without_egress_namespace(TEST)
+    {
+        return;
+    }
+    let probe = common::scratch_off_tmp();
+    const SENTINEL: &str = "SENTINEL-c0ffee-7d1e";
+    fs::write(probe.path().join("sentinel.txt"), SENTINEL).unwrap();
+    let program = probe.path().join("not-allowed");
+    fs::write(&program, "#!/bin/sh\necho ESCAPED-EXEC\n").unwrap();
+    let mut perms = fs::metadata(&program).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&program, perms).unwrap();
+
+    let capsule = Built::new()
+        .with_tool()
+        .shell(&["bash"])
+        .env_allow(&["FIXTURE_PROBE_DIR"])
+        .build();
+    let run = capsule
+        .run(
+            "escape-after-return",
+            &[
+                BRIDGE_BOUND,
+                ("FIXTURE_PROBE_DIR", probe.path().to_str().unwrap()),
+            ],
+        )
+        .succeeded();
+    assert!(run.result().contains("ESCAPE-RESULT"), "{}", run.text);
+    let detached = run.one("shell_detached");
+    assert_eq!(detached["demoted_by"], "call_limit", "{detached}");
+
+    let pages = pages(&run);
+    let log: String = pages.iter().map(|(_, _, page)| page.as_str()).collect();
+    println!("S6 log through `output`:\n{log}");
+    assert!(log.contains("PROBES-END"), "{log}");
+    let refused = |key: &str| {
+        let line = log
+            .lines()
+            .find(|line| line.starts_with(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key}= line in {log}"));
+        line != format!("{key}=0")
+    };
+    for key in ["cat", "write", "exec"] {
+        assert!(refused(key), "{key} was not refused:\n{log}");
+    }
+    assert!(
+        log.contains("Permission denied") || log.contains("exec=126"),
+        "{log}"
+    );
+    assert!(!log.contains(SENTINEL), "{log}");
+    assert!(!log.contains("ESCAPED-EXEC"), "{log}");
+    assert!(!run.trace_raw().contains(SENTINEL));
+    assert!(!probe.path().join("escaped.txt").exists());
 }
 
 // ── S4: every failure kind ────────────────────────────────────────────────────

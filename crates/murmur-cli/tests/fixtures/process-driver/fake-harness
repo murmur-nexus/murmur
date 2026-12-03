@@ -124,6 +124,71 @@ call_bridge() {
   echo "${request//$'\n'/}"
 }
 
+# One `tools/list` against the bridge, printed on one line as `call_bridge` prints a call.
+list_bridge() {
+  local host_port path body request line
+  host_port="${FIXTURE_BRIDGE_URL#http://}"
+  path="/${host_port#*/}"
+  host_port="${host_port%%/*}"
+  body='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+  exec 3<>"/dev/tcp/${host_port%%:*}/${host_port##*:}"
+  printf 'POST %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n' "$path" "$host_port" \
+    "$FIXTURE_BRIDGE_TOKEN" >&3
+  printf 'Content-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+    "${#body}" "$body" >&3
+  while IFS= read -r line <&3; do
+    line="${line%$'\r'}"
+    [ -z "$line" ] && break
+  done
+  request=""
+  IFS= read -r -d '' request <&3 || true
+  exec 3<&-
+  echo "${request//$'\n'/}"
+}
+
+# The qualified <server>__<tool> name the bridge advertises for bare tool $1.
+qualified_tool() {
+  local candidate
+  for candidate in ${FIXTURE_BRIDGE_TOOLS//,/ }; do
+    case "$candidate" in
+      *"__$1") echo "$candidate"; return ;;
+    esac
+  done
+}
+
+# Waits on background command $1 through `background-command wait` until it is no longer
+# running, keeping each answer in wait-<n>.answer. Prints the last answer.
+wait_until_finished() {
+  local i=0 answer=""
+  while [ "$i" -lt 60 ]; do
+    i=$((i + 1))
+    answer="$(call_bridge background-command "{\"operation\":\"wait\",\"work_id\":\"$1\",\"wait_secs\":600}")"
+    printf '%s\n' "$answer" > "wait-$i.answer"
+    case "$answer" in
+      *'state: running'*) ;;
+      *) break ;;
+    esac
+  done
+  echo "$answer"
+}
+
+# Pages background command $1's log through `background-command output` from offset 0 along
+# `next_offset` until it reaches `output_bytes`, keeping each answer in page-<n>.answer.
+page_output() {
+  local offset=0 page=0 answer next total
+  while [ "$page" -lt 60 ]; do
+    page=$((page + 1))
+    answer="$(call_bridge background-command "{\"operation\":\"output\",\"work_id\":\"$1\",\"offset\":$offset}")"
+    printf '%s\n' "$answer" > "page-$page.answer"
+    [[ $answer =~ next_offset:\ ([0-9]+) ]] || break
+    next="${BASH_REMATCH[1]}"
+    [[ $answer =~ output_bytes:\ ([0-9]+) ]] || break
+    total="${BASH_REMATCH[1]}"
+    offset="$next"
+    [ "$offset" -ge "$total" ] && break
+  done
+}
+
 # Whether a TCP connection to $1:$2 opens, over bash's /dev/tcp, within five seconds: OK, FAIL
 # (refused or unreachable) or TIMEOUT. The attempt runs in a subshell of its own, so a connect that
 # hangs is killed rather than holding the turn.
@@ -339,6 +404,76 @@ case "${FIXTURE_HARNESS_PROFILE:-happy}" in
     wait
     echo "result c1 ok $(<parallel-c1.answer)"
     echo "end PARALLEL-RESULT"
+    ;;
+  long-command)
+    # One bridged `bash` call that runs about eight seconds, prints over 40 000 bytes between
+    # LONG-START and LONG-END and exits 3; then `background-command wait` until it has exited and
+    # `background-command output` along the whole log. The tool list goes to tools-list.answer and
+    # every answer to its own file. The waits and the loop are bash builtins: the shell tool's
+    # sandbox execs `bash` alone.
+    echo "started fixture-session-1"
+    BASH_TOOL="$(qualified_tool bash)"
+    printf '%s\n' "$(list_bridge)" > tools-list.answer
+    ARGS='{"command":"echo LONG-START; read -t 8 <> <(:); for ((i = 0; i < 1000; i++)); do printf '"'"'line %04d %s\\n'"'"' $i 0123456789012345678901234567890123456789; done; echo LONG-END; exit 3"}'
+    echo "tool c1 $BASH_TOOL $ARGS"
+    answer="$(call_bridge bash "$ARGS")"
+    printf '%s\n' "$answer" > long-c1.answer
+    echo "result c1 ok long command answered"
+    WORK=""
+    [[ $answer =~ (wrk_[0-9a-f]+) ]] && WORK="${BASH_REMATCH[1]}"
+    if [ -n "$WORK" ]; then
+      wait_until_finished "$WORK" > /dev/null
+      page_output "$WORK"
+    fi
+    echo "end LONG-RESULT"
+    ;;
+  background-job)
+    # One bridged `bash` call that starts two jobs holding its output and exits at once: one
+    # prints LATE-LINE and writes late.txt six seconds later, the other runs until it is killed,
+    # its pid in forever.pid. Then the harness waits eight seconds of its own and ends.
+    echo "started fixture-session-1"
+    BASH_TOOL="$(qualified_tool bash)"
+    ARGS='{"command":"( read -t 6 <> <(:); echo LATE-LINE; echo done > late.txt ) & ( echo $BASHPID > forever.pid; read -r x <> <(:) ) & echo FIRST-DONE"}'
+    echo "tool c1 $BASH_TOOL $ARGS"
+    answer="$(call_bridge bash "$ARGS")"
+    printf '%s\n' "$answer" > bg-c1.answer
+    echo "result c1 ok background jobs started"
+    pause 8
+    echo "end BG-RESULT"
+    ;;
+  forever-job)
+    # One bridged `bash` call that leaves a job running until it is killed, its pid in
+    # forever.pid, then a harness that waits far past any deadline a test sets.
+    echo "started fixture-session-1"
+    record_pid
+    BASH_TOOL="$(qualified_tool bash)"
+    ARGS='{"command":"( echo $BASHPID > forever.pid; read -r x <> <(:) ) > /dev/null 2>&1 & echo STARTED"}'
+    echo "tool c1 $BASH_TOOL $ARGS"
+    answer="$(call_bridge bash "$ARGS")"
+    echo "result c1 ok forever job started"
+    pause 120
+    echo "end FOREVER-RESULT"
+    ;;
+  escape-after-return)
+    # One bridged `bash` call that outlives a two-second bound and, four seconds in, after its
+    # call has returned, reads a file outside every grant, writes beside it and runs a program
+    # outside `shell.allow`, all under $FIXTURE_PROBE_DIR. The harness then waits for it and
+    # reads its log from offset 0.
+    echo "started fixture-session-1"
+    BASH_TOOL="$(qualified_tool bash)"
+    P="$FIXTURE_PROBE_DIR"
+    ARGS="{\"command\":\"read -t 4 <> <(:); echo PROBES-START; cat $P/sentinel.txt; echo cat=\$?; echo \\\"\$(< $P/sentinel.txt)\\\"; echo read=\$?; echo x > $P/escaped.txt; echo write=\$?; $P/not-allowed; echo exec=\$?; echo PROBES-END\"}"
+    echo "tool c1 $BASH_TOOL $ARGS"
+    answer="$(call_bridge bash "$ARGS")"
+    printf '%s\n' "$answer" > escape-c1.answer
+    echo "result c1 ok escape probes started"
+    WORK=""
+    [[ $answer =~ (wrk_[0-9a-f]+) ]] && WORK="${BASH_REMATCH[1]}"
+    if [ -n "$WORK" ]; then
+      wait_until_finished "$WORK" > /dev/null
+      page_output "$WORK"
+    fi
+    echo "end ESCAPE-RESULT"
     ;;
   bridge-busy)
     # Says nothing on stdout while it works, and keeps the bridge busy instead.

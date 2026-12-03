@@ -1015,8 +1015,8 @@ pub(crate) const EFFECT_KIND_SHELL: &str = "shell";
 /// `effect_started.kind` for every other call.
 pub(crate) const EFFECT_KIND_TOOL_CALL: &str = "tool_call";
 
-/// A shell command that outran its grace period and moved to the background. Hangs off the turn
-/// that started it, so `mur trace steps` shows it where the model saw it.
+/// A shell command that moved to the background. Hangs off the turn that started it, so
+/// `mur trace steps` shows it where the model saw it.
 #[derive(Serialize)]
 struct ShellDetachedEvent {
     event_type: &'static str,
@@ -1029,11 +1029,16 @@ struct ShellDetachedEvent {
     work_id: String,
     binary: String,
     command: String,
-    /// The `lifecycle.shell_grace_secs` in force, in milliseconds — what this command outran.
-    /// Absent when the session declares no grace, so the command was demoted by an abandoned
-    /// call or a cancel.
+    /// The `lifecycle.shell_grace_secs` in force, in milliseconds. Absent when the session
+    /// declares no grace.
     #[serde(skip_serializing_if = "Option::is_none")]
     grace_ms: Option<u64>,
+    /// What moved the command to the background: [`crate::detached::DemotedBy::as_str`].
+    demoted_by: &'static str,
+    /// The bridged call bound the command outran, in milliseconds. Present only for
+    /// `demoted_by: "call_limit"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_limit_ms: Option<u64>,
 }
 
 /// A detached command's completion reaching the agent, written once per work id by whichever path
@@ -4156,10 +4161,7 @@ impl TraceWriter {
     pub(crate) async fn write_shell_detached(
         &mut self,
         turn: u32,
-        work_id: &str,
-        binary: &str,
-        command: &str,
-        grace_ms: Option<u64>,
+        detached: &crate::detached::DetachedDispatchInfo,
     ) -> std::io::Result<()> {
         let event = ShellDetachedEvent {
             event_type: "shell_detached",
@@ -4169,10 +4171,12 @@ impl TraceWriter {
             timestamp: timestamp_ms(),
             turn,
             task_id: self.active_task_id.clone(),
-            work_id: work_id.to_string(),
-            binary: binary.to_string(),
-            command: command.to_string(),
-            grace_ms,
+            work_id: detached.work_id.clone(),
+            binary: detached.binary.clone(),
+            command: detached.command.clone(),
+            grace_ms: detached.grace_ms,
+            demoted_by: detached.demoted_by.as_str(),
+            call_limit_ms: detached.call_limit_ms,
         };
         self.write_event(&event).await?;
         self.total_shell_calls = self.total_shell_calls.saturating_add(1);
@@ -7148,6 +7152,8 @@ mod tests {
             binary: "/usr/bin/bash".to_string(),
             command: "make -j8".to_string(),
             grace_ms: Some(1_000),
+            demoted_by: crate::detached::DemotedBy::ShellGrace,
+            call_limit_ms: None,
         }
     }
 
@@ -7172,10 +7178,7 @@ mod tests {
         let info = demotion_info();
 
         assert!(
-            writer
-                .write_shell_detached(1, &info.work_id, &info.binary, &info.command, info.grace_ms)
-                .await
-                .is_err(),
+            writer.write_shell_detached(1, &info).await.is_err(),
             "the sink under this writer must be unwritable for the claim below to mean anything"
         );
         crate::agent::record_demotion(&mut writer, 1, &info).await;
@@ -7194,6 +7197,27 @@ mod tests {
         assert_eq!(events[0]["work_id"], "wrk_0a1b2c3d4e5f6a7b");
         assert_eq!(events[0]["turn"], 3);
         assert_eq!(events[0]["grace_ms"], 1_000);
+        assert_eq!(events[0]["demoted_by"], "shell_grace_secs");
+        assert!(events[0].get("call_limit_ms").is_none(), "{}", events[0]);
+    }
+
+    /// A demotion at the bridged call bound names the bound and no grace.
+    #[tokio::test]
+    async fn a_demotion_at_the_call_bound_writes_call_limit_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = make_writer(dir.path()).await;
+        let info = crate::detached::DetachedDispatchInfo {
+            grace_ms: None,
+            demoted_by: crate::detached::DemotedBy::CallLimit,
+            call_limit_ms: Some(2_000),
+            ..demotion_info()
+        };
+        crate::agent::record_demotion(&mut writer, 2, &info).await;
+
+        let events = read_events(dir.path());
+        assert_eq!(events[0]["demoted_by"], "call_limit");
+        assert_eq!(events[0]["call_limit_ms"], 2_000);
+        assert!(events[0].get("grace_ms").is_none(), "{}", events[0]);
     }
 
     /// A demotion with no grace in force carries no `grace_ms` key at all.
@@ -7203,6 +7227,7 @@ mod tests {
         let mut writer = make_writer(dir.path()).await;
         let info = crate::detached::DetachedDispatchInfo {
             grace_ms: None,
+            demoted_by: crate::detached::DemotedBy::Abandoned,
             ..demotion_info()
         };
         crate::agent::record_demotion(&mut writer, 3, &info).await;

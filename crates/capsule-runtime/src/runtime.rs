@@ -4028,6 +4028,13 @@ pub fn stage_session(
     // the roster lets call another, its schema's `enum` the members it may call.
     write_member_call_tool_manifest(&runtime_root, request.formation_member.as_deref())?;
     write_end_without_answer_tool_manifest(&runtime_root, request.formation_member.as_deref())?;
+    // Read once per session, here, so the `background-command` description, the facts the model
+    // is told and every bridged call of the session agree on one bound.
+    let bridged_call_limit = request
+        .inference
+        .as_ref()
+        .filter(|inference| inference.transport == "process")
+        .map(|_| crate::agent::bridge_call_limit());
     warn_on_member_calls_without_egress(
         &records_root,
         request.formation_member.as_deref(),
@@ -4074,6 +4081,7 @@ pub fn stage_session(
             .as_ref()
             .and_then(|lifecycle| lifecycle.shell_grace_secs),
         request.code_mode.as_ref(),
+        bridged_call_limit,
     )?;
 
     // Read once, here, from the manifests just staged: the schema is fixed before the session
@@ -4159,6 +4167,7 @@ pub fn stage_session(
                 inference,
                 &lifecycle,
                 runtime_dir_tools.clone(),
+                bridged_call_limit.unwrap_or(crate::agent::DEFAULT_BRIDGE_CALL_LIMIT),
             ),
             // `WorkdirGuard` measures the work folder, `tmp/` and `home/` of every http session.
             work_folder_ceiling: (inference.transport != "process")
@@ -4318,6 +4327,7 @@ pub fn stage_session(
         held_bootstrap_log,
         host_probe,
         provider_tool_terms,
+        bridged_call_limit,
         temp_mapping,
         staged_enforcement,
         protected_paths,
@@ -5548,6 +5558,7 @@ fn launch(
                         detached: Some(Arc::clone(&detached)),
                         session_processes: Some(session_processes),
                         shell_grace_secs: effective_lifecycle.shell_grace_secs,
+                        bridged_call_limit: staged.bridged_call_limit,
                         background_results_delivered: effective_lifecycle
                             .can_receive_background_tasks(),
                         a2a_task_registry: Some(Arc::clone(&task_registry)),
@@ -6675,6 +6686,7 @@ fn launch(
         session_processes: None,
         code_mode: None,
         shell_grace_secs: None,
+        bridged_call_limit: None,
         background_results_delivered: false,
         a2a_task_registry: None,
         a2a_sse: None,
@@ -9602,8 +9614,14 @@ pub(crate) struct CapsuleStoreState {
     pub(crate) code_mode: Option<Arc<crate::code_mode::CodeMode>>,
     /// `lifecycle.shell_grace_secs`: how long a shell command runs in the foreground before it
     /// is demoted. Read from the resolved lifecycle once per launch. `None` demotes no command on
-    /// a clock, and the session offers no `background-command`.
+    /// the grace clock.
     pub(crate) shell_grace_secs: Option<u64>,
+    /// The bound on one call the process-transport tool bridge serves
+    /// ([`crate::agent::DEFAULT_BRIDGE_CALL_LIMIT`], or `MURMUR_BRIDGE_CALL_SECS`), resolved once
+    /// at staging. `Some` exactly for a `transport: process` session: a bridged shell call still
+    /// running at it is demoted, and a bridged `background-command` `wait` waits at most this
+    /// long. `None` for http sessions, script capsules and test stores.
+    pub(crate) bridged_call_limit: Option<std::time::Duration>,
     /// Whether a demoted command's completion reaches the model as a later task: the effective
     /// lifecycle's `can_receive_background_tasks`.
     pub(crate) background_results_delivered: bool,
@@ -11880,6 +11898,14 @@ impl CapsuleStoreState {
         .await
     }
 
+    /// Whether this session offers `background-command` for its shell commands: staged by
+    /// [`write_background_command_tool_manifest`] for a capsule with a shell tool that declares
+    /// `lifecycle.shell_grace_secs` or runs on `transport: process`.
+    fn shell_background_command_offered(&self) -> bool {
+        !self.capability_policy.shell_allow.is_empty()
+            && (self.shell_grace_secs.is_some() || self.bridged_call_limit.is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_fenced(
         &self,
@@ -12042,7 +12068,9 @@ impl CapsuleStoreState {
                 .map(DispatchOutcome::tool);
         }
         if name == BACKGROUND_COMMAND_TOOL {
-            return self.dispatch_background_command(input).await;
+            return self
+                .dispatch_background_command(input, abandon.is_some())
+                .await;
         }
         // They change the session, which this shared borrow cannot; the http agent loop answers
         // them through `dispatch_agent_tool_exclusive` before this table is reached.
@@ -12070,6 +12098,10 @@ impl CapsuleStoreState {
             let detach = match (&self.detached, &self.current_context_id) {
                 (Some(registry), Some(context_id)) => Some(DetachPolicy {
                     grace: self.shell_grace_secs.map(std::time::Duration::from_secs),
+                    // Only a call the bridge serves has a harness waiting on it with a limit of
+                    // its own, and only such a call carries an abandon signal.
+                    call_limit: abandon.as_ref().and(self.bridged_call_limit),
+                    tool_offered: self.shell_background_command_offered(),
                     delivered: self.background_results_delivered,
                     registry: Arc::clone(registry),
                     command: String::new(),
@@ -12931,16 +12963,20 @@ impl CapsuleStoreState {
         })
     }
 
-    /// `background-command`: a demoted shell command's state, a wait for it or a stop of it,
-    /// recorded as `background_command`. A refused call is an error result and writes no record.
+    /// `background-command`: a demoted shell command's state, a wait for it, a page of its log or
+    /// a stop of it, recorded as `background_command`. A refused call is an error result and
+    /// writes no record.
     ///
     /// The wait is raced against the task's cancel on this task, never on the blocking pool, and
-    /// dropping it mid-wait leaves nothing behind.
+    /// dropping it mid-wait leaves nothing behind. `bridged` is whether the call arrived through
+    /// the process-transport tool bridge, whose waits are capped at the bridged call bound.
     async fn dispatch_background_command(
         &self,
         input: murmur::tool::run::ToolInput,
+        bridged: bool,
     ) -> Result<DispatchOutcome, String> {
         use crate::background_command::{self, Operation};
+        let wait_cap = background_command::wait_cap(self.bridged_call_limit.filter(|_| bridged));
 
         if self.detached.is_none() && self.code_mode.is_none() {
             return Err(background_command::not_available());
@@ -12954,7 +12990,7 @@ impl CapsuleStoreState {
             .filter(|code_mode| code_mode.knows(&request.work_id))
         {
             return self
-                .dispatch_code_mode_background(code_mode, &request)
+                .dispatch_code_mode_background(code_mode, &request, wait_cap)
                 .await;
         }
         let Some(registry) = &self.detached else {
@@ -12963,13 +12999,14 @@ impl CapsuleStoreState {
         let mut waited = None;
         match request.operation {
             Operation::Status => {}
+            Operation::Output => return self.dispatch_background_output(registry, &request).await,
             Operation::Wait => {
                 let cancel = self.task_cancel_signal();
                 let started = std::time::Instant::now();
                 let end = registry
                     .wait(
                         &request.work_id,
-                        background_command::effective_wait(request.wait_secs),
+                        background_command::effective_wait(request.wait_secs, wait_cap),
                         cancel.as_ref(),
                     )
                     .await;
@@ -13026,13 +13063,73 @@ impl CapsuleStoreState {
         })
     }
 
+    /// `background-command output` on a shell command's work id: at most
+    /// [`crate::shell::MAX_SHELL_OUTPUT_BYTES`] of its log, `logs/<work_id>.log`, from
+    /// `request.offset`, read through the shell's records root and cut back to the last whole
+    /// UTF-8 character. Recorded as `background_command` with `operation: "output"`; claims no
+    /// completion.
+    async fn dispatch_background_output(
+        &self,
+        registry: &crate::detached::DetachedRegistry,
+        request: &crate::background_command::Request,
+    ) -> Result<DispatchOutcome, String> {
+        use crate::background_command;
+
+        let (state, exit_code) = registry
+            .state_of(&request.work_id)
+            .ok_or_else(|| background_command::unknown_work_id(&request.work_id))?;
+        // The records root the shell wrote the log through, which a demotion needs.
+        let records_root = self
+            .shell_enforcement
+            .records_root()
+            .unwrap_or(&self.records_root);
+        let log = detached::output_path_for(records_root, &request.work_id);
+        let offset = request.offset.unwrap_or(0);
+        let (window, output_bytes) = records_root
+            .read_range(
+                &log.relative,
+                offset,
+                crate::shell::MAX_SHELL_OUTPUT_BYTES as u64,
+            )
+            .map_err(|error| format!("'{BACKGROUND_COMMAND_TOOL}': reading {}: {error}", log.path))?
+            .unwrap_or_default();
+        let page = &window[..background_command::utf8_page_len(&window)];
+        if let Some(trace) = &self.peer_trace {
+            trace
+                .write_background_command(
+                    self.session_status
+                        .as_ref()
+                        .and_then(|status| status.task_id()),
+                    &request.work_id,
+                    request.operation.as_str(),
+                    state.as_str(),
+                    exit_code,
+                    None,
+                    output_bytes,
+                    None,
+                )
+                .await;
+        }
+        Ok(DispatchOutcome::tool(
+            background_command::render_output_page(&background_command::OutputPage {
+                work_id: &request.work_id,
+                state,
+                output_path: &log.path,
+                output_bytes,
+                offset,
+                page,
+            }),
+        ))
+    }
+
     /// `background-command` on a code mode work id: the call's state, a wait for it, or a stop of
     /// it, which ends the code mode instance. Recorded as `background_command` naming the
-    /// artifact.
+    /// artifact. `output` is refused: a code mode call has no log.
     async fn dispatch_code_mode_background(
         &self,
         code_mode: &crate::code_mode::CodeMode,
         request: &crate::background_command::Request,
+        wait_cap: std::time::Duration,
     ) -> Result<DispatchOutcome, String> {
         use crate::background_command::{self, Operation};
 
@@ -13040,13 +13137,18 @@ impl CapsuleStoreState {
         let mut waited = None;
         match request.operation {
             Operation::Status => {}
+            Operation::Output => {
+                return Err(background_command::output_is_for_shell_commands(
+                    &request.work_id,
+                ))
+            }
             Operation::Wait => {
                 let cancel = self.task_cancel_signal();
                 let started = std::time::Instant::now();
                 let end = code_mode
                     .wait(
                         &request.work_id,
-                        background_command::effective_wait(request.wait_secs),
+                        background_command::effective_wait(request.wait_secs, wait_cap),
                         cancel.as_ref(),
                     )
                     .await;
@@ -14674,19 +14776,23 @@ fn write_session_status_tool_manifest(
 }
 
 /// Writes `background-command`'s synthetic manifest for an agent capsule whose shell commands
-/// can be demoted on a clock, on either transport, or whose code mode calls can be moved to the
-/// background, and for no other capsule: the file exists exactly when `inference` does and either
-/// `capabilities.shell.allow` is non-empty and `shell_grace_secs` (`lifecycle.shell_grace_secs`,
-/// which no `--lifecycle-*` flag changes) is set, or `code_mode.detach_after_secs` is set. The
-/// description names what the capsule has.
+/// can be demoted on a clock, or whose code mode calls can be moved to the background, and for no
+/// other capsule: the file exists exactly when `inference` does and either
+/// `capabilities.shell.allow` is non-empty and the transport is `process` or `shell_grace_secs`
+/// (`lifecycle.shell_grace_secs`, which no `--lifecycle-*` flag changes) is set, or
+/// `code_mode.detach_after_secs` is set. The description names what the capsule has and the
+/// longest `wait`: `bridged_call_limit` on `transport: process`, whose every call goes through the
+/// tool bridge, and [`crate::background_command::MAX_WAIT_SECS`] otherwise.
 fn write_background_command_tool_manifest(
     runtime_root: &WorkdirRoot,
     inference: Option<&InferenceConfig>,
     policy: &CapabilityPolicy,
     shell_grace_secs: Option<u64>,
     code_mode: Option<&murmur_artifact::CodeModeConfig>,
+    bridged_call_limit: Option<std::time::Duration>,
 ) -> Result<(), RuntimeError> {
-    let shell = !policy.shell_allow.is_empty() && shell_grace_secs.is_some();
+    let process = inference.is_some_and(|inference| inference.transport == "process");
+    let shell = !policy.shell_allow.is_empty() && (process || shell_grace_secs.is_some());
     let code_mode_tool = code_mode
         .filter(|code_mode| code_mode.detach_after_secs.is_some())
         .map(|code_mode| murmur_artifact::tool_name_of(&code_mode.repl));
@@ -14698,7 +14804,11 @@ fn write_background_command_tool_manifest(
         BACKGROUND_COMMAND_TOOL,
         &runtime_tool_manifest_yaml(
             BACKGROUND_COMMAND_TOOL,
-            crate::background_command::description(shell, code_mode_tool),
+            crate::background_command::description(
+                shell,
+                code_mode_tool,
+                crate::background_command::wait_cap(bridged_call_limit.filter(|_| process)),
+            ),
             crate::background_command::INPUT_SCHEMA.to_string(),
         ),
     )
@@ -15027,11 +15137,9 @@ fn dispatch_shell_tool(
     } = resolved;
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
 
-    // Only a command given a policy can be demoted, so the flag is read before it moves.
+    // Only a command given a policy can be demoted, so the flags are read before it moves.
     let delivered = detach.as_ref().is_some_and(|detach| detach.delivered);
-    // The policy's grace is the session's, and `background-command` is staged exactly when the
-    // session has one.
-    let tool_offered = detach.as_ref().is_some_and(|detach| detach.grace.is_some());
+    let tool_offered = detach.as_ref().is_some_and(|detach| detach.tool_offered);
     let detach = detach.map(|detach| DetachPolicy {
         command: command.clone(),
         ..detach
@@ -16880,8 +16988,15 @@ mod tests {
         // session-status
         super::write_session_status_tool_manifest(&root, Some(&inference), false).unwrap();
         // background-command
-        super::write_background_command_tool_manifest(&root, Some(&inference), &policy, None, None)
-            .unwrap();
+        super::write_background_command_tool_manifest(
+            &root,
+            Some(&inference),
+            &policy,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         let written: Vec<_> = match std::fs::read_dir(dir.path().join("tools")) {
             Ok(entries) => entries.map(|entry| entry.unwrap().file_name()).collect(),
@@ -16952,6 +17067,219 @@ mod tests {
     fn line_value<'a>(data: &'a str, key: &str) -> Option<&'a str> {
         data.lines()
             .find_map(|line| line.strip_prefix(&format!("{key}: ")))
+    }
+
+    /// [`background_state`] for a `transport: process` session whose bridged call bound is two
+    /// seconds, with `grace` as its declared `lifecycle.shell_grace_secs`.
+    fn bridged_state(
+        workdir: &Path,
+        runtime: &Path,
+        grace: Option<u64>,
+    ) -> (
+        CapsuleStoreState,
+        tokio::sync::mpsc::UnboundedReceiver<DetachedReport>,
+    ) {
+        let (mut state, reports) = background_state(workdir, runtime);
+        state.shell_grace_secs = grace;
+        state.bridged_call_limit = Some(std::time::Duration::from_secs(2));
+        (state, reports)
+    }
+
+    /// One call as the process-transport tool bridge makes it.
+    async fn call_bridged(
+        state: &CapsuleStoreState,
+        name: &str,
+        input: serde_json::Value,
+    ) -> Result<DispatchOutcome, String> {
+        state
+            .dispatch_bridged_tool_async(
+                name,
+                murmur::tool::run::ToolInput {
+                    data: Some(input.to_string()),
+                    log_path: None,
+                },
+                crate::detached::AbandonSignal::new(),
+                Arc::new(|_| true),
+            )
+            .await
+    }
+
+    /// A bridged `sleep 6` under `grace`, with the time its call took and what it was demoted by.
+    async fn bridged_sleep(
+        grace: Option<u64>,
+    ) -> (std::time::Duration, detached::DetachedDispatchInfo, String) {
+        let workdir = TempDir::new().unwrap();
+        let runtime = TempDir::new().unwrap();
+        let (state, _reports) = bridged_state(workdir.path(), runtime.path(), grace);
+        let _guard = detached::KillRunningOnDrop(Arc::clone(state.detached.as_ref().unwrap()));
+        let started = std::time::Instant::now();
+        let outcome = call_bridged(&state, "bash", serde_json::json!({"command": "sleep 6"}))
+            .await
+            .expect("bash dispatches");
+        let elapsed = started.elapsed();
+        let info = outcome
+            .detached
+            .unwrap_or_else(|| panic!("not demoted: {:?}", outcome.result.data));
+        (elapsed, info, outcome.result.data.unwrap_or_default())
+    }
+
+    /// A declared grace below the bridged call bound is the one honoured.
+    #[tokio::test]
+    async fn bridged_shell_call_demotes_at_a_declared_grace_below_the_bound() {
+        let (elapsed, info, _) = bridged_sleep(Some(1)).await;
+        assert!(
+            elapsed >= std::time::Duration::from_secs(1)
+                && elapsed < std::time::Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+        assert_eq!(info.demoted_by, detached::DemotedBy::ShellGrace);
+        assert_eq!(info.grace_ms, Some(1_000));
+        assert_eq!(info.call_limit_ms, None);
+    }
+
+    /// A declared grace above the bridged call bound is capped at the bound.
+    #[tokio::test]
+    async fn bridged_shell_call_demotes_at_the_bound_below_a_declared_grace() {
+        let (elapsed, info, _) = bridged_sleep(Some(600)).await;
+        assert!(
+            elapsed >= std::time::Duration::from_secs(2)
+                && elapsed < std::time::Duration::from_secs(5),
+            "{elapsed:?}"
+        );
+        assert_eq!(info.demoted_by, detached::DemotedBy::CallLimit);
+        assert_eq!(info.grace_ms, Some(600_000));
+        assert_eq!(info.call_limit_ms, Some(2_000));
+    }
+
+    /// With no grace declared the bridged call bound demotes, and the result names the work id
+    /// and `background-command`.
+    #[tokio::test]
+    async fn bridged_shell_call_demotes_at_the_bound_with_no_grace() {
+        let (elapsed, info, data) = bridged_sleep(None).await;
+        assert!(
+            elapsed >= std::time::Duration::from_secs(2)
+                && elapsed < std::time::Duration::from_secs(5),
+            "{elapsed:?}"
+        );
+        assert_eq!(info.demoted_by, detached::DemotedBy::CallLimit);
+        assert_eq!(info.grace_ms, None);
+        assert_eq!(info.call_limit_ms, Some(2_000));
+        assert!(data.contains(&info.work_id), "{data}");
+        assert!(data.contains("still running"), "{data}");
+        assert!(data.contains(BACKGROUND_COMMAND_TOOL), "{data}");
+    }
+
+    /// The bound holds for bridged calls only: the same command dispatched by the http agent
+    /// loop's route with no grace runs to its exit in the foreground.
+    #[tokio::test]
+    async fn bridged_bound_leaves_an_unbridged_call_in_the_foreground() {
+        let workdir = TempDir::new().unwrap();
+        let runtime = TempDir::new().unwrap();
+        let (state, _reports) = bridged_state(workdir.path(), runtime.path(), None);
+        let started = std::time::Instant::now();
+        let outcome = call_tool(&state, "bash", serde_json::json!({"command": "sleep 6"}))
+            .await
+            .expect("bash dispatches");
+        assert!(outcome.detached.is_none(), "{:?}", outcome.result.data);
+        assert_eq!(outcome.shell.as_ref().map(|shell| shell.exit_code), Some(0));
+        assert!(started.elapsed() >= std::time::Duration::from_secs(6));
+    }
+
+    /// A bridged `wait` returns at the bound with the command still running and can be made
+    /// again; `output` pages the log along `next_offset`, and the pages joined are the log.
+    #[tokio::test]
+    async fn bridged_wait_is_capped_at_the_bound_and_output_pages_the_log() {
+        let workdir = TempDir::new().unwrap();
+        let runtime = TempDir::new().unwrap();
+        let (state, _reports) = bridged_state(workdir.path(), runtime.path(), None);
+        let _guard = detached::KillRunningOnDrop(Arc::clone(state.detached.as_ref().unwrap()));
+        let outcome = call_bridged(
+            &state,
+            "bash",
+            serde_json::json!({"command": "echo START; read -t 5 <> <(:); seq 1 9000; exit 3"}),
+        )
+        .await
+        .expect("bash dispatches");
+        let work_id = outcome.detached.expect("demoted at the bound").work_id;
+
+        let mut running_waits = 0;
+        let exited = loop {
+            let started = std::time::Instant::now();
+            let wait = call_bridged(
+                &state,
+                BACKGROUND_COMMAND_TOOL,
+                serde_json::json!({"operation": "wait", "work_id": work_id, "wait_secs": 600}),
+            )
+            .await
+            .expect("the wait is answered");
+            assert!(started.elapsed() < std::time::Duration::from_secs(4));
+            let data = wait.result.data.unwrap();
+            let waited: u64 = line_value(&data, "waited_secs").unwrap().parse().unwrap();
+            assert!(waited <= 2, "{data}");
+            if line_value(&data, "state") == Some("exited") {
+                break data;
+            }
+            running_waits += 1;
+            assert!(running_waits < 20, "{data}");
+        };
+        assert!(running_waits >= 1, "{exited}");
+        assert_eq!(line_value(&exited, "exit_code"), Some("3"), "{exited}");
+
+        let records_root = state.shell_enforcement.records_root().unwrap();
+        let log_path = detached::output_path_for(records_root, &work_id).path;
+        let log = std::fs::read(&log_path).unwrap();
+        let mut joined = Vec::new();
+        let mut offset = 0u64;
+        let mut pages = 0;
+        loop {
+            let page = call_bridged(
+                &state,
+                BACKGROUND_COMMAND_TOOL,
+                serde_json::json!({"operation": "output", "work_id": work_id, "offset": offset}),
+            )
+            .await
+            .expect("the page is answered");
+            let data = page.result.data.unwrap();
+            let body = data
+                .strip_prefix(&format!(
+                    "{}\n",
+                    crate::fence::open_marker(&crate::fence::tool_source(BACKGROUND_COMMAND_TOOL))
+                ))
+                .and_then(|rest| rest.strip_suffix(&format!("\n{}", crate::fence::FENCE_CLOSE)))
+                .unwrap_or_else(|| panic!("fenced: {data}"));
+            let total: u64 = line_value(body, "output_bytes").unwrap().parse().unwrap();
+            let next: u64 = line_value(body, "next_offset").unwrap().parse().unwrap();
+            if let Some((_, text)) = body.split_once("\n\n") {
+                assert!(text.len() <= crate::shell::MAX_SHELL_OUTPUT_BYTES);
+                joined.extend_from_slice(text.as_bytes());
+                pages += 1;
+            }
+            offset = next;
+            if offset >= total {
+                break;
+            }
+        }
+        assert!(pages >= 2, "{pages}");
+        assert_eq!(joined, log);
+        let text = String::from_utf8(joined).unwrap();
+        assert!(
+            text.contains("START") && text.contains("Exit code: 3"),
+            "{text}"
+        );
+
+        let past = call_bridged(
+            &state,
+            BACKGROUND_COMMAND_TOOL,
+            serde_json::json!({"operation": "output", "work_id": work_id, "offset": 99_999_999}),
+        )
+        .await
+        .unwrap();
+        let data = past.result.data.unwrap();
+        assert_eq!(
+            line_value(&data, "next_offset"),
+            Some(log.len().to_string().as_str()),
+            "{data}"
+        );
     }
 
     #[tokio::test]
@@ -17076,7 +17404,7 @@ mod tests {
             (serde_json::json!({"operation": "wait"}), vec!["`work_id`"]),
             (
                 serde_json::json!({"operation": "restart", "work_id": "wrk_0123abcd"}),
-                vec!["\"restart\"", "`status`, `wait`, `stop`"],
+                vec!["\"restart\"", "`status`, `wait`, `output`, `stop`"],
             ),
         ] {
             let Err(refusal) = call_tool(&state, BACKGROUND_COMMAND_TOOL, input.clone()).await
@@ -17253,11 +17581,11 @@ mod tests {
         }
     }
 
-    /// `background-command` exists for an agent capsule that can run a shell command and declares
-    /// a grace, on either transport, and for no other capsule; the policy decision point sees it
-    /// as a tool call.
+    /// `background-command` exists for an agent capsule that can run a shell command and either
+    /// declares a grace or runs on `transport: process`, and for no other capsule; the policy
+    /// decision point sees it as a tool call.
     #[test]
-    fn the_tool_is_staged_only_for_an_agent_capsule_that_can_run_shell() {
+    fn write_background_command_tool_manifest_stages_it_only_for_a_shell_capsule() {
         let manifest_path = |dir: &Path| {
             dir.join("tools")
                 .join(BACKGROUND_COMMAND_TOOL)
@@ -17267,67 +17595,61 @@ mod tests {
             shell_allow: vec!["bash".to_string()],
             ..CapabilityPolicy::default()
         };
+        let bound = std::time::Duration::from_secs(45);
         for transport in ["http", "process"] {
             let inference = murmur_artifact::InferenceConfig {
                 transport: transport.to_string(),
                 ..inference_without_prompt()
             };
-            let agent = TempDir::new().unwrap();
-            super::write_background_command_tool_manifest(
-                &WorkdirRoot::open(agent.path()).unwrap(),
-                Some(&inference),
-                &with_shell,
-                Some(10),
-                None,
-            )
-            .unwrap();
+            let bridged = (transport == "process").then_some(bound);
+            let write = |policy: &CapabilityPolicy, grace: Option<u64>| {
+                let dir = TempDir::new().unwrap();
+                super::write_background_command_tool_manifest(
+                    &WorkdirRoot::open(dir.path()).unwrap(),
+                    Some(&inference),
+                    policy,
+                    grace,
+                    None,
+                    bridged,
+                )
+                .unwrap();
+                dir
+            };
+            let agent = write(&with_shell, Some(10));
             let manifest: Value =
                 serde_norway::from_str(&fs::read_to_string(manifest_path(agent.path())).unwrap())
                     .unwrap();
             assert_eq!(manifest["name"].as_str(), Some(BACKGROUND_COMMAND_TOOL));
             assert!(manifest.get("implementation").is_none());
+            let cap = crate::background_command::wait_cap(bridged);
             assert_eq!(
                 manifest["description"].as_str(),
-                Some(crate::background_command::description(true, None).as_str())
+                Some(crate::background_command::description(true, None, cap).as_str())
             );
             assert_eq!(
                 manifest["input_schema"].as_str(),
                 Some(crate::background_command::INPUT_SCHEMA)
             );
 
-            let zero_grace = TempDir::new().unwrap();
-            super::write_background_command_tool_manifest(
-                &WorkdirRoot::open(zero_grace.path()).unwrap(),
-                Some(&inference),
-                &with_shell,
-                Some(0),
-                None,
-            )
-            .unwrap();
+            let zero_grace = write(&with_shell, Some(0));
             assert!(manifest_path(zero_grace.path()).exists(), "{transport}");
 
-            // No grace, no demotion on a clock, so nothing for the tool to address.
-            let no_grace = TempDir::new().unwrap();
-            super::write_background_command_tool_manifest(
-                &WorkdirRoot::open(no_grace.path()).unwrap(),
-                Some(&inference),
-                &with_shell,
-                None,
-                None,
-            )
-            .unwrap();
-            assert!(!manifest_path(no_grace.path()).exists(), "{transport}");
+            // No grace: http demotes nothing on a clock, so nothing for the tool to address; a
+            // process harness's bridged calls demote at the bridged call bound.
+            let no_grace = write(&with_shell, None);
+            assert_eq!(
+                manifest_path(no_grace.path()).exists(),
+                transport == "process",
+                "{transport}"
+            );
 
-            let no_shell = TempDir::new().unwrap();
-            super::write_background_command_tool_manifest(
-                &WorkdirRoot::open(no_shell.path()).unwrap(),
-                Some(&inference),
-                &CapabilityPolicy::default(),
-                Some(10),
-                None,
-            )
-            .unwrap();
+            let no_shell = write(&CapabilityPolicy::default(), Some(10));
             assert!(!manifest_path(no_shell.path()).exists(), "{transport}");
+            let no_shell_no_grace = write(&CapabilityPolicy::default(), None);
+            assert!(
+                !manifest_path(no_shell_no_grace.path()).exists(),
+                "{transport}"
+            );
         }
         let script = TempDir::new().unwrap();
         super::write_background_command_tool_manifest(
@@ -17335,6 +17657,7 @@ mod tests {
             None,
             &with_shell,
             Some(10),
+            None,
             None,
         )
         .unwrap();
@@ -17353,6 +17676,51 @@ mod tests {
             state.resolve_call(BACKGROUND_COMMAND_TOOL, &input),
             ResolvedCall::Tool { tool_name, .. } if tool_name == BACKGROUND_COMMAND_TOOL
         ));
+    }
+
+    /// The process capsule's text names the bridged call bound as the wait's default and cap; the
+    /// http capsule's still names 600 seconds whatever bound the process holds.
+    #[test]
+    fn write_background_command_tool_manifest_describes_the_transports_wait_cap() {
+        let with_shell = CapabilityPolicy {
+            shell_allow: vec!["bash".to_string()],
+            ..CapabilityPolicy::default()
+        };
+        let description = |transport: &str, grace: Option<u64>, bridged| {
+            let dir = TempDir::new().unwrap();
+            super::write_background_command_tool_manifest(
+                &WorkdirRoot::open(dir.path()).unwrap(),
+                Some(&murmur_artifact::InferenceConfig {
+                    transport: transport.to_string(),
+                    ..inference_without_prompt()
+                }),
+                &with_shell,
+                grace,
+                None,
+                bridged,
+            )
+            .unwrap();
+            let text = fs::read_to_string(
+                dir.path()
+                    .join("tools")
+                    .join(BACKGROUND_COMMAND_TOOL)
+                    .join(PACKED_MANIFEST_ENTRY),
+            )
+            .unwrap();
+            let manifest: Value = serde_norway::from_str(&text).unwrap();
+            manifest["description"].as_str().unwrap().to_string()
+        };
+        let two = Some(std::time::Duration::from_secs(2));
+        let process = description("process", None, two);
+        assert!(
+            process.contains("`wait_secs` defaults to 2, which is also the most it can be"),
+            "{process}"
+        );
+        let http = description("http", Some(10), two);
+        assert!(
+            http.contains("`wait_secs` defaults to 600, which is also the most it can be"),
+            "{http}"
+        );
     }
 
     /// `code_mode.detach_after_secs` offers `background-command` on its own, described for code
@@ -17388,6 +17756,7 @@ mod tests {
                     policy,
                     grace,
                     config,
+                    None,
                 )
                 .unwrap();
                 description(dir.path())
@@ -17400,19 +17769,25 @@ mod tests {
             ),
             Some(crate::background_command::description(
                 false,
-                Some("counter-tool")
+                Some("counter-tool"),
+                crate::background_command::wait_cap(None),
             ))
         );
         assert_eq!(
             write(&with_shell, Some(10), Some(&code_mode(Some(5)))),
             Some(crate::background_command::description(
                 true,
-                Some("counter-tool")
+                Some("counter-tool"),
+                crate::background_command::wait_cap(None),
             ))
         );
         assert_eq!(
             write(&with_shell, Some(10), Some(&code_mode(None))),
-            Some(crate::background_command::description(true, None))
+            Some(crate::background_command::description(
+                true,
+                None,
+                crate::background_command::wait_cap(None),
+            ))
         );
         assert_eq!(
             write(&CapabilityPolicy::default(), None, Some(&code_mode(None))),
@@ -21196,6 +21571,7 @@ inference:
             session_processes: None,
             code_mode: None,
             shell_grace_secs: None,
+            bridged_call_limit: None,
             background_results_delivered: false,
             a2a_task_registry: None,
             a2a_sse: None,
@@ -23839,11 +24215,12 @@ inference:
     }
 
     /// A command that exits while something it started in the background still holds its
-    /// output returns what it printed, and the model is told after the fence that the holders
-    /// were killed and how to keep a process running.
+    /// output returns what it printed, and the model is told after the fence that the holder is
+    /// still running, where its later output goes and that the session's end stops it.
     #[test]
-    fn a_shell_call_whose_background_holds_its_output_says_they_were_killed() {
+    fn a_shell_call_whose_background_holder_runs_on_names_its_log_after_the_fence() {
         let tmp = TempDir::new().unwrap();
+        let _holder = crate::shell::test_support::KillPidFileOnDrop(tmp.path().join("holder.pid"));
         let policy = CapabilityPolicy {
             shell_allow: vec!["bash".to_string()],
             ..CapabilityPolicy::default()
@@ -23852,7 +24229,9 @@ inference:
         let mut outcome = dispatch_shell_tool(
             "bash",
             murmur::tool::run::ToolInput {
-                data: Some(r#"{"command":"sleep 300 & echo started"}"#.to_string()),
+                data: Some(
+                    r#"{"command":"sleep 300 & echo $! > holder.pid; echo started"}"#.to_string(),
+                ),
                 log_path: None,
             },
             &crate::workdir_fs::WorkdirRoot::open(tmp.path()).unwrap(),
@@ -23863,9 +24242,13 @@ inference:
         );
 
         assert_eq!(outcome.shell.as_ref().map(|shell| shell.exit_code), Some(0));
-        let note = crate::shell::OutputHolders::Killed.note();
-        assert_eq!(outcome.runtime_note, note);
-        let note = note.unwrap();
+        let note = outcome
+            .runtime_note
+            .clone()
+            .expect("a running holder has a note");
+        assert!(note.contains("still running"), "{note}");
+        assert!(note.contains("/logs/shell-"), "{note}");
+        assert!(!note.contains("killed"), "{note}");
 
         fence_and_label("bash", &LockOrigin::Operator, &mut outcome);
         let data = outcome.result.data.expect("a finished call renders text");
@@ -23878,11 +24261,12 @@ inference:
 
     /// The fork bomb `bash` leaves behind when it exits keeps the call's output open from every
     /// copy of itself. The call returns within seconds of `bash` exiting, names `pids.max`, keeps
-    /// the refused forks' stderr, and leaves the scope empty for the next command.
+    /// the refused forks' stderr and says its stragglers run on; the scope kill the session's end
+    /// makes empties the scope for the next command.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_fork_bomb_call_returns_and_its_stragglers_are_killed() {
-        const TEST: &str = "a_fork_bomb_call_returns_and_its_stragglers_are_killed";
+    fn a_fork_bomb_call_returns_and_its_stragglers_end_with_the_scope_kill() {
+        const TEST: &str = "a_fork_bomb_call_returns_and_its_stragglers_end_with_the_scope_kill";
         if !crate::cgroup::cgroup_delegation_available() {
             crate::runtime_err!("[SKIP-HOST] {TEST}: this host cannot delegate a cgroup v2 scope");
             return;
@@ -23930,6 +24314,8 @@ inference:
                 &enforcement,
                 Some(DetachPolicy {
                     grace: Some(std::time::Duration::from_secs(10)),
+                    call_limit: None,
+                    tool_offered: true,
                     delivered: true,
                     registry,
                     command: String::new(),
@@ -23949,9 +24335,7 @@ inference:
             .unwrap_or_else(|_| panic!("the fork bomb's call did not return within 60 s"));
         let elapsed = started.elapsed();
 
-        let bound = std::time::Duration::from_secs(10)
-            + crate::shell::LEFTOVER_KILL_WAIT
-            + std::time::Duration::from_secs(3);
+        let bound = std::time::Duration::from_secs(10) + std::time::Duration::from_secs(3);
         assert!(elapsed < bound, "the call took {elapsed:?}, past {bound:?}");
         assert_eq!(
             outcome
@@ -23962,14 +24346,15 @@ inference:
             "{:?}",
             outcome.result.data
         );
-        assert_eq!(
-            outcome.runtime_note,
-            Some(format!(
-                "{}\n{}",
-                crate::resources::resource_limit_line("cgroup_pids_max"),
-                crate::shell::OutputHolders::Killed.note().unwrap()
-            ))
+        let note = outcome.runtime_note.clone().unwrap_or_default();
+        assert!(
+            note.starts_with(&format!(
+                "{}\n",
+                crate::resources::resource_limit_line("cgroup_pids_max")
+            )),
+            "{note}"
         );
+        assert!(note.contains("still running"), "{note}");
         fence_and_label("bash", &LockOrigin::Operator, &mut outcome);
         let data = outcome.result.data.expect("a finished call renders text");
         assert!(data.contains("Resource temporarily unavailable"), "{data}");
@@ -23978,6 +24363,7 @@ inference:
             .cgroup_scope
             .clone()
             .expect("the enforcement holds the scope");
+        enforcement.kill_session_processes();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !scope.member_pids().is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -24314,19 +24700,24 @@ inference:
         let next = dispatch_bash("echo hi", tmp.path(), &policy, &enforcement);
         assert!(next.runtime_note.is_none(), "{:?}", next.runtime_note);
 
-        // After the output-holder note: a background `sleep` holding the call's output is killed
-        // and named first, the held port second.
+        // After the output-holder note: a background `sleep` still holding the call's output is
+        // named first, the held port second.
         assert!(enforcement
             .session_netns
             .record_held_port_for_test(&held, 8091));
-        let both = dispatch_bash("sleep 30 & echo hi", tmp.path(), &policy, &enforcement);
-        let holders = crate::shell::OutputHolders::Killed
-            .note()
-            .expect("killed holders have a note");
-        assert_eq!(
-            both.runtime_note.as_deref(),
-            Some(format!("{holders}\n{line}").as_str())
+        let _holder = crate::shell::test_support::KillPidFileOnDrop(tmp.path().join("holder.pid"));
+        let both = dispatch_bash(
+            "sleep 30 & echo $! > holder.pid; echo hi",
+            tmp.path(),
+            &policy,
+            &enforcement,
         );
+        let note = both.runtime_note.as_deref().unwrap_or_default();
+        let (holders, held_line) = note
+            .split_once('\n')
+            .unwrap_or_else(|| panic!("two notes: {note}"));
+        assert!(holders.contains("still running"), "{note}");
+        assert_eq!(held_line, line);
     }
 
     /// A real bind on a held port, in a `scoped` session's namespace, reaches the model as the
@@ -25151,6 +25542,8 @@ inference:
                     command: "sleep 60".to_string(),
                     binary: "/bin/sh".to_string(),
                     grace_ms: Some(1),
+                    demoted_by: crate::detached::DemotedBy::ShellGrace,
+                    call_limit_ms: None,
                 }),
                 ..DispatchOutcome::tool(demotion_tool_result("work_1", false, true))
             },
@@ -33532,6 +33925,7 @@ mod murmur_md_tests {
                 &inference,
                 &LifecycleConfig::default(),
                 Vec::new(),
+                crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
             ),
             work_folder_ceiling: http.then_some(policy.resources.workdir_max_bytes),
             ..crate::murmur_md::test_inputs()

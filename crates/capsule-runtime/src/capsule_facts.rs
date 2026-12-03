@@ -6,9 +6,11 @@
 //! state them: the `[Capsule]` block (`transport: http`), the `transport: process` system prompt
 //! and MURMUR.md. The limits are rendered for all three by [`CapsuleFacts::limit_parts`].
 //!
-//! Nothing here varies between launches of one manifest. Only the limits in force are stated: a
-//! manifest with no `capabilities.resources.cpu_seconds` sets no CPU-time limit, and one with no
-//! `lifecycle.shell_grace_secs` demotes no shell command on a clock, so neither is mentioned.
+//! Nothing here varies between launches of one manifest but the bridged call bound, which
+//! `MURMUR_BRIDGE_CALL_SECS` sets per launch and which staging hands in. Only the limits in force
+//! are stated: a manifest with no `capabilities.resources.cpu_seconds` sets no CPU-time limit, and
+//! an http one with no `lifecycle.shell_grace_secs` demotes no shell command on a clock, so
+//! neither is mentioned.
 //! Left out on purpose: the per-turn output cap, which a `control:` block can change mid-session;
 //! the delegation deadline, which `MURMUR_DELEGATION_TIMEOUT_SECS` can change per launch; whether
 //! a demoted shell command's result is delivered, which the `--lifecycle-*` flags decide; the
@@ -52,36 +54,44 @@ pub(crate) struct DispatchLimits {
     pub(crate) memory_bytes: u64,
     /// `HostResourceLimits::cpu_seconds`: `RLIMIT_CPU` per command. `None` sets none.
     pub(crate) cpu_seconds: Option<u64>,
-    /// `lifecycle.shell_grace_secs`, when the model's tool list holds a runtime shell tool
-    /// (`capabilities.shell.allow` is not empty). `None` without a shell tool and without a
-    /// declared grace: either way no command is demoted on a clock.
+    /// How long a shell command runs before it moves to the background, when the model's tool
+    /// list holds a runtime shell tool (`capabilities.shell.allow` is not empty): the declared
+    /// `lifecycle.shell_grace_secs` on `transport: http`, and on `transport: process` the earlier
+    /// of that and the bridged call bound, the bound alone when none is declared. `None` without a
+    /// shell tool, and on http without a declared grace: no command is demoted on a clock.
     pub(crate) shell_grace_secs: Option<u64>,
 }
 
 impl CapsuleFacts {
     /// The facts for an agent session staged from `policy`, `inference` and the resolved
-    /// `lifecycle`, whose staged tools preopened at `murmur-runtime/` are `runtime_dir_tools`. The
-    /// `--lifecycle-*` overrides change neither field read from `lifecycle`.
+    /// `lifecycle`, whose staged tools preopened at `murmur-runtime/` are `runtime_dir_tools`.
+    /// `bridged_call_limit` is the session's bound on one call the process-transport tool bridge
+    /// serves, read only on `transport: process`. The `--lifecycle-*` overrides change neither
+    /// field read from `lifecycle`.
     pub(crate) fn resolve(
         policy: &CapabilityPolicy,
         inference: &InferenceConfig,
         lifecycle: &LifecycleConfig,
         mut runtime_dir_tools: Vec<String>,
+        bridged_call_limit: std::time::Duration,
     ) -> Self {
         runtime_dir_tools.sort();
         runtime_dir_tools.dedup();
         // A process harness runs under the session's rlimits (`memory_bytes`, `cpu_seconds`), like
-        // every command. The runtime never demotes a harness's own commands on a clock, so a
-        // process capsule's facts carry no `shell_grace_secs`.
+        // every command. Its bridged shell calls move to the background at the bridged call bound,
+        // or at a declared grace below it.
+        let declared_grace = lifecycle
+            .shell_grace_secs
+            .filter(|_| !policy.shell_allow.is_empty());
         let dispatch_limits = Some(DispatchLimits {
             memory_bytes: policy.resources.memory_bytes,
             cpu_seconds: policy.resources.cpu_seconds,
             shell_grace_secs: if inference.transport == "process" {
-                None
+                let bound = bridged_call_limit.as_secs();
+                (!policy.shell_allow.is_empty())
+                    .then(|| declared_grace.map_or(bound, |grace| grace.min(bound)))
             } else {
-                lifecycle
-                    .shell_grace_secs
-                    .filter(|_| !policy.shell_allow.is_empty())
+                declared_grace
             },
         });
         Self {
@@ -203,6 +213,7 @@ pub(crate) fn test_default_facts() -> CapsuleFacts {
         &test_http_inference(),
         &LifecycleConfig::default(),
         Vec::new(),
+        crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
     )
 }
 
@@ -270,6 +281,7 @@ mod tests {
             &test_http_inference(),
             &LifecycleConfig::default(),
             Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         assert_eq!(facts.dispatch_limits.unwrap().shell_grace_secs, None);
         assert_eq!(
@@ -286,6 +298,7 @@ mod tests {
                 ..LifecycleConfig::default()
             },
             Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         assert_eq!(facts.dispatch_limits.unwrap().shell_grace_secs, None);
     }
@@ -295,7 +308,13 @@ mod tests {
     #[test]
     fn capsule_facts_equal_the_enforced_values() {
         let (policy, inference, lifecycle) = test_enforced_limits();
-        let facts = CapsuleFacts::resolve(&policy, &inference, &lifecycle, Vec::new());
+        let facts = CapsuleFacts::resolve(
+            &policy,
+            &inference,
+            &lifecycle,
+            Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
+        );
         assert_eq!(
             facts.dispatch_limits,
             Some(DispatchLimits {
@@ -318,8 +337,7 @@ mod tests {
     }
 
     /// A process capsule's harness runs under the session's per-command rlimits, like every
-    /// command; the runtime never demotes the harness's own commands on a clock, so its facts
-    /// carry memory and CPU but no shell grace.
+    /// command, and a declared grace below the bridged call bound is the one stated.
     #[test]
     fn capsule_facts_of_a_process_capsule_state_the_per_command_limits() {
         let policy = CapabilityPolicy {
@@ -336,23 +354,86 @@ mod tests {
             max_session_tokens: Some(9_000),
             ..test_http_inference()
         };
-        // A declared `shell_grace_secs` is never applied to a process harness.
         let lifecycle = LifecycleConfig {
             shell_grace_secs: Some(30),
             ..LifecycleConfig::default()
         };
-        let facts = CapsuleFacts::resolve(&policy, &inference, &lifecycle, Vec::new());
+        let facts = CapsuleFacts::resolve(
+            &policy,
+            &inference,
+            &lifecycle,
+            Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
+        );
         let limits = facts
             .dispatch_limits
             .expect("a process capsule states its per-command limits");
         assert_eq!(limits.memory_bytes, 1_073_741_824);
         assert_eq!(limits.cpu_seconds, Some(120));
-        assert_eq!(limits.shell_grace_secs, None);
+        assert_eq!(limits.shell_grace_secs, Some(30));
         assert_eq!(
             facts.limits_sentence(),
             "10 turns per task; 9000 tokens per session; 1 GiB memory and 120 s CPU time per \
-             command."
+             command; a shell command still running after 30 s moves to the background."
         );
+    }
+
+    /// On `transport: process` a shell command moves to the background at the earlier of the
+    /// declared grace and the bridged call bound, at the bound when no grace is declared, and
+    /// not at all without a shell tool.
+    #[test]
+    fn capsule_facts_of_a_process_shell_state_the_bridged_call_bound() {
+        let shell = CapabilityPolicy {
+            shell_allow: vec!["bash".to_string()],
+            ..CapabilityPolicy::default()
+        };
+        let process = InferenceConfig {
+            transport: "process".into(),
+            ..test_http_inference()
+        };
+        let sentence = |policy: &CapabilityPolicy, grace: Option<u64>| {
+            CapsuleFacts::resolve(
+                policy,
+                &process,
+                &LifecycleConfig {
+                    shell_grace_secs: grace,
+                    ..LifecycleConfig::default()
+                },
+                Vec::new(),
+                crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
+            )
+            .limits_sentence()
+        };
+        let after = |secs: u64| {
+            format!("a shell command still running after {secs} s moves to the background")
+        };
+        assert!(
+            sentence(&shell, None).contains(&after(45)),
+            "{}",
+            sentence(&shell, None)
+        );
+        assert!(sentence(&shell, Some(10)).contains(&after(10)));
+        assert!(sentence(&shell, Some(600)).contains(&after(45)));
+        let no_shell = sentence(&CapabilityPolicy::default(), Some(10));
+        assert!(!no_shell.contains("background"), "{no_shell}");
+        // The bound handed in is the one stated.
+        let lowered = CapsuleFacts::resolve(
+            &shell,
+            &process,
+            &LifecycleConfig::default(),
+            Vec::new(),
+            std::time::Duration::from_secs(2),
+        );
+        assert!(lowered.limits_sentence().contains(&after(2)));
+        // http keeps stating the declared grace alone, whatever the bound.
+        let http = CapsuleFacts::resolve(
+            &shell,
+            &test_http_inference(),
+            &LifecycleConfig::default(),
+            Vec::new(),
+            std::time::Duration::from_secs(2),
+        );
+        assert!(!http.limits_sentence().contains("background"));
     }
 
     /// An absent `inference.max_turns` sets no turn limit, so none is stated; a process capsule
@@ -369,6 +450,7 @@ mod tests {
             &http,
             &LifecycleConfig::default(),
             Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         assert!(!facts.limits_sentence().contains("turns"));
         let process = InferenceConfig {
@@ -380,6 +462,7 @@ mod tests {
             &process,
             &LifecycleConfig::default(),
             Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         // The process harness runs under the session's per-command memory, so the facts state it
         // and no turn limit.
@@ -400,6 +483,7 @@ mod tests {
             &test_http_inference(),
             &LifecycleConfig::default(),
             Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         assert_eq!(facts.network_allowlist(), "b.example, a.example:443");
         assert_eq!(facts.read_only_paths, ["src", "Cargo.lock"]);

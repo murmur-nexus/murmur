@@ -856,6 +856,7 @@ mod tests {
             &inference,
             &murmur_artifact::LifecycleConfig::default(),
             Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
         );
         let content = render(&tmp, |inputs| {
             inputs.model = inference.model.clone();
@@ -1104,6 +1105,7 @@ mod tests {
                 &crate::capsule_facts::test_http_inference(),
                 &murmur_artifact::LifecycleConfig::default(),
                 Vec::new(),
+                crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
             );
             inputs.runtime_dir_tools = runtime_dir_tools.iter().map(|t| t.to_string()).collect();
         });
@@ -1185,7 +1187,13 @@ mod tests {
     /// The facts of the capsule whose limits `capsule_facts_equal_the_enforced_values` pins.
     fn enforced_limits_facts() -> (CapabilityPolicy, CapsuleFacts) {
         let (policy, inference, lifecycle) = crate::capsule_facts::test_enforced_limits();
-        let facts = CapsuleFacts::resolve(&policy, &inference, &lifecycle, Vec::new());
+        let facts = CapsuleFacts::resolve(
+            &policy,
+            &inference,
+            &lifecycle,
+            Vec::new(),
+            crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
+        );
         (policy, facts)
     }
 
@@ -1782,6 +1790,7 @@ mod tests {
                 &inference,
                 &murmur_artifact::LifecycleConfig::default(),
                 Vec::new(),
+                crate::agent::DEFAULT_BRIDGE_CALL_LIMIT,
             );
             inputs.work_folder_ceiling = None;
         });

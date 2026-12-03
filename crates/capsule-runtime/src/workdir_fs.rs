@@ -609,6 +609,39 @@ impl WorkdirRoot {
         Ok(Some(bytes))
     }
 
+    /// At most `max_bytes` of the regular file at `rel` from byte `offset`, and the file's length
+    /// when it was opened, or `None` when it or a parent is absent. An `offset` at or past the end
+    /// gives no bytes. Refused as [`Self::read_file`] refuses.
+    pub fn read_range(
+        &self,
+        rel: impl AsRef<Path>,
+        offset: u64,
+        max_bytes: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, WorkdirError> {
+        use std::io::{Seek, SeekFrom};
+        let rel = rel.as_ref().to_string_lossy();
+        let mut file =
+            match self.open_regular(&rel, WorkdirOperation::Read, OFlags::RDONLY, 0, false) {
+                Ok(file) => file,
+                Err(error) if error.is_not_found() => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        let len = file
+            .metadata()
+            .map_err(|source| self.io(&rel, source))?
+            .len();
+        let mut bytes = Vec::new();
+        if offset < len {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|source| self.io(&rel, source))?;
+            Read::by_ref(&mut file)
+                .take(max_bytes.min(len - offset))
+                .read_to_end(&mut bytes)
+                .map_err(|source| self.io(&rel, source))?;
+        }
+        Ok(Some((bytes, len)))
+    }
+
     /// [`Self::read_file`] with no size bound, decoded as UTF-8.
     pub fn read_to_string(&self, rel: impl AsRef<Path>) -> Result<Option<String>, WorkdirError> {
         let rel = rel.as_ref();
