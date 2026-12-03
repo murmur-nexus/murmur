@@ -640,16 +640,7 @@ pub(crate) mod linux {
 
     /// `/proc`'s clock ticks per second, which every `stat` time is counted in.
     pub(crate) fn clock_ticks_per_second() -> u64 {
-        static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *TICKS.get_or_init(|| {
-            // SAFETY: `sysconf` takes an integer and dereferences nothing.
-            #[allow(unsafe_code)]
-            let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-            u64::try_from(ticks)
-                .ok()
-                .filter(|&ticks| ticks > 0)
-                .unwrap_or(100)
-        })
+        rustix::param::clock_ticks_per_second().max(1)
     }
 
     /// One command's watch thread.

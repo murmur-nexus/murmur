@@ -634,7 +634,7 @@ has gone that long with no output, under 1 % of a CPU and no process started or 
 makes progress again after that, and when
 [`lifecycle.shell_stall_stop_secs`](manifest.md#lifecycle-shell-stall-secs) stops it. A command
 gets at most one `noted` line per stall, followed by one `resumed`, one `stopped`, or nothing if it
-exits first; a command that stalls again after resuming is noted again
+exits first; a command that stalls again after resuming is noted again.
 
 | Field | Type | Notes |
 |---|---|---|
