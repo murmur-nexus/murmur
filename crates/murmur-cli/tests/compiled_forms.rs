@@ -2057,6 +2057,7 @@ fn a_github_release_compiles_each_wasm_payload_and_no_skill() {
             .to_vec(),
     );
     let install = |home: &TempDir, extra: &[&str]| {
+        common::write_scopes_config(home.path(), &["acme"]);
         output(
             Command::cargo_bin("mur")
                 .unwrap()

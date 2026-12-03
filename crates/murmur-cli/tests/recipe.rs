@@ -3,7 +3,7 @@
 //!
 //! The hook denies, so nothing is executed and no `just` binary has to exist on the host. The
 //! hook component is hand-authored WAT compiled in-test, so nothing here depends on a
-//! `default-artifacts` checkout and no case is `#[ignore]`d.
+//! `murmur-artifacts` checkout and no case is `#[ignore]`d.
 
 #[path = "common/mod.rs"]
 mod common;

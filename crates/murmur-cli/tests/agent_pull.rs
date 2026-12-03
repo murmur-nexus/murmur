@@ -36,7 +36,8 @@ const MURMUR_OWNER_ID: u64 = 190_196_424;
 const GRANT: &str = "  install:\n    tool: [\"murmur/tool-*\"]\n";
 const ANA: &str = "ana/artifacts";
 const ANA_OWNER_ID: u64 = 4242;
-const ANA_CONFIG: &str = "registry:\n  sources:\n    - repo: ana/artifacts\n";
+const ANA_CONFIG: &str =
+    "registry:\n  scopes:\n    allow: [murmur, ana]\n  sources:\n    - repo: ana/artifacts\n";
 
 /// Spelled out rather than imported: these tests stand in for a reader of the request.
 const MARKER: &str = "[origin: runtime, trust: untrusted] Acquired by a running capsule, not \

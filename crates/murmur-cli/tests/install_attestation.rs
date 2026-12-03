@@ -19,7 +19,7 @@ use std::{
 };
 
 use assert_cmd::Command;
-use common::attestation::{sha256_hex, signer_for, BundleSpec, Minter};
+use common::attestation::{repo_id_for, sha256_hex, signer_for, BundleSpec, Minter};
 use common::github_release::{mur_index, release_assets, wasm_tool_zip, MockGitHub};
 use murmur_artifact::read_lockfile;
 use serde_json::Value;
@@ -27,7 +27,8 @@ use tempfile::TempDir;
 
 const ANA: &str = "ana/artifacts";
 const ANA_OWNER: u64 = 1111;
-const ANA_CONFIG: &str = "registry:\n  sources:\n    - repo: ana/artifacts\n";
+const ANA_CONFIG: &str =
+    "registry:\n  scopes:\n    allow: [murmur, ana]\n  sources:\n    - repo: ana/artifacts\n";
 
 /// How one published version is attested.
 enum Attest {
@@ -330,6 +331,7 @@ fn a_forged_or_foreign_attestation_is_refused() {
             "1.0.0",
             Attest::Edited(|spec| {
                 spec.source_repository_uri = Some("https://github.com/mallory/artifacts".into());
+                spec.source_repository_id = Some(repo_id_for("mallory/artifacts").to_string());
                 spec.owner_id = Some("2222".into());
             }),
         ),
@@ -343,16 +345,22 @@ fn a_forged_or_foreign_attestation_is_refused() {
     for (name, reason) in [
         (
             "ana/tool-forged@1.0.0",
-            "its DSSE signature does not verify",
+            "its DSSE signature does not verify".to_string(),
         ),
         (
             "ana/tool-foreign@1.0.0",
-            "its certificate was issued for https://github.com/mallory/artifacts with owner id \
-             2222, not github.com/ana/artifacts with owner id 1111",
+            format!(
+                "its certificate was issued for https://github.com/mallory/artifacts (repository \
+                 id {}) with owner id 2222, not github.com/ana/artifacts (repository id {}) with \
+                 owner id 1111",
+                repo_id_for("mallory/artifacts"),
+                repo_id_for("ana/artifacts")
+            ),
         ),
         (
             "ana/tool-rogue-ca@1.0.0",
-            "its signing certificate does not chain to a certificate authority in the trusted root",
+            "its signing certificate does not chain to a certificate authority in the trusted root"
+                .to_string(),
         ),
     ] {
         let ran = run(world.mur(&["install", "--no-precompile", name]));
@@ -368,6 +376,31 @@ fn a_forged_or_foreign_attestation_is_refused() {
     }
     assert!(files_under(&world.project_store()).is_empty());
     assert!(!world.project.path().join("murmur.lock").exists());
+}
+
+/// A payload signed before `ana/artifacts` was renamed from `ana/old-artifacts`: its certificate
+/// names the old repository URL and signer, and carries the repository id, which the rename kept.
+#[test]
+fn a_payload_signed_before_its_repository_was_renamed_installs_attested() {
+    let mut world = World::new();
+    world.publish(&[(
+        "tool-git",
+        "1.0.0",
+        Attest::Edited(|spec| {
+            let signer = signer_for("ana/old-artifacts", "release.yml");
+            spec.source_repository_uri = Some("https://github.com/ana/old-artifacts".into());
+            spec.build_signer_uri = Some(format!("{signer}@refs/tags/v1"));
+            spec.san_uri = format!("{signer}@refs/tags/v1");
+        }),
+    )]);
+    world.declare(&[("ana/tool-git", "1.0.0")]);
+
+    let ran = ok(world.mur(&["install", "--no-precompile"]));
+    assert!(!ran.stderr.contains("W-REG-005"), "{}", ran.all());
+    assert_eq!(
+        world.lock().artifact_for("ana/tool-git").unwrap().signer,
+        Some(signer_for("ana/old-artifacts", "release.yml"))
+    );
 }
 
 // ─── Scenario 4 ──────────────────────────────────────────────────────────────

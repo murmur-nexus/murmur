@@ -95,7 +95,7 @@ murmur.yaml written to /path/to/current-dir/murmur.yaml
 The generator queries the artifact index, reasons about the task, and writes `murmur.yaml`
 to the current directory.
 
-By default the generator searches the index on the latest default-artifacts release. To point it
+By default the generator searches the index on the latest murmur-artifacts release. To point it
 at another source's index, pass the index's URL:
 
 ```bash
@@ -389,7 +389,7 @@ mur run --manifest murmur.yaml --task task.md
 | Feature / setting | How it works |
 |---|---|
 | `mur new "<description>"` | Boots a generator capsule; writes `murmur.yaml` to CWD |
-| No `--index` | Searches the index on the latest default-artifacts release |
+| No `--index` | Searches the index on the latest murmur-artifacts release |
 | `--index <url>` | Searches that index; its host is added to the generator's network allow list |
 | `--index <path>` | Checks the index file on the host, then searches a copy in the generator's work folder |
 | `--index local` | Refused with `E-NEW-005`; `mur search <query> --index local` lists the installed artifacts |
@@ -398,7 +398,7 @@ mur run --manifest murmur.yaml --task task.md
 | Validation | Generated YAML is validated before writing; nothing written if validation fails |
 | Inference config | Config file (`inference:` in `~/.murmur/config.yaml`) → env var (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`) → interactive first-run wizard |
 | Generator artifacts | `murmur/driver-anthropic` (or `murmur/driver-openai`), `murmur/tool-registry-search`, `murmur/tool-editor` and `murmur/skill-create-manifest` must all be in the global store; install them with `mur install -g` |
-| Artifact discovery | `murmur/tool-registry-search` reads the index on the latest default-artifacts release; the generator capsule's `network.allow` lists `https://github.com` and `https://release-assets.githubusercontent.com` for it |
+| Artifact discovery | `murmur/tool-registry-search` reads the index on the latest murmur-artifacts release; the generator capsule's `network.allow` lists `https://github.com` and `https://release-assets.githubusercontent.com` for it |
 | `inference.model` | Chosen by the generator; change it in the generated manifest if needed |
 
 ---

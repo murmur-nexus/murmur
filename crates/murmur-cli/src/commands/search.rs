@@ -1,22 +1,23 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use capsule_runtime::served_wit_level;
 use murmur_artifact::{
     compare_versions, version_fit, ArtifactIndex, ArtifactIndexError, ArtifactMeta, FitSubject,
-    LocalRegistry, Registry, VersionFit,
+    LocalRegistry, Registry, VersionFit, MAP_FACTS_URL,
 };
 
 use crate::{
     config,
-    error::{CliError, E_IDX_002, E_IO_003, SCHEMA_1_INDEX_HINT},
+    error::{CliError, E_IDX_002, E_IO_003, SUPERSEDED_INDEX_HINT},
+    source::scope_policy::ScopePolicy,
     stores::installed_contracts,
 };
 
-/// The index published on the latest default-artifacts release. `registry.index_url` in
+/// What `mur search` reads with no `--index` and no `registry.index_url`: MAP's index, which lists
+/// the artifacts of every scope MAP has found. `registry.index_url` in
 /// `~/.murmur/config.yaml` replaces it, and `--index` replaces both for one command.
-pub const DEFAULT_INDEX_URL: &str =
-    "https://github.com/murmur-nexus/default-artifacts/releases/latest/download/artifacts-index.json";
+pub const DEFAULT_SEARCH_INDEX_URL: &str = MAP_FACTS_URL;
 
 /// One artifact as `mur search` lists it, from an index or from the global store.
 struct SearchEntry {
@@ -83,13 +84,19 @@ impl<'a> IndexSource<'a> {
 }
 
 pub(crate) fn run_search(query: &str, index: Option<&str>, limit: usize) -> Result<(), CliError> {
+    // A store listing names what is installed already; an index names what a source would fetch,
+    // which `registry.scopes.allow` decides.
+    let policy = match index.map(IndexSource::parse) {
+        Some(IndexSource::GlobalStore) => None,
+        _ => Some(ScopePolicy::load()?),
+    };
     let entries = match index.map(IndexSource::parse) {
         Some(IndexSource::GlobalStore) => scan_local()?,
-        Some(IndexSource::File(path)) => index_entries(read_index_file(path)?),
-        Some(IndexSource::Url(url)) => index_entries(fetch_remote(url)?),
+        Some(IndexSource::File(path)) => search_entries(path, &read_text_file(path)?)?,
+        Some(IndexSource::Url(url)) => search_entries(url, &fetch_remote(url)?)?,
         None => {
             let url = resolve_index_url()?;
-            index_entries(fetch_remote(&url)?)
+            search_entries(&url, &fetch_remote(&url)?)?
         }
     };
 
@@ -105,7 +112,7 @@ pub(crate) fn run_search(query: &str, index: Option<&str>, limit: usize) -> Resu
         return Ok(());
     }
 
-    print_results(&matches);
+    print_results(&matches, policy.as_ref());
     Ok(())
 }
 
@@ -116,19 +123,21 @@ fn resolve_index_url() -> Result<String, CliError> {
     Ok(config
         .registry
         .index_url
-        .unwrap_or_else(|| DEFAULT_INDEX_URL.to_string()))
+        .unwrap_or_else(|| DEFAULT_SEARCH_INDEX_URL.to_string()))
 }
 
 /// `E-IDX-002` for an index read from `source` (a path or URL) that this `mur` cannot use.
 pub(crate) fn index_error(source: &str, error: ArtifactIndexError) -> CliError {
     let message = format!("artifact index {source} {error}");
     match error {
-        ArtifactIndexError::Schema1 => CliError::with_hint(E_IDX_002, message, SCHEMA_1_INDEX_HINT),
+        ArtifactIndexError::Superseded(_) => {
+            CliError::with_hint(E_IDX_002, message, SUPERSEDED_INDEX_HINT)
+        }
         _ => CliError::new(E_IDX_002, message),
     }
 }
 
-/// Read a schema 2 index from a file: `E-IO-003` when it cannot be read, `E-IDX-002` when it is
+/// Read an index from a file: `E-IO-003` when it cannot be read, `E-IDX-002` when it is
 /// not an index this `mur` reads.
 pub(crate) fn read_index_file(path: &str) -> Result<ArtifactIndex, CliError> {
     read_index_file_verbatim(path).map(|(index, _)| index)
@@ -136,24 +145,36 @@ pub(crate) fn read_index_file(path: &str) -> Result<ArtifactIndex, CliError> {
 
 /// [`read_index_file`], also returning the file's text exactly as read.
 pub(crate) fn read_index_file_verbatim(path: &str) -> Result<(ArtifactIndex, String), CliError> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        CliError::new(
-            E_IO_003,
-            format!("failed to read artifact index from {path}: {e}"),
-        )
-    })?;
+    let raw = read_text_file(path)?;
     let index = ArtifactIndex::from_json(&raw).map_err(|error| index_error(path, error))?;
     Ok((index, raw))
 }
 
-fn fetch_remote(url: &str) -> Result<ArtifactIndex, CliError> {
-    let raw = fetch_index_text(url, Duration::from_secs(30)).map_err(|reason| {
+/// The text of the index file at `path`, or `E-IO-003`.
+fn read_text_file(path: &str) -> Result<String, CliError> {
+    std::fs::read_to_string(path).map_err(|e| {
+        CliError::new(
+            E_IO_003,
+            format!("failed to read artifact index from {path}: {e}"),
+        )
+    })
+}
+
+/// The text of the index at `url`, or `E-IO-003`.
+fn fetch_remote(url: &str) -> Result<String, CliError> {
+    fetch_index_text(url, Duration::from_secs(30)).map_err(|reason| {
         CliError::new(
             E_IO_003,
             format!("failed to fetch artifact index from {url}: {reason}"),
         )
-    })?;
-    ArtifactIndex::from_json(&raw).map_err(|error| index_error(url, error))
+    })
+}
+
+/// The search entries of the index `raw`, read from `source` (a path or URL), or `E-IDX-002`.
+fn search_entries(source: &str, raw: &str) -> Result<Vec<SearchEntry>, CliError> {
+    ArtifactIndex::from_json(raw)
+        .map(index_entries)
+        .map_err(|error| index_error(source, error))
 }
 
 /// The body of a GET of `url` within `timeout`, or why there is none: the request failed, the
@@ -171,12 +192,11 @@ pub(crate) fn fetch_index_text(url: &str, timeout: Duration) -> Result<String, S
 }
 
 fn index_entries(index: ArtifactIndex) -> Vec<SearchEntry> {
-    let scope = index.scope;
     index
         .artifacts
         .into_iter()
         .map(|artifact| SearchEntry {
-            full_name: format!("{scope}/{}", artifact.name),
+            full_name: artifact.full_name(),
             versions: artifact
                 .versions
                 .iter()
@@ -185,8 +205,8 @@ fn index_entries(index: ArtifactIndex) -> Vec<SearchEntry> {
                     (v.version.clone(), fit)
                 })
                 .collect(),
-            runtime: artifact.runtime,
-            description: artifact.description,
+            runtime: artifact.kind,
+            description: Some(artifact.description).filter(|text| !text.is_empty()),
             tags: artifact.tags,
         })
         .collect()
@@ -229,14 +249,16 @@ fn scan_local() -> Result<Vec<SearchEntry>, CliError> {
 
 // ── Output ────────────────────────────────────────────────────────────────────
 
-fn print_results(entries: &[&SearchEntry]) {
+/// The table, then a line for each listed version that does not fit and for each scope `policy`
+/// refuses.
+fn print_results(entries: &[&SearchEntry], policy: Option<&ScopePolicy>) {
     const H_NAME: &str = "NAME";
     const H_VERSION: &str = "VERSION";
     const H_RUNTIME: &str = "RUNTIME";
     const H_DESC: &str = "DESCRIPTION";
     const NONE: &str = "\u{2014}";
 
-    let rows: Vec<[&str; 4]> = entries
+    let rows: Vec<[String; 4]> = entries
         .iter()
         .map(|e| {
             [
@@ -245,6 +267,7 @@ fn print_results(entries: &[&SearchEntry]) {
                 e.runtime.as_str(),
                 e.description.as_deref().unwrap_or(NONE),
             ]
+            .map(terminal_text)
         })
         .collect();
     let width = |column: usize, header: &str| {
@@ -263,31 +286,97 @@ fn print_results(entries: &[&SearchEntry]) {
         capsule_runtime::report_println!("{name:<nw$}  {version:<vw$}  {runtime:<rw$}  {desc}");
     }
 
-    let notes: Vec<String> = entries.iter().filter_map(|e| e.note()).collect();
+    let mut notes: Vec<String> = entries.iter().filter_map(|e| e.note()).collect();
+    if let Some(policy) = policy {
+        let refused: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|e| e.full_name.split_once('/').map(|(scope, _)| scope))
+            .filter(|scope| !policy.allows(scope))
+            .collect();
+        notes.extend(refused.into_iter().map(|scope| {
+            format!("{scope}: not in registry.scopes.allow, so `mur install` refuses its artifacts")
+        }));
+    }
     if !notes.is_empty() {
         capsule_runtime::report_println!();
         for note in notes {
-            capsule_runtime::report_println!("{note}");
+            capsule_runtime::report_println!("{}", terminal_text(&note));
         }
     }
 }
 
+/// `text` with every control character a space: an index's text is written by its publishers,
+/// and an escape sequence or line break in it would act on the terminal or break the table.
+fn terminal_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use murmur_artifact::ARTIFACT_INDEX_FILE_NAME;
+    use murmur_artifact::VersionFit;
 
-    use super::{IndexSource, DEFAULT_INDEX_URL};
-    use crate::source::DEFAULT_ARTIFACTS_REPO;
+    use super::{search_entries, terminal_text, IndexSource, DEFAULT_SEARCH_INDEX_URL};
 
     #[test]
-    fn the_default_index_is_the_latest_default_artifacts_release_asset() {
+    fn the_default_index_is_maps() {
         assert_eq!(
-            DEFAULT_INDEX_URL,
-            format!(
-                "https://github.com/{DEFAULT_ARTIFACTS_REPO}/releases/latest/download/\
-                 {ARTIFACT_INDEX_FILE_NAME}"
-            )
+            DEFAULT_SEARCH_INDEX_URL,
+            "https://map.murmur.nexus/facts.json"
         );
+    }
+
+    #[test]
+    fn an_index_lists_each_artifact_under_its_full_name_with_every_version() {
+        let sha = "a".repeat(64);
+        let index = format!(
+            r#"{{"schema": 1, "generated_at": "2026-12-02T05:00:29Z", "artifacts": [
+            {{"scope": "ana", "name": "tool-x", "kind": "tool", "description": "Does x.",
+             "tags": ["x"], "version": "0.3.0", "release": "v3", "sha256": "{sha}",
+             "exports": [], "imports": ["murmur:nope/run@9.0.0"],
+             "previous_versions": [
+               {{"version": "0.2.0", "release": "v2", "sha256": "{sha}", "exports": [],
+                "imports": []}}
+             ]}}
+        ]}}"#
+        );
+        let entries = search_entries("facts.json", &index).unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.full_name, "ana/tool-x");
+        assert_eq!(entry.runtime, "tool");
+        let versions: Vec<&str> = entry.versions.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(versions, ["0.3.0", "0.2.0"]);
+        assert!(matches!(entry.versions[0].1, VersionFit::Unserved(_)));
+        assert_eq!(entry.newest_fitting(), Some("0.2.0"));
+        assert!(entry.matches("does x"));
+    }
+
+    #[test]
+    fn anything_but_a_schema_1_index_is_e_idx_002() {
+        for bad in [
+            "{",
+            r#"{"schema": 7, "artifacts": []}"#,
+            r#"{"schema": 1}"#,
+            r#"{"schema_version": 2, "scope": "ana", "artifacts": []}"#,
+        ] {
+            let error = match search_entries("i.json", bad) {
+                Ok(_) => panic!("{bad} must be refused"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, crate::error::E_IDX_002, "{bad}");
+            assert!(
+                error.message.starts_with("artifact index i.json "),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_control_character_never_reaches_the_terminal() {
+        assert_eq!(terminal_text("a\x1b[2Jb\nc"), "a [2Jb c");
     }
 
     #[test]

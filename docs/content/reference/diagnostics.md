@@ -44,7 +44,7 @@ section that explains it.
 | `E-CNV-004` | `mur conversation truncate --keep` would leave the record breaking a structural rule | [E-CNV-004](#e-cnv-004) |
 | `E-CFG-001` | No inference provider configured and wizard cannot run in non-interactive mode | [`mur new`](cli.md#mur-new) |
 | `E-CFG-002` | `mur config set` given an unsupported dotted key | [`mur config`](cli.md#mur-config) |
-| `E-CFG-003` | `registry:` in a config file cannot be used: a removed `default:` key, a source's `name:`, `type:` or `url:`, a `repo` that is not `<owner>/<repo>`, a reserved scope claimed, or two sources for one scope | [E-CFG-003](#e-cfg-003) |
+| `E-CFG-003` | `registry:` in a config file cannot be used: a removed `default:` key, a source's `name:`, `type:` or `url:`, a `repo` that is not `<owner>/<repo>`, a reserved scope claimed, two sources for one scope, or a `scopes.allow` entry that is no scope; or `/etc/murmur/config.yaml` holds more than `registry.scopes.allow` | [E-CFG-003](#e-cfg-003) |
 | `E-CFG-004` | A `host_paths` entry cannot be used: it is malformed, it is named outside `~/.murmur/config.yaml`, or it cannot be honoured on this host | [E-CFG-004](#e-cfg-004) |
 | `E-CFG-005` | A project's `.murmur/config.yaml` says `containment: unconfined`, which only the global config may | [E-CFG-005](#e-cfg-005) |
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` | [`mur deploy run`](cli.md#mur-deploy-run) |
@@ -58,7 +58,7 @@ section that explains it.
 | `E-EVAL-005` | `mur eval diff --run --require`: a requirement is not met, or the record is incomplete. Names each unmet requirement, or the recorded and expected run counts; printed after the comparison | [`mur eval diff --run`](cli.md#mur-eval-diff-require) |
 | `E-EVAL-006` | `mur eval diff --run --require`: `pass-lead` or a `variant.` requirement on a run with one arm. Names the requirement and the run; nothing is printed | [`mur eval diff --run`](cli.md#mur-eval-diff-require) |
 | `E-IDX-001` | A file in the directory given to `mur index` cannot be indexed, or the directory holds no `.mur.zip` | [E-IDX-001](#e-idx-001) |
-| `E-IDX-002` | An artifact index is not a schema 2 index this `mur` reads: schema 1, another schema, not JSON, or invalid; or a source's latest release has no index | [E-IDX-002](#e-idx-002) |
+| `E-IDX-002` | An artifact index is not a schema 1 index this `mur` reads: an earlier format, another schema, not JSON, or invalid; or a source's latest release has no index | [E-IDX-002](#e-idx-002) |
 | `E-IDX-003` | `mur index` was not given a usable source: `--repo` or `--release` is unusable, or `--merge` names an index of another scope | [E-IDX-003](#e-idx-003) |
 | `E-IO-001` | File or directory not found | — |
 | `E-IO-002` | Permission denied on a host path (the host's own permissions, not a capsule capability) | — |
@@ -74,8 +74,8 @@ section that explains it.
 | `E-NEW-003` | The directory `mur new --roster` would write already exists | [`mur new --roster`](cli.md#mur-new-roster-writing) |
 | `E-NEW-004` | `inference.provider` in `~/.murmur/config.yaml` names a provider `mur new --roster` has no driver for | [`mur new --roster`](cli.md#mur-new-roster-provider) |
 | `E-NEW-005` | `mur new` was given `--index local`, the global store, which is not a published artifact index | [`mur new`](cli.md#mur-new) |
-| `E-NEW-006` | `mur new` could not read the artifact index it takes default-artifact versions from | [E-NEW-006](#e-new-006) |
-| `E-NEW-007` | The artifact index `mur new` read lists no version of a default artifact that fits this `mur` | [E-NEW-007](#e-new-007) |
+| `E-NEW-006` | `mur new` could not read the artifact index it takes the versions of the artifacts it writes from | [E-NEW-006](#e-new-006) |
+| `E-NEW-007` | The artifact index `mur new` read lists no version of an artifact it writes that fits this `mur` | [E-NEW-007](#e-new-007) |
 | `E-REG-001` | The scope's index lists no such name, no such version, or no version that fits this `mur`; or a `local/` artifact is not in the store, and no source serves the `local` scope | [E-REG-001](#e-reg-001) |
 | `E-REG-002` | Artifact bytes do not match the sha256 recorded for them or listed in the source's index, or an artifact's packed `name:` or `version:` is not the one it is installed as | [E-REG-002](#e-reg-002) |
 | `E-REG-003` | An artifact of that name and version is already published | [`mur publish`](cli.md#mur-publish) |
@@ -83,8 +83,7 @@ section that explains it.
 | `E-REG-005` | An artifact resolves, at the version its `murmur.lock` entry pins, to another hash; under `mur install --frozen`, also a version other than the entry pins, a declared artifact with no entry, or no `murmur.lock`; or a [roster member's](roster.md#murmur-lock) version or hash disagrees with the `murmur.lock` entry | [Lockfile](workdir.md#lockfile-murmurlock) |
 | `E-REG-006` | A source did not answer an artifact lookup — rate limited, refused or unreachable — so whether it publishes the artifact is not known | [E-REG-006](#e-reg-006) |
 | `E-REG-007` | An artifact name on the command line is not `<scope>/<name>`, or a `github:` owner claims a reserved scope | [E-REG-007](#e-reg-007) |
-| `E-REG-008` | No source serves the artifact's scope | [E-REG-008](#e-reg-008) |
-| `E-REG-009` | A source's index states a scope the source does not own | [E-REG-009](#e-reg-009) |
+| `E-REG-009` | A source's index lists a scope the source does not own | [E-REG-009](#e-reg-009) |
 | `E-REG-010` | A scope's GitHub owner id is not the one recorded for it in `murmur.lock`, in the stored payload, or compiled in for `murmur` | [E-REG-010](#e-reg-010) |
 | `E-REG-011` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` ships a malformed `models:` table | [E-REG-011](#e-reg-011) |
 | `E-REG-012` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` declares `implementation: native` or `execution: native` | [E-REG-012](#e-reg-012) |
@@ -93,6 +92,7 @@ section that explains it.
 | `E-REG-015` | A program download a tool pins cannot be unpacked: `run` names no regular file, a symlink or escaping entry, or more than 2 GiB unpacked | [E-REG-015](#e-reg-015) |
 | `E-REG-016` | An attestation published beside a payload, or kept beside it in a store, does not verify against it; nothing was stored | [E-REG-016](#e-reg-016) |
 | `E-REG-017` | A skill artifact holds no root `SKILL.md`: it was built before skills followed the Agent Skills standard; nothing was stored or installed | [E-REG-017](#e-reg-017) |
+| `E-REG-018` | The scope is not in `registry.scopes.allow`; nothing was fetched | [E-REG-018](#e-reg-018) |
 | `E-ROS-001` | `roster.yaml` is missing, unreadable, or does not have the roster shape, or names a member's capsule by a bare name | [E-ROS-001](#e-ros-001) |
 | `E-ROS-002` | A roster marks no member `entry: true`, or more than one | [E-ROS-002](#e-ros-002) |
 | `E-ROS-003` | Two roster members share one `name` | [E-ROS-003](#e-ros-003) |
@@ -189,6 +189,7 @@ section that explains it.
 | `W-REG-004` | A declared artifact's `murmur.lock` pin came from a capsule's runtime pull | [W-REG-004](#w-reg-004) |
 | `W-REG-005` | An artifact was installed, or is held, with no attestation this `mur` verified | [W-REG-005](#w-reg-005) |
 | `W-REG-006` | An artifact's attested signer differs from the `signer` its `murmur.lock` entry records, or an attested artifact came back unattested | [W-REG-006](#w-reg-006) |
+| `W-REG-007` | A declared artifact in a store belongs to a scope `registry.scopes.allow` does not allow | [W-REG-007](#w-reg-007) |
 | `W-ROS-001` | A roster lets more members call a member than its `lifecycle` holds at once | [W-ROS-001](#w-ros-001) |
 | `W-RUN-001` | A turn stopped at the `inference.max_tokens` output cap | [W-RUN-001](#w-run-001) |
 | `W-RUN-002` | A `transport: process` harness reports a version its process driver was not tested against | [W-RUN-002](#w-run-002) |
@@ -282,7 +283,7 @@ scoped forms — see [Artifact names](../concepts/registry.md#artifact-names):
 
 ```text
 error[E-MAN-003]: murmur.yaml: invalid artifact name in 'artifacts[0].name': 'tool-edit' is not a full artifact name: an artifact is named <scope>/<name>
-  hint: name it with its scope: 'murmur/tool-edit' for a Murmur default artifact, '<owner>/tool-edit' for one published from github.com/<owner>, or 'local/tool-edit' for one installed from a .mur.zip file
+  hint: name it with its scope: 'murmur/tool-edit' for one Murmur publishes, '<owner>/tool-edit' for one published from github.com/<owner>, or 'local/tool-edit' for one installed from a .mur.zip file
 ```
 
 When an installed artifact has a close name, `mur run` and `mur install` name it in the hint
@@ -2874,11 +2875,13 @@ reverse. To run under this machine's value, pass the `--env` the warning gives.
 
 `mur install` and `mur deploy` build each scope's [source](installing-artifacts.md#sources-and-scopes)
 from the `registry:` section of every config file they read, and refuse a section they cannot use,
-naming the file. Nothing is requested or written. Other commands do not read `registry:`.
+naming the file. Every command that checks [allowed scopes](config.md#allowed-scopes) — `mur
+search`, `mur doctor`, `mur new` and a launch whose capsule pulls from sources too — refuses a
+`registry.scopes` it cannot use. Nothing is requested or written.
 
 ```text
 error[E-CFG-003]: /home/ana/.murmur/config.yaml sets registry.default, which this mur no longer reads: each scope has exactly one source, so there is no first source to choose
-  hint: delete registry.default; a source is one registry.sources entry, `- repo: <owner>/<repo>` with an optional `token:`; it serves the scope named by its owner, and the murmur scope is always served by murmur-nexus/default-artifacts
+  hint: delete registry.default; a source is one registry.sources entry, `- repo: <owner>/<repo>` with an optional `token:`; it serves the scope named by its owner, and the murmur scope is always served by murmur-nexus/murmur-artifacts
 ```
 
 | Message names | Fix |
@@ -2887,9 +2890,13 @@ error[E-CFG-003]: /home/ana/.murmur/config.yaml sets registry.default, which thi
 | `registry.sources[N] sets name:`, `type:` or `url:` | Delete those keys and keep `repo:` and `token:` |
 | `registry.sources[N] names no repo` | Add `repo: <owner>/<repo>` |
 | `repo '…' is not a GitHub repository written <owner>/<repo>` | Write the repository as `<owner>/<repo>` |
-| `repo '…' claims the reserved scope 'local'` or `'murmur'` | Remove the entry. Only `murmur-nexus/default-artifacts` serves `murmur`, and an entry naming it may only set its `token:` |
+| `repo '…' claims the reserved scope 'local'` or `'murmur'` | Remove the entry. Only `murmur-nexus/murmur-artifacts` serves `murmur`, and an entry naming it may only set its `token:` |
 | `repo '…' names no usable scope` | The owner is not a valid scope; name another repository |
 | `registry.sources[N] (…) and registry.sources[M] (…) both serve scope '…'` | Keep one of them |
+| `registry.scopes.allow[N] is 'local'` | Remove the entry: a `local/` artifact is never fetched |
+| `registry.scopes.allow[N] '…' is not a scope` | Write the scope in lowercase letters, digits and `-` |
+| `sets registry.scopes with no allow list` | Add `allow:` under `scopes:`, `[]` for no scope |
+| `/etc/murmur/config.yaml cannot be used` | Leave only `registry:` › `scopes:` › `allow:` in that file |
 
 ### E-CFG-004 — a `host_paths` entry cannot be used { #e-cfg-004 }
 
@@ -2938,31 +2945,31 @@ error[E-CFG-005]: /home/ana/project/.murmur/config.yaml says containment: unconf
 
 ### E-NEW-006 — `mur new` could not read the artifact index { #e-new-006 }
 
-`mur new` writes each default artifact at the newest version that fits this `mur` in a published
+`mur new` writes each artifact it declares at the newest version that fits this `mur` in a published
 artifact index — see [`mur new`](cli.md#mur-new). With no index to read it refuses and writes
 nothing. The message names the index and why it was not read:
 
 ```text
-error[E-NEW-006]: could not read the artifact index of github:murmur-nexus/default-artifacts: request failed: io: Connection refused
+error[E-NEW-006]: could not read the artifact index of github:murmur-nexus/murmur-artifacts: request failed: io: Connection refused
   hint: pass --index <PATH|URL> to take versions from an artifact index file or http(s) URL instead
 ```
 
 | Index | Message names |
 |---|---|
-| Omitted `--index`: the latest default-artifacts release | `the artifact index of github:murmur-nexus/default-artifacts` and what the source answered. A rate limit adds the token advice `mur install` gives to the hint |
+| Omitted `--index`: the latest murmur-artifacts release | `the artifact index of github:murmur-nexus/murmur-artifacts` and what the source answered. A rate limit adds the token advice `mur install` gives to the hint |
 | An `--index` URL | `the artifact index at <URL>` and the request's failure or HTTP status |
 | An `--index` file | `the artifact index file <PATH>` and the read error |
 
 Restore the network or the source, or pass `--index` naming a copy of an index you hold.
 
-### E-NEW-007 — no fitting version of a default artifact { #e-new-007 }
+### E-NEW-007 — no fitting version of an artifact `mur new` writes { #e-new-007 }
 
-The artifact index `mur new` read is of another scope, does not list a default artifact it writes,
+The artifact index `mur new` read is of another scope, does not list an artifact it writes,
 or lists only versions that do not fit this `mur`. The message names the artifact and the index,
 and for versions that do not fit, the newest one and why:
 
 ```text
-error[E-NEW-007]: the artifact index github:murmur-nexus/default-artifacts v1.0.0 lists no version of murmur/driver-anthropic that fits this mur; the newest it lists, 1.1.0, needs murmur:driver/process@9.9.9, this mur serves murmur:driver@0.5.0
+error[E-NEW-007]: the artifact index github:murmur-nexus/murmur-artifacts v1.0.0 lists no version of murmur/driver-anthropic that fits this mur; the newest it lists, 1.1.0, needs murmur:driver/process@9.9.9, this mur serves murmur:driver@0.5.0
   hint: upgrade mur, or pass --index <PATH|URL> naming an artifact index that lists a version of murmur/driver-anthropic this mur fits
 ```
 
@@ -2987,7 +2994,6 @@ error[E-IDX-001]: release/tool-editor-0.7.0.mur.zip cannot be indexed: its file 
 | `its wasm payload cannot be read as a component: its root .wasm entry <file> is a core module, not a component` | Build the payload as a component (`--target wasm32-wasip2`), then `mur build` |
 | `its wasm payload cannot be read as a component: its root .wasm entry <file> does not parse as a component: …` | The file is not wasm, or is truncated; rebuild it |
 | `its wasm payload cannot be read as a component: its root .wasm entry <file> is over the <N>-byte decompression cap` | The component is larger than `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` allows |
-| `its packed murmur-build.json is not JSON …`, `… sets no built_at_level`, `… sets built_at_level to <value>, which is not a non-negative integer` | Rebuild the artifact with `mur build`, which writes the file |
 
 A payload whose packaging is wasm must carry a component `mur index` can read, because the index
 records the interfaces it names, and an empty list would fit every `mur`:
@@ -3004,27 +3010,27 @@ A directory with no `.mur.zip` directly inside it is refused too:
 error[E-IDX-001]: release holds no .mur.zip file to index
 ```
 
-### E-IDX-002 — not a schema 2 artifact index { #e-idx-002 }
+### E-IDX-002 — not a schema 1 artifact index { #e-idx-002 }
 
-`mur search`, `mur new --index` and `mur index --merge` read only a schema 2 [artifact index](artifact-index.md).
-A schema 1 index, whose `schema_version` is `1` as a string or a number, is refused with a hint
-for its publisher:
+`mur install`, `mur search`, `mur new` and `mur index --merge` read only a schema 1
+[artifact index](artifact-index.md). An index in an earlier format, which carries a
+`schema_version` key, is refused with a hint for its publisher:
 
 ```text
-error[E-IDX-002]: artifact index https://github.com/ana/my-artifacts/releases/latest/download/artifacts-index.json is a schema 1 index
-  hint: this is a schema 1 artifact index, which this mur does not read; its publisher regenerates it with `mur index <dir> --repo <owner>/<repo> --release <tag>`
+error[E-IDX-002]: artifact index https://github.com/ana/murmur-artifacts/releases/latest/download/artifacts-index.json is a schema_version 2 index, and this mur reads only the schema 1 index
+  hint: its publisher regenerates it with `mur index <dir> --repo <owner>/<repo> --release <tag>`
 ```
 
 | Message ends with | Cause |
 |---|---|
-| `is a schema 1 index` | The index's publisher has not regenerated it with `mur index` |
-| `has schema_version <value>, and this mur reads only schema 2` | Another schema version |
+| `is a schema_version <value> index, and this mur reads only the schema 1 index` | The index's publisher has not regenerated it with this `mur`'s `mur index` |
+| `has schema <value>, and this mur reads only schema 1` | Another schema |
 | `is not valid JSON: …` | The file is not JSON, or is truncated |
-| `is not a valid schema 2 index: <location> <reason>` | A field breaks the [format](artifact-index.md#fields); `<location>` names it, such as `artifacts[0].versions[1].assets is missing` |
+| `is not a valid schema 1 index: <location> <reason>` | A field breaks the [format](artifact-index.md#fields); `<location>` names it, such as `artifacts[0].previous_versions[1].sha256 is missing` |
 
 `mur install` reads a source's index from its latest release, so a release with no
-`artifacts-index.json`, or one carrying a schema 1 index, is refused too, naming the artifact being
-resolved. Its publisher writes and uploads one — see
+`artifacts-index.json`, or one carrying an index in an earlier format, is refused too, naming the
+artifact being resolved. Its publisher writes and uploads one — see
 [How to publish your own artifact source](../how-to/publish-artifact-source.md):
 
 ```text
@@ -3037,17 +3043,17 @@ error[E-IDX-002]: github:ana/artifacts publishes no artifacts-index.json on its 
 `--repo` must be a GitHub repository `<owner>/<repo>` whose owner is a valid scope, and
 `--release` a tag with no whitespace. The scope comes from `--repo` by the rule
 `mur install github:<owner>/<repo>@<tag>` uses, so the reserved scopes `local` and `murmur` are
-refused, except `murmur` for `murmur-nexus/default-artifacts`:
+refused, except `murmur` for `murmur-nexus/murmur-artifacts`:
 
 ```text
 error[E-IDX-003]: --repo 'murmur/tools' would index under 'murmur', a reserved scope
-  hint: 'local' names artifacts installed from a .mur.zip file and 'murmur' names those from murmur-nexus/default-artifacts; no GitHub owner can claim either
+  hint: 'local' names artifacts installed from a .mur.zip file and 'murmur' names those from murmur-nexus/murmur-artifacts; no GitHub owner can claim either
 ```
 
 An index given to `--merge` must have the scope `--repo` names:
 
 ```text
-error[E-IDX-003]: --merge previous.json indexes scope 'bob', and --repo ana/tools names scope 'ana'
+error[E-IDX-003]: --merge previous.json lists scope 'bob', and --repo ana/tools names scope 'ana'
 ```
 
 ---
@@ -3130,7 +3136,7 @@ to answer a request, the install fails with `E-REG-006` rather than
 returned:
 
 ```text
-error[E-REG-006]: could not look up murmur/driver-anthropic@1.0.0: github:murmur-nexus/default-artifacts did not answer — rate limited by GitHub (HTTP 403, x-ratelimit-remaining: 0): API rate limit exceeded for 203.0.113.7. — resets in about 41 minutes
+error[E-REG-006]: could not look up murmur/driver-anthropic@1.0.0: github:murmur-nexus/murmur-artifacts did not answer — rate limited by GitHub (HTTP 403, x-ratelimit-remaining: 0): API rate limit exceeded for 203.0.113.7. — resets in about 41 minutes
   hint: set GITHUB_TOKEN to any GitHub token, for example `export GITHUB_TOKEN=$(gh auth token)`, or point the source's `token:` in config.yaml at a variable you already export, such as `token: ${GH_TOKEN}` — GitHub allows 60 unauthenticated API requests an hour and the first artifact of a scope can spend five; see https://docs.murmur.nexus/reference/installing-artifacts/
 ```
 
@@ -3160,7 +3166,7 @@ its scoped forms:
 
 ```text
 error[E-REG-007]: 'tool-edit' is not a full artifact name: an artifact is named <scope>/<name>
-  hint: name it with its scope: 'murmur/tool-edit' for a Murmur default artifact, '<owner>/tool-edit' for one published from github.com/<owner>, or 'local/tool-edit' for one installed from a .mur.zip file
+  hint: name it with its scope: 'murmur/tool-edit' for one Murmur publishes, '<owner>/tool-edit' for one published from github.com/<owner>, or 'local/tool-edit' for one installed from a .mur.zip file
 ```
 
 A name with more than one `/`, or a part the name rule refuses, is refused with the reason and no
@@ -3175,38 +3181,28 @@ refused:
 
 ```text
 error[E-REG-007]: github:local/repo cannot be installed: 'local' is a reserved scope
-  hint: 'local' names artifacts installed from a .mur.zip file and 'murmur' names those from murmur-nexus/default-artifacts; no GitHub owner can claim either
+  hint: 'local' names artifacts installed from a .mur.zip file and 'murmur' names those from murmur-nexus/murmur-artifacts; no GitHub owner can claim either
 ```
 
-### E-REG-008 — no source serves the scope { #e-reg-008 }
+### E-REG-008 — retired { #e-reg-008 }
 
-Each scope has one [source](installing-artifacts.md#sources-and-scopes). `murmur` is built in; any
-other scope needs a `registry.sources` entry naming a repository its owner publishes from. A scope
-with none is refused before any request:
-
-```text
-error[E-REG-008]: no source serves the 'ana' scope, so ana/tool-x@1.0.0 cannot be looked up
-  hint: add the GitHub repository 'ana' publishes from to ~/.murmur/config.yaml or the project's .murmur/config.yaml:
-    registry:
-      sources:
-        - repo: ana/<repository>
-```
+Nothing raises this code and nothing reuses it.
 
 ### E-REG-009 — a source's index names another scope { #e-reg-009 }
 
-A source answers only for the scope of its owner, so the `scope` of its
-[index](artifact-index.md) must be that scope. An index naming another one is refused, and nothing
-is downloaded beyond it:
+A source answers only for the scope of its owner, so every `scope` its
+[index](artifact-index.md) lists must be that scope. An index listing another one is refused, and
+nothing is downloaded beyond it:
 
 ```text
-error[E-REG-009]: could not resolve ana/tool-x@1.0.0: github:ana/claims-bob publishes an index for scope 'bob', and it serves scope 'ana'
+error[E-REG-009]: could not resolve ana/tool-x@1.0.0: github:ana/claims-bob publishes an index listing scope 'bob', and it serves scope 'ana'
   hint: a source answers only for the scope of its owner, so nothing was installed; its publisher regenerates the index with `mur index <dir> --repo ana/claims-bob --release <tag>`
 ```
 
-Only `murmur-nexus/default-artifacts` may publish an index for `murmur`:
+Only `murmur-nexus/murmur-artifacts` may publish an index listing `murmur`:
 
 ```text
-error[E-REG-009]: could not resolve murmur-nexus/tool-x@1.0.0: github:murmur-nexus/other publishes an index for scope 'murmur', which only murmur-nexus/default-artifacts serves; this source serves scope 'murmur-nexus'
+error[E-REG-009]: could not resolve murmur-nexus/tool-x@1.0.0: github:murmur-nexus/other publishes an index listing scope 'murmur', which only murmur-nexus/murmur-artifacts serves; this source serves scope 'murmur-nexus'
 ```
 
 ### E-REG-010 — a scope's owner has changed { #e-reg-010 }
@@ -3225,11 +3221,11 @@ error[E-REG-010]: could not resolve ana/tool-git@1.0.0: the owner of scope 'ana'
 |---|---|
 | `murmur.lock` | `… murmur.lock records owner id <id> (entry <name>)` |
 | The `.meta.json` of a payload the global store serves to a project install | `<name>@<version> in the global store was installed from GitHub account id <id>, and murmur.lock records owner id …` |
-| `mur` itself, for `murmur` | `… scope 'murmur' is owned by GitHub account id 190196424, the owner of murmur-nexus/default-artifacts, and github:murmur-nexus/default-artifacts answered with owner id <id>` |
+| `mur` itself, for `murmur` | `… scope 'murmur' is owned by GitHub account id 190196424, the owner of murmur-nexus/murmur-artifacts, and github:murmur-nexus/murmur-artifacts answered with owner id <id>` |
 
 To trust the new owner, delete the scope's entries from `murmur.lock` and install again. The
 `murmur` scope's id cannot be changed: a different one means the request did not reach GitHub's own
-`murmur-nexus/default-artifacts`, for example through `MUR_GITHUB_API_BASE`.
+`murmur-nexus/murmur-artifacts`, for example through `MUR_GITHUB_API_BASE`.
 
 ### E-REG-011 — a payload ships a malformed `models:` table { #e-reg-011 }
 
@@ -3329,7 +3325,7 @@ project store` or `the global store`. The reason names the check:
 |---|---|
 | `the attestation does not cover the payload's sha256 <hex>` | No subject of the statement carries the payload's digest |
 | `its DSSE signature does not verify with the signing certificate's key` | The envelope or its signature changed |
-| `its certificate was issued for <repository> with owner id <id>, not …` | The bundle was signed for another repository or owner |
+| `its certificate was issued for <repository> (repository id <id>) with owner id <id>, not …` | The bundle was signed for another repository or owner. The repository is compared by its id, so a renamed repository still matches |
 | `it was issued by <issuer>, not by GitHub Actions …` | The certificate's OIDC issuer is not GitHub Actions |
 | `its signing certificate does not chain to a certificate authority in the trusted root at <time> …` | The certificate was not issued by a trusted authority, or not valid at the signing time |
 | `its log entry names a log key the trusted root does not hold …`, `its signed entry timestamp does not verify …`, `its inclusion proof …`, `its checkpoint …`, `its log entry records a different …` | The transparency-log entry does not verify or does not record this bundle |
@@ -3360,6 +3356,27 @@ at its root. A skill built by an earlier `mur` release holds a lowercase `skill.
 **What to do:** install a version of the skill built with `mur build` from a folder holding
 `SKILL.md`, or rebuild it yourself — see
 [Package a skill into an artifact](../how-to/package-skill-artifact.md#step-1-write-the-skill-folder).
+
+### E-REG-018 — the scope is not allowed { #e-reg-018 }
+
+```text
+error[E-REG-018]: ana/tool-git@1.0.0 cannot be fetched: the scope 'ana' is not allowed, because no config file sets registry.scopes.allow, so only the murmur scope is allowed
+  hint: allow it with `mur config set -g registry.scopes.allow murmur,ana`, or every scope with `mur config set -g registry.scopes.allow '*'`
+```
+
+**Fires when** an artifact would be fetched from a scope that
+[`registry.scopes.allow`](config.md#allowed-scopes) does not allow. Nothing is requested, stored
+or pinned. The message names the file whose list refuses the scope:
+
+| Message ends | What to do |
+|---|---|
+| `no config file sets registry.scopes.allow, so only the murmur scope is allowed` | Allow the scope in `~/.murmur/config.yaml`, with the command the hint prints |
+| `/home/<user>/.murmur/config.yaml allows only …` or `… allows no scope` | Add the scope to that file's list |
+| `<project>/.murmur/config.yaml allows only …` or `… allows no scope` | Add the scope to the project file's list. A project file only narrows the global list |
+| `/etc/murmur/config.yaml allows only …` or `… allows no scope` | Ask the host's administrator: that file is the ceiling for every user |
+
+A runtime pull refused for this reason fails as a tool error carrying the same message.
+[`mur config scopes`](cli.md#mur-config-scopes) prints the scopes allowed and what each file sets.
 
 ---
 
@@ -3473,6 +3490,19 @@ is rewritten to describe the new bytes, except under `--frozen`.
 
 **What to do:** confirm with the publisher that the new workflow, or the unattested release, is
 theirs. Nothing is refused.
+
+### W-REG-007 — a declared artifact's scope is not allowed { #w-reg-007 }
+
+```text
+  ⚠  ana/tool-git@1.0.0   scope 'ana' is not in registry.scopes.allow: it launches from the store, and mur install refuses to fetch it
+```
+
+**Fires when** `mur doctor` finds an artifact `murmur.yaml` declares, installed in a store, whose
+scope [`registry.scopes.allow`](config.md#allowed-scopes) does not allow. The list decides what is
+fetched, so `mur run` still launches it from the store.
+
+**What to do:** add the scope to `registry.scopes.allow`, or remove the artifact from
+`murmur.yaml`.
 
 ---
 

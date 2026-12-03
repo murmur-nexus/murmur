@@ -1,4 +1,4 @@
-//! `mur index`: the schema 2 artifact index built from a directory of real `.mur.zip` files,
+//! `mur index`: the artifact index built from a directory of real `.mur.zip` files,
 //! checked against the published JSON Schema, the files' own digests and the store's record of
 //! the same payloads.
 
@@ -166,6 +166,13 @@ fn assert_matches_published_schema(index: &Path) {
     );
 }
 
+/// Every version of `artifact`, newest first: its inline fields, then `previous_versions`.
+fn versions_of(artifact: &Value) -> Vec<&Value> {
+    let mut versions = vec![artifact];
+    versions.extend(artifact["previous_versions"].as_array().unwrap());
+    versions
+}
+
 fn artifact<'a>(index: &'a Value, name: &str) -> &'a Value {
     index["artifacts"]
         .as_array()
@@ -207,8 +214,7 @@ fn indexes_every_artifact_in_the_directory_from_the_files_themselves() {
     assert!(!text.contains("wasi:"), "{text}");
 
     let index: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(index["schema_version"], json!(2));
-    assert_eq!(index["scope"], "ana");
+    assert_eq!(index["schema"], json!(1));
     let names: Vec<&str> = index["artifacts"]
         .as_array()
         .unwrap()
@@ -218,30 +224,27 @@ fn indexes_every_artifact_in_the_directory_from_the_files_themselves() {
     assert_eq!(names, ["echo-tool", "hook-old", "skill-notes"]);
 
     for a in index["artifacts"].as_array().unwrap() {
-        for v in a["versions"].as_array().unwrap() {
+        assert_eq!(a["scope"], "ana");
+        for v in versions_of(a) {
             assert_eq!(v["release"], "v1.0.0");
-            for asset in v["assets"].as_array().unwrap() {
-                let file = asset["file"].as_str().unwrap();
-                assert_eq!(asset["sha256"], sha256_of(&dir.path().join(file)), "{file}");
-            }
+            let file = format!(
+                "{}-{}.mur.zip",
+                a["name"].as_str().unwrap(),
+                v["version"].as_str().unwrap()
+            );
+            assert_eq!(v["sha256"], sha256_of(&dir.path().join(&file)), "{file}");
         }
     }
 
     let echo = artifact(&index, "echo-tool");
-    assert_eq!(echo["runtime"], "tool");
+    assert_eq!(echo["kind"], "tool");
     assert_eq!(echo["description"], "Echo the input back.");
     assert_eq!(echo["tags"], json!(["tool", "echo"]));
-    let versions: Vec<&str> = echo["versions"]
-        .as_array()
-        .unwrap()
+    let versions: Vec<&str> = versions_of(echo)
         .iter()
         .map(|v| v["version"].as_str().unwrap())
         .collect();
     assert_eq!(versions, ["0.2.0", "0.1.0"]);
-    assert_eq!(
-        echo["versions"][0]["assets"],
-        json!([{ "file": "echo-tool-0.2.0.mur.zip", "sha256": sha256_of(&dir.path().join("echo-tool-0.2.0.mur.zip")) }])
-    );
 
     // The same `murmur:` names `mur publish` records for the same payload.
     let home = TempDir::new().unwrap();
@@ -263,44 +266,32 @@ fn indexes_every_artifact_in_the_directory_from_the_files_themselves() {
     )
     .unwrap();
     let contracts = &sidecar["meta"]["wit_contracts"];
-    let mut recorded: Vec<&str> = contracts["exports"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .chain(contracts["imports"].as_array().unwrap())
-        .filter_map(|n| n.as_str())
-        .filter(|n| n.starts_with("murmur:"))
-        .collect();
-    recorded.sort();
-    recorded.dedup();
-    assert_eq!(recorded, ["murmur:tool/run@0.2.0"]);
-    assert_eq!(echo["versions"][0]["interfaces"], json!(recorded));
+    for direction in ["exports", "imports"] {
+        let mut recorded: Vec<&str> = contracts[direction]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n.as_str())
+            .filter(|n| n.starts_with("murmur:"))
+            .collect();
+        recorded.sort();
+        recorded.dedup();
+        assert_eq!(echo[direction], json!(recorded), "{direction}");
+    }
+    assert_eq!(echo["exports"], json!(["murmur:tool/run@0.2.0"]));
 
     let hook = artifact(&index, "hook-old");
     assert_eq!(hook["tags"], json!(["hook", "old"]));
-    assert!(hook.get("description").is_none());
-    assert_eq!(
-        hook["versions"][0]["interfaces"],
-        json!([UNSERVED_HOOK_INTERFACE])
-    );
+    assert_eq!(hook["description"], "");
+    assert_eq!(hook["exports"], json!([UNSERVED_HOOK_INTERFACE]));
+    assert_eq!(hook["imports"], json!([]));
 
-    // None of these files packs a label, so each is derived from its interfaces: the newest level
-    // they fit, or none for the hook that fits no level.
-    let served = capsule_runtime::served_wit_level().level;
-    for name in ["echo-tool", "skill-notes"] {
-        for v in artifact(&index, name)["versions"].as_array().unwrap() {
-            assert_eq!(v["built_at_level"], json!(served), "{name}: {v}");
-        }
-    }
-    assert!(
-        hook["versions"][0].get("built_at_level").is_none(),
-        "{hook}"
-    );
     let skill = artifact(&index, "skill-notes");
     assert_eq!(skill["description"], "Take notes!");
     assert_eq!(skill["tags"], json!(["skill", "notes"]));
-    assert_eq!(skill["versions"][0]["interfaces"], json!([]));
-    assert!(skill["versions"][0]["assets"][0].get("platform").is_none());
+    assert_eq!(skill["exports"], json!([]));
+    assert_eq!(skill["imports"], json!([]));
+    assert_eq!(skill["previous_versions"], json!([]));
 }
 
 // ── Determinism ───────────────────────────────────────────────────────────────
@@ -607,11 +598,8 @@ fn a_skill_payload_without_wasm_still_indexes() {
     let artifacts = index["artifacts"].as_array().unwrap();
     assert_eq!(artifacts.len(), 1);
     for artifact in artifacts {
-        assert_eq!(
-            artifact["versions"][0]["interfaces"],
-            json!([]),
-            "{artifact}"
-        );
+        assert_eq!(artifact["exports"], json!([]), "{artifact}");
+        assert_eq!(artifact["imports"], json!([]), "{artifact}");
     }
 }
 
@@ -624,7 +612,7 @@ fn the_scope_comes_from_the_repository_by_the_install_rule() {
     for (repo, scope) in [
         ("ana/my-artifacts", "ana"),
         ("Ana/my-artifacts", "ana"),
-        ("murmur-nexus/default-artifacts", "murmur"),
+        ("murmur-nexus/murmur-artifacts", "murmur"),
     ] {
         let out = TempDir::new().unwrap();
         mur_index(
@@ -642,7 +630,7 @@ fn the_scope_comes_from_the_repository_by_the_install_rule() {
             &fs::read_to_string(out.path().join("artifacts-index.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(index["scope"], scope, "{repo}");
+        assert_eq!(index["artifacts"][0]["scope"], scope, "{repo}");
     }
 }
 
@@ -719,75 +707,33 @@ fn repo_and_release_are_required() {
     }
 }
 
-/// A packed `murmur-build.json` is written as it is, whatever the interfaces would derive; files of
-/// one version that pack different labels are refused.
-#[test]
-fn a_packed_label_is_written_and_two_labels_of_one_version_are_refused() {
-    let dir = TempDir::new().unwrap();
-    pack(
-        dir.path(),
-        "hook-old-0.3.0.mur.zip",
-        "name: hook-old\nversion: 0.3.0\nruntime: hook\n",
-        &[
-            ("hook.wasm", &wat::parse_str(UNSERVED_HOOK_WAT).unwrap()),
-            ("murmur-build.json", b"{\"built_at_level\":1}\n"),
-        ],
-    );
-    let out = TempDir::new().unwrap();
-    mur_index(
-        out.path(),
-        &[
-            dir.path().to_str().unwrap(),
-            "--repo",
-            "ana/r",
-            "--release",
-            "v1",
-            "-o",
-            "out.json",
-        ],
-    )
-    .success();
-    let path = out.path().join("out.json");
-    assert_matches_published_schema(&path);
-    let index: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(
-        artifact(&index, "hook-old")["versions"][0]["built_at_level"],
-        json!(1)
-    );
-}
-
 // ── --merge ───────────────────────────────────────────────────────────────────
 
-fn asset(file: &str, fill: char) -> Value {
-    json!({ "file": file, "sha256": fill.to_string().repeat(64) })
+fn sha(fill: char) -> String {
+    fill.to_string().repeat(64)
 }
 
 /// The earlier index: `tool-gone` 1.0.0, and `tool-x` 0.2.0 plus 0.1.0 carrying a release of
-/// its own and a `built_at_level`.
+/// its own.
 fn old_index(scope: &str) -> Value {
     json!({
-        "schema_version": 2,
-        "scope": scope,
+        "schema": 1,
         "artifacts": [
             {
-                "name": "tool-gone",
-                "runtime": "tool",
+                "scope": scope, "name": "tool-gone", "kind": "tool", "description": "",
                 "tags": ["tool", "gone"],
-                "versions": [
-                    { "version": "1.0.0", "release": "v0.1.0", "interfaces": [],
-                      "assets": [asset("tool-gone-1.0.0.mur.zip", 'e')] }
-                ]
+                "version": "1.0.0", "release": "v0.1.0", "sha256": sha('e'),
+                "exports": [], "imports": [],
+                "previous_versions": []
             },
             {
-                "name": "tool-x",
-                "runtime": "tool",
+                "scope": scope, "name": "tool-x", "kind": "tool", "description": "",
                 "tags": ["tool", "x"],
-                "versions": [
-                    { "version": "0.2.0", "release": "v0.2.0", "interfaces": [],
-                      "assets": [asset("tool-x-0.2.0.mur.zip", 'b')] },
-                    { "version": "0.1.0", "release": "v0.1.0", "built_at_level": 1,
-                      "interfaces": ["murmur:tool/run@0.1.0"],
-                      "assets": [asset("tool-x-0.1.0.mur.zip", 'a')] }
+                "version": "0.2.0", "release": "v0.2.0", "sha256": sha('b'),
+                "exports": [], "imports": [],
+                "previous_versions": [
+                    { "version": "0.1.0", "release": "v0.1.0", "sha256": sha('a'),
+                      "exports": ["murmur:tool/run@0.1.0"], "imports": [] }
                 ]
             }
         ]
@@ -843,11 +789,8 @@ fn merge_keeps_every_version_the_directory_does_not_hold() {
     let path = out.path().join("new.json");
     assert_matches_published_schema(&path);
     let new: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    // Kept verbatim, but for the derived built-at level a version recording none is given.
-    let mut gone = artifact(&old, "tool-gone").clone();
-    gone["versions"][0]["built_at_level"] = json!(capsule_runtime::served_wit_level().level);
-    assert_eq!(artifact(&new, "tool-gone"), &gone);
-    let versions = artifact(&new, "tool-x")["versions"].as_array().unwrap();
+    assert_eq!(artifact(&new, "tool-gone"), artifact(&old, "tool-gone"));
+    let versions = versions_of(artifact(&new, "tool-x"));
     let listed: Vec<(&str, &str)> = versions
         .iter()
         .map(|v| {
@@ -865,9 +808,12 @@ fn merge_keeps_every_version_the_directory_does_not_hold() {
             ("0.1.0", "v0.1.0")
         ]
     );
-    assert_eq!(versions[2], artifact(&old, "tool-x")["versions"][1]);
     assert_eq!(
-        versions[1]["assets"][0]["sha256"],
+        versions[2],
+        &artifact(&old, "tool-x")["previous_versions"][0]
+    );
+    assert_eq!(
+        versions[1]["sha256"],
         sha256_of(&dir.path().join("tool-x-0.2.0.mur.zip"))
     );
 }
@@ -876,11 +822,11 @@ fn merge_keeps_every_version_the_directory_does_not_hold() {
 fn merge_refuses_an_index_it_cannot_use() {
     let dir = merge_dir();
 
-    let schema_1 = TempDir::new().unwrap();
-    let old = schema_1.path().join("old.json");
+    let earlier = TempDir::new().unwrap();
+    let old = earlier.path().join("old.json");
     fs::write(
         &old,
-        r#"{"schema_version": "1", "updated_at": "2026-06-07T00:00:00Z", "artifacts": []}"#,
+        r#"{"schema_version": 2, "scope": "ana", "artifacts": []}"#,
     )
     .unwrap();
     assert_merge_refused(
@@ -888,9 +834,9 @@ fn merge_refuses_an_index_it_cannot_use() {
         &old,
         "E-IDX-002",
         &[
-            "is a schema 1 index",
-            "hint: this is a schema 1 artifact index",
-            "mur index <dir> --repo <owner>/<repo> --release <tag>",
+            "is a schema_version 2 index",
+            "hint: its publisher regenerates it with `mur index <dir> --repo <owner>/<repo> \
+             --release <tag>`",
         ],
     );
 

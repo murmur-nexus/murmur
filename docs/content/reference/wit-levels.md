@@ -38,7 +38,6 @@ Where fit is decided:
 | `mur run`, `mur eval`, `mur new` | Refuse a driver that does not fit the served level with [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001), naming the newest version in its source's index that fits |
 | `mur install <scope>/<name>` | Installs the newest version that fits the served level. `<scope>/<name>@<version>` and a no-argument install refuse a version that does not fit with [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001) before anything is fetched — see [Version selection](installing-artifacts.md#version-selection) |
 | `mur search` | Lists the newest version of each artifact that fits the served level |
-| `mur index` | Writes each version's built-at level |
 | `mur doctor` | Lists every installed artifact with its built-at level and whether it fits ([WIT level block](cli.md#doctor-interface-versions)) |
 
 ## Built-at level
@@ -54,7 +53,6 @@ Where fit is decided:
 |---|---|---|
 | `.mur.zip` | `murmur-build.json` → `built_at_level` | `mur build`. A payload that fits no level is packed without the entry, and the `Built artifact:` line says so |
 | Installed artifact | `.meta.json` → `meta.built_at_level` | Read from the archive on every install or publish. Absent when the archive packs no `murmur-build.json` |
-| Artifact index | `versions[].built_at_level` | `mur index`, from the files' `murmur-build.json`, or derived ([Artifact Index](artifact-index.md)) |
 
 `murmur-build.json` is reserved: a `requires_files:` entry, or a file at the root of a skill
 folder, that packs under that name is refused with [`E-BLD-002`](diagnostics.md#e-bld-002). An
@@ -70,7 +68,6 @@ interfaces fit, or none.
 | Shown by | Recorded label | Derived label |
 |---|---|---|
 | `mur doctor` | `built at 1` | `built at 1 (derived)`, or `built at none (derived)` when it fits no level |
-| `mur index` | `"built_at_level": 1` | `"built_at_level": 1`, or no `built_at_level` key when it fits no level |
 
 A recorded label above the served level reads `built at <N> (newer than this mur knows)` in
 `mur doctor`: the artifact was built by a newer `mur`.

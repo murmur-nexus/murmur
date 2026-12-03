@@ -1,7 +1,7 @@
-"""Set every default-artifact version the pages render from the published index.
+"""Set every murmur-scope artifact version the pages render from the published index.
 
 At build time this hook reads `artifacts-index.json` on the latest
-murmur-nexus/default-artifacts release and sets `extra.v.murmur_<name>` (each
+murmur-nexus/murmur-artifacts release and sets `extra.v.murmur_<name>` (each
 `-` in the bare name written `_`, e.g. `murmur_driver_anthropic`) to the newest
 version that index lists for the artifact. Pages render a version as
 `{{ v.murmur_driver_anthropic }}`; `docs/mkdocs.yml` holds none. The docs do
@@ -12,8 +12,8 @@ after plugins), because macros copies `extra` shallowly in its own `on_config`.
 
 Any failure raises, so `mkdocs build --strict` fails instead of publishing an
 undefined or stale version: an index that cannot be fetched or is not a
-schema 2 index of the `murmur` scope, and an `extra.v` key in `mkdocs.yml` this
-hook would set.
+schema 1 index listing only the `murmur` scope, and an `extra.v` key in
+`mkdocs.yml` this hook would set.
 """
 
 from __future__ import annotations
@@ -25,12 +25,12 @@ from mkdocs.exceptions import PluginError
 from mkdocs.plugins import event_priority
 
 INDEX_URL = (
-    "https://github.com/murmur-nexus/default-artifacts/releases/latest/download/"
+    "https://github.com/murmur-nexus/murmur-artifacts/releases/latest/download/"
     "artifacts-index.json"
 )
 TIMEOUT_SECS = 30
 SCOPE = "murmur"
-SCHEMA_VERSION = 2
+SCHEMA = 1
 
 
 def _fail(reason: str) -> PluginError:
@@ -48,12 +48,8 @@ def _read_index() -> dict:
         raise _fail(str(error)) from error
     if not isinstance(index, dict):
         raise _fail("the document is not a JSON object")
-    if index.get("schema_version") != SCHEMA_VERSION:
-        raise _fail(
-            f"schema_version is {index.get('schema_version')!r}, not {SCHEMA_VERSION}"
-        )
-    if index.get("scope") != SCOPE:
-        raise _fail(f"scope is {index.get('scope')!r}, not {SCOPE!r}")
+    if index.get("schema") != SCHEMA:
+        raise _fail(f"schema is {index.get('schema')!r}, not {SCHEMA}")
     return index
 
 
@@ -61,10 +57,14 @@ def _versions(index: dict) -> dict[str, str]:
     versions: dict[str, str] = {}
     try:
         for artifact in index["artifacts"]:
+            if artifact["scope"] != SCOPE:
+                raise _fail(f"it lists the scope {artifact['scope']!r}, not only {SCOPE!r}")
             key = f"{SCOPE}_{artifact['name'].replace('-', '_')}"
-            versions[key] = artifact["versions"][0]["version"]
+            versions[key] = artifact["version"]
     except (KeyError, IndexError, TypeError, AttributeError) as error:
-        raise _fail(f"an artifact entry lacks a name or a version: {error!r}") from error
+        raise _fail(
+            f"an artifact entry lacks a scope, a name or a version: {error!r}"
+        ) from error
     return versions
 
 

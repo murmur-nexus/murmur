@@ -1,8 +1,21 @@
 ??? info "Different ways to install artifacts"
     `mur install` fetches an artifact from the source of its scope. `murmur/` artifacts come from
-    the built-in source, `murmur-nexus/default-artifacts`, with no configuration.
+    the built-in source, `murmur-nexus/murmur-artifacts`, with no configuration. Any other scope
+    must first be allowed in
+    [`registry.scopes.allow`](../reference/config.md#allowed-scopes):
 
-    **Option A — name the source of a scope** in `~/.murmur/config.yaml`:
+    ```bash
+    mur config set -g registry.scopes.allow murmur,<owner>
+    ```
+
+    **Option A — install by full name**, with or without a version. The scope's source is its
+    owner's `murmur-artifacts` repository:
+
+    ```bash
+    mur install <owner>/<artifact-name>@<version>
+    ```
+
+    A repository under another name is named as the scope's source in `~/.murmur/config.yaml`:
 
     ```yaml
     registry:
@@ -11,13 +24,7 @@
           token: "${GITHUB_TOKEN}"
     ```
 
-    Then install by full name, with or without a version:
-
-    ```bash
-    mur install <owner>/<artifact-name>@<version>
-    ```
-
-    **Option B — pass a full GitHub reference** and skip configuration entirely:
+    **Option B — pass a full GitHub reference**, which names the repository and release itself:
 
     ```bash
     mur install github:<owner>/<repo>@<tag>

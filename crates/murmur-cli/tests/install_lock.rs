@@ -423,10 +423,9 @@ fn tree_of(root: &Path) -> Vec<String> {
 /// `.murmur/artifacts/`, no lock change.
 #[test]
 fn a_refused_install_creates_no_project_store() {
-    let cases: [(&str, Option<&str>, Option<&str>); 3] = [
+    let cases: [(&str, Option<&str>, Option<&str>); 2] = [
         ("E-RUN-003", Some("lock_version: 2\nartifacts: []\n"), None),
         ("E-CFG-003", None, Some("registry:\n  default: x\n")),
-        ("E-REG-008", None, None),
     ];
     for (code, lock, config) in cases {
         let home = tempfile::tempdir().unwrap();

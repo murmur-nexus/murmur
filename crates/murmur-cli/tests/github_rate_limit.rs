@@ -72,15 +72,15 @@ impl Reply {
 
     /// `GET /repos/acme/artifacts`.
     fn repository() -> Self {
-        Self::ok("{\"owner\":{\"id\":4242,\"login\":\"acme\"}}".to_string())
+        Self::ok("{\"id\":7,\"owner\":{\"id\":4242,\"login\":\"acme\"}}".to_string())
     }
 }
 
-/// A schema 2 index of the `acme` scope listing `ARTIFACT@VERSION` as asset 1 of release
-/// `v9.9.9`. Its digest is never checked: the payload's download is what each test refuses.
+/// An index of the `acme` scope listing `ARTIFACT@VERSION` as asset 1 of release `v9.9.9`. Its
+/// digest is never checked: the payload's download is what each test refuses.
 fn index_json() -> String {
     format!(
-        "{{\"schema_version\":2,\"scope\":\"acme\",\"artifacts\":[{{\"name\":\"{ARTIFACT}\",\"runtime\":\"tool\",\"tags\":[],\"versions\":[{{\"version\":\"{VERSION}\",\"release\":\"v9.9.9\",\"interfaces\":[],\"assets\":[{{\"file\":\"{ARTIFACT}-{VERSION}.mur.zip\",\"sha256\":\"{}\"}}]}}]}}]}}",
+        "{{\"schema\":1,\"artifacts\":[{{\"scope\":\"acme\",\"name\":\"{ARTIFACT}\",\"kind\":\"tool\",\"description\":\"\",\"tags\":[],\"version\":\"{VERSION}\",\"release\":\"v9.9.9\",\"sha256\":\"{}\",\"exports\":[],\"imports\":[],\"previous_versions\":[]}}]}}",
         "0".repeat(64)
     )
 }
@@ -177,7 +177,10 @@ fn write_config(home: &Path, config: &str) {
 }
 
 fn write_single_source_config(home: &Path) {
-    write_config(home, "registry:\n  sources:\n    - repo: acme/artifacts\n");
+    write_config(
+        home,
+        "registry:\n  scopes:\n    allow: [murmur, acme]\n  sources:\n    - repo: acme/artifacts\n",
+    );
 }
 
 /// `mur` with `HOME`, the stub's API base, and `GITHUB_TOKEN` set to `token` or removed.

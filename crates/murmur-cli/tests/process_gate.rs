@@ -3,7 +3,7 @@
 //!
 //! The counterpart to `deny.rs` and `protected_paths.rs`, which prove the same two refusals on
 //! `transport: http`. Everything here runs a real fake harness against a real bridge: the hook
-//! components are hand-authored WAT compiled in-test, so nothing depends on a `default-artifacts`
+//! components are hand-authored WAT compiled in-test, so nothing depends on a `murmur-artifacts`
 //! checkout and no case is `#[ignore]`d.
 
 #![cfg(unix)]

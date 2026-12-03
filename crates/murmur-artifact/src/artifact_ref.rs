@@ -96,10 +96,10 @@ mod tests {
     #[test]
     fn artifact_ref_parses_github_uri() {
         assert_eq!(
-            ArtifactRef::parse("github:murmur-nexus/default-artifacts@v0.1.1").unwrap(),
+            ArtifactRef::parse("github:murmur-nexus/murmur-artifacts@v0.1.1").unwrap(),
             ArtifactRef::GitHub {
                 owner: "murmur-nexus".to_string(),
-                repo: "default-artifacts".to_string(),
+                repo: "murmur-artifacts".to_string(),
                 tag: "v0.1.1".to_string(),
             }
         );
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn artifact_ref_rejects_malformed_github_uri() {
-        let error = ArtifactRef::parse("github:murmur-nexus/default-artifacts").unwrap_err();
+        let error = ArtifactRef::parse("github:murmur-nexus/murmur-artifacts").unwrap_err();
         assert!(matches!(error, ArtifactRefError::InvalidGitHub(_)));
     }
 }

@@ -27,9 +27,9 @@ Each scope has exactly one source, a GitHub repository its owner publishes from:
 
 | Scope | Source |
 |---|---|
-| `murmur` | `murmur-nexus/default-artifacts`, built in. It is present with or without a config file, and no other repository serves it |
+| `murmur` | `murmur-nexus/murmur-artifacts`, built in. It is present with or without a config file, and no other repository serves it |
 | `local` | None. A `local/` artifact is installed from its `.mur.zip` file |
-| Any other, such as `ana` | The `registry.sources` entry whose `repo` is owned by `ana`, in the [effective config](config.md#configuration-files) |
+| Any other, such as `ana` | The `registry.sources` entry whose `repo` is owned by `ana`, in the [effective config](config.md#configuration-files). With no such entry, `ana/murmur-artifacts` |
 
 ```yaml
 registry:
@@ -38,28 +38,38 @@ registry:
       token: ${GITHUB_TOKEN}
 ```
 
-The scope of an entry is its owner, lowercased: `Ana/artifacts` serves `ana`. One file may hold one entry per scope, and a project file's entry replaces the global file's entry for the same scope. An entry for `murmur-nexus/default-artifacts` lends the built-in source its `token:` and nothing else. Field reference: [`registry:` section](config.md#registry-section).
+The scope of an entry is its owner, lowercased: `Ana/artifacts` serves `ana`. One file may hold one entry per scope, and a project file's entry replaces the global file's entry for the same scope. An entry for `murmur-nexus/murmur-artifacts` lends the built-in source its `token:` and nothing else. Field reference: [`registry:` section](config.md#registry-section).
 
-A scope with no source is refused with [`E-REG-008`](diagnostics.md#e-reg-008) before any request. `registry.sources: []` gives no third-party scope a source; `murmur/` artifacts still install.
+An owner who publishes from a repository named `murmur-artifacts` needs no entry: `mur install ana/tool-x@1.0.0` asks `ana/murmur-artifacts`. When that repository does not exist, or is private and no token is sent, the install fails with [`E-REG-001`](diagnostics.md#e-reg-001). `registry.sources: []` names no source, so every scope but `murmur` and `local` goes to its owner's `murmur-artifacts` repository.
 
 A `github:<owner>/<repo>@<tag>` reference needs no entry: it names its repository, and its assets install in the owner's scope.
 
+A scope must also be in [`registry.scopes.allow`](config.md#allowed-scopes), which allows only
+`murmur` until a config file names more. A scope outside it is refused with
+[`E-REG-018`](diagnostics.md#e-reg-018) before any request, whether or not it has a
+`registry.sources` entry:
+
+```bash
+mur config set -g registry.scopes.allow murmur,ana
+```
+
 ## Index resolution { #index-resolution }
 
-A source answers through the `artifacts-index.json` asset of its latest release, a schema 2 [artifact index](artifact-index.md). `<scope>/<name>@<version>` resolves in these steps:
+A source answers through the `artifacts-index.json` asset of its latest release, a schema 1 [artifact index](artifact-index.md). `<scope>/<name>@<version>` resolves in these steps:
 
-1. Read the owner's numeric GitHub id and check it — see [Owner identity](#owner-identity).
-2. Read the index from the latest release. A missing, schema 1 or invalid index is refused with [`E-IDX-002`](diagnostics.md#e-idx-002).
-3. Check that the index's `scope` is the source's scope. An index naming another scope is refused with [`E-REG-009`](diagnostics.md#e-reg-009).
-4. Find the artifact whose `name` is `<name>` exactly, and its version `<version>` exactly. `tool-git` never matches `tool-git-validate`, and `1.0.0` never matches `v1.0.0`. A version that does not fit this `mur` is refused here with [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001) — see [Version selection](#version-selection).
-5. Download the version's asset `file` from the version's `release`.
-6. Check its SHA-256 against the index's `sha256`, and its packed `name:` and `version:` against the reference. A difference is refused with [`E-REG-002`](diagnostics.md#e-reg-002) and nothing is stored.
+1. Check that [`registry.scopes.allow`](config.md#allowed-scopes) allows `<scope>`, or refuse with [`E-REG-018`](diagnostics.md#e-reg-018).
+2. Read the owner's numeric GitHub id and check it — see [Owner identity](#owner-identity).
+3. Read the index from the latest release. A missing or invalid index, or one in an earlier format, is refused with [`E-IDX-002`](diagnostics.md#e-idx-002).
+4. Check that every `scope` the index lists is the source's scope. An index listing another scope is refused with [`E-REG-009`](diagnostics.md#e-reg-009).
+5. Find the artifact whose `name` is `<name>` exactly, and its version `<version>` exactly. `tool-git` never matches `tool-git-validate`, and `1.0.0` never matches `v1.0.0`. A version that does not fit this `mur` is refused here with [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001) — see [Version selection](#version-selection).
+6. Download the version's asset `<name>-<version>.mur.zip` from the version's `release`.
+7. Check its SHA-256 against the index's `sha256`, and its packed `name:` and `version:` against the reference. A difference is refused with [`E-REG-002`](diagnostics.md#e-reg-002) and nothing is stored.
 
 A name or version the index does not list is refused with [`E-REG-001`](diagnostics.md#e-reg-001), naming what the index does list.
 
 | Reference | Assets installed |
 |---|---|
-| `<scope>/<name>` or `<scope>/<name>@<version>` | One: the asset the index lists for that version |
+| `<scope>/<name>` or `<scope>/<name>@<version>` | One: the payload of that version |
 | `github:<owner>/<repo>@<tag>` | Every `.mur.zip` asset in that release. No index is read |
 
 ### Version selection { #version-selection }
@@ -77,8 +87,8 @@ The fit is checked on every install that resolves an artifact by name, wherever 
 
 | Install | Checked against |
 |---|---|
-| `mur install <scope>/<name>@<version>` | The stored payload's interfaces when the global store holds it, else the version's `interfaces` in the index, read before the payload is downloaded |
-| `mur install` with no argument | Each version `murmur.yaml` pins: the project store's payload, the global store's, or the index's `interfaces`. One that does not fit refuses the whole install, and nothing is written |
+| `mur install <scope>/<name>@<version>` | The stored payload's interfaces when the global store holds it, else the version's `exports` and `imports` in the index, read before the payload is downloaded |
+| `mur install` with no argument | Each version `murmur.yaml` pins: the project store's payload, the global store's, or the index's `exports` and `imports`. One that does not fit refuses the whole install, and nothing is written |
 
 These install the bytes they are given without the check; a launch refuses a driver among them that does not fit:
 
@@ -130,7 +140,7 @@ A release that lists no bundle costs no request. Verification reads the bundle a
 2. The envelope's signature verifies with the key of the bundle's signing certificate.
 3. The bundle's Rekor transparency-log entry (kind `dsse` 0.0.1) carries a signed entry timestamp from a log the trusted root holds, its inclusion proof and signed checkpoint verify when present, and the entry records this envelope and this certificate. The entry's integrated time is the signing time.
 4. The signing certificate chains to a certificate authority in the trusted root, valid for code signing at the signing time.
-5. The certificate was issued to GitHub Actions (`https://token.actions.githubusercontent.com`), for the repository that served the payload and its owner id. For a payload read from a store, the owner id is the one the stored payload records (`190196424` for the `murmur` scope) and the repository is not compared.
+5. The certificate was issued to GitHub Actions (`https://token.actions.githubusercontent.com`), for the repository that served the payload and its owner id. The repository is compared by GitHub's numeric repository id, which a rename keeps: a payload signed before its repository was renamed verifies, and its recorded signer names the old repository. For a payload read from a store, the owner id is the one the stored payload records (`190196424` for the `murmur` scope) and the repository is not compared.
 6. Some subject of the statement carries the payload's SHA-256.
 
 The signer `mur` records is the workflow from the certificate, without its `@<ref>`: `https://github.com/<owner>/<repo>/.github/workflows/<file>`. Certificate transparency timestamps (SCTs) in the certificate are not checked.
@@ -201,7 +211,7 @@ Any GitHub token works; `gh auth token` is one way to get one. To send a token h
 ```yaml
 registry:
   sources:
-    - repo: murmur-nexus/default-artifacts
+    - repo: murmur-nexus/murmur-artifacts
       token: ${GH_TOKEN}
 ```
 

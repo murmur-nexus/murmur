@@ -13152,12 +13152,12 @@ context:
         }
     }
 
-    /// Every hook artifact shipped in `default-artifacts` today must keep parsing after the
+    /// Every hook artifact the murmur scope publishes must keep parsing after the
     /// binding/commit_policy check exists — this change is non-breaking for all eight. The
-    /// field combinations are reproduced literally rather than read from that repo, so this
+    /// field combinations are reproduced literally rather than read from its artifacts, so this
     /// suite stays self-contained.
     #[test]
-    fn hook_config_shipped_default_artifact_manifests_still_parse() {
+    fn hook_config_shipped_murmur_artifact_manifests_still_parse() {
         let shipped: [(&str, &str, HookConfig); 8] = [
             (
                 "murmur-hook-compact",
@@ -16897,7 +16897,7 @@ mod scoped_name_tests {
         assert_eq!(
             hint.as_deref(),
             Some(
-                "name it with its scope: 'murmur/tool-editor' for a Murmur default artifact, \
+                "name it with its scope: 'murmur/tool-editor' for one Murmur publishes, \
                  '<owner>/tool-editor' for one published from github.com/<owner>, or \
                  'local/tool-editor' for one installed from a .mur.zip file"
             )

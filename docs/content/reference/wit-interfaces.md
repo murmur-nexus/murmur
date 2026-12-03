@@ -279,7 +279,7 @@ members its provider returned; a provider with no prompt cache reports no cache 
 member the provider did not report rather than sending `0` — the runtime keeps the two apart, and
 a `0` reads as a genuine cache miss on the trace.
 
-Where each default-artifacts HTTP driver reads each number, by the provider surface it calls:
+Where each `murmur` scope HTTP driver reads each number, by the provider surface it calls:
 
 | Member | Anthropic Messages (`driver-anthropic`) | OpenAI Chat Completions (`driver-openai` for o-series models and models before gpt-5, `driver-moonshotai`, `driver-zai`) | OpenAI Responses (`driver-openai`, gpt-5 and later) | DeepSeek (`driver-deepseek`) |
 |---|---|---|---|---|
@@ -415,7 +415,7 @@ Every function takes and returns artifacts by full name, `<scope>/<name>` — se
 which for a bare name carries the hint naming its scoped forms:
 
 ```text
-not-granted: 'tool-x' is not a full artifact name: an artifact is named <scope>/<name>; name it with its scope: 'murmur/tool-x' for a Murmur default artifact, '<owner>/tool-x' for one published from github.com/<owner>, or 'local/tool-x' for one installed from a .mur.zip file
+not-granted: 'tool-x' is not a full artifact name: an artifact is named <scope>/<name>; name it with its scope: 'murmur/tool-x' for one Murmur publishes, '<owner>/tool-x' for one published from github.com/<owner>, or 'local/tool-x' for one installed from a .mur.zip file
 ```
 
 `pull(name, version)` takes a required version. It resolves the artifact from the project store,
@@ -1551,7 +1551,7 @@ three packages together, and a hook importing either one is rebuilt with the `mu
 **One accepted version per interface.** The runtime resolves each interface by its versioned name
 and nothing else — there is no compatibility fallback for an earlier version or for an
 unversioned name. An artifact built against a different version fails to load, with an error
-naming the version the runtime expects and a rebuild hint (`mur install` for a default artifact,
+naming the version the runtime expects and a rebuild hint (`mur install` for one Murmur publishes,
 or a source rebuild otherwise). When a package is bumped, every artifact exporting it must be
 rebuilt and republished.
 

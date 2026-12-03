@@ -1,30 +1,30 @@
 # Driver fixture source
 
-These fixture WASM files are built from the `default-artifacts` repository and copied here manually.
+These fixture WASM files are built from the `murmur-artifacts` repository and copied here manually.
 
 Both copies are listed frozen in `crates/capsule-runtime/wit/components.list`, so
 `scripts/rebuild-components.sh` skips them. Its `--check` reports a `murmur:*` interface either one
 carries that `crates/capsule-runtime/wit/guest` no longer declares; that is the sign a WIT bump
 needs the build and copy below.
 
-## Build in `default-artifacts`
+## Build in `murmur-artifacts`
 
 ```bash
-cd ~/default-artifacts
+cd ~/murmur-artifacts
 cargo build --workspace --target wasm32-wasip2 --release
 ```
 
 ## Current build
 
 Both wasm files are built against WIT level 3 — `murmur:tool/run@0.2.0` and
-`murmur:stream/events@0.1.0` — from default-artifacts
+`murmur:stream/events@0.1.0` — from murmur-artifacts
 `66504109fd5f19635eb57355bf4111634838f858` (`origin/main` at "chore: bump to v0.22.0", the same
 source the level-2 build used), in a detached worktree, with three local changes and nothing else:
 
 1. Its vendored `wit/guest` replaced with this repository's `crates/capsule-runtime/wit/guest`
    (which drops `wit/guest/deps/murmur-text/` and adds `wit/guest/deps/murmur-stream/`).
 2. Every `murmur::text::chunks::` path in the two drivers changed to `murmur::stream::events::`,
-   because default-artifacts at that commit still imports the retired `murmur:text`.
+   because murmur-artifacts at that commit still imports the retired `murmur:text`.
 3. `attachments: Vec::new()` added to the one `ToolResult` each driver builds, the field
    `tool-result` gained at level 3.
 
@@ -142,14 +142,14 @@ cargo build --target wasm32-wasip2 --release -p murmur-driver-anthropic -p murmu
 | `openai/driver/murmur-driver-openai.wasm` | `23961e18ed470fda97b71fc0b3682bdbeb4d0b2521ee2a563dbbfc6eb3280167` | `dbe00a6346fcad101d45528241241282c5d1cc99cc6541b3bb616606e340c64b` |
 
 The level-2 files were built from the same commit with changes 1 and 2 only; the anthropic driver
-before them from default-artifacts `e0f2f62696fb9124a6002e0f6f69807e88f2b224`.
+before them from murmur-artifacts `e0f2f62696fb9124a6002e0f6f69807e88f2b224`.
 
 ## Copy outputs into this fixture
 
 ```bash
-cp ~/default-artifacts/target/wasm32-wasip2/release/murmur_driver_anthropic.wasm \
+cp ~/murmur-artifacts/target/wasm32-wasip2/release/murmur_driver_anthropic.wasm \
   ../anthropic/driver/murmur-driver-anthropic.wasm
 
-cp ~/default-artifacts/target/wasm32-wasip2/release/murmur_driver_openai.wasm \
+cp ~/murmur-artifacts/target/wasm32-wasip2/release/murmur_driver_openai.wasm \
   ../openai/driver/murmur-driver-openai.wasm
 ```

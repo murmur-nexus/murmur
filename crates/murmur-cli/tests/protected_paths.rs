@@ -3,7 +3,7 @@
 //! records about a call that never ran.
 //!
 //! Everything here runs on a bare host — real `bash`, real files, a real `launch_session` against
-//! a scripted inference driver. No container, no network, no `default-artifacts` checkout, and
+//! a scripted inference driver. No container, no network, no `murmur-artifacts` checkout, and
 //! nothing `#[ignore]`d.
 
 #[path = "common/mod.rs"]

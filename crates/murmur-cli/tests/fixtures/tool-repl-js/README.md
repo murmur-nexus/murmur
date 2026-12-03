@@ -1,21 +1,21 @@
 # tool-repl-js fixture
 
-`tool-repl-js` is default-artifacts' code mode REPL: a `wasm32-wasip2` component embedding QuickJS
+`tool-repl-js` is murmur-artifacts' code mode REPL: a `wasm32-wasip2` component embedding QuickJS
 that exports `murmur:tool/run@0.2.0` and imports `murmur:bus/bus@0.1.0` and
 `murmur:process/process@0.2.0`. `crates/murmur-cli/tests/code_mode_e2e.rs` packs these two files
 into `local/tool-repl-js` and runs it as the capsule's `code_mode.repl`. No test reads a
-default-artifacts checkout.
+murmur-artifacts checkout.
 
 | File | What it is |
 |---|---|
-| `murmur.yaml` | `tools/tool-repl-js/murmur.yaml` from default-artifacts, copied verbatim |
+| `murmur.yaml` | `tools/tool-repl-js/murmur.yaml` from murmur-artifacts, copied verbatim |
 | `tool_repl_js.wasm` | The component, copied byte for byte from the build below. Listed frozen in `crates/capsule-runtime/wit/components.list`, so `scripts/rebuild-components.sh` skips it |
 
 ## Current build
 
 | | |
 |---|---|
-| Source | default-artifacts `3eb6db473c543ef36076fffcaba607dcc5cb82ab` ("There is no REPL artifact, so a capsule cannot give its model code mode (#123)"), `tool-repl-js` 0.1.0 |
+| Source | murmur-artifacts `3eb6db473c543ef36076fffcaba607dcc5cb82ab` ("There is no REPL artifact, so a capsule cannot give its model code mode (#123)"), `tool-repl-js` 0.1.0 |
 | Built | in a detached worktree of that commit at `/space/_murmur/65a3-work/da`, with no local change |
 | Payload size | 963828 bytes |
 | Payload sha256 | `8d869c27a9028a9d4aa5579523eb56057584e3c5618eed2a55bdc8abb3e4c38a` |
@@ -45,8 +45,8 @@ After a WIT bump of an interface the component imports (`rebuild-components.sh -
 `tool-repl-js` with a version this tree no longer declares, or `code_mode_e2e` fails with
 `E-WIT-LEVEL-001`), or for a new `tool-repl-js` release:
 
-1. Take the default-artifacts commit that rebuilt `tool-repl-js` against the new interfaces.
-2. `git -C <default-artifacts> worktree add --detach <dir> <commit>`, then run the build command
+1. Take the murmur-artifacts commit that rebuilt `tool-repl-js` against the new interfaces.
+2. `git -C <murmur-artifacts> worktree add --detach <dir> <commit>`, then run the build command
    above in `<dir>`. The bytes follow `<dir>`'s path, so write it in the table.
 3. Copy `<dir>/target/wasm32-wasip2/release/tool_repl_js.wasm` and
    `<dir>/tools/tool-repl-js/murmur.yaml` over the two files here.

@@ -818,7 +818,7 @@ fn write_registry_source_config(home: &Path, repo: &str) {
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("config.yaml"),
-        format!("registry:\n  sources:\n    - repo: {repo}\n"),
+        format!("registry:\n  scopes:\n    allow: ['*']\n  sources:\n    - repo: {repo}\n"),
     )
     .unwrap();
 }

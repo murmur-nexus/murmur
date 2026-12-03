@@ -207,10 +207,7 @@ fn either(places: &[String]) -> String {
 
 /// The artifact `name` lists in `index`.
 fn indexed<'a>(index: &'a ArtifactIndex, name: &ArtifactName) -> Option<&'a IndexedArtifact> {
-    index
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.name == name.name())
+    index.artifact(name.scope(), name.name())
 }
 
 impl CapsuleStoreState {
@@ -418,7 +415,7 @@ impl CapsuleStoreState {
                 let Ok(name) = ArtifactName::from_parts(&scope, &artifact.name) else {
                     continue;
                 };
-                let Some(tier) = InstallTier::of_indexed(&artifact.runtime) else {
+                let Some(tier) = InstallTier::of_indexed(&artifact.kind) else {
                     continue;
                 };
                 if !admitted(&name, tier) {
@@ -437,8 +434,8 @@ impl CapsuleStoreState {
                         Vec::new(),
                     )
                 });
-                if entry.0.description.is_none() {
-                    entry.0.description.clone_from(&artifact.description);
+                if entry.0.description.is_none() && !artifact.description.is_empty() {
+                    entry.0.description = Some(artifact.description.clone());
                 }
                 for version in &artifact.versions {
                     entry.1.push(Candidate {
@@ -713,11 +710,11 @@ impl CapsuleStoreState {
             ));
         };
         let policy = &self.capability_policy;
-        let Some(tier) = InstallTier::of_indexed(&artifact.runtime) else {
+        let Some(tier) = InstallTier::of_indexed(&artifact.kind) else {
             return Err(format!(
                 "{NOT_GRANTED} '{name}' is a '{}' artifact ({label}'s index); \
                  capabilities.install grants only skills and tools",
-                artifact.runtime
+                artifact.kind
             ));
         };
         if !tier
@@ -1203,8 +1200,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use murmur_artifact::{
-        read_lockfile, sha256_hex, ArtifactIndex, ArtifactMeta, IndexedArtifact, IndexedAsset,
-        IndexedVersion, ResolvedArtifact, RuntimeType, PACKED_MANIFEST_ENTRY,
+        read_lockfile, sha256_hex, ArtifactIndex, ArtifactMeta, IndexedArtifact, IndexedVersion,
+        ResolvedArtifact, RuntimeType, PACKED_MANIFEST_ENTRY,
     };
 
     use super::*;
@@ -1686,22 +1683,18 @@ mod tests {
             let payload = tool_zip("ana/tool-editor", "0.3.0", component);
             Self {
                 index: ArtifactIndex {
-                    schema_version: 2,
-                    scope: "ana".to_string(),
                     artifacts: vec![IndexedArtifact {
+                        scope: "ana".to_string(),
                         name: "tool-editor".to_string(),
-                        runtime: role.to_string(),
-                        description: Some("Edits files".to_string()),
+                        kind: role.to_string(),
+                        description: "Edits files".to_string(),
                         tags: Vec::new(),
                         versions: vec![IndexedVersion {
                             version: "0.3.0".to_string(),
                             release: "v1".to_string(),
-                            built_at_level: Some(1),
-                            interfaces: Vec::new(),
-                            assets: vec![IndexedAsset {
-                                file: "tool-editor-0.3.0.mur.zip".to_string(),
-                                sha256: sha256_hex(&payload),
-                            }],
+                            sha256: sha256_hex(&payload),
+                            exports: Vec::new(),
+                            imports: Vec::new(),
                         }],
                     }],
                 },
@@ -1866,7 +1859,7 @@ mod tests {
             ),
             ("bin/tool-editor", b"#!/bin/sh\necho hi\n"),
         ]);
-        native.index.artifacts[0].versions[0].assets[0].sha256 = sha256_hex(&native.payload);
+        native.index.artifacts[0].versions[0].sha256 = sha256_hex(&native.payload);
         let supply = Arc::new(native);
         let mut state = source_session(&project, &supply, true);
 

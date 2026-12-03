@@ -1,8 +1,8 @@
-//! The default-artifact versions `mur new` writes: for each artifact, the newest version that fits
+//! The artifact versions `mur new` writes: for each artifact, the newest version that fits
 //! this `mur` in a published artifact index, chosen by [`crate::source::newest_fitting`] as
 //! `mur install <scope>/<name>` chooses it.
 //!
-//! The index is the one on the latest default-artifacts release, read through the built-in
+//! The index is the one on the latest murmur-artifacts release, read through the built-in
 //! `murmur` source `mur install` reads it from, or the file or URL `--index` names. With no index
 //! to read, or no fitting version in it, `mur new` refuses: it has no version of its own to fall
 //! back on.
@@ -33,12 +33,12 @@ pub(crate) struct DefaultVersions {
 }
 
 impl DefaultVersions {
-    /// The index `index` names: `None` is the latest default-artifacts release, `local` is refused
+    /// The index `index` names: `None` is the latest murmur-artifacts release, `local` is refused
     /// `E-NEW-005` before anything is read, an `http(s)` URL is fetched on the host, and any other
     /// value is a file read on the host.
     ///
-    /// `E-NEW-006` when the index cannot be read, `E-IDX-002` when it is not a schema 2 index, and
-    /// `E-NEW-007` when the default source's index serves another scope.
+    /// `E-NEW-006` when the index cannot be read, `E-IDX-002` when it is not an index this mur
+    /// reads, and `E-NEW-007` when the default source's index lists another scope.
     pub(crate) fn load(index: Option<&str>) -> Result<Self, CliError> {
         refuse_global_store(index)?;
         let Some(index) = index else {
@@ -60,8 +60,8 @@ impl DefaultVersions {
         }
     }
 
-    /// The index `text` holds, named `label` in messages. `E-IDX-002` when it is not a schema 2
-    /// index.
+    /// The index `text` holds, named `label` in messages. `E-IDX-002` when it is not an index this
+    /// mur reads.
     pub(crate) fn from_text(label: &str, text: &str) -> Result<Self, CliError> {
         let index = ArtifactIndex::from_json(text).map_err(|error| index_error(label, error))?;
         Ok(Self {
@@ -71,7 +71,9 @@ impl DefaultVersions {
     }
 
     fn from_default_source() -> Result<Self, CliError> {
-        let source = Sources::load()?
+        let sources = Sources::load()?;
+        sources.check_scope(MURMUR_SCOPE, &format!("the {MURMUR_SCOPE} artifact index"))?;
+        let source = sources
             .for_scope(MURMUR_SCOPE)
             .expect("Sources always holds the built-in murmur source");
         Self::from_source(source.as_ref())
@@ -84,13 +86,10 @@ impl DefaultVersions {
             .index()
             .map_err(|error| source_unread(source.label(), &error))?;
         let label = format!("{} {}", source.label(), published.release);
-        if published.index.scope != MURMUR_SCOPE {
+        if let Some(listed) = published.index.foreign_scope(MURMUR_SCOPE) {
             return Err(CliError::with_hint(
                 E_NEW_007,
-                format!(
-                    "the artifact index of {label} lists the '{}' scope, not '{MURMUR_SCOPE}'",
-                    published.index.scope
-                ),
+                format!("the artifact index of {label} lists the '{listed}' scope, not '{MURMUR_SCOPE}'"),
                 INDEX_HINT,
             ));
         }
@@ -100,15 +99,14 @@ impl DefaultVersions {
         })
     }
 
-    /// How messages name the index: `github:murmur-nexus/default-artifacts <release tag>`, or the
+    /// How messages name the index: `github:murmur-nexus/murmur-artifacts <release tag>`, or the
     /// `--index` value as given.
     pub(crate) fn label(&self) -> &str {
         &self.label
     }
 
     /// The newest version of `full_name` (`<scope>/<name>`) that fits this `mur` on this host.
-    /// `E-NEW-007` when the index is of another scope, does not list the artifact, or lists no
-    /// version of it that fits.
+    /// `E-NEW-007` when the index does not list the artifact, or lists no version of it that fits.
     pub(crate) fn newest_fitting(&self, full_name: &str) -> Result<String, CliError> {
         let label = &self.label;
         let no_version = |message: String| {
@@ -123,19 +121,7 @@ impl DefaultVersions {
         };
         let name = ArtifactName::parse(full_name)
             .map_err(|error| no_version(format!("{full_name} is not an artifact name: {error}")))?;
-        if name.scope() != self.index.scope {
-            return Err(no_version(format!(
-                "the artifact index {label} lists the '{}' scope, so it has no version of \
-                 {full_name}",
-                self.index.scope
-            )));
-        }
-        let Some(artifact) = self
-            .index
-            .artifacts
-            .iter()
-            .find(|artifact| artifact.name == name.name())
-        else {
+        let Some(artifact) = self.index.artifact(name.scope(), name.name()) else {
             return Err(no_version(format!(
                 "the artifact index {label} lists no {full_name}"
             )));
@@ -168,7 +154,7 @@ pub(crate) fn refuse_global_store(index: Option<&str>) -> Result<(), CliError> {
             "--index local names the global artifact store on this host, and mur new takes the \
              versions it writes from a published artifact index, which the store is not",
             "pass an index file or an http(s) URL, or omit --index to use the latest \
-             default-artifacts release; `mur search <query> --index local` lists the global store",
+             murmur-artifacts release; `mur search <query> --index local` lists the global store",
         ));
     }
     Ok(())
@@ -205,12 +191,12 @@ fn source_unread(label: &str, error: &SourceError) -> CliError {
 mod tests {
     use std::path::Path;
 
-    use murmur_artifact::{IndexedArtifact, IndexedAsset, IndexedVersion};
+    use murmur_artifact::{IndexedArtifact, IndexedVersion};
 
     use super::*;
     use crate::error::E_IDX_002;
 
-    /// The committed verbatim copy of a default-artifacts release's index.
+    /// The committed verbatim copy of a murmur-artifacts release's index.
     fn committed_index() -> DefaultVersions {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/published-index/artifacts-index.json");
@@ -227,16 +213,13 @@ mod tests {
         "murmur:tool/run@0.2.0",
     ];
 
-    fn version(name: &str, version: &str, interfaces: &[&str]) -> IndexedVersion {
+    fn version(version: &str, imports: &[&str]) -> IndexedVersion {
         IndexedVersion {
             version: version.to_string(),
             release: "v1.0.0".to_string(),
-            built_at_level: Some(1),
-            interfaces: interfaces.iter().map(|i| i.to_string()).collect(),
-            assets: vec![IndexedAsset {
-                file: murmur_artifact::asset_file_name(name, version),
-                sha256: "0".repeat(64),
-            }],
+            sha256: "0".repeat(64),
+            exports: Vec::new(),
+            imports: imports.iter().map(|i| i.to_string()).collect(),
         }
     }
 
@@ -245,12 +228,11 @@ mod tests {
         DefaultVersions {
             label: "test-index.json".to_string(),
             index: ArtifactIndex {
-                schema_version: 2,
-                scope: scope.to_string(),
                 artifacts: vec![IndexedArtifact {
+                    scope: scope.to_string(),
                     name: name.to_string(),
-                    runtime: "driver".to_string(),
-                    description: None,
+                    kind: "driver".to_string(),
+                    description: String::new(),
                     tags: Vec::new(),
                     versions,
                 }],
@@ -264,9 +246,9 @@ mod tests {
             "murmur",
             "driver-anthropic",
             vec![
-                version("driver-anthropic", "0.12.0", &UNSERVED),
-                version("driver-anthropic", "0.11.0", &SERVED),
-                version("driver-anthropic", "0.10.0", &SERVED),
+                version("0.12.0", &UNSERVED),
+                version("0.11.0", &SERVED),
+                version("0.10.0", &SERVED),
             ],
         );
         assert_eq!(
@@ -277,11 +259,7 @@ mod tests {
 
     #[test]
     fn an_unlisted_artifact_is_refused_naming_it_and_the_index() {
-        let index = index_of(
-            "murmur",
-            "driver-openai",
-            vec![version("driver-openai", "0.9.0", &SERVED)],
-        );
+        let index = index_of("murmur", "driver-openai", vec![version("0.9.0", &SERVED)]);
         let error = index.newest_fitting("murmur/driver-anthropic").unwrap_err();
         assert_eq!(error.code, E_NEW_007);
         assert!(
@@ -304,10 +282,7 @@ mod tests {
         let index = index_of(
             "murmur",
             "driver-anthropic",
-            vec![
-                version("driver-anthropic", "0.12.0", &UNSERVED),
-                version("driver-anthropic", "0.11.0", &UNSERVED),
-            ],
+            vec![version("0.12.0", &UNSERVED), version("0.11.0", &UNSERVED)],
         );
         let error = index.newest_fitting("murmur/driver-anthropic").unwrap_err();
         assert_eq!(error.code, E_NEW_007);
@@ -322,18 +297,13 @@ mod tests {
     }
 
     #[test]
-    fn an_index_of_another_scope_is_refused() {
-        let index = index_of(
-            "ana",
-            "driver-anthropic",
-            vec![version("driver-anthropic", "0.10.0", &SERVED)],
-        );
+    fn an_index_of_another_scope_lists_no_murmur_artifact() {
+        let index = index_of("ana", "driver-anthropic", vec![version("0.10.0", &SERVED)]);
         let error = index.newest_fitting("murmur/driver-anthropic").unwrap_err();
         assert_eq!(error.code, E_NEW_007);
-        assert!(
-            error.message.contains("'ana'") && error.message.contains("murmur/driver-anthropic"),
-            "{}",
-            error.message
+        assert_eq!(
+            error.message,
+            "the artifact index test-index.json lists no murmur/driver-anthropic"
         );
     }
 
@@ -382,7 +352,7 @@ mod tests {
     fn the_committed_index_names_the_versions_it_lists() {
         let index = level_3_index();
         for (full_name, expected) in [
-            ("murmur/tool-registry-search", "0.2.0"),
+            ("murmur/tool-registry-search", "0.6.0"),
             ("murmur/tool-editor", "0.6.0"),
             ("murmur/skill-create-manifest", "0.1.0"),
             ("murmur/driver-anthropic", "0.10.0"),
@@ -444,15 +414,15 @@ mod tests {
     #[test]
     fn the_default_source_is_labelled_with_its_release_and_held_to_its_scope() {
         use crate::source::memory::MemorySource;
-        use crate::source::DEFAULT_ARTIFACTS_REPO;
+        use crate::source::MURMUR_ARTIFACTS_REPO;
 
-        let mut source = MemorySource::new(DEFAULT_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v0.99.0");
+        let mut source = MemorySource::new(MURMUR_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v0.99.0");
         source.publish("v0.99.0", "driver-anthropic", "0.11.0", &SERVED, vec![1]);
         source.publish("v0.99.0", "driver-anthropic", "0.12.0", &UNSERVED, vec![2]);
         let versions = DefaultVersions::from_source(&source).unwrap();
         assert_eq!(
             versions.label(),
-            "github:murmur-nexus/default-artifacts v0.99.0"
+            "github:murmur-nexus/murmur-artifacts v0.99.0"
         );
         assert_eq!(
             versions.newest_fitting("murmur/driver-anthropic").unwrap(),
@@ -460,19 +430,20 @@ mod tests {
         );
         assert!(source.fetched().is_empty(), "no payload is fetched");
 
-        let mut foreign = MemorySource::new(DEFAULT_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v0.99.0");
-        foreign.index.scope = "ana".to_string();
+        let mut foreign = MemorySource::new(MURMUR_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v0.99.0");
+        foreign.publish("v0.99.0", "driver-anthropic", "0.11.0", &SERVED, vec![1]);
+        foreign.index.artifacts[0].scope = "ana".to_string();
         let error = DefaultVersions::from_source(&foreign).unwrap_err();
         assert_eq!(error.code, E_NEW_007);
         assert!(error.message.contains("'ana'"), "{}", error.message);
 
-        let mut unread = MemorySource::new(DEFAULT_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v0.99.0");
+        let mut unread = MemorySource::new(MURMUR_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v0.99.0");
         unread.index_error = Some(SourceError::Other("connection refused".to_string()));
         let error = DefaultVersions::from_source(&unread).unwrap_err();
         assert_eq!(error.code, E_NEW_006);
         assert_eq!(
             error.message,
-            "could not read the artifact index of github:murmur-nexus/default-artifacts: \
+            "could not read the artifact index of github:murmur-nexus/murmur-artifacts: \
              connection refused"
         );
         assert_eq!(error.hint.as_deref(), Some(INDEX_HINT));
@@ -481,7 +452,7 @@ mod tests {
     #[test]
     fn a_rate_limited_source_carries_the_token_advice_and_names_index() {
         let error = source_unread(
-            "github:murmur-nexus/default-artifacts",
+            "github:murmur-nexus/murmur-artifacts",
             &SourceError::RateLimited {
                 status: 403,
                 message: "API rate limit exceeded".to_string(),
@@ -494,7 +465,7 @@ mod tests {
         assert!(
             error
                 .message
-                .starts_with("could not read the artifact index of github:murmur-nexus/default-artifacts: rate limited"),
+                .starts_with("could not read the artifact index of github:murmur-nexus/murmur-artifacts: rate limited"),
             "{}",
             error.message
         );

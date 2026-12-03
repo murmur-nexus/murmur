@@ -1,42 +1,54 @@
 //! Where a scoped artifact comes from: each scope has exactly one source, a GitHub repository its
 //! owner publishes from, and a source answers only for its own scope, through the
-//! `artifacts-index.json` on its latest release.
+//! `artifacts-index.json` on its latest release. A scope no `registry.sources` entry names is
+//! served by its owner's [`SCOPE_REPO_NAME`] repository.
 
 pub(crate) mod github;
+pub(crate) mod scope_policy;
 pub(crate) mod supply;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use capsule_runtime::served_wit_level;
 use murmur_artifact::{
     artifact_name_format_error, load_manifest_from_artifact_bytes, sha256_hex, version_fit,
     ArtifactError, ArtifactIndex, ArtifactIndexError, ArtifactName, FitSubject, IndexedArtifact,
-    IndexedAsset, IndexedVersion, Manifest, ManifestError, MurmurLock, RegistryError,
-    UnservedInterface, VersionFit, ARTIFACT_INDEX_FILE_NAME, MURMUR_SCOPE, RESERVED_SCOPES,
+    IndexedVersion, Manifest, ManifestError, MurmurLock, RegistryError, UnservedInterface,
+    VersionFit, ARTIFACT_INDEX_FILE_NAME, MURMUR_SCOPE, RESERVED_SCOPES,
 };
 
 use crate::attestation::{
-    assess, AttestationState, Expected, RootError, TrustedRoot, BUNDLE_SUFFIX,
+    assess, AttestationState, Expected, ExpectedRepo, RootError, TrustedRoot, BUNDLE_SUFFIX,
 };
 use crate::config::{
     mur_config_path, project_mur_config_path, read_mur_config_file, RegistryConfig, SourceConfig,
 };
 use crate::error::{
     local_store_miss, CliError, E_CFG_003, E_IDX_002, E_IO_003, E_REG_001, E_REG_002, E_REG_006,
-    E_REG_007, E_REG_008, E_REG_009, E_REG_010, SCHEMA_1_INDEX_HINT,
+    E_REG_007, E_REG_009, E_REG_010, SUPERSEDED_INDEX_HINT,
 };
 
 use self::github::GitHubSource;
+use self::scope_policy::ScopePolicy;
 
-/// The repository Murmur's default artifacts are published from, the one source of the
-/// [`MURMUR_SCOPE`].
-pub(crate) const DEFAULT_ARTIFACTS_REPO: &str = "murmur-nexus/default-artifacts";
+/// The repository the [`MURMUR_SCOPE`] is published from, its one source.
+pub(crate) const MURMUR_ARTIFACTS_REPO: &str = "murmur-nexus/murmur-artifacts";
 
-/// GitHub's numeric id of `murmur-nexus`, the account that owns [`DEFAULT_ARTIFACTS_REPO`]. The
+/// The index on [`MURMUR_ARTIFACTS_REPO`]'s latest release, by its download URL: what a capsule's
+/// own tool fetches to read the [`MURMUR_SCOPE`]'s artifacts.
+#[cfg(feature = "beta-mur-new")]
+pub(crate) const MURMUR_INDEX_URL: &str =
+    "https://github.com/murmur-nexus/murmur-artifacts/releases/latest/download/artifacts-index.json";
+
+/// The repository name a scope's owner publishes from when no `registry.sources` entry names
+/// another: the scope `ana` is served by `ana/murmur-artifacts`.
+pub(crate) const SCOPE_REPO_NAME: &str = "murmur-artifacts";
+
+/// GitHub's numeric id of `murmur-nexus`, the account that owns [`MURMUR_ARTIFACTS_REPO`]. The
 /// [`MURMUR_SCOPE`] is held to it on every fetch, with or without a `murmur.lock`.
 pub(crate) const MURMUR_OWNER_ID: u64 = 190_196_424;
 
@@ -58,10 +70,10 @@ pub(crate) enum GithubScopeError {
 }
 
 /// The scope every asset of `github:<owner>/<repo>` is named under: [`MURMUR_SCOPE`] for
-/// [`DEFAULT_ARTIFACTS_REPO`], else the owner lowercased. Refused when the owner is no valid
+/// [`MURMUR_ARTIFACTS_REPO`], else the owner lowercased. Refused when the owner is no valid
 /// scope, or names one of [`RESERVED_SCOPES`], which no GitHub owner can claim.
 pub(crate) fn scope_of_github_repo(owner: &str, repo: &str) -> Result<String, GithubScopeError> {
-    if format!("{owner}/{repo}").eq_ignore_ascii_case(DEFAULT_ARTIFACTS_REPO) {
+    if format!("{owner}/{repo}").eq_ignore_ascii_case(MURMUR_ARTIFACTS_REPO) {
         return Ok(MURMUR_SCOPE.to_string());
     }
     let scope = owner.to_ascii_lowercase();
@@ -87,7 +99,7 @@ pub(crate) fn split_github_repo(repo: &str) -> Option<(&str, &str)> {
 pub(crate) fn reserved_scope_hint() -> String {
     format!(
         "'{}' names artifacts installed from a .mur.zip file and '{MURMUR_SCOPE}' names \
-         those from {DEFAULT_ARTIFACTS_REPO}; no GitHub owner can claim either",
+         those from {MURMUR_ARTIFACTS_REPO}; no GitHub owner can claim either",
         murmur_artifact::LOCAL_SCOPE
     )
 }
@@ -115,7 +127,7 @@ pub(crate) fn github_scope(owner: &str, repo: &str) -> Result<String, CliError> 
 /// The hint under every refusal of a source entry's shape.
 const SOURCE_FORM_HINT: &str = "a source is one registry.sources entry, `- repo: <owner>/<repo>` \
      with an optional `token:`; it serves the scope named by its owner, and the murmur scope is \
-     always served by murmur-nexus/default-artifacts";
+     always served by murmur-nexus/murmur-artifacts";
 
 /// One validated `registry.sources` entry.
 #[derive(Debug, Clone)]
@@ -241,21 +253,34 @@ fn not_a_repository(file: &str, at: &str, repo: &str) -> CliError {
 /// first asked, and remembers what it was told for the rest of the command.
 pub(crate) struct Sources {
     by_scope: BTreeMap<String, Arc<dyn ArtifactSource>>,
+    /// The `<scope>/`[`SCOPE_REPO_NAME`] source of each unconfigured scope asked for so far, kept
+    /// so every question to it is asked once per command.
+    implied: Mutex<BTreeMap<String, Arc<dyn ArtifactSource>>>,
     /// The token configured for each `owner/repo`, lowercased, for a `github:` install.
     tokens: BTreeMap<String, Option<String>>,
+    /// The scopes this command may fetch from. A scope it refuses has no source here.
+    policy: ScopePolicy,
 }
 
 impl Sources {
     /// The sources `mur install` uses: the global config file, then the project one, each
     /// checked on its own and merged by scope, the project's entry winning.
     pub(crate) fn load() -> Result<Self, CliError> {
-        Self::from_files(&[mur_config_path()?, project_mur_config_path()?])
+        let sources = Self::from_files(&[mur_config_path()?, project_mur_config_path()?])?;
+        Ok(Self {
+            policy: ScopePolicy::load()?,
+            ..sources
+        })
     }
 
     /// The sources `mur deploy` uses: the global config file only.
     #[cfg(any(feature = "beta-mur-deploy", test))]
     pub(crate) fn load_global() -> Result<Self, CliError> {
-        Self::from_files(&[mur_config_path()?])
+        let sources = Self::from_files(&[mur_config_path()?])?;
+        Ok(Self {
+            policy: ScopePolicy::load_global()?,
+            ..sources
+        })
     }
 
     fn from_files(paths: &[PathBuf]) -> Result<Self, CliError> {
@@ -272,12 +297,12 @@ impl Sources {
         let builtin_token = configured
             .remove(MURMUR_SCOPE)
             .and_then(|source| source.token);
-        let (owner, repo) = DEFAULT_ARTIFACTS_REPO
+        let (owner, repo) = MURMUR_ARTIFACTS_REPO
             .split_once('/')
-            .expect("DEFAULT_ARTIFACTS_REPO is <owner>/<repo>");
+            .expect("MURMUR_ARTIFACTS_REPO is <owner>/<repo>");
 
         let mut tokens = BTreeMap::new();
-        tokens.insert(DEFAULT_ARTIFACTS_REPO.to_string(), builtin_token.clone());
+        tokens.insert(MURMUR_ARTIFACTS_REPO.to_string(), builtin_token.clone());
         let mut by_scope: BTreeMap<String, Arc<dyn ArtifactSource>> = BTreeMap::new();
         by_scope.insert(
             MURMUR_SCOPE.to_string(),
@@ -298,44 +323,69 @@ impl Sources {
                 )),
             );
         }
-        Ok(Self { by_scope, tokens })
+        Ok(Self {
+            by_scope,
+            implied: Mutex::new(BTreeMap::new()),
+            tokens,
+            policy: ScopePolicy::default(),
+        })
     }
 
-    /// The one source of `scope`, or `None` when no source serves it.
+    /// The one source of `scope`: its configured or built-in source, else
+    /// `github:<scope>/`[`SCOPE_REPO_NAME`]. `None` for a scope `registry.scopes.allow` refuses
+    /// (see [`Sources::check_scope`] for why), for a reserved scope other than the
+    /// [`MURMUR_SCOPE`] and for a value that is no valid scope. Makes no request.
     pub(crate) fn for_scope(&self, scope: &str) -> Option<Arc<dyn ArtifactSource>> {
-        self.by_scope.get(scope).cloned()
+        if !self.policy.allows(scope) {
+            return None;
+        }
+        if let Some(source) = self.by_scope.get(scope) {
+            return Some(source.clone());
+        }
+        if RESERVED_SCOPES.contains(&scope) || artifact_name_format_error(scope).is_some() {
+            return None;
+        }
+        let mut implied = self.implied.lock().unwrap_or_else(PoisonError::into_inner);
+        let source = implied
+            .entry(scope.to_string())
+            .or_insert_with(|| Arc::new(GitHubSource::new(scope, SCOPE_REPO_NAME, scope, None)));
+        Some(source.clone())
     }
 
-    /// Every scope a source serves, sorted.
+    /// Every scope a configured or built-in source serves, sorted. A scope served by its
+    /// `<scope>/`[`SCOPE_REPO_NAME`] repository is not listed: only a name that carries it reaches
+    /// that source.
     pub(crate) fn scopes(&self) -> Vec<String> {
-        self.by_scope.keys().cloned().collect()
+        self.by_scope
+            .keys()
+            .filter(|scope| self.policy.allows(scope))
+            .cloned()
+            .collect()
     }
 
-    /// The source of `name`'s scope. `local/` is refused as it always is, and a scope no source
-    /// serves is refused `E-REG-008`; neither makes a request.
+    /// `E-REG-018` when `registry.scopes.allow` refuses `scope`, naming `target`, what was asked
+    /// for. Makes no request.
+    pub(crate) fn check_scope(&self, scope: &str, target: &str) -> Result<(), CliError> {
+        self.policy.check(scope, target)
+    }
+
+    /// The source of `name`'s scope. `local/` is refused as it always is, without a request.
     pub(crate) fn source_for(
         &self,
         name: &ArtifactName,
         version: Option<&str>,
     ) -> Result<Arc<dyn ArtifactSource>, CliError> {
-        if name.is_local() {
-            return Err(local_store_miss(name, version));
+        if !name.is_local() {
+            let target = match version {
+                Some(version) => format!("{name}@{version}"),
+                None => name.to_string(),
+            };
+            self.check_scope(name.scope(), &target)?;
         }
-        self.for_scope(name.scope()).ok_or_else(|| {
-            let scope = name.scope();
-            CliError::with_hint(
-                E_REG_008,
-                format!(
-                    "no source serves the '{scope}' scope, so {} cannot be looked up",
-                    target(name, version)
-                ),
-                format!(
-                    "add the GitHub repository '{scope}' publishes from to ~/.murmur/config.yaml \
-                     or the project's .murmur/config.yaml:\n    registry:\n      sources:\n        \
-                     - repo: {scope}/<repository>"
-                ),
-            )
-        })
+        match self.for_scope(name.scope()) {
+            Some(source) if !name.is_local() => Ok(source),
+            _ => Err(local_store_miss(name, version)),
+        }
     }
 
     /// The token configured for `owner/repo`, if a `registry.sources` entry names it.
@@ -353,8 +403,16 @@ impl Sources {
                 .into_iter()
                 .map(|source| (source.scope().to_string(), source))
                 .collect(),
+            implied: Mutex::new(BTreeMap::new()),
             tokens: BTreeMap::new(),
+            policy: ScopePolicy::allow_all(),
         }
+    }
+
+    /// These sources held to `policy` instead.
+    #[cfg(test)]
+    pub(crate) fn with_policy(self, policy: ScopePolicy) -> Self {
+        Self { policy, ..self }
     }
 }
 
@@ -378,6 +436,8 @@ pub(crate) trait ArtifactSource: Send + Sync {
     fn scope(&self) -> &str;
     /// GitHub's numeric id of the repository's owner.
     fn owner_id(&self) -> Result<u64, SourceError>;
+    /// GitHub's numeric id of the repository, which an attestation's certificate is held to.
+    fn repo_id(&self) -> Result<u64, SourceError>;
     /// The index on the repository's latest release.
     fn index(&self) -> Result<Arc<PublishedIndex>, SourceError>;
     /// The bytes of the asset `file` of release `release`.
@@ -406,7 +466,7 @@ pub(crate) enum SourceError {
     /// The repository has no release (`release` is `None`), or its latest release carries no
     /// `artifacts-index.json`.
     NoIndex { release: Option<String> },
-    /// The latest release's `artifacts-index.json` is not a schema 2 index this mur reads.
+    /// The latest release's `artifacts-index.json` is not an index this mur reads.
     BadIndex {
         release: String,
         error: ArtifactIndexError,
@@ -531,12 +591,6 @@ pub(crate) enum ResolveError {
         version: String,
         listed: Vec<String>,
     },
-    /// The index lists the version with no asset.
-    NoPayload {
-        source: String,
-        name: ArtifactName,
-        version: String,
-    },
     /// The payload's packed `murmur.yaml` declares `field: native`.
     NativeTool {
         name: ArtifactName,
@@ -574,7 +628,7 @@ pub(crate) enum ResolveError {
         target: String,
         release: Option<String>,
     },
-    /// The index is not a schema 2 index this mur reads.
+    /// The index is not an index this mur reads.
     BadIndex {
         source: String,
         repo: String,
@@ -729,20 +783,18 @@ fn resolve_with_root<'r>(
     check_owner(source, owner_id, lock, &wanted)?;
 
     let published = source.index().map_err(unanswered)?;
-    if published.index.scope != source.scope() {
+    if let Some(claimed) = published.index.foreign_scope(source.scope()) {
         return Err(Box::new(ResolveError::ScopeClaimed {
             source: label,
             target: wanted,
-            claimed: published.index.scope.clone(),
+            claimed: claimed.to_string(),
             scope: source.scope().to_string(),
         }));
     }
 
     let artifact = published
         .index
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.name == name.name())
+        .artifact(source.scope(), name.name())
         .ok_or_else(|| {
             Box::new(ResolveError::NameNotListed {
                 source: label.clone(),
@@ -788,34 +840,27 @@ fn resolve_with_root<'r>(
         }
     }
 
-    let asset = select_asset(chosen).ok_or_else(|| {
-        Box::new(ResolveError::NoPayload {
-            source: label.clone(),
-            name: name.clone(),
-            version: chosen.version.clone(),
-        })
-    })?;
-
+    let file = artifact.asset_file(chosen);
     let bytes = source
-        .fetch(&chosen.release, &asset.file)
+        .fetch(&chosen.release, &file)
         .map_err(|error| match error {
             SourceError::NotFound(reason) => Box::new(ResolveError::AssetMissing {
                 source: label.clone(),
                 target: format!("{name}@{}", chosen.version),
                 release: chosen.release.clone(),
-                file: asset.file.clone(),
+                file: file.clone(),
                 reason,
             }),
             error => unanswered(error),
         })?;
 
     let actual = sha256_hex(&bytes);
-    if actual != asset.sha256 {
+    if actual != chosen.sha256 {
         return Err(Box::new(ResolveError::Digest {
             source: label,
             target: wanted,
-            file: asset.file.clone(),
-            expected: asset.sha256.clone(),
+            file: file.clone(),
+            expected: chosen.sha256.clone(),
             actual,
         }));
     }
@@ -831,7 +876,7 @@ fn resolve_with_root<'r>(
         error => Box::new(ResolveError::Unreadable {
             source: label.clone(),
             target: wanted.clone(),
-            file: asset.file.clone(),
+            file: file.clone(),
             error: error.to_string(),
         }),
     })?;
@@ -845,14 +890,14 @@ fn resolve_with_root<'r>(
     if manifest.version.trim() != chosen.version {
         return Err(Box::new(ResolveError::PackedVersion {
             source: label,
-            file: asset.file.clone(),
+            file: file.clone(),
             name: name.clone(),
             version: chosen.version.clone(),
             packed: manifest.version,
         }));
     }
 
-    let bundle_file = format!("{}{BUNDLE_SUFFIX}", asset.file);
+    let bundle_file = format!("{file}{BUNDLE_SUFFIX}");
     let bundle = match source.fetch(&chosen.release, &bundle_file) {
         Ok(bundle) => Some(bundle),
         Err(SourceError::NotFound(_)) => None,
@@ -862,10 +907,14 @@ fn resolve_with_root<'r>(
         None => AttestationState::Absent,
         Some(bundle) => {
             let root = root().map_err(|error| Box::new(ResolveError::TrustedRoot(error)))?;
+            let repo_id = source.repo_id().map_err(unanswered)?;
             let expected = Expected {
                 sha256: &actual,
                 owner_id: Some(owner_id),
-                repo: Some(source.repo()),
+                repo: Some(ExpectedRepo {
+                    name: source.repo(),
+                    id: repo_id,
+                }),
             };
             assess(Some(bundle), &expected, root).map_err(|reason| {
                 Box::new(ResolveError::AttestationRefused {
@@ -946,7 +995,7 @@ pub(crate) fn check_stored_owner(
     let held_to = match &recorded {
         RecordedOwner::BuiltIn => format!(
             "scope '{scope}' is owned by GitHub account id {MURMUR_OWNER_ID}, the owner of \
-             {DEFAULT_ARTIFACTS_REPO}"
+             {MURMUR_ARTIFACTS_REPO}"
         ),
         RecordedOwner::Lock { entry, owner_id } => {
             format!("murmur.lock records owner id {owner_id} for scope '{scope}' (entry {entry})")
@@ -985,11 +1034,6 @@ pub(crate) fn newest_fitting(artifact: &IndexedArtifact) -> Option<&IndexedVersi
 /// [`newest_fitting`] applies to each version.
 pub(crate) fn index_fit(version: &IndexedVersion) -> VersionFit {
     version_fit(&FitSubject::indexed(version), served_wit_level())
-}
-
-/// The payload `version` lists, which every host runs.
-pub(crate) fn select_asset(version: &IndexedVersion) -> Option<&IndexedAsset> {
-    version.assets.first()
 }
 
 // ─── rendering ───────────────────────────────────────────────────────────────
@@ -1085,8 +1129,10 @@ impl From<ResolveError> for CliError {
                     "could not resolve {target}: {source} has no such repository, or it is not \
                      visible with the credentials sent"
                 ),
-                "check the repo of the scope's registry.sources entry; a private repository \
-                 needs a `token:`",
+                format!(
+                    "check the repo of the scope's registry.sources entry; a scope with none is \
+                     served by <scope>/{SCOPE_REPO_NAME}; a private repository needs a `token:`"
+                ),
             ),
             ResolveError::NameNotListed {
                 source,
@@ -1117,18 +1163,6 @@ impl From<ResolveError> for CliError {
                     "name one of those versions, or omit the version to install the newest that \
                      fits this mur: mur install {name}"
                 ),
-            ),
-            ResolveError::NoPayload {
-                source,
-                name,
-                version,
-            } => CliError::with_hint(
-                E_REG_001,
-                format!(
-                    "could not resolve {name}@{version}: the index of {source} lists no payload \
-                     of it"
-                ),
-                "ask the publisher to upload the version's .mur.zip and regenerate the index",
             ),
             ResolveError::NativeTool {
                 name,
@@ -1210,7 +1244,7 @@ impl From<ResolveError> for CliError {
                 error,
             } => {
                 let hint = match error {
-                    ArtifactIndexError::Schema1 => SCHEMA_1_INDEX_HINT.to_string(),
+                    ArtifactIndexError::Superseded(_) => SUPERSEDED_INDEX_HINT.to_string(),
                     _ => index_hint(&repo, Some(&release)),
                 };
                 CliError::with_hint(
@@ -1230,13 +1264,13 @@ impl From<ResolveError> for CliError {
             } => {
                 let message = if claimed == MURMUR_SCOPE {
                     format!(
-                        "could not resolve {target}: {source} publishes an index for scope \
-                         '{claimed}', which only {DEFAULT_ARTIFACTS_REPO} serves; this source \
+                        "could not resolve {target}: {source} publishes an index listing scope \
+                         '{claimed}', which only {MURMUR_ARTIFACTS_REPO} serves; this source \
                          serves scope '{scope}'"
                     )
                 } else {
                     format!(
-                        "could not resolve {target}: {source} publishes an index for scope \
+                        "could not resolve {target}: {source} publishes an index listing scope \
                          '{claimed}', and it serves scope '{scope}'"
                     )
                 };
@@ -1262,7 +1296,7 @@ impl From<ResolveError> for CliError {
                     E_REG_010,
                     format!(
                         "could not resolve {target}: scope '{scope}' is owned by GitHub account id \
-                         {MURMUR_OWNER_ID}, the owner of {DEFAULT_ARTIFACTS_REPO}, and {source} \
+                         {MURMUR_OWNER_ID}, the owner of {MURMUR_ARTIFACTS_REPO}, and {source} \
                          answered with owner id {current}"
                     ),
                     "that owner id is compiled into mur, so no other account can serve the \
@@ -1362,9 +1396,7 @@ pub(crate) mod memory {
     use std::sync::{Arc, Mutex};
 
     use bytes::Bytes;
-    use murmur_artifact::{
-        sha256_hex, ArtifactIndex, IndexedArtifact, IndexedAsset, IndexedVersion,
-    };
+    use murmur_artifact::{sha256_hex, ArtifactIndex, IndexedArtifact, IndexedVersion};
 
     use super::{ArtifactSource, PublishedIndex, SourceError};
 
@@ -1392,8 +1424,6 @@ pub(crate) mod memory {
                 scope: scope.to_string(),
                 owner_id,
                 index: ArtifactIndex {
-                    schema_version: 2,
-                    scope: scope.to_string(),
                     artifacts: Vec::new(),
                 },
                 release: release.to_string(),
@@ -1403,31 +1433,28 @@ pub(crate) mod memory {
             }
         }
 
-        /// Publish `bytes` as `name@version` on `release`, listing
-        /// `interfaces`. Versions of one name are kept newest first in publishing order, so
+        /// Publish `bytes` as `name@version` on `release`, listing `imports`. Versions of one name are kept newest first in publishing order, so
         /// publish older versions first.
         pub(crate) fn publish(
             &mut self,
             release: &str,
             name: &str,
             version: &str,
-            interfaces: &[&str],
+            imports: &[&str],
             bytes: Vec<u8>,
         ) -> &mut Self {
             let file = murmur_artifact::asset_file_name(name, version);
-            let asset = IndexedAsset {
-                file: file.clone(),
-                sha256: sha256_hex(&bytes),
-            };
+            let sha256 = sha256_hex(&bytes);
             self.files
                 .insert((release.to_string(), file), Bytes::from(bytes));
             let artifact = match self.index.artifacts.iter_mut().find(|a| a.name == name) {
                 Some(artifact) => artifact,
                 None => {
                     self.index.artifacts.push(IndexedArtifact {
+                        scope: self.scope.clone(),
                         name: name.to_string(),
-                        runtime: "tool".to_string(),
-                        description: None,
+                        kind: "tool".to_string(),
+                        description: String::new(),
                         tags: Vec::new(),
                         versions: Vec::new(),
                     });
@@ -1435,15 +1462,15 @@ pub(crate) mod memory {
                 }
             };
             match artifact.versions.iter_mut().find(|v| v.version == version) {
-                Some(existing) => existing.assets.push(asset),
+                Some(existing) => existing.sha256 = sha256,
                 None => artifact.versions.insert(
                     0,
                     IndexedVersion {
                         version: version.to_string(),
                         release: release.to_string(),
-                        built_at_level: None,
-                        interfaces: interfaces.iter().map(|i| i.to_string()).collect(),
-                        assets: vec![asset],
+                        sha256,
+                        exports: Vec::new(),
+                        imports: imports.iter().map(|i| i.to_string()).collect(),
                     },
                 ),
             }
@@ -1479,6 +1506,10 @@ pub(crate) mod memory {
             Ok(self.owner_id)
         }
 
+        fn repo_id(&self) -> Result<u64, SourceError> {
+            Ok(crate::attestation::minting::repo_id_for(&self.repo))
+        }
+
         fn index(&self) -> Result<Arc<PublishedIndex>, SourceError> {
             if let Some(error) = &self.index_error {
                 return Err(error.clone());
@@ -1508,7 +1539,7 @@ pub(crate) mod memory {
 mod tests {
     use std::io::Write;
 
-    use murmur_artifact::{LockOrigin, LockedSha256, LOCK_VERSION};
+    use murmur_artifact::{LockOrigin, LockedSha256, LOCAL_SCOPE, LOCK_VERSION};
     use zip::{write::SimpleFileOptions, ZipWriter};
 
     use super::memory::MemorySource;
@@ -1711,6 +1742,9 @@ mod tests {
             fn owner_id(&self) -> Result<u64, SourceError> {
                 self.0.owner_id()
             }
+            fn repo_id(&self) -> Result<u64, SourceError> {
+                self.0.repo_id()
+            }
             fn index(&self) -> Result<Arc<PublishedIndex>, SourceError> {
                 self.0.index()
             }
@@ -1868,13 +1902,13 @@ mod tests {
     #[test]
     fn an_index_of_another_scope_is_refused_before_any_fetch() {
         let mut source = ana();
-        source.index.scope = "bob".to_string();
+        source.index.artifacts[0].scope = "bob".to_string();
         let cli = CliError::from(resolve_in(&source, "ana/tool-git", Some("1.0.0")).unwrap_err());
         assert_eq!(cli.code, E_REG_009);
         assert_eq!(
             cli.message,
-            "could not resolve ana/tool-git@1.0.0: github:ana/artifacts publishes an index for \
-             scope 'bob', and it serves scope 'ana'"
+            "could not resolve ana/tool-git@1.0.0: github:ana/artifacts publishes an index \
+             listing scope 'bob', and it serves scope 'ana'"
         );
         assert!(source.fetched().is_empty());
     }
@@ -1882,7 +1916,7 @@ mod tests {
     #[test]
     fn a_digest_or_packed_version_other_than_the_index_lists_is_refused() {
         let mut source = ana();
-        source.index.artifacts[0].versions[0].assets[0].sha256 = "f".repeat(64);
+        source.index.artifacts[0].versions[0].sha256 = "f".repeat(64);
         let cli = CliError::from(resolve_in(&source, "ana/tool-git", Some("1.0.0")).unwrap_err());
         assert_eq!(cli.code, E_REG_002);
         assert!(
@@ -1957,7 +1991,7 @@ mod tests {
 
     #[test]
     fn the_murmur_scope_is_held_to_its_compiled_in_owner() {
-        let mut source = MemorySource::new(DEFAULT_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v1");
+        let mut source = MemorySource::new(MURMUR_ARTIFACTS_REPO, MURMUR_SCOPE, 1, "v1");
         source.publish("v1", "tool-x", "0.1.0", &[], zip_bytes("tool-x", "0.1.0"));
         let cli = CliError::from(resolve_in(&source, "murmur/tool-x", Some("0.1.0")).unwrap_err());
         assert_eq!(cli.code, E_REG_010);
@@ -2028,9 +2062,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_artifacts_repository_only_lends_the_built_in_source_its_token() {
+    fn the_murmur_artifacts_repository_only_lends_the_built_in_source_its_token() {
         let registry: crate::config::MurConfig = serde_norway::from_str(
-            "registry:\n  sources:\n    - repo: murmur-nexus/default-artifacts\n      token: abc\n    - repo: ana/a\n",
+            "registry:\n  sources:\n    - repo: murmur-nexus/murmur-artifacts\n      token: abc\n    - repo: ana/a\n",
         )
         .unwrap();
         let sources = configured_sources(Path::new("c.yaml"), &registry.registry).unwrap();
@@ -2063,13 +2097,41 @@ mod tests {
 
         std::fs::write(&config, "registry:\n  sources: []\n").unwrap();
         let sources = Sources::load_global().unwrap();
-        assert!(sources.for_scope(MURMUR_SCOPE).is_some());
-        assert!(sources.for_scope("ana").is_none());
-        let error = match sources.source_for(&name("ana/tool-x"), Some("1.0.0")) {
-            Ok(_) => panic!("no source serves ana"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code, E_REG_008);
+        assert_eq!(
+            sources.for_scope(MURMUR_SCOPE).unwrap().label(),
+            "github:murmur-nexus/murmur-artifacts"
+        );
+        assert_eq!(sources.scopes(), vec![MURMUR_SCOPE.to_string()]);
+    }
+
+    #[cfg(feature = "beta-mur-new")]
+    #[test]
+    fn the_murmur_index_url_is_the_latest_release_asset_of_its_repository() {
+        assert_eq!(
+            MURMUR_INDEX_URL,
+            format!(
+                "https://github.com/{MURMUR_ARTIFACTS_REPO}/releases/latest/download/\
+                 {ARTIFACT_INDEX_FILE_NAME}"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_scope_is_served_by_its_murmur_artifacts_repository() {
+        let sources = Sources::from_sources(vec![std::sync::Arc::new(ana())]);
+        let source = sources
+            .source_for(&name("anabel/tool-git"), Some("1.0.0"))
+            .unwrap();
+        assert_eq!(source.label(), "github:anabel/murmur-artifacts");
+        assert_eq!(source.scope(), "anabel");
+        assert!(std::sync::Arc::ptr_eq(
+            &source,
+            &sources.for_scope("anabel").unwrap()
+        ));
+        assert_eq!(sources.scopes(), vec!["ana".to_string()]);
+        assert!(sources.for_scope(LOCAL_SCOPE).is_none());
+        assert!(sources.for_scope("Ana_b").is_none());
+        assert!(sources.token_for("anabel", SCOPE_REPO_NAME).is_none());
     }
 
     #[test]
@@ -2079,12 +2141,11 @@ mod tests {
             .source_for(&name("ana/tool-git"), Some("1.0.0"))
             .unwrap();
         assert_eq!(source.label(), "github:ana/artifacts");
-        let refused = |full: &str| match sources.source_for(&name(full), None) {
-            Ok(_) => panic!("{full} has no source"),
+        let refused = match sources.source_for(&name("local/tool-git"), None) {
+            Ok(_) => panic!("local/tool-git has no source"),
             Err(error) => error,
         };
-        assert_eq!(refused("anabel/tool-git").code, E_REG_008);
-        assert_eq!(refused("local/tool-git").code, E_REG_001);
+        assert_eq!(refused.code, E_REG_001);
     }
 
     #[test]
@@ -2092,11 +2153,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let _guard = crate::config::test_env::EnvGuard::set_up(home.path(), cwd.path());
-        for (dir, repo) in [(home.path(), "ana/a"), (cwd.path(), "ana/b")] {
+        for (dir, scopes, repo) in [
+            (home.path(), "  scopes:\n    allow: [ana]\n", "ana/a"),
+            (cwd.path(), "", "ana/b"),
+        ] {
             std::fs::create_dir_all(dir.join(".murmur")).unwrap();
             std::fs::write(
                 dir.join(".murmur").join("config.yaml"),
-                format!("registry:\n  sources:\n    - repo: {repo}\n"),
+                format!("registry:\n{scopes}  sources:\n    - repo: {repo}\n"),
             )
             .unwrap();
         }
@@ -2176,11 +2240,6 @@ mod tests {
                 version: version.clone(),
                 listed: vec!["0.9.0".into()],
             },
-            ResolveError::NoPayload {
-                source: source.clone(),
-                name: tool.clone(),
-                version: version.clone(),
-            },
             ResolveError::NativeTool {
                 name: tool.clone(),
                 version: version.clone(),
@@ -2217,7 +2276,7 @@ mod tests {
                 repo: "ana/artifacts".into(),
                 target: target.clone(),
                 release: "v2".into(),
-                error: ArtifactIndexError::Schema1,
+                error: ArtifactIndexError::Superseded("2".into()),
             },
             ResolveError::ScopeClaimed {
                 source: source.clone(),

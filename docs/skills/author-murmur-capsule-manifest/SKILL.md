@@ -217,7 +217,7 @@ For each artifact decide:
 - whether its effective capabilities should be narrower than the capsule ceiling;
 - whether it needs durable `state`.
 
-A registry artifact normally looks like this, named by its full name `<scope>/<name>` (`murmur/<name>` for a Murmur default artifact, `local/<name>` for one installed from a `.mur.zip` file):
+A registry artifact normally looks like this, named by its full name `<scope>/<name>` (`murmur/<name>` for one Murmur publishes, `local/<name>` for one installed from a `.mur.zip` file):
 
 ```yaml
 artifacts:

@@ -106,7 +106,7 @@ The difference is the number of binaries the stopped run did not reach.
 
 Every PR that changes behavior must include tests — see the testing section of the
 [contributor guidelines](https://github.com/murmur-nexus/murmur/blob/main/.github/CONTRIBUTING.md#testing-your-change)
-for where tests go and how much coverage is expected. No test reads a `default-artifacts`
+for where tests go and how much coverage is expected. No test reads a `murmur-artifacts`
 checkout. A contract that repository owns belongs in a test there, where the change that breaks it
 is the change that reddens it.
 
@@ -165,7 +165,7 @@ The same check runs in `cargo test --workspace`, and as the `wit-components` CI 
 request that changes `crates/capsule-runtime/wit/`. Both also fail on a committed `.wasm` under
 `crates/` that no line in `components.list` names, so a new committed component needs a line
 there. The columns are described at the top of the file. The full bump procedure, including the
-`default-artifacts` rebuild, is in
+`murmur-artifacts` rebuild, is in
 [`wit/VERSIONING.md`](https://github.com/murmur-nexus/murmur/blob/main/crates/capsule-runtime/wit/VERSIONING.md).
 
 ## Optional allocator features

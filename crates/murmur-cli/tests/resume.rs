@@ -7,7 +7,7 @@
 //! inference request carried that run's messages" is asserted directly rather than inferred.
 //!
 //! The compaction hook is hand-authored WAT compiled in-test, so nothing here depends on a
-//! `default-artifacts` checkout and no case is `#[ignore]`d.
+//! `murmur-artifacts` checkout and no case is `#[ignore]`d.
 
 #[path = "common/mod.rs"]
 mod common;

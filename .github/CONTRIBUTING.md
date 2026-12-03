@@ -47,7 +47,7 @@ cargo test --workspace --no-run 2>&1 | grep -c '^ *Executable'   # binaries a fu
 grep -c '^ *Running' stopped-run.log                               # binaries the stopped run started
 ```
 
-A few integration tests are marked `#[ignore]` because they depend on a sibling `default-artifacts` checkout; they only run with `cargo test -- --ignored` and are safe to skip for most changes.
+A few integration tests are marked `#[ignore]` because they depend on a sibling `murmur-artifacts` checkout; they only run with `cargo test -- --ignored` and are safe to skip for most changes.
 
 ## Review
 

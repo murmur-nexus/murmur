@@ -1,24 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://docs.murmur.nexus/reference/artifact-index.schema.json",
-  "title": "Murmur artifact index, schema 2",
-  "description": "The artifacts-index.json a Murmur artifact source publishes: every version it serves of every artifact. Written by `mur index`; read by `mur search`. Sorting and the agreement between an asset's file name and its artifact and version are checked by mur and are not expressible here.",
+  "title": "Murmur artifact index, schema 1",
+  "description": "An artifact index: every version of every artifact it lists. A source publishes one as artifacts-index.json, written by `mur index`; MAP publishes one at https://map.murmur.nexus/facts.json for every source it lists, with fields of its own. Read by `mur install`, `mur search` and `mur new`. Version order is checked by mur and is not expressible here; keys not defined here are ignored.",
   "type": "object",
-  "required": ["schema_version", "scope", "artifacts"],
+  "required": ["schema", "artifacts"],
   "properties": {
-    "schema_version": {
-      "description": "Always the number 2.",
-      "const": 2
-    },
-    "scope": {
-      "description": "The scope every artifact in the index is named under. Never `local`.",
-      "allOf": [
-        { "$ref": "#/$defs/part" },
-        { "not": { "const": "local" } }
-      ]
+    "schema": {
+      "description": "Always the number 1.",
+      "const": 1
     },
     "artifacts": {
-      "description": "Sorted by name in byte order; names are unique.",
+      "description": "One entry per artifact; scope and name together are unique.",
       "type": "array",
       "items": { "$ref": "#/$defs/artifact" }
     }
@@ -31,40 +24,15 @@
       "maxLength": 100,
       "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
     },
-    "artifact": {
-      "type": "object",
-      "required": ["name", "runtime", "tags", "versions"],
-      "properties": {
-        "name": {
-          "description": "The bare name packed in the artifact's murmur.yaml.",
-          "$ref": "#/$defs/part"
-        },
-        "runtime": {
-          "description": "The packed `runtime:` of the newest version.",
-          "type": "string",
-          "minLength": 1
-        },
-        "description": {
-          "description": "The first sentence of the newest version's packed `description:`.",
-          "type": "string",
-          "minLength": 1
-        },
-        "tags": {
-          "type": "array",
-          "items": { "type": "string" },
-          "uniqueItems": true
-        },
-        "versions": {
-          "description": "Newest first by semver precedence; versions are unique.",
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/version" }
-        }
-      }
+    "interfaces": {
+      "description": "`murmur:` interface names, each once.",
+      "type": "array",
+      "items": { "type": "string", "pattern": "^murmur:" },
+      "uniqueItems": true
     },
-    "version": {
+    "version_fields": {
       "type": "object",
-      "required": ["version", "release", "interfaces", "assets"],
+      "required": ["version", "release", "sha256", "exports", "imports"],
       "properties": {
         "version": {
           "description": "A semantic version; never `latest`, `stable` or `edge`.",
@@ -72,44 +40,66 @@
           "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
         },
         "release": {
-          "description": "The release tag whose assets hold this version's files.",
+          "description": "The release tag whose assets hold the version's payload, <name>-<version>.mur.zip.",
           "type": "string",
           "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$"
         },
-        "built_at_level": {
-          "description": "The WIT level the version was built at: the value its files pack in murmur-build.json, else the newest level its interfaces fit. Absent when they fit no level.",
-          "type": "integer",
-          "minimum": 0
+        "sha256": {
+          "description": "The SHA-256 of the payload, as 64 lowercase hexadecimal characters.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
-        "interfaces": {
-          "description": "Every `murmur:` interface the version's component exports or imports, sorted and unique.",
-          "type": "array",
-          "items": { "type": "string", "pattern": "^murmur:" },
-          "uniqueItems": true
+        "exports": {
+          "description": "The `murmur:` interfaces the version's component exports. Empty for a payload with no component.",
+          "$ref": "#/$defs/interfaces"
         },
-        "assets": {
-          "description": "The version's payload file.",
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/asset" }
+        "imports": {
+          "description": "The `murmur:` interfaces the version's component imports. Empty for a payload with no component.",
+          "$ref": "#/$defs/interfaces"
         }
       }
     },
-    "asset": {
-      "type": "object",
-      "required": ["file", "sha256"],
-      "properties": {
-        "file": {
-          "description": "`<name>-<version>.mur.zip`.",
-          "type": "string",
-          "pattern": "\\.mur\\.zip$"
-        },
-        "sha256": {
-          "description": "SHA-256 of the file's bytes, as 64 lowercase hexadecimal characters.",
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+    "artifact": {
+      "description": "One artifact: its newest version's fields inline, every older version under previous_versions.",
+      "allOf": [
+        { "$ref": "#/$defs/version_fields" },
+        {
+          "type": "object",
+          "required": ["scope", "name", "kind", "description", "tags", "previous_versions"],
+          "properties": {
+            "scope": {
+              "description": "The scope the artifact is named under. Never `local`.",
+              "allOf": [
+                { "$ref": "#/$defs/part" },
+                { "not": { "const": "local" } }
+              ]
+            },
+            "name": {
+              "description": "The bare name packed in the artifact's murmur.yaml.",
+              "$ref": "#/$defs/part"
+            },
+            "kind": {
+              "description": "The packed `runtime:` of the newest version.",
+              "type": "string",
+              "minLength": 1
+            },
+            "description": {
+              "description": "The first sentence of the newest version's packed `description:`; empty when it has none.",
+              "type": "string"
+            },
+            "tags": {
+              "type": "array",
+              "items": { "type": "string" },
+              "uniqueItems": true
+            },
+            "previous_versions": {
+              "description": "Every older version, newest first by semver precedence.",
+              "type": "array",
+              "items": { "$ref": "#/$defs/version_fields" }
+            }
+          }
         }
-      }
+      ]
     }
   }
 }

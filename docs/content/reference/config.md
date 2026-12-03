@@ -9,7 +9,10 @@
 | `~/.murmur/config.yaml` | Global (per-user) | Fixed path |
 | `<cwd>/.murmur/config.yaml` | Project (per-workspace) | `<cwd>` only; parent directories are not searched |
 
-Both files are optional; a missing file is treated as empty. Write them with
+A third file, `/etc/murmur/config.yaml`, is set by the host's administrator and holds only
+[`registry.scopes.allow`](#allowed-scopes).
+
+The two files in the table are optional; a missing file is treated as empty. Write them with
 [`mur config set`](cli.md#mur-config) (project by default, `-g` for global) or edit the YAML by
 hand.
 
@@ -24,6 +27,7 @@ Where both files set a value, the effective config is built per field:
 | `inference.api_key` | Always the global value — see [`inference.api_key` is always global](#inferenceapi_key-is-always-global) |
 | `credentials` | Always the global map. A non-empty `credentials:` in the project file is ignored, with a warning naming that file — see [`credentials:` section](#credentials) |
 | `registry.sources` | Union by scope: a project entry for a scope the global file also serves replaces the global entry; every other entry of both files is kept |
+| `registry.scopes.allow` | **Narrowest wins**: a scope is allowed only when every file that sets the key allows it, so a project file may narrow the list and never widen it. See [Allowed scopes](#allowed-scopes) |
 | `beta.enabled` | Union by value: global flags first, then any project-only flags appended, in the project file's order |
 | `containment` | **Strongest wins**: a project file may raise the class the global file asked for, never lower it. `unconfined` is global-only: in the global file it chooses the [unconfined stance](containment.md#unconfined), which `mur` refuses as root with [`E-RUN-063`](diagnostics.md#e-run-063), and takes no part in the merge, and in a project file it is refused with [`E-CFG-005`](diagnostics.md#e-cfg-005). See [Containment class](containment.md#field-containment) |
 | `spend.machine_tokens_per_day` | **Lowest wins**: a project file may lower the ceiling, never raise it. See [`spend:` section](#spend) |
@@ -31,7 +35,7 @@ Where both files set a value, the effective config is built per field:
 | `host_paths` | Always the global list. A project file holding the key at all, `host_paths: []` included, is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004) by every command that reads the config — see [`host_paths:` section](#host-paths) |
 
 The base of the merge is the global file, or an empty config when `~/.murmur/config.yaml` is
-absent. The source of the `murmur` scope, `murmur-nexus/default-artifacts`, is built in and is
+absent. The source of the `murmur` scope, `murmur-nexus/murmur-artifacts`, is built in and is
 not a `registry.sources` entry, so it is present with or without either file.
 
 `mur install` and `mur deploy` check each file's `registry:` section on its own before merging, and
@@ -283,8 +287,9 @@ leaves its owner permissions as they are, so a home closed with `chmod 500` stay
 
 | Key | Description |
 |---|---|
-| `index_url` | Artifact index `mur search` fetches. See [Artifact index and custom registry URL](#artifact-index-and-custom-registry-url) |
-| `sources` | The source of each third-party scope, one entry per scope. Default: none. See [Sources and scopes](installing-artifacts.md#sources-and-scopes) |
+| `index_url` | The listing `mur search` fetches. Default: `https://map.murmur.nexus/facts.json`. See [Artifact index and custom registry URL](#artifact-index-and-custom-registry-url) |
+| `sources` | The source of each third-party scope, one entry per scope. Default: none, so each scope is served by its owner's `murmur-artifacts` repository. See [Sources and scopes](installing-artifacts.md#sources-and-scopes) |
+| `scopes.allow` | The scopes `mur` may fetch artifacts from. Default: `[murmur]`. See [Allowed scopes](#allowed-scopes) |
 
 ```yaml
 registry:
@@ -297,12 +302,64 @@ Each `sources` entry has these keys:
 
 | Key | Required | Notes |
 |---|---:|---|
-| `repo` | yes | The GitHub repository, `<owner>/<repo>`. It serves the scope `<owner>`, lowercased. An owner of `local` or `murmur` is refused, except `murmur-nexus/default-artifacts` |
+| `repo` | yes | The GitHub repository, `<owner>/<repo>`. It serves the scope `<owner>`, lowercased. An owner of `local` or `murmur` is refused, except `murmur-nexus/murmur-artifacts` |
 | `token` | no | A GitHub token sent with the source's requests: `${VAR}`, `VAR`, or the literal token — see [Authentication](installing-artifacts.md#authentication). Default: `GITHUB_TOKEN` |
 
-An entry for `murmur-nexus/default-artifacts` only sets the token of the built-in `murmur` source.
+An entry for `murmur-nexus/murmur-artifacts` only sets the token of the built-in `murmur` source.
 Two entries for one scope in one file, a `name`, `type` or `url` key on an entry, and a `default`
 key under `registry:` are refused with [`E-CFG-003`](diagnostics.md#e-cfg-003).
+
+#### Allowed scopes { #allowed-scopes }
+
+`registry.scopes.allow` lists the scopes `mur` may fetch artifacts from. Nothing is fetched from a
+scope it does not allow, and the request is refused with
+[`E-REG-018`](diagnostics.md#e-reg-018) before any network request.
+
+```yaml
+registry:
+  scopes:
+    allow: [murmur, acme]
+  sources:
+    - repo: acme/internal-artifacts
+```
+
+| Value | Allows |
+|---|---|
+| Absent from every file | `murmur` only |
+| A list of scopes, such as `[murmur, acme]` | Those scopes |
+| `[]` | No scope |
+| `['*']` | Every scope |
+
+- Each entry is a scope or `*`. An entry that is no scope name, or that is `local`, is refused with
+  [`E-CFG-003`](diagnostics.md#e-cfg-003), naming the file and the entry. A `local/` artifact is
+  installed from a file and never fetched, so it is always usable.
+- A `registry.sources` entry says where a scope's artifacts come from and does not allow the
+  scope: list it in `scopes.allow` as well.
+- `mur config set -g registry.scopes.allow murmur,acme` writes the list. `'*'` allows every scope,
+  and an empty value allows none.
+- [`mur config scopes`](cli.md#mur-config-scopes) prints the scopes allowed and what each file
+  sets.
+
+Each file that sets the key narrows the files above it:
+
+| File | Sets |
+|---|---|
+| `/etc/murmur/config.yaml` | The ceiling for every user of the host. It may hold only `registry.scopes.allow`; any other key is refused with [`E-CFG-003`](diagnostics.md#e-cfg-003). When this file sets the list and `~/.murmur/config.yaml` does not, its list applies as written. A file there that cannot be read fails the command |
+| `~/.murmur/config.yaml` | The user's list. When neither this file nor the system file sets it, only `murmur` is allowed |
+| `<cwd>/.murmur/config.yaml` | A narrower list for one project. An entry the files above do not allow has no effect, and a warning names it |
+
+Where the list is checked:
+
+| Command | A scope outside the list |
+|---|---|
+| `mur install <scope>/<name>`, `mur install <scope>/<name>@<version>` | Refused when the version is fetched. A version the global store holds installs without a source |
+| `mur install` with no argument | Refused before anything is fetched, for each artifact `murmur.yaml` declares that no store holds |
+| `mur install github:<owner>/<repo>@<tag>` | Checked against the scope `<owner>` names |
+| A runtime pull with [`capabilities.install.from: [stores, sources]`](manifest.md#field-install) | The pull is refused with a tool error. The capsule's install entries cannot widen the list |
+| `mur new` | Refused when `murmur` is not allowed, since the artifacts it writes come from that scope |
+| `mur deploy` | The list of `/etc/murmur/config.yaml` and `~/.murmur/config.yaml` applies |
+| `mur search` | Listed, with a line under the table naming each scope `mur install` refuses |
+| `mur doctor` | A declared artifact of that scope already in a store is reported with [`W-REG-007`](diagnostics.md#w-reg-007). `mur run` still launches it |
 
 ### `beta:` section
 
@@ -465,14 +522,15 @@ affect them. `mur deploy` builds each scope's source from that file's `registry.
 
 ## Artifact index and custom registry URL
 
-`mur search` fetches a static JSON catalog, the [artifact index](artifact-index.md)
-`artifacts-index.json`. The default is the index on the latest default-artifacts release:
+`mur search` fetches an [artifact index](artifact-index.md). The default is
+[MAP's index](artifact-index.md#map), the public listing of Murmur artifacts, which lists every
+artifact MAP has found:
 
 ```text
-https://github.com/murmur-nexus/default-artifacts/releases/latest/download/artifacts-index.json
+https://map.murmur.nexus/facts.json
 ```
 
-To point `mur search` at a different catalog — a private org index, say — set
+To point `mur search` at a different index — a private org index, say — set
 `registry.index_url` in `~/.murmur/config.yaml`, or in `<cwd>/.murmur/config.yaml` to scope it to
 one project:
 
@@ -483,8 +541,8 @@ registry:
 
 `registry.index_url` applies to every `mur search` invocation that does not pass `--index`.
 
-The index must be a schema 2 [artifact index](artifact-index.md); `mur search` refuses any other
-with [`E-IDX-002`](diagnostics.md#e-idx-002).
+The index must be schema 1, such as a source's `artifacts-index.json`; `mur search` refuses any
+other with [`E-IDX-002`](diagnostics.md#e-idx-002).
 
 ---
 
@@ -506,6 +564,6 @@ with [`E-IDX-002`](diagnostics.md#e-idx-002).
 
 A scope has one source, so no other source is asked when it does not list an artifact: a
 `<scope>/<name>@<version>` that neither the global store nor the scope's source has fails with
-[`E-REG-001`](diagnostics.md#e-reg-001), and a scope with no source fails with
-[`E-REG-008`](diagnostics.md#e-reg-008).
+[`E-REG-001`](diagnostics.md#e-reg-001), as does a scope whose `<scope>/murmur-artifacts`
+repository does not exist.
 

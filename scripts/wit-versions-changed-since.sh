@@ -15,7 +15,7 @@
 # of each interface and keeps no fallback for any earlier one (see
 # crates/capsule-runtime/wit/VERSIONING.md), so a moved version means every
 # artifact built against the old one must be rebuilt and republished in
-# default-artifacts before the next tag is pushed — it will fail at
+# murmur-artifacts before the next tag is pushed — it will fail at
 # instantiation otherwise, not degrade.
 #
 # Deliberately NOT wired into per-PR CI. The question is only meaningful
@@ -30,7 +30,7 @@
 # gate, naming the level. Appending levels is what a bump does, and passes.
 #
 # It reports and fails. It never rebuilds anything, never reads or writes
-# default-artifacts, and never creates a tag, a checkout or a temporary file:
+# murmur-artifacts, and never creates a tag, a checkout or a temporary file:
 # the revision side is read straight out of the object store.
 #
 # Exit codes:
@@ -169,7 +169,7 @@ if [ -n "$removed" ]; then
 fi
 
 echo "The artifacts built against these contracts must be rebuilt and republished in" >&2
-echo "default-artifacts before this release is tagged. The host keeps no fallback for a" >&2
+echo "murmur-artifacts before this release is tagged. The host keeps no fallback for a" >&2
 echo "retired interface version: an artifact built against the old one fails at" >&2
 echo "instantiation, it does not degrade. See $WIT_DIR/VERSIONING.md." >&2
 exit 1

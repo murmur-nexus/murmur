@@ -1,36 +1,42 @@
-# A published default-artifacts index
+# A murmur-artifacts index
 
-`artifacts-index.json` is the schema 2 index the default artifacts publish, copied verbatim
-from a release asset. It is test data:
+`artifacts-index.json` is the schema 1 index `mur index` writes for the `murmur` scope's release
+assets. It is test data:
 
 | Reader | Uses it as |
 |---|---|
-| `default_versions` and `commands::new` unit tests in `murmur-cli` | An index the version resolver picks each default artifact's newest fitting version from |
+| `default_versions` and `commands::new` unit tests in `murmur-cli` | An index the version resolver picks the newest fitting version of each artifact `mur new` writes from |
 | `tests/new_roster.rs` | The `--index` every `mur new --roster` case passes, and the versions it expects the scaffold to pin |
 
 No version `mur` writes, and no version the docs show, is read from it: `mur new` reads the
 latest release's index at run time, and the docs read it at build time.
 
-## Provenance: Case A, the asset published on v0.25.0
+## Provenance: Case B, indexed from two releases' assets
 
 | | |
 |---|---|
-| Case | A: a verbatim copy of the release's `artifacts-index.json` asset |
-| Release | `v0.25.0`, <https://github.com/murmur-nexus/default-artifacts/releases/tag/v0.25.0> |
-| Asset | <https://github.com/murmur-nexus/default-artifacts/releases/download/v0.25.0/artifacts-index.json> |
-| Copied | 2026-10-16 |
-| sha256 of `artifacts-index.json` | `414d30013b3e3c9f3f02370699b53cc2adce211fc29b78a69b49c41934fc6f52` |
+| Case | B: written by `mur index` from the release assets below |
+| Release `v0.25.0` | Every `.mur.zip` asset except the ten whose file name ends `-darwin-aarch64.mur.zip` or `-linux-x86_64.mur.zip`: 21 files, one version each. Those ten are native tools, which `mur index` refuses |
+| Release `v0.37.0` | `tool-registry-search-0.6.0.mur.zip`, sha256 `7a951b1f0e6ce884ad274c381e09eed89f9b2be4a6eb274004a9674f9a1dd1fd`, the first WASM version of that tool |
+| Repository | <https://github.com/murmur-nexus/murmur-artifacts> |
+| Written | 2026-12-03, by the `mur` of the change that introduced schema 1 |
+| sha256 of `artifacts-index.json` | `3b457e6008e39d221c7e59e8a44c4afdc1f88f47172ed2615025b21a44313d93` |
 
-It was fetched into an empty directory and copied over this file unchanged:
+The 21 `v0.25.0` versions carry the digests and interfaces that release's own index listed. The
+file was written with these commands, each download into an empty directory:
 
 ```bash
-gh release download v0.25.0 -R murmur-nexus/default-artifacts -p artifacts-index.json -D <empty dir>
-sha256sum <empty dir>/artifacts-index.json
+gh release download v0.25.0 -R murmur-nexus/murmur-artifacts -p '*.mur.zip' -D <dir a>
+rm <dir a>/*-darwin-aarch64.mur.zip <dir a>/*-linux-x86_64.mur.zip
+gh release download v0.37.0 -R murmur-nexus/murmur-artifacts -p tool-registry-search-0.6.0.mur.zip -D <dir b>
+mur index <dir a> --repo murmur-nexus/murmur-artifacts --release v0.25.0 --output artifacts-index.json
+mur index <dir b> --repo murmur-nexus/murmur-artifacts --release v0.37.0 --merge artifacts-index.json --output artifacts-index.json
+sha256sum artifacts-index.json
 ```
 
-## Replacing the copy
+## Replacing the file
 
-1. Download a release's `artifacts-index.json` into an empty directory with the command above,
-   naming its tag, and copy it here unchanged.
-2. Update the table above: the tag, both URLs, the date and the sha256.
-3. Update the versions the tests above expect where the new copy lists other ones.
+1. Download a release's `artifacts-index.json` into an empty directory, or write one with
+   `mur index` from release assets as above, and copy it here unchanged.
+2. Update the provenance above: the case, the releases and files, the date and the sha256.
+3. Update the versions the tests above expect where the new file lists other ones.

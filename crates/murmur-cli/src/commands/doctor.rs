@@ -32,7 +32,7 @@ use murmur_artifact::{
     ContractDirection, FitSubject, LocalRegistry, LockOrigin, MurmurLock, Registry,
     ResolvedArtifact, RosterReachability, RuntimeManifest, UnservedInterface, VersionFit,
     WitContracts, MANIFEST_FILENAME, ROSTER_FILENAME, W_REG_002, W_REG_003, W_REG_004, W_REG_005,
-    W_REG_006, W_ROS_001, W_RUN_002, W_RUN_009, W_RUN_013,
+    W_REG_006, W_REG_007, W_ROS_001, W_RUN_002, W_RUN_009, W_RUN_013,
 };
 
 use crate::commands::install::find_project_root;
@@ -2634,6 +2634,23 @@ pub(crate) fn run_doctor(
     Ok(())
 }
 
+/// The status the Artifacts checklist gives a declared `name` whose scope `policy` does not allow,
+/// or `None` when it does or `name` is `local/`.
+fn scope_not_allowed(
+    policy: &crate::source::scope_policy::ScopePolicy,
+    name: &str,
+) -> Option<String> {
+    let parsed = murmur_artifact::ArtifactName::parse(name).ok()?;
+    if parsed.is_local() || policy.allows(parsed.scope()) {
+        return None;
+    }
+    Some(format!(
+        "scope '{}' is not in registry.scopes.allow: it launches from the store, and mur install \
+         refuses to fetch it",
+        parsed.scope()
+    ))
+}
+
 /// What the Artifacts checklist says about one installed artifact's attestation.
 enum AttestationLine {
     /// The kept bundle verified and its signer is the one `murmur.lock` records, or it records
@@ -3049,6 +3066,7 @@ fn check_project(
 
     let project_registry = LocalRegistry::new(project_root.join(".murmur").join("artifacts"));
     let global_registry = LocalRegistry::from_default_home().map_err(CliError::from)?;
+    let scope_policy = crate::source::scope_policy::ScopePolicy::load()?;
 
     // Members resolve from the stores `mur run --capsule` resolves from, in the same order.
     report_roster(
@@ -3290,6 +3308,21 @@ fn check_project(
                                             fix,
                                         );
                                     }
+                                }
+                                if let Some(status) = scope_not_allowed(&scope_policy, name) {
+                                    capsule_runtime::report_println!(
+                                        "  \u{26A0}  {ref_str:<col_width$}   {status}"
+                                    );
+                                    findings.warning(
+                                        W_REG_007,
+                                        DoctorBlock::Artifacts,
+                                        Some(ref_str.clone()),
+                                        format!("{ref_str} \u{2014} {status}"),
+                                        format!(
+                                            "allow the scope in registry.scopes.allow, or remove \
+                                             {name} from murmur.yaml"
+                                        ),
+                                    );
                                 }
                                 total_pass += 1;
                             }
@@ -3877,6 +3910,20 @@ fn unconfined_stance_line(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declared_artifact_of_a_scope_outside_the_list_is_named() {
+        let policy = crate::source::scope_policy::ScopePolicy::default();
+        assert_eq!(scope_not_allowed(&policy, "murmur/tool-git"), None);
+        assert_eq!(scope_not_allowed(&policy, "local/tool-x"), None);
+        assert_eq!(
+            scope_not_allowed(&policy, "ana/tool-git").as_deref(),
+            Some(
+                "scope 'ana' is not in registry.scopes.allow: it launches from the store, and mur \
+                 install refuses to fetch it"
+            )
+        );
+    }
 
     /// `W-RUN-011` names a package only for a need that resolves to nothing; a need that resolves
     /// somewhere no need may reach, or whose program is not on `PATH`, gives its reason instead.

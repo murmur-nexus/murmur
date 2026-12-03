@@ -1,6 +1,6 @@
 use super::*;
 
-use super::minting::{self, signer_for, BundleSpec, Minter};
+use super::minting::{self, repo_id_for, signer_for, BundleSpec, Minter};
 
 /// The attestation GitHub's `actions/attest-build-provenance` made for the `cli/cli` v2.103.3
 /// release; `testdata/README.md` records where it came from.
@@ -9,6 +9,9 @@ const REAL_BUNDLE: &[u8] = include_bytes!("testdata/cli-cli-v2.103.3-linux-amd64
 const REAL_DIGEST: &str = "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d";
 const REAL_REPO: &str = "cli/cli";
 const REAL_OWNER_ID: u64 = 59_704_711;
+/// `id` of `GET /repos/cli/cli`, which the bundle's certificate carries as its source
+/// repository id.
+const REAL_REPO_ID: u64 = 212_613_049;
 const REAL_SIGNER: &str = "https://github.com/cli/cli/.github/workflows/deployment.yml";
 
 const REPO: &str = "ana/artifacts";
@@ -22,7 +25,10 @@ fn expected(sha256: &str) -> Expected<'_> {
     Expected {
         sha256,
         owner_id: Some(OWNER),
-        repo: Some(REPO),
+        repo: Some(ExpectedRepo {
+            name: REPO,
+            id: repo_id_for(REPO),
+        }),
     }
 }
 
@@ -56,7 +62,10 @@ fn the_built_in_root_verifies_a_real_github_attestation() {
     let real = Expected {
         sha256: REAL_DIGEST,
         owner_id: Some(REAL_OWNER_ID),
-        repo: Some(REAL_REPO),
+        repo: Some(ExpectedRepo {
+            name: REAL_REPO,
+            id: REAL_REPO_ID,
+        }),
     };
     match verify_bundle(REAL_BUNDLE, &real, &root) {
         Verdict::Verified { signer, signed_at } => {
@@ -73,6 +82,28 @@ fn the_built_in_root_verifies_a_real_github_attestation() {
     };
     assert!(
         matches!(verify_bundle(REAL_BUNDLE, &digest, &root), Verdict::Refused(reason) if reason.contains(&changed)),
+    );
+
+    let renamed = Expected {
+        repo: Some(ExpectedRepo {
+            name: "cli/gh",
+            id: REAL_REPO_ID,
+        }),
+        ..real
+    };
+    assert!(matches!(
+        verify_bundle(REAL_BUNDLE, &renamed, &root),
+        Verdict::Verified { .. }
+    ));
+    let another = Expected {
+        repo: Some(ExpectedRepo {
+            name: REAL_REPO,
+            id: REAL_REPO_ID + 1,
+        }),
+        ..real
+    };
+    assert!(
+        matches!(verify_bundle(REAL_BUNDLE, &another, &root), Verdict::Refused(reason) if reason.contains("repository id 212613049")),
     );
 
     let owner = Expected {
@@ -101,7 +132,10 @@ fn the_real_attestation_does_not_verify_against_a_test_root() {
     let real = Expected {
         sha256: REAL_DIGEST,
         owner_id: Some(REAL_OWNER_ID),
-        repo: Some(REAL_REPO),
+        repo: Some(ExpectedRepo {
+            name: REAL_REPO,
+            id: REAL_REPO_ID,
+        }),
     };
     assert!(matches!(
         verify_bundle(REAL_BUNDLE, &real, &root),
@@ -115,7 +149,10 @@ fn timing_of_one_verify_bundle_on_the_real_fixture() {
     let real = Expected {
         sha256: REAL_DIGEST,
         owner_id: Some(REAL_OWNER_ID),
-        repo: Some(REAL_REPO),
+        repo: Some(ExpectedRepo {
+            name: REAL_REPO,
+            id: REAL_REPO_ID,
+        }),
     };
     let _ = verify_bundle(REAL_BUNDLE, &real, &root);
     let rounds = 20u32;
@@ -320,22 +357,39 @@ fn another_owner_is_refused_naming_what_the_certificate_states() {
     let reason = refused(|spec| spec.owner_id = Some("2222".into()));
     assert!(reason.contains("owner id 2222"), "{reason}");
     assert!(
-        reason.contains("github.com/ana/artifacts with owner id 1111"),
+        reason.contains(&format!(
+            "github.com/ana/artifacts (repository id {}) with owner id 1111",
+            repo_id_for(REPO)
+        )),
         "{reason}"
     );
 }
 
 #[test]
-fn another_repository_is_refused_and_case_is_ignored() {
+fn another_repository_is_refused_naming_both_ids() {
     let reason = refused(|spec| {
-        spec.source_repository_uri = Some("https://github.com/mallory/artifacts".into())
+        spec.source_repository_uri = Some("https://github.com/mallory/artifacts".into());
+        spec.source_repository_id = Some(repo_id_for("mallory/artifacts").to_string());
     });
     assert!(
-        reason.contains("https://github.com/mallory/artifacts"),
+        reason.contains(&format!(
+            "https://github.com/mallory/artifacts (repository id {})",
+            repo_id_for("mallory/artifacts")
+        )),
         "{reason}"
     );
+    assert!(
+        reason.contains(&format!("(repository id {})", repo_id_for(REPO))),
+        "{reason}"
+    );
+}
+
+/// A repository renamed after it signed a payload: the certificate names the old URL, and the
+/// repository id the source answers is unchanged.
+#[test]
+fn a_payload_signed_before_its_repository_was_renamed_verifies() {
     assert!(matches!(
-        verdict(|spec| spec.source_repository_uri = Some("https://github.com/Ana/Artifacts".into())),
+        verdict(|spec| spec.source_repository_uri = Some("https://github.com/ana/old-name".into())),
         Verdict::Verified { .. }
     ));
 }
@@ -370,6 +424,7 @@ fn a_missing_identity_extension_is_unverifiable() {
     assert!(unverifiable(|spec| spec.issuer = None).contains("57264.1.8"));
     assert!(unverifiable(|spec| spec.owner_id = None).contains("57264.1.17"));
     assert!(unverifiable(|spec| spec.source_repository_uri = None).contains("57264.1.12"));
+    assert!(unverifiable(|spec| spec.source_repository_id = None).contains("57264.1.15"));
 }
 
 // Step 6: subject.

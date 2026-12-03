@@ -49,7 +49,8 @@ struct State {
 /// Several repositories, each with an owner id and releases, served as GitHub's REST API serves
 /// them:
 ///
-/// - `GET /repos/<o>/<r>` → `{"owner":{"id":N,"login":"<o>"}}`;
+/// - `GET /repos/<o>/<r>` → `{"id":R,"owner":{"id":N,"login":"<o>"}}`, where `R` is
+///   [`super::attestation::repo_id_for`] of `<o>/<r>`, the id minted certificates carry;
 /// - `GET /repos/<o>/<r>/releases/latest` and `/releases/tags/<t>` → the release with its assets;
 /// - `GET /repos/<o>/<r>/releases/assets/<id>` → the asset's bytes.
 ///
@@ -234,7 +235,8 @@ impl MockGitHub {
         let found = match tail {
             None | Some("") => Some(
                 format!(
-                    "{{\"owner\":{{\"id\":{},\"login\":\"{owner}\"}}}}",
+                    "{{\"id\":{},\"owner\":{{\"id\":{},\"login\":\"{owner}\"}}}}",
+                    super::attestation::repo_id_for(&key),
                     repository.owner_id
                 )
                 .into_bytes(),

@@ -1,14 +1,21 @@
-//! The artifact index a source publishes beside its release assets: every version it serves of
-//! every artifact, each with the payload files that make it up, their SHA-256, and the `murmur:`
-//! interfaces the version's component names.
+//! The artifact index: every version a source serves of every artifact, each with the release
+//! that holds its payload, the payload's SHA-256, and the `murmur:` interfaces its component
+//! exports and imports. A source publishes one beside its release assets as
+//! [`ARTIFACT_INDEX_FILE_NAME`]; MAP, the Murmur Artifact Proxy, publishes one at
+//! [`MAP_FACTS_URL`] that lists every source it found.
 //!
-//! [`index_directory`] derives an index from the `.mur.zip` files themselves; only the scope and
-//! the release tag say where the files live. [`ArtifactIndex::from_json`] is the one reader, and
-//! [`ArtifactIndex::to_json`] the one writer: its output is a pure function of the index value, so
-//! indexing the same files twice gives the same bytes.
+//! The format is MAP's facts schema [`ARTIFACT_INDEX_SCHEMA`]: one entry per artifact, its newest
+//! version's fields inline and every older version under `previous_versions`. MAP adds fields only
+//! its crawl knows, such as the owner id and whether the release is attested; the reader ignores
+//! every key it does not define, so one reader serves both files.
+//!
+//! [`index_directory`] derives a source's index from the `.mur.zip` files themselves; only the
+//! scope and the release tag say where the files live. [`ArtifactIndex::from_json`] is the one
+//! reader, and [`ArtifactIndex::to_json`] the one writer: its output is a pure function of the
+//! index value, so indexing the same files twice gives the same bytes.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -19,17 +26,19 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::{
-    artifact::ArtifactError, artifact_name_format_error, build_info_from_artifact_bytes,
-    is_reserved_version, load_manifest_from_artifact_bytes, newest_fitting_level,
-    read_component_contracts, sha256_hex, version_fit, FitSubject, RuntimeType, VersionFit,
-    WitContracts, WitLevel, BUILD_INFO_FILE, LOCAL_SCOPE,
+    artifact::ArtifactError, artifact_name_format_error, is_reserved_version,
+    load_manifest_from_artifact_bytes, read_component_contracts, sha256_hex, version_fit,
+    FitSubject, RuntimeType, VersionFit, WitLevel, LOCAL_SCOPE,
 };
 
-/// The `schema_version` [`ArtifactIndex::from_json`] reads and [`ArtifactIndex::to_json`] writes.
-pub const ARTIFACT_INDEX_SCHEMA_VERSION: u64 = 2;
+/// The `schema` [`ArtifactIndex::from_json`] reads and [`ArtifactIndex::to_json`] writes.
+pub const ARTIFACT_INDEX_SCHEMA: u64 = 1;
 
 /// The file name a source publishes its index under, and `mur index`'s default output.
 pub const ARTIFACT_INDEX_FILE_NAME: &str = "artifacts-index.json";
+
+/// Where MAP publishes the index of every source it lists.
+pub const MAP_FACTS_URL: &str = "https://map.murmur.nexus/facts.json";
 
 /// The extension every payload file carries.
 pub const ARTIFACT_FILE_SUFFIX: &str = ".mur.zip";
@@ -38,52 +47,40 @@ pub const ARTIFACT_FILE_SUFFIX: &str = ".mur.zip";
 /// semver-compatible version the host provides, so they never decide whether a version fits.
 pub const MURMUR_INTERFACE_PREFIX: &str = "murmur:";
 
-/// One source's index: [`Self::artifacts`] sorted by name, each artifact's versions newest first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// An index: [`Self::artifacts`] unique by scope and name. A source's own index holds one scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactIndex {
-    pub schema_version: u64,
-    /// The scope every artifact in the index is named under.
-    pub scope: String,
     pub artifacts: Vec<IndexedArtifact>,
 }
 
 /// One artifact. The artifact-level fields describe its newest version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedArtifact {
+    pub scope: String,
     /// The bare name, as packed in `murmur.yaml`.
     pub name: String,
     /// The packed `runtime:` role (`tool`, `hook`, `driver`, `skill`, …).
-    pub runtime: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub kind: String,
+    /// The first sentence of the packed `description:`; empty when it has none. Plain text
+    /// written by the artifact's author.
+    pub description: String,
     pub tags: Vec<String>,
-    /// Newest first by semver precedence.
+    /// Newest first by semver precedence; never empty. The first is written inline in the
+    /// artifact's entry, the rest under `previous_versions`.
     pub versions: Vec<IndexedVersion>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedVersion {
     pub version: String,
-    /// The release tag whose assets hold [`Self::assets`].
+    /// The release tag whose assets hold the payload, [`asset_file_name`] of the name and version.
     pub release: String,
-    /// The WIT level the version was built at: the label its files pack in `murmur-build.json`,
-    /// else the newest level its `interfaces` fit. `mur index --merge` keeps the earlier index's
-    /// value for unchanged assets.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub built_at_level: Option<u64>,
-    /// Every `murmur:` interface the version's component exports or imports, sorted and
-    /// deduplicated across its assets.
-    pub interfaces: Vec<String>,
-    /// Sorted by file name.
-    pub assets: Vec<IndexedAsset>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct IndexedAsset {
-    /// `<name>-<version>.mur.zip`.
-    pub file: String,
-    /// [`sha256_hex`] of the file's bytes.
+    /// [`sha256_hex`] of the payload's bytes.
     pub sha256: String,
+    /// The `murmur:` interfaces the version's component exports, sorted and unique.
+    pub exports: Vec<String>,
+    /// The `murmur:` interfaces the version's component imports, sorted and unique.
+    pub imports: Vec<String>,
 }
 
 /// Why a JSON document is not an index this reader accepts.
@@ -91,12 +88,13 @@ pub struct IndexedAsset {
 pub enum ArtifactIndexError {
     #[error("is not valid JSON: {0}")]
     Malformed(String),
-    #[error("is a schema 1 index")]
-    Schema1,
-    #[error("has schema_version {0}, and this mur reads only schema 2")]
+    /// The document carries `schema_version`, the key of the formats before this one.
+    #[error("is a schema_version {0} index, and this mur reads only the schema 1 index")]
+    Superseded(String),
+    #[error("has schema {0}, and this mur reads only schema 1")]
     UnsupportedSchema(String),
-    /// `at` locates the offending value, e.g. `artifacts[2].versions[0].assets`.
-    #[error("is not a valid schema 2 index: {at} {reason}")]
+    /// `at` locates the offending value, e.g. `artifacts[2].previous_versions[0].sha256`.
+    #[error("is not a valid schema 1 index: {at} {reason}")]
     Invalid { at: String, reason: String },
 }
 
@@ -120,7 +118,7 @@ pub enum IndexBuildError {
         release: String,
         reason: &'static str,
     },
-    #[error("the index being merged has scope '{previous}', and these files are indexed for scope '{scope}'")]
+    #[error("the index being merged lists scope '{previous}', and these files are indexed for scope '{scope}'")]
     ScopeMismatch { previous: String, scope: String },
 }
 
@@ -129,30 +127,32 @@ pub enum IndexBuildError {
 pub struct MergeReport {
     /// Versions only the earlier index holds, carried over verbatim.
     pub kept: usize,
-    /// Versions both hold whose asset files or digests differ, written from the new files.
+    /// Versions both hold whose payload digests differ, written from the new files.
     pub replaced: usize,
 }
 
 impl ArtifactIndex {
-    /// Read an index, checking `schema_version` before anything else, then every constraint of
-    /// the schema 2 format: part-rule names and scope, unique sorted artifacts, versions that
-    /// parse as semver newest first, `murmur:`-only sorted interfaces, and assets whose file
-    /// names agree with their artifact and version. Keys the format does not define
-    /// are ignored.
+    /// Read an index, checking `schema` before anything else, then every constraint of the
+    /// format: part-rule scopes and names, artifacts unique by scope and name, versions that parse
+    /// as semver newest first, release tags, and 64-character lowercase digests. Keys the format
+    /// does not define are ignored.
     pub fn from_json(text: &str) -> Result<Self, ArtifactIndexError> {
         let value: Value = serde_json::from_str(text)
             .map_err(|error| ArtifactIndexError::Malformed(error.to_string()))?;
         let root = value
             .as_object()
             .ok_or_else(|| invalid("the document", "is not a JSON object"))?;
-        match root.get("schema_version") {
-            Some(Value::Number(n)) if n.as_u64() == Some(ARTIFACT_INDEX_SCHEMA_VERSION) => {}
-            Some(Value::Number(n)) if n.as_u64() == Some(1) => {
-                return Err(ArtifactIndexError::Schema1)
-            }
-            Some(Value::String(s)) if s == "1" => return Err(ArtifactIndexError::Schema1),
+        if let Some(old) = root.get("schema_version") {
+            let shown = match old {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            return Err(ArtifactIndexError::Superseded(shown));
+        }
+        match root.get("schema") {
+            Some(Value::Number(n)) if n.as_u64() == Some(ARTIFACT_INDEX_SCHEMA) => {}
             Some(other) => return Err(ArtifactIndexError::UnsupportedSchema(other.to_string())),
-            None => return Err(invalid("schema_version", "is missing")),
+            None => return Err(invalid("schema", "is missing")),
         }
         read_index(root)
     }
@@ -160,7 +160,11 @@ impl ArtifactIndex {
     /// The index as `serde_json` pretty JSON with one trailing newline.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut text = serde_json::to_string_pretty(self)
+        let wire = WireIndex {
+            schema: ARTIFACT_INDEX_SCHEMA,
+            artifacts: self.artifacts.iter().map(WireArtifact::of).collect(),
+        };
+        let mut text = serde_json::to_string_pretty(&wire)
             .unwrap_or_else(|error| unreachable!("an index always serializes: {error}"));
         text.push('\n');
         text
@@ -171,9 +175,33 @@ impl ArtifactIndex {
     pub fn version_count(&self) -> usize {
         self.artifacts.iter().map(|a| a.versions.len()).sum()
     }
+
+    /// The artifact listed as `scope`/`name`.
+    #[must_use]
+    pub fn artifact(&self, scope: &str, name: &str) -> Option<&IndexedArtifact> {
+        self.artifacts
+            .iter()
+            .find(|artifact| artifact.scope == scope && artifact.name == name)
+    }
+
+    /// The first scope the index lists other than `scope`, if any. A source's own index lists
+    /// only the scope the source serves.
+    #[must_use]
+    pub fn foreign_scope(&self, scope: &str) -> Option<&str> {
+        self.artifacts
+            .iter()
+            .map(|artifact| artifact.scope.as_str())
+            .find(|listed| *listed != scope)
+    }
 }
 
 impl IndexedArtifact {
+    /// `<scope>/<name>`, the name `mur install` takes.
+    #[must_use]
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.scope, self.name)
+    }
+
     /// The newest version [`version_fit`] accepts for `level`.
     #[must_use]
     pub fn newest_fitting(&self, level: &WitLevel) -> Option<&IndexedVersion> {
@@ -181,23 +209,85 @@ impl IndexedArtifact {
             .iter()
             .find(|version| version_fit(&FitSubject::indexed(version), level) == VersionFit::Fits)
     }
+
+    /// The release asset holding `version`'s payload: [`asset_file_name`] of this artifact's name
+    /// and the version.
+    #[must_use]
+    pub fn asset_file(&self, version: &IndexedVersion) -> String {
+        asset_file_name(&self.name, &version.version)
+    }
 }
 
-/// The built-at level of an index version that packs no label: the newest of `levels` its
-/// `interfaces` fit, `None` when they fit none.
-#[must_use]
-pub fn derived_built_at_level(interfaces: &[String], levels: &[WitLevel]) -> Option<u64> {
-    let contracts = WitContracts {
-        exports: Vec::new(),
-        imports: interfaces.to_vec(),
-    };
-    newest_fitting_level(&contracts, levels)
+/// The written shape of an index.
+#[derive(Serialize)]
+struct WireIndex<'a> {
+    schema: u64,
+    artifacts: Vec<WireArtifact<'a>>,
 }
 
-/// The `murmur:` names among `contracts`' exports and imports, sorted and deduplicated.
+/// One artifact as written: the newest version's fields inline.
+#[derive(Serialize)]
+struct WireArtifact<'a> {
+    scope: &'a str,
+    name: &'a str,
+    kind: &'a str,
+    description: &'a str,
+    tags: &'a [String],
+    #[serde(flatten)]
+    newest: WireVersion<'a>,
+    previous_versions: Vec<WireVersion<'a>>,
+}
+
+#[derive(Serialize)]
+struct WireVersion<'a> {
+    version: &'a str,
+    release: &'a str,
+    sha256: &'a str,
+    exports: &'a [String],
+    imports: &'a [String],
+}
+
+impl<'a> WireArtifact<'a> {
+    fn of(artifact: &'a IndexedArtifact) -> Self {
+        let (newest, previous) = artifact
+            .versions
+            .split_first()
+            .unwrap_or_else(|| unreachable!("an indexed artifact always has a version"));
+        Self {
+            scope: &artifact.scope,
+            name: &artifact.name,
+            kind: &artifact.kind,
+            description: &artifact.description,
+            tags: &artifact.tags,
+            newest: WireVersion::of(newest),
+            previous_versions: previous.iter().map(WireVersion::of).collect(),
+        }
+    }
+}
+
+impl<'a> WireVersion<'a> {
+    fn of(version: &'a IndexedVersion) -> Self {
+        Self {
+            version: &version.version,
+            release: &version.release,
+            sha256: &version.sha256,
+            exports: &version.exports,
+            imports: &version.imports,
+        }
+    }
+}
+
+/// The `murmur:` names among `names`, sorted and deduplicated.
 #[must_use]
-pub fn murmur_interfaces(contracts: &WitContracts) -> Vec<String> {
-    contracts.matching_prefix(MURMUR_INTERFACE_PREFIX)
+pub fn murmur_interfaces(names: &[String]) -> Vec<String> {
+    let mut matching: Vec<String> = names
+        .iter()
+        .filter(|name| name.starts_with(MURMUR_INTERFACE_PREFIX))
+        .cloned()
+        .collect();
+    matching.sort();
+    matching.dedup();
+    matching
 }
 
 /// Why `scope` cannot head an index, if it cannot: it must pass the part rule and must not be
@@ -299,33 +389,27 @@ pub fn derived_tags(runtime: &str, name: &str) -> Vec<String> {
 
 /// One `.mur.zip` file read for indexing.
 struct ScannedFile {
-    file: String,
     name: String,
     version: String,
-    runtime: String,
+    kind: String,
     sha256: String,
-    interfaces: Vec<String>,
+    exports: Vec<String>,
+    imports: Vec<String>,
     description: Option<String>,
-    built_at_level: Option<u64>,
 }
 
-/// Index every `.mur.zip` regular file directly inside `dir`, recording `release` on every
-/// version. Every other entry is ignored.
+/// Index every `.mur.zip` regular file directly inside `dir` under `scope`, recording `release`
+/// on every version. Every other entry is ignored.
 ///
-/// Each version is one file, `<name>-<version>.mur.zip`. Its `built_at_level` is the label the
-/// file packs in `murmur-build.json`; a file that packs none gets the newest of `levels` its
-/// `interfaces` fit, and none when they fit no level.
-///
-/// Refuses the whole directory when any one file cannot be indexed (unreadable, no packed
-/// `murmur.yaml`, a malformed packed `murmur-build.json`, a name or version the registry would
-/// refuse, a file name that is not `<name>-<version>.mur.zip` for its packed name and version),
-/// or when `dir` holds no such file. The result depends only on the files' names and bytes and on
-/// `levels`, never on directory order or file times.
+/// Each version is one file, `<name>-<version>.mur.zip`. Refuses the whole directory when any one
+/// file cannot be indexed (unreadable, no packed `murmur.yaml`, a name or version the registry
+/// would refuse, a file name that is not `<name>-<version>.mur.zip` for its packed name and
+/// version), or when `dir` holds no such file. The result depends only on the files' names and
+/// bytes, never on directory order or file times.
 pub fn index_directory(
     dir: &Path,
     scope: &str,
     release: &str,
-    levels: &[WitLevel],
 ) -> Result<ArtifactIndex, IndexBuildError> {
     if let Some(reason) = index_scope_error(scope) {
         return Err(IndexBuildError::InvalidScope {
@@ -380,33 +464,27 @@ pub fn index_directory(
             let mut versions: Vec<(String, ScannedFile)> = versions.into_iter().collect();
             versions.sort_by(|(a, _), (b, _)| compare_versions(b, a));
             let newest = &versions[0].1;
-            let runtime = newest.runtime.clone();
-            let description = newest.description.as_deref().and_then(description_summary);
-            let tags = derived_tags(&runtime, &name);
+            let kind = newest.kind.clone();
+            let description = newest
+                .description
+                .as_deref()
+                .and_then(description_summary)
+                .unwrap_or_default();
+            let tags = derived_tags(&kind, &name);
             let versions = versions
                 .into_iter()
-                .map(|(version, file)| {
-                    let mut interfaces = file.interfaces;
-                    interfaces.sort();
-                    interfaces.dedup();
-                    let built_at_level = file
-                        .built_at_level
-                        .or_else(|| derived_built_at_level(&interfaces, levels));
-                    IndexedVersion {
-                        version,
-                        release: release.to_string(),
-                        built_at_level,
-                        interfaces,
-                        assets: vec![IndexedAsset {
-                            file: file.file,
-                            sha256: file.sha256,
-                        }],
-                    }
+                .map(|(version, file)| IndexedVersion {
+                    version,
+                    release: release.to_string(),
+                    sha256: file.sha256,
+                    exports: file.exports,
+                    imports: file.imports,
                 })
                 .collect();
             IndexedArtifact {
+                scope: scope.to_string(),
                 name,
-                runtime,
+                kind,
                 description,
                 tags,
                 versions,
@@ -414,11 +492,7 @@ pub fn index_directory(
         })
         .collect();
 
-    Ok(ArtifactIndex {
-        schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
-        scope: scope.to_string(),
-        artifacts,
-    })
+    Ok(ArtifactIndex { artifacts })
 }
 
 fn scan_file(dir: &Path, file: String) -> Result<ScannedFile, IndexBuildError> {
@@ -462,53 +536,45 @@ fn scan_file(dir: &Path, file: String) -> Result<ScannedFile, IndexBuildError> {
         )));
     }
 
-    let packaging = manifest.registry_runtime();
-
     // Only a wasm payload carries a component; a static one declares no interface.
-    let interfaces = match packaging {
-        RuntimeType::Wasm => read_component_contracts(&bytes)
-            .map(|contracts| murmur_interfaces(&contracts))
-            .map_err(|error| {
-                refuse(format!(
-                    "its wasm payload cannot be read as a component: {error}"
-                ))
-            })?,
-        RuntimeType::Static => Vec::new(),
+    let contracts = match manifest.registry_runtime() {
+        RuntimeType::Wasm => read_component_contracts(&bytes).map_err(|error| {
+            refuse(format!(
+                "its wasm payload cannot be read as a component: {error}"
+            ))
+        })?,
+        RuntimeType::Static => Default::default(),
     };
-    let built_at_level = build_info_from_artifact_bytes(&bytes)
-        .map_err(|error| refuse(format!("its packed {BUILD_INFO_FILE} {error}")))?
-        .map(|info| info.built_at_level);
 
     Ok(ScannedFile {
         sha256: sha256_hex(&bytes),
-        file,
         name,
         version,
-        runtime: manifest.runtime,
-        interfaces,
+        kind: manifest.runtime,
+        exports: murmur_interfaces(&contracts.exports),
+        imports: murmur_interfaces(&contracts.imports),
         description: manifest.description,
-        built_at_level,
     })
 }
 
-/// Merge `fresh`, indexed from a release's files, over `previous`, an earlier index of the same
-/// scope.
+/// Merge `fresh`, indexed from a release's files, over `previous`, an earlier index, both of
+/// `scope`.
 ///
-/// Every version `fresh` holds is taken from it. A version both hold with the same assets keeps
-/// `previous`'s `built_at_level` when it has one; one whose assets differ is counted as replaced.
-/// Every other version is kept verbatim, except that one with no `built_at_level` gets the newest
-/// of `levels` its `interfaces` fit. An artifact's own fields come from whichever index holds its
-/// newest version, `fresh` on a tie.
+/// Every version `fresh` holds is taken from it; one `previous` also holds with another digest is
+/// counted as replaced. Every other version is kept verbatim. An artifact's own fields come from
+/// whichever index holds its newest version, `fresh` on a tie.
 pub fn merge_indexes(
+    scope: &str,
     fresh: ArtifactIndex,
     previous: ArtifactIndex,
-    levels: &[WitLevel],
 ) -> Result<(ArtifactIndex, MergeReport), IndexBuildError> {
-    if fresh.scope != previous.scope {
-        return Err(IndexBuildError::ScopeMismatch {
-            previous: previous.scope,
-            scope: fresh.scope,
-        });
+    for index in [&fresh, &previous] {
+        if let Some(listed) = index.foreign_scope(scope) {
+            return Err(IndexBuildError::ScopeMismatch {
+                previous: listed.to_string(),
+                scope: scope.to_string(),
+            });
+        }
     }
 
     let mut report = MergeReport::default();
@@ -527,23 +593,17 @@ pub fn merge_indexes(
         let old_is_newer =
             compare_versions(&old.versions[0].version, &artifact.versions[0].version)
                 == Ordering::Greater;
-        for old_version in old.versions.iter() {
+        for old_version in &old.versions {
             match artifact
                 .versions
-                .iter_mut()
+                .iter()
                 .find(|version| version.version == old_version.version)
             {
-                Some(version) if version.assets == old_version.assets => {
-                    if old_version.built_at_level.is_some() {
-                        version.built_at_level = old_version.built_at_level;
-                    }
-                }
+                Some(version) if version.sha256 == old_version.sha256 => {}
                 Some(_) => report.replaced += 1,
                 None => {
                     report.kept += 1;
-                    artifact
-                        .versions
-                        .push(kept_version(old_version.clone(), levels));
+                    artifact.versions.push(old_version.clone());
                 }
             }
         }
@@ -551,39 +611,23 @@ pub fn merge_indexes(
             .versions
             .sort_by(|a, b| compare_versions(&b.version, &a.version));
         if old_is_newer {
-            artifact.runtime = old.runtime;
+            artifact.kind = old.kind;
             artifact.description = old.description;
             artifact.tags = old.tags;
         }
         merged.insert(artifact.name.clone(), artifact);
     }
-    for (name, mut artifact) in earlier {
+    for (name, artifact) in earlier {
         report.kept += artifact.versions.len();
-        artifact.versions = artifact
-            .versions
-            .into_iter()
-            .map(|version| kept_version(version, levels))
-            .collect();
         merged.insert(name, artifact);
     }
 
     Ok((
         ArtifactIndex {
-            schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
-            scope: fresh.scope,
             artifacts: merged.into_values().collect(),
         },
         report,
     ))
-}
-
-/// A version carried over from an earlier index, given the derived built-at level when it records
-/// none.
-fn kept_version(mut version: IndexedVersion, levels: &[WitLevel]) -> IndexedVersion {
-    if version.built_at_level.is_none() {
-        version.built_at_level = derived_built_at_level(&version.interfaces, levels);
-    }
-    version
 }
 
 /// Semver precedence, then build metadata, so two distinct versions never compare equal. A
@@ -644,16 +688,6 @@ fn required_string(
     string(required(obj, at, key)?, &child(at, key))
 }
 
-fn optional_string(
-    obj: &Map<String, Value>,
-    at: &str,
-    key: &str,
-) -> Result<Option<String>, ArtifactIndexError> {
-    obj.get(key)
-        .map(|value| string(value, &child(at, key)))
-        .transpose()
-}
-
 fn required_array<'a>(
     obj: &'a Map<String, Value>,
     at: &str,
@@ -683,49 +717,40 @@ fn string_array(
 }
 
 fn read_index(root: &Map<String, Value>) -> Result<ArtifactIndex, ArtifactIndexError> {
-    let scope = required_string(root, "", "scope")?;
-    if let Some(reason) = index_scope_error(&scope) {
-        return Err(invalid("scope", format!("'{scope}' {reason}")));
-    }
     let mut artifacts: Vec<IndexedArtifact> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for (i, value) in required_array(root, "", "artifacts")?.iter().enumerate() {
         let at = format!("artifacts[{i}]");
         let artifact = read_artifact(value, &at)?;
-        if let Some(prev) = artifacts.last() {
-            if prev.name.as_bytes() >= artifact.name.as_bytes() {
-                return Err(invalid(
-                    child(&at, "name"),
-                    format!(
-                        "'{}' does not sort after '{}'; artifacts are sorted by name and names are \
-                         unique",
-                        artifact.name, prev.name
-                    ),
-                ));
-            }
+        if !seen.insert((artifact.scope.clone(), artifact.name.clone())) {
+            return Err(invalid(
+                child(&at, "name"),
+                format!(
+                    "repeats '{}'; an index lists each artifact once",
+                    artifact.full_name()
+                ),
+            ));
         }
         artifacts.push(artifact);
     }
-    Ok(ArtifactIndex {
-        schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
-        scope,
-        artifacts,
-    })
+    Ok(ArtifactIndex { artifacts })
 }
 
 fn read_artifact(value: &Value, at: &str) -> Result<IndexedArtifact, ArtifactIndexError> {
     let obj = object(value, at)?;
+    let scope = required_string(obj, at, "scope")?;
+    if let Some(reason) = index_scope_error(&scope) {
+        return Err(invalid(child(at, "scope"), format!("'{scope}' {reason}")));
+    }
     let name = required_string(obj, at, "name")?;
     if let Some(reason) = artifact_name_format_error(&name) {
         return Err(invalid(child(at, "name"), format!("'{name}' {reason}")));
     }
-    let runtime = required_string(obj, at, "runtime")?;
-    if runtime.is_empty() {
-        return Err(invalid(child(at, "runtime"), "is empty"));
+    let kind = required_string(obj, at, "kind")?;
+    if kind.is_empty() {
+        return Err(invalid(child(at, "kind"), "is empty"));
     }
-    let description = optional_string(obj, at, "description")?;
-    if description.as_deref() == Some("") {
-        return Err(invalid(child(at, "description"), "is empty"));
-    }
+    let description = required_string(obj, at, "description")?;
     let tags = string_array(obj, at, "tags")?;
     for (i, tag) in tags.iter().enumerate() {
         if tags[..i].contains(tag) {
@@ -736,39 +761,37 @@ fn read_artifact(value: &Value, at: &str) -> Result<IndexedArtifact, ArtifactInd
         }
     }
 
-    let values = required_array(obj, at, "versions")?;
-    if values.is_empty() {
-        return Err(invalid(child(at, "versions"), "is empty"));
-    }
-    let mut versions: Vec<IndexedVersion> = Vec::new();
-    for (j, value) in values.iter().enumerate() {
-        let at = format!("{at}.versions[{j}]");
-        let version = read_version(value, &at, &name)?;
-        if let Some(prev) = versions.last() {
-            if compare_versions(&prev.version, &version.version) != Ordering::Greater {
-                return Err(invalid(
-                    child(&at, "version"),
-                    format!(
-                        "'{}' is not older than '{}'; versions are unique and newest first",
-                        version.version, prev.version
-                    ),
-                ));
-            }
+    let mut versions = vec![read_version(obj, at)?];
+    for (j, value) in required_array(obj, at, "previous_versions")?
+        .iter()
+        .enumerate()
+    {
+        let at = format!("{at}.previous_versions[{j}]");
+        let version = read_version(object(value, &at)?, &at)?;
+        let newer = versions.last().map(|v| v.version.as_str()).unwrap_or("");
+        if compare_versions(newer, &version.version) != Ordering::Greater {
+            return Err(invalid(
+                child(&at, "version"),
+                format!(
+                    "'{}' is not older than '{newer}'; versions are unique and newest first",
+                    version.version
+                ),
+            ));
         }
         versions.push(version);
     }
 
     Ok(IndexedArtifact {
+        scope,
         name,
-        runtime,
+        kind,
         description,
         tags,
         versions,
     })
 }
 
-fn read_version(value: &Value, at: &str, name: &str) -> Result<IndexedVersion, ArtifactIndexError> {
-    let obj = object(value, at)?;
+fn read_version(obj: &Map<String, Value>, at: &str) -> Result<IndexedVersion, ArtifactIndexError> {
     let version = required_string(obj, at, "version")?;
     if is_reserved_version(&version) {
         return Err(invalid(
@@ -786,88 +809,6 @@ fn read_version(value: &Value, at: &str, name: &str) -> Result<IndexedVersion, A
     if let Some(reason) = release_tag_error(&release) {
         return Err(invalid(child(at, "release"), reason));
     }
-    let built_at_level = match obj.get("built_at_level") {
-        None => None,
-        Some(value) => Some(value.as_u64().ok_or_else(|| {
-            invalid(child(at, "built_at_level"), "is not a non-negative integer")
-        })?),
-    };
-
-    let interfaces = string_array(obj, at, "interfaces")?;
-    for (i, interface) in interfaces.iter().enumerate() {
-        let at = format!("{at}.interfaces[{i}]");
-        if !interface.starts_with(MURMUR_INTERFACE_PREFIX) {
-            return Err(invalid(
-                at,
-                format!("'{interface}' is not a {MURMUR_INTERFACE_PREFIX} interface"),
-            ));
-        }
-        if i > 0 && interfaces[i - 1] >= *interface {
-            return Err(invalid(
-                at,
-                format!(
-                    "'{interface}' does not sort after '{}'; interfaces are sorted and unique",
-                    interfaces[i - 1]
-                ),
-            ));
-        }
-    }
-
-    let values = required_array(obj, at, "assets")?;
-    if values.is_empty() {
-        return Err(invalid(child(at, "assets"), "is empty"));
-    }
-    let mut assets: Vec<IndexedAsset> = Vec::new();
-    for (k, value) in values.iter().enumerate() {
-        let at = format!("{at}.assets[{k}]");
-        let asset = read_asset(value, &at, name, &version)?;
-        if let Some(prev) = assets.last() {
-            if prev.file >= asset.file {
-                return Err(invalid(
-                    child(&at, "file"),
-                    format!(
-                        "'{}' does not sort after '{}'; assets are sorted by file and unique",
-                        asset.file, prev.file
-                    ),
-                ));
-            }
-        }
-        assets.push(asset);
-    }
-
-    Ok(IndexedVersion {
-        version,
-        release,
-        built_at_level,
-        interfaces,
-        assets,
-    })
-}
-
-fn read_asset(
-    value: &Value,
-    at: &str,
-    name: &str,
-    version: &str,
-) -> Result<IndexedAsset, ArtifactIndexError> {
-    let obj = object(value, at)?;
-    let file = required_string(obj, at, "file")?;
-    // An index an older `mur index` wrote may carry a `platform` key on a native tool's asset,
-    // whose file name then ends `-<platform>.mur.zip`. Such an asset is read so an install
-    // fetches it and refuses its native payload by name.
-    let tagged = optional_string(obj, at, "platform")?.is_some();
-    let expected = asset_file_name(name, version);
-    let stem = format!("{}-", payload_stem(name, version));
-    let tagged_name = tagged
-        && file
-            .strip_prefix(&stem)
-            .is_some_and(|tail| tail.ends_with(ARTIFACT_FILE_SUFFIX));
-    if file != expected && !tagged_name {
-        return Err(invalid(
-            child(at, "file"),
-            format!("'{file}' is not '{expected}', the file name of this artifact and version"),
-        ));
-    }
     let sha256 = required_string(obj, at, "sha256")?;
     if sha256.len() != 64
         || !sha256
@@ -879,7 +820,35 @@ fn read_asset(
             "is not 64 lowercase hexadecimal characters",
         ));
     }
-    Ok(IndexedAsset { file, sha256 })
+    Ok(IndexedVersion {
+        version,
+        release,
+        sha256,
+        exports: interface_array(obj, at, "exports")?,
+        imports: interface_array(obj, at, "imports")?,
+    })
+}
+
+/// A list of `murmur:` interface names, each named once.
+fn interface_array(
+    obj: &Map<String, Value>,
+    at: &str,
+    key: &str,
+) -> Result<Vec<String>, ArtifactIndexError> {
+    let names = string_array(obj, at, key)?;
+    for (i, name) in names.iter().enumerate() {
+        let at = format!("{at}.{key}[{i}]");
+        if !name.starts_with(MURMUR_INTERFACE_PREFIX) {
+            return Err(invalid(
+                at,
+                format!("'{name}' is not a {MURMUR_INTERFACE_PREFIX} interface"),
+            ));
+        }
+        if names[..i].contains(name) {
+            return Err(invalid(at, format!("repeats '{name}'")));
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -890,20 +859,13 @@ mod tests {
 
     use super::*;
 
-    fn levels() -> Vec<WitLevel> {
-        crate::parse_wit_levels("1 murmur:hook@0.9.0\n1 murmur:tool@0.1.0\n").unwrap()
-    }
-
     fn served() -> WitLevel {
-        levels().remove(0)
+        crate::parse_wit_levels("1 murmur:hook@0.9.0\n1 murmur:tool@0.1.0\n")
+            .unwrap()
+            .remove(0)
     }
 
     fn payload(manifest: &str, component: Option<&str>) -> Vec<u8> {
-        labelled(manifest, component, None)
-    }
-
-    /// A payload that also packs `label` as its `murmur-build.json`.
-    fn labelled(manifest: &str, component: Option<&str>, label: Option<&str>) -> Vec<u8> {
         let mut buf = Vec::new();
         {
             let mut zip = ZipWriter::new(Cursor::new(&mut buf));
@@ -915,60 +877,59 @@ mod tests {
                     .unwrap();
                 zip.write_all(&wat::parse_str(wat).unwrap()).unwrap();
             }
-            if let Some(label) = label {
-                zip.start_file(BUILD_INFO_FILE, SimpleFileOptions::default())
-                    .unwrap();
-                zip.write_all(label.as_bytes()).unwrap();
-            }
             zip.finish().unwrap();
         }
         buf
     }
 
-    fn importing(names: &[&str]) -> String {
-        let imports: String = names
+    /// A component importing each of `imports` and exporting each of `exports` as an instance.
+    fn component(imports: &[&str], exports: &[&str]) -> String {
+        let imports: String = imports
             .iter()
             .map(|name| format!("(import \"{name}\" (instance))"))
             .collect();
-        format!("(component {imports})")
+        let exports: String = exports
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("(instance $e{i}) (export \"{name}\" (instance $e{i}))"))
+            .collect();
+        format!("(component {imports} {exports})")
     }
 
     fn sha(fill: char) -> String {
         fill.to_string().repeat(64)
     }
 
-    fn version(version: &str, release: &str, assets: &[(&str, char)]) -> IndexedVersion {
+    fn version(version: &str, release: &str, fill: char) -> IndexedVersion {
         IndexedVersion {
             version: version.to_string(),
             release: release.to_string(),
-            built_at_level: None,
-            interfaces: vec![],
-            assets: assets
-                .iter()
-                .map(|(file, fill)| IndexedAsset {
-                    file: (*file).to_string(),
-                    sha256: sha(*fill),
-                })
-                .collect(),
+            sha256: sha(fill),
+            exports: vec![],
+            imports: vec![],
         }
     }
 
     fn artifact(name: &str, versions: Vec<IndexedVersion>) -> IndexedArtifact {
         IndexedArtifact {
+            scope: "ana".to_string(),
             name: name.to_string(),
-            runtime: "tool".to_string(),
-            description: None,
+            kind: "tool".to_string(),
+            description: String::new(),
             tags: derived_tags("tool", name),
             versions,
         }
     }
 
     fn index(artifacts: Vec<IndexedArtifact>) -> ArtifactIndex {
-        ArtifactIndex {
-            schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
-            scope: "ana".to_string(),
-            artifacts,
-        }
+        ArtifactIndex { artifacts }
+    }
+
+    fn two_versions() -> ArtifactIndex {
+        index(vec![artifact(
+            "tool-x",
+            vec![version("0.2.0", "v2", 'a'), version("0.1.0", "v1", 'b')],
+        )])
     }
 
     #[test]
@@ -1012,23 +973,23 @@ mod tests {
     }
 
     #[test]
-    fn schema_1_is_named_whether_a_string_or_a_number() {
-        for text in [
-            r#"{"schema_version":"1","updated_at":"x","artifacts":[]}"#,
-            r#"{"schema_version":1,"artifacts":[]}"#,
+    fn a_schema_version_document_is_named_as_an_earlier_format() {
+        for (text, shown) in [
+            (r#"{"schema_version":"1","artifacts":[]}"#, "1"),
+            (r#"{"schema_version":2,"scope":"ana","artifacts":[]}"#, "2"),
         ] {
             assert_eq!(
                 ArtifactIndex::from_json(text),
-                Err(ArtifactIndexError::Schema1)
+                Err(ArtifactIndexError::Superseded(shown.to_string()))
             );
         }
         assert_eq!(
-            ArtifactIndex::from_json(r#"{"schema_version":99}"#),
-            Err(ArtifactIndexError::UnsupportedSchema("99".to_string()))
+            ArtifactIndex::from_json(r#"{"schema":2,"artifacts":[]}"#),
+            Err(ArtifactIndexError::UnsupportedSchema("2".to_string()))
         );
         assert_eq!(
-            ArtifactIndex::from_json(r#"{"schema_version":"2"}"#),
-            Err(ArtifactIndexError::UnsupportedSchema("\"2\"".to_string()))
+            ArtifactIndex::from_json(r#"{"artifacts":[]}"#),
+            Err(invalid("schema", "is missing"))
         );
         assert!(matches!(
             ArtifactIndex::from_json("{not json"),
@@ -1037,100 +998,124 @@ mod tests {
     }
 
     #[test]
-    fn a_written_index_reads_back_equal() {
-        let mut v = version("0.1.0", "v0.1.0", &[("tool-x-0.1.0.mur.zip", 'a')]);
-        v.built_at_level = Some(1);
-        v.interfaces = vec!["murmur:tool/run@0.1.0".to_string()];
-        let written = index(vec![artifact(
-            "tool-x",
-            vec![
-                version("0.2.0", "v0.2.0", &[("tool-x-0.2.0.mur.zip", 'b')]),
-                v,
-            ],
-        )]);
+    fn a_written_index_reads_back_equal_with_the_newest_version_inline() {
+        let mut written = two_versions();
+        written.artifacts[0].versions[1].imports = vec!["murmur:tool/run@0.1.0".to_string()];
+        written.artifacts[0].description = "Does x.".to_string();
         let text = written.to_json();
         assert!(text.ends_with("}\n") && !text.ends_with("\n\n"));
-        assert!(!text.contains("\"platform\""), "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["artifacts"][0]["version"], "0.2.0");
+        assert_eq!(
+            value["artifacts"][0]["previous_versions"][0]["version"],
+            "0.1.0"
+        );
         assert_eq!(ArtifactIndex::from_json(&text).unwrap(), written);
     }
 
     #[test]
+    fn a_map_facts_file_reads_ignoring_the_crawl_fields() {
+        let text = r#"{
+          "schema": 1,
+          "generated_at": "2026-12-02T05:00:29.422Z",
+          "artifacts": [{
+            "id": "ana/tool-x", "name": "tool-x", "scope": "ana", "owner_id": 7, "kind": "tool",
+            "version": "0.2.0", "description": "Does x.", "tags": ["x"],
+            "sha256": "dfae34c9766609476ec8260f2159157fa262cf3af911a90e3751703ae158b2d7",
+            "exports": ["murmur:tool/run@0.2.0"], "imports": [], "grants": [],
+            "file_url": "https://github.com/ana/murmur-artifacts/releases/download/v2/tool-x-0.2.0.mur.zip",
+            "source_repo": "ana/murmur-artifacts", "release": "v2",
+            "published_at": "2026-11-13T00:04:57Z", "immutable": true, "attested": true,
+            "previous_versions": [{
+              "version": "0.1.0",
+              "sha256": "be94f88da990515f6b63164a797d97e8bd7aa3888e76f3abc25affc800cf60dc",
+              "exports": ["murmur:tool/run@0.1.0"], "imports": [],
+              "file_url": "https://github.com/ana/murmur-artifacts/releases/download/v1/tool-x-0.1.0.mur.zip",
+              "release": "v1", "published_at": "2026-11-11T23:27:32Z",
+              "immutable": false, "attested": false
+            }]
+          }]
+        }"#;
+        let read = ArtifactIndex::from_json(text).unwrap();
+        let artifact = read.artifact("ana", "tool-x").unwrap();
+        assert_eq!(artifact.full_name(), "ana/tool-x");
+        assert_eq!(artifact.versions.len(), 2);
+        assert_eq!(artifact.versions[1].exports, ["murmur:tool/run@0.1.0"]);
+        assert_eq!(
+            artifact.asset_file(&artifact.versions[1]),
+            "tool-x-0.1.0.mur.zip"
+        );
+        assert_eq!(read.foreign_scope("ana"), None);
+        assert_eq!(read.foreign_scope("bob"), Some("ana"));
+    }
+
+    #[test]
     fn invalid_structure_names_the_json_location() {
-        let mut value: Value = serde_json::from_str(
-            &index(vec![artifact(
-                "tool-x",
-                vec![version("0.1.0", "v1", &[("tool-x-0.1.0.mur.zip", 'a')])],
-            )])
-            .to_json(),
-        )
-        .unwrap();
-        value["artifacts"][0]["versions"][0]
+        let mut value: Value = serde_json::from_str(&two_versions().to_json()).unwrap();
+        value["artifacts"][0]["previous_versions"][0]
             .as_object_mut()
             .unwrap()
-            .remove("assets");
+            .remove("imports");
         let err = ArtifactIndex::from_json(&value.to_string()).unwrap_err();
         assert_eq!(
             err,
-            invalid("artifacts[0].versions[0].assets", "is missing"),
+            invalid("artifacts[0].previous_versions[0].imports", "is missing"),
             "{err}"
         );
     }
 
     #[test]
     fn the_reader_refuses_what_the_format_forbids() {
-        let good = index(vec![artifact(
-            "tool-x",
-            vec![
-                version("0.2.0", "v1", &[("tool-x-0.2.0.mur.zip", 'a')]),
-                version("0.1.0", "v1", &[("tool-x-0.1.0.mur.zip", 'a')]),
-            ],
-        )]);
         type Mutation = Box<dyn Fn(&mut Value)>;
         let cases: Vec<(&str, Mutation)> = vec![
-            ("scope", Box::new(|v| v["scope"] = "local".into())),
-            ("scope", Box::new(|v| v["scope"] = "Ana".into())),
             (
-                "artifacts[0].versions[1].version",
+                "artifacts[0].scope",
+                Box::new(|v| v["artifacts"][0]["scope"] = "local".into()),
+            ),
+            (
+                "artifacts[0].scope",
+                Box::new(|v| v["artifacts"][0]["scope"] = "Ana".into()),
+            ),
+            (
+                "artifacts[0].previous_versions[0].version",
+                Box::new(|v| v["artifacts"][0]["previous_versions"][0]["version"] = "0.3.0".into()),
+            ),
+            (
+                "artifacts[0].version",
+                Box::new(|v| v["artifacts"][0]["version"] = "latest".into()),
+            ),
+            (
+                "artifacts[0].sha256",
+                Box::new(|v| v["artifacts"][0]["sha256"] = "A".repeat(64).into()),
+            ),
+            (
+                "artifacts[0].imports[0]",
                 Box::new(|v| {
-                    let versions = v["artifacts"][0]["versions"].as_array_mut().unwrap();
-                    versions.reverse();
+                    v["artifacts"][0]["imports"] = serde_json::json!(["wasi:cli/run@0.2.0"])
                 }),
             ),
             (
-                "artifacts[0].versions[0].version",
-                Box::new(|v| v["artifacts"][0]["versions"][0]["version"] = "latest".into()),
-            ),
-            (
-                "artifacts[0].versions[0].assets[0].sha256",
+                "artifacts[0].exports[1]",
                 Box::new(|v| {
-                    v["artifacts"][0]["versions"][0]["assets"][0]["sha256"] = "A".repeat(64).into()
+                    v["artifacts"][0]["exports"] =
+                        serde_json::json!(["murmur:tool/run@0.1.0", "murmur:tool/run@0.1.0"])
                 }),
             ),
             (
-                "artifacts[0].versions[0].assets[0].file",
+                "artifacts[0].previous_versions[0].release",
+                Box::new(|v| v["artifacts"][0]["previous_versions"][0]["release"] = "v 1".into()),
+            ),
+            (
+                "artifacts[1].name",
                 Box::new(|v| {
-                    v["artifacts"][0]["versions"][0]["assets"][0]["file"] =
-                        "tool-y-0.2.0.mur.zip".into()
+                    let first = v["artifacts"][0].clone();
+                    v["artifacts"].as_array_mut().unwrap().push(first);
                 }),
-            ),
-            (
-                "artifacts[0].versions[0].interfaces[0]",
-                Box::new(|v| {
-                    v["artifacts"][0]["versions"][0]["interfaces"] =
-                        serde_json::json!(["wasi:cli/run@0.2.0"])
-                }),
-            ),
-            (
-                "artifacts[0].versions[0].built_at_level",
-                Box::new(|v| v["artifacts"][0]["versions"][0]["built_at_level"] = (-1).into()),
-            ),
-            (
-                "artifacts[0].versions[0].release",
-                Box::new(|v| v["artifacts"][0]["versions"][0]["release"] = "v 1".into()),
             ),
         ];
         for (at, mutate) in cases {
-            let mut value: Value = serde_json::from_str(&good.to_json()).unwrap();
+            let mut value: Value = serde_json::from_str(&two_versions().to_json()).unwrap();
             mutate(&mut value);
             match ArtifactIndex::from_json(&value.to_string()) {
                 Err(ArtifactIndexError::Invalid { at: got, .. }) => assert_eq!(got, at),
@@ -1139,59 +1124,14 @@ mod tests {
         }
     }
 
-    /// An index an older `mur index` wrote carries a `platform` key on a native tool's asset,
-    /// whose file name ends with that platform. It still reads, so an install can fetch that
-    /// asset and refuse its payload by name; an untagged asset may not carry a tagged name.
     #[test]
-    fn an_asset_carrying_a_platform_key_reads_with_its_tagged_file_name() {
-        let mut value: Value = serde_json::from_str(
-            &index(vec![artifact(
-                "tool-x",
-                vec![version("0.1.0", "v1", &[("tool-x-0.1.0.mur.zip", 'a')])],
-            )])
-            .to_json(),
-        )
-        .unwrap();
-        let asset = &mut value["artifacts"][0]["versions"][0]["assets"][0];
-        asset["file"] = "tool-x-0.1.0-linux-x86_64.mur.zip".into();
-        let untagged = ArtifactIndex::from_json(&value.to_string()).unwrap_err();
-        assert!(
-            matches!(&untagged, ArtifactIndexError::Invalid { at, .. } if at.ends_with("file")),
-            "{untagged:?}"
-        );
-
-        value["artifacts"][0]["versions"][0]["assets"][0]["platform"] = "linux-x86_64".into();
-        let read = ArtifactIndex::from_json(&value.to_string()).unwrap();
-        assert_eq!(
-            read.artifacts[0].versions[0].assets[0].file,
-            "tool-x-0.1.0-linux-x86_64.mur.zip"
-        );
-        assert!(!read.to_json().contains("\"platform\""));
-    }
-
-    #[test]
-    fn unknown_keys_are_ignored() {
-        let mut value: Value = serde_json::from_str(
-            &index(vec![artifact(
-                "tool-x",
-                vec![version("0.1.0", "v1", &[("tool-x-0.1.0.mur.zip", 'a')])],
-            )])
-            .to_json(),
-        )
-        .unwrap();
-        value["later"] = true.into();
-        value["artifacts"][0]["versions"][0]["later"] = 1.into();
-        assert!(ArtifactIndex::from_json(&value.to_string()).is_ok());
-    }
-
-    #[test]
-    fn fit_checks_interfaces() {
-        let mut v = version("1.0.0", "v1", &[("tool-x-1.0.0.mur.zip", 'a')]);
+    fn fit_checks_exports_and_imports() {
+        let mut v = version("1.0.0", "v1", 'a');
         assert_eq!(
             version_fit(&FitSubject::indexed(&v), &served()),
             VersionFit::Fits
         );
-        v.interfaces = vec!["murmur:tool/run@9.9.9".to_string()];
+        v.exports = vec!["murmur:tool/run@9.9.9".to_string()];
         match version_fit(&FitSubject::indexed(&v), &served()) {
             VersionFit::Unserved(unserved) => {
                 assert_eq!(unserved[0].served_version.as_deref(), Some("0.1.0"))
@@ -1202,33 +1142,24 @@ mod tests {
 
     #[test]
     fn merge_keeps_old_versions_and_counts_replacements() {
-        let mut kept = version("0.1.0", "v0.1.0", &[("tool-x-0.1.0.mur.zip", 'a')]);
-        kept.built_at_level = Some(1);
         let previous = index(vec![
-            artifact(
-                "tool-gone",
-                vec![version(
-                    "1.0.0",
-                    "v0.1.0",
-                    &[("tool-gone-1.0.0.mur.zip", 'e')],
-                )],
-            ),
+            artifact("tool-gone", vec![version("1.0.0", "v0.1.0", 'e')]),
             artifact(
                 "tool-x",
                 vec![
-                    version("0.2.0", "v0.2.0", &[("tool-x-0.2.0.mur.zip", 'b')]),
-                    kept.clone(),
+                    version("0.2.0", "v0.2.0", 'b'),
+                    version("0.1.0", "v0.1.0", 'a'),
                 ],
             ),
         ]);
         let fresh = index(vec![artifact(
             "tool-x",
             vec![
-                version("0.3.0", "v0.3.0", &[("tool-x-0.3.0.mur.zip", 'c')]),
-                version("0.2.0", "v0.3.0", &[("tool-x-0.2.0.mur.zip", 'd')]),
+                version("0.3.0", "v0.3.0", 'c'),
+                version("0.2.0", "v0.3.0", 'd'),
             ],
         )]);
-        let (merged, report) = merge_indexes(fresh, previous, &levels()).unwrap();
+        let (merged, report) = merge_indexes("ana", fresh, previous).unwrap();
         assert_eq!(
             report,
             MergeReport {
@@ -1237,8 +1168,8 @@ mod tests {
             }
         );
         assert_eq!(merged.artifacts[0].name, "tool-gone");
-        let versions = &merged.artifacts[1].versions;
-        let listed: Vec<_> = versions
+        let listed: Vec<_> = merged.artifacts[1]
+            .versions
             .iter()
             .map(|v| (v.version.as_str(), v.release.as_str()))
             .collect();
@@ -1250,37 +1181,25 @@ mod tests {
                 ("0.1.0", "v0.1.0")
             ]
         );
-        assert_eq!(versions[2], kept);
-        // A kept version recording no level gets the derived one.
-        assert_eq!(merged.artifacts[0].versions[0].built_at_level, Some(1));
         assert!(ArtifactIndex::from_json(&merged.to_json()).is_ok());
     }
 
     #[test]
     fn merge_keeps_artifact_fields_from_the_index_holding_the_newest_version() {
-        let mut newer = artifact(
-            "tool-x",
-            vec![version("2.0.0", "v2", &[("tool-x-2.0.0.mur.zip", 'a')])],
-        );
-        newer.description = Some("Old but newest.".to_string());
-        let mut older = artifact(
-            "tool-x",
-            vec![version("1.0.0", "v1", &[("tool-x-1.0.0.mur.zip", 'b')])],
-        );
-        older.description = Some("Fresh but older.".to_string());
-        let (merged, _) = merge_indexes(index(vec![older]), index(vec![newer]), &levels()).unwrap();
-        assert_eq!(
-            merged.artifacts[0].description.as_deref(),
-            Some("Old but newest.")
-        );
+        let mut newer = artifact("tool-x", vec![version("2.0.0", "v2", 'a')]);
+        newer.description = "Old but newest.".to_string();
+        let mut older = artifact("tool-x", vec![version("1.0.0", "v1", 'b')]);
+        older.description = "Fresh but older.".to_string();
+        let (merged, _) = merge_indexes("ana", index(vec![older]), index(vec![newer])).unwrap();
+        assert_eq!(merged.artifacts[0].description, "Old but newest.");
     }
 
     #[test]
     fn merge_refuses_another_scope() {
-        let mut previous = index(vec![]);
-        previous.scope = "bob".to_string();
+        let mut previous = two_versions();
+        previous.artifacts[0].scope = "bob".to_string();
         assert!(matches!(
-            merge_indexes(index(vec![]), previous, &levels()),
+            merge_indexes("ana", index(vec![]), previous),
             Err(IndexBuildError::ScopeMismatch { .. })
         ));
     }
@@ -1293,7 +1212,10 @@ mod tests {
                 &format!(
                     "name: tool-echo\nversion: {v}\nruntime: tool\ndescription: |\n  Echo it back. Twice.\n"
                 ),
-                Some(&importing(&["murmur:tool/run@0.1.0", "wasi:cli/environment@0.2.0"])),
+                Some(&component(
+                    &["murmur:runtime/tokens@0.4.0", "wasi:cli/environment@0.2.0"],
+                    &["murmur:tool/run@0.1.0"],
+                )),
             )
         };
         fs::write(dir.path().join("tool-echo-0.10.0.mur.zip"), tool("0.10.0")).unwrap();
@@ -1303,25 +1225,24 @@ mod tests {
         fs::write(dir.path().join("notes.txt"), "x").unwrap();
         fs::create_dir(dir.path().join("sub.mur.zip")).unwrap();
 
-        let built = index_directory(dir.path(), "ana", "v1.0.0", &levels()).unwrap();
+        let built = index_directory(dir.path(), "ana", "v1.0.0").unwrap();
         assert_eq!(built.artifacts.len(), 2);
         let echo = &built.artifacts[0];
-        assert_eq!(echo.name, "tool-echo");
-        assert_eq!(echo.description.as_deref(), Some("Echo it back."));
+        assert_eq!(
+            (echo.scope.as_str(), echo.name.as_str()),
+            ("ana", "tool-echo")
+        );
+        assert_eq!(echo.description, "Echo it back.");
         assert_eq!(echo.tags, ["tool", "echo"]);
         assert_eq!(echo.versions[0].version, "0.10.0");
-        assert_eq!(echo.versions[0].interfaces, ["murmur:tool/run@0.1.0"]);
-        assert_eq!(echo.versions[0].built_at_level, Some(1));
-        assert_eq!(
-            echo.versions[0].assets[0].sha256,
-            sha256_hex(&tool("0.10.0"))
-        );
+        assert_eq!(echo.versions[0].release, "v1.0.0");
+        assert_eq!(echo.versions[0].exports, ["murmur:tool/run@0.1.0"]);
+        assert_eq!(echo.versions[0].imports, ["murmur:runtime/tokens@0.4.0"]);
+        assert_eq!(echo.versions[0].sha256, sha256_hex(&tool("0.10.0")));
         let skill = &built.artifacts[1];
         assert_eq!(skill.versions.len(), 1);
-        assert_eq!(skill.versions[0].assets.len(), 1);
-        assert!(skill.versions[0].interfaces.is_empty());
-        assert_eq!(skill.versions[0].built_at_level, Some(1));
-        assert!(!built.to_json().contains("\"platform\""));
+        assert_eq!(skill.description, "");
+        assert!(skill.versions[0].imports.is_empty() && skill.versions[0].exports.is_empty());
         assert_eq!(ArtifactIndex::from_json(&built.to_json()).unwrap(), built);
     }
 
@@ -1359,15 +1280,6 @@ mod tests {
             ),
             (
                 "tool-a-0.1.0.mur.zip",
-                labelled(
-                    "name: tool-a\nversion: 0.1.0\nruntime: tool\n",
-                    Some("(component)"),
-                    Some("{\"built_at_level\": \"one\"}"),
-                ),
-                "its packed murmur-build.json sets built_at_level to \"one\"",
-            ),
-            (
-                "tool-a-0.1.0.mur.zip",
                 payload("name: tool-a\nversion: 0.1.0\nruntime: tool\n", None),
                 "its wasm payload cannot be read as a component: it has no root .wasm entry",
             ),
@@ -1384,7 +1296,7 @@ mod tests {
         for (file, bytes, reason) in cases {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(file), bytes).unwrap();
-            let error = index_directory(dir.path(), "ana", "v1", &levels()).unwrap_err();
+            let error = index_directory(dir.path(), "ana", "v1").unwrap_err();
             let text = error.to_string();
             assert!(
                 matches!(error, IndexBuildError::File { .. })
@@ -1400,38 +1312,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "x").unwrap();
         assert!(matches!(
-            index_directory(dir.path(), "ana", "v1", &levels()),
+            index_directory(dir.path(), "ana", "v1"),
             Err(IndexBuildError::NoArtifacts { .. })
         ));
-    }
-
-    #[test]
-    fn index_directory_writes_a_packed_label_and_derives_one_otherwise() {
-        let dir = tempfile::tempdir().unwrap();
-        let stale = importing(&["murmur:tool/run@0.0.9"]);
-        // Packed labels are recorded as written, whatever the interfaces say.
-        fs::write(
-            dir.path().join("tool-a-0.2.0.mur.zip"),
-            labelled(
-                "name: tool-a\nversion: 0.2.0\nruntime: tool\n",
-                Some(&stale),
-                Some("{\"built_at_level\":1}\n"),
-            ),
-        )
-        .unwrap();
-        // No label, and interfaces fitting no level: no label at all.
-        fs::write(
-            dir.path().join("tool-a-0.1.0.mur.zip"),
-            payload(
-                "name: tool-a\nversion: 0.1.0\nruntime: tool\n",
-                Some(&stale),
-            ),
-        )
-        .unwrap();
-        let built = index_directory(dir.path(), "ana", "v1", &levels()).unwrap();
-        let versions = &built.artifacts[0].versions;
-        assert_eq!(versions[0].built_at_level, Some(1));
-        assert_eq!(versions[1].built_at_level, None);
-        assert!(built.to_json().contains("\"built_at_level\": 1"));
     }
 }

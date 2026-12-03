@@ -1,7 +1,7 @@
 //! The full name of a resolvable artifact: `<scope>/<name>`.
 //!
 //! The scope says whose artifact it is: the GitHub owner of the repository it is published
-//! from, [`MURMUR_SCOPE`] for `murmur-nexus/default-artifacts`, or [`LOCAL_SCOPE`] for one
+//! from, [`MURMUR_SCOPE`] for `murmur-nexus/murmur-artifacts`, or [`LOCAL_SCOPE`] for one
 //! installed from a `.mur.zip` file. The name is the artifact's own `name:`, the bare part a
 //! staged session uses as the tool name. Each part follows the bare-name rule,
 //! [`artifact_name_format_error`].
@@ -24,7 +24,7 @@ use crate::{
 /// source is ever asked for it.
 pub const LOCAL_SCOPE: &str = "local";
 
-/// The scope of the artifacts published from `murmur-nexus/default-artifacts`.
+/// The scope of the artifacts published from `murmur-nexus/murmur-artifacts`.
 pub const MURMUR_SCOPE: &str = "murmur";
 
 /// The scopes no `github:` owner can claim.
@@ -193,7 +193,7 @@ impl<'de> Deserialize<'de> for ArtifactName {
 pub fn unscoped_name_hint(bare: &str) -> String {
     let default_name = bare.strip_prefix("murmur-").unwrap_or(bare);
     format!(
-        "name it with its scope: '{MURMUR_SCOPE}/{default_name}' for a Murmur default artifact, \
+        "name it with its scope: '{MURMUR_SCOPE}/{default_name}' for one Murmur publishes, \
          '<owner>/{bare}' for one published from github.com/<owner>, or '{LOCAL_SCOPE}/{bare}' \
          for one installed from a .mur.zip file"
     )

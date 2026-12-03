@@ -5,7 +5,7 @@
 | Kind | What it is | Where it is configured |
 |---|---|---|
 | Store | A directory of installed `.mur.zip` artifacts on this machine: the project store `<project root>/.murmur/artifacts/` and the global store `~/.murmur/artifacts/`. See [Local artifact cache](../reference/installing-artifacts.md#local-artifact-cache) | Fixed paths |
-| Source | The GitHub repository a scope's owner publishes from, whose latest release carries an `artifacts-index.json` listing its `.mur.zip` assets. Each scope has one; `murmur-nexus/default-artifacts` is built in as the source of `murmur` | `registry.sources` in `~/.murmur/config.yaml` — see [Sources and scopes](../reference/installing-artifacts.md#sources-and-scopes) |
+| Source | The GitHub repository a scope's owner publishes from, whose latest release carries an `artifacts-index.json` listing its `.mur.zip` assets. Each scope has one; `murmur-nexus/murmur-artifacts` is built in as the source of `murmur` | `registry.sources` in `~/.murmur/config.yaml`, else the owner's repository named `murmur-artifacts` — see [Sources and scopes](../reference/installing-artifacts.md#sources-and-scopes). A source is asked only for a scope [`registry.scopes.allow`](../reference/config.md#allowed-scopes) allows, `murmur` alone by default |
 
 `mur install` copies an artifact from a source, a store or a file into a store. `mur publish` writes
 an artifact you built into the global store. `mur run` reads the stores only, so a capsule launches
@@ -13,13 +13,17 @@ with exactly what was installed and never reaches the network for an artifact.
 
 A source can publish an [artifact index](../reference/artifact-index.md), `artifacts-index.json`,
 beside its release assets. It lists every version the source serves, with the release holding each
-one, the SHA-256 of each file, and the `murmur:` interfaces each version needs. That is how
-[`mur search`](../reference/cli.md#mur-search) shows, for each artifact, the newest version that runs
-on this `mur`. [`mur index`](../reference/cli.md#mur-index) writes the index from the release's files;
-see [Publish your own artifact source](../how-to/publish-artifact-source.md).
+one, the SHA-256 of its file, and the `murmur:` interfaces each version needs.
+[`mur index`](../reference/cli.md#mur-index) writes the index from the release's files; see
+[Publish your own artifact source](../how-to/publish-artifact-source.md).
+
+MAP, at `https://map.murmur.nexus`, gathers what sources publish into one listing across every
+scope. [`mur search`](../reference/cli.md#mur-search) reads it by default and shows, for each
+artifact, the newest version that runs on this `mur`. MAP holds no artifact files and has no say in
+an install: `mur install` resolves each scope through its own source.
 
 `mur install <scope>/<name>@<version>` asks each source for the bare `<name>` and stores what it
-finds under the full name you gave. The releases `murmur-nexus/default-artifacts` publishes list
+finds under the full name you gave. The releases `murmur-nexus/murmur-artifacts` publishes list
 their artifacts by bare name, `tool-git`, so `murmur/tool-git@{{ v.murmur_tool_git }}` resolves
 from it.
 
@@ -40,7 +44,7 @@ The scope is chosen by where the artifact is installed from:
 
 | Installed from | Scope |
 |---|---|
-| `murmur-nexus/default-artifacts` | `murmur` |
+| `murmur-nexus/murmur-artifacts` | `murmur` |
 | A `.mur.zip` file (`mur install <path>`), or written by `mur publish` | `local`. No source is ever asked for a `local/` artifact |
 | Any other GitHub repository | The repository owner, lowercased: `github:Ana/tools@v1` installs as `ana/<name>` |
 

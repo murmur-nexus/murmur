@@ -22,7 +22,6 @@ pub const E_REG_004: &str = "E-REG-004"; // reserved version string
 pub const E_REG_005: &str = "E-REG-005"; // registry-resolved artifact conflicts with murmur.lock
 pub const E_REG_006: &str = "E-REG-006"; // a source did not answer an artifact lookup (rate limited, refused, unreachable, or misconfigured)
 pub const E_REG_007: &str = "E-REG-007"; // an artifact name on the command line is not scope/name
-pub const E_REG_008: &str = "E-REG-008"; // no source serves the artifact's scope
 pub const E_REG_009: &str = "E-REG-009"; // a source's index states a scope the source does not own
 pub const E_REG_010: &str = "E-REG-010"; // a scope's GitHub owner id is not the one recorded for it (murmur.lock, a stored payload, or compiled in for murmur)
 pub const E_REG_011: &str = "E-REG-011"; // a payload's packed murmur.yaml ships a malformed models: table, so the store refuses it
@@ -32,6 +31,7 @@ pub const E_REG_014: &str = "E-REG-014"; // a tool's pinned program download doe
 pub const E_REG_015: &str = "E-REG-015"; // a tool's pinned program download cannot be unpacked into the program store
 pub const E_REG_016: &str = "E-REG-016"; // an attestation published for, or stored with, a payload does not verify against it
 pub const E_REG_017: &str = "E-REG-017"; // a skill payload holds no root SKILL.md (an old lowercase skill.md layout), so the store and the launch refuse it
+pub const E_REG_018: &str = "E-REG-018"; // a scope is not in registry.scopes.allow (system, global or project config), so nothing is fetched from its source
 
 // WIT levels
 pub const E_WIT_LEVEL_001: &str = "E-WIT-LEVEL-001"; // an artifact a launch stages does not fit the WIT level this mur serves
@@ -51,8 +51,8 @@ pub const E_NEW_002: &str = "E-NEW-002"; // mur new --roster was given a name th
 pub const E_NEW_003: &str = "E-NEW-003"; // the directory mur new --roster would write already exists
 pub const E_NEW_004: &str = "E-NEW-004"; // inference.provider names a provider mur new --roster has no driver for
 pub const E_NEW_005: &str = "E-NEW-005"; // mur new was given --index local, the global store, which is no published artifact index
-pub const E_NEW_006: &str = "E-NEW-006"; // mur new could not read the artifact index it takes default-artifact versions from
-pub const E_NEW_007: &str = "E-NEW-007"; // the artifact index mur new read lists no version of a default artifact that fits this mur
+pub const E_NEW_006: &str = "E-NEW-006"; // mur new could not read the artifact index it takes the versions of the artifacts it writes from
+pub const E_NEW_007: &str = "E-NEW-007"; // the artifact index mur new read lists no version of an artifact it writes that fits this mur
 
 // Capsule execution
 pub const E_RUN_001: &str = "E-RUN-001"; // capsule trap
@@ -276,13 +276,12 @@ pub const E_IO_005: &str = "E-IO-005"; // mur build-cache add was given a lockfi
 
 // Artifact index
 pub const E_IDX_001: &str = "E-IDX-001"; // a file in the directory given to mur index cannot be indexed, or the directory holds no .mur.zip
-pub const E_IDX_002: &str = "E-IDX-002"; // an artifact index is not a schema 2 index this mur can read
+pub const E_IDX_002: &str = "E-IDX-002"; // an artifact index is not a schema 1 index this mur can read
 pub const E_IDX_003: &str = "E-IDX-003"; // mur index was not told a usable source: --repo or --release unusable, or --merge names another scope
 
-/// The hint on the `E-IDX-002` refusal of a schema 1 artifact index.
-pub(crate) const SCHEMA_1_INDEX_HINT: &str =
-    "this is a schema 1 artifact index, which this mur does not read; its publisher regenerates \
-     it with `mur index <dir> --repo <owner>/<repo> --release <tag>`";
+/// The hint on the `E-IDX-002` refusal of an artifact index in a format before schema 1.
+pub(crate) const SUPERSEDED_INDEX_HINT: &str =
+    "its publisher regenerates it with `mur index <dir> --repo <owner>/<repo> --release <tag>`";
 
 // Conversation records
 pub const E_CNV_001: &str = "E-CNV-001"; // no such record store or context id
@@ -294,7 +293,7 @@ pub const E_CNV_004: &str = "E-CNV-004"; // truncating would leave the record br
 #[cfg(feature = "beta-mur-new")]
 pub const E_CFG_001: &str = "E-CFG-001"; // inference provider not configured; wizard requires TTY
 pub const E_CFG_002: &str = "E-CFG-002"; // `mur config set` given an unsupported dotted key
-pub const E_CFG_003: &str = "E-CFG-003"; // registry: in a config file cannot be used: a removed key, a repo that is not <owner>/<repo>, a reserved scope claimed, or two sources for one scope
+pub const E_CFG_003: &str = "E-CFG-003"; // registry: in a config file cannot be used: a removed key, a repo that is not <owner>/<repo>, a reserved scope claimed, two sources for one scope, or a registry.scopes.allow entry that is no scope; or /etc/murmur/config.yaml holds more than registry.scopes.allow
 pub const E_CFG_004: &str = "E-CFG-004"; // a host_paths entry is malformed, named outside ~/.murmur/config.yaml, or cannot be honoured on this host
 pub const E_CFG_005: &str = "E-CFG-005"; // a project config says containment: unconfined, which only the global config may
 

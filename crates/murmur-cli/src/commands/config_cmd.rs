@@ -4,13 +4,15 @@ use crate::{
     config::{
         is_literal_inference_api_key, is_valid_credential_name, load_mur_config,
         load_project_mur_config_if_exists, project_mur_config_path, save_mur_config,
-        save_project_mur_config, MurConfig,
+        save_project_mur_config, MurConfig, ScopesConfig,
     },
-    error::{CliError, E_CFG_002},
+    error::{CliError, E_CFG_002, E_CFG_003},
+    source::scope_policy::{parse_allow, ScopePolicy},
 };
 
 const SUPPORTED_KEYS: &[&str] = &[
     "registry.index_url",
+    SCOPES_ALLOW_KEY,
     "inference.provider",
     "inference.model",
     "inference.api_key",
@@ -19,6 +21,10 @@ const SUPPORTED_KEYS: &[&str] = &[
 ];
 
 const CREDENTIALS_PREFIX: &str = "credentials.";
+
+/// Set from a comma-separated value: `murmur,acme`, `*` for every scope, or an empty value for
+/// none.
+const SCOPES_ALLOW_KEY: &str = "registry.scopes.allow";
 
 /// Printed whenever `inference.api_key` is set: `mur new` reads that scalar, and `mur run` does
 /// not.
@@ -31,8 +37,9 @@ pub enum ConfigCommand {
     /// Set a config key. Writes the project-level file (<cwd>/.murmur/config.yaml) by
     /// default; use -g to write ~/.murmur/config.yaml instead.
     Set {
-        /// Dotted config key (registry.index_url, inference.provider,
-        /// inference.model, inference.api_key, inference.endpoint, or credentials.<NAME> with -g)
+        /// Dotted config key (registry.index_url, registry.scopes.allow, inference.provider,
+        /// inference.model, inference.api_key, inference.endpoint, or credentials.<NAME> with -g).
+        /// registry.scopes.allow takes a comma-separated list of scopes, or '*' for every scope
         key: String,
 
         /// Value to write
@@ -43,11 +50,18 @@ pub enum ConfigCommand {
         #[arg(short = 'g', long)]
         global: bool,
     },
+    /// Print the scopes mur may fetch artifacts from (registry.scopes.allow), then what
+    /// /etc/murmur/config.yaml, ~/.murmur/config.yaml and <cwd>/.murmur/config.yaml each set
+    Scopes,
 }
 
 pub fn run_config(command: &ConfigCommand) -> Result<(), CliError> {
     match command {
         ConfigCommand::Set { key, value, global } => run_config_set(key, value, *global),
+        ConfigCommand::Scopes => {
+            capsule_runtime::report_print!("{}", ScopePolicy::load()?.render());
+            Ok(())
+        }
     }
 }
 
@@ -91,6 +105,15 @@ fn parse_key(key: &str, global: bool) -> Result<ConfigKey<'_>, CliError> {
 
 fn run_config_set(key: &str, value: &str, global: bool) -> Result<(), CliError> {
     let target = parse_key(key, global)?;
+    if key == SCOPES_ALLOW_KEY {
+        parse_allow(&scope_entries(value)).map_err(|(index, reason)| {
+            CliError::with_hint(
+                E_CFG_003,
+                format!("{SCOPES_ALLOW_KEY} entry {} {reason}", index + 1),
+                "give scopes separated by commas, such as `murmur,acme`, or '*' for every scope",
+            )
+        })?;
+    }
 
     if key == "inference.api_key" {
         capsule_runtime::report_eprintln!("{INFERENCE_API_KEY_NOTE}");
@@ -145,6 +168,11 @@ fn apply_key(config: &mut MurConfig, key: &ConfigKey<'_>, value: &str) {
     };
     match key {
         "registry.index_url" => config.registry.index_url = Some(value.to_string()),
+        SCOPES_ALLOW_KEY => {
+            config.registry.scopes = Some(ScopesConfig {
+                allow: Some(scope_entries(value)),
+            })
+        }
         "inference.provider" | "inference.model" | "inference.api_key" | "inference.endpoint" => {
             let inference = config.inference.get_or_insert_with(Default::default);
             match key {
@@ -159,12 +187,60 @@ fn apply_key(config: &mut MurConfig, key: &ConfigKey<'_>, value: &str) {
     }
 }
 
+/// The entries of a comma-separated `registry.scopes.allow` value; an empty value is none.
+fn scope_entries(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::test_env::{mode_of, set_mode, EnvGuard};
 
     const INDEX_URL: &str = "https://example.com/artifacts-index.json";
+
+    #[test]
+    fn set_scopes_allow_writes_the_list() {
+        let home = tempfile::tempdir().expect("home");
+        let cwd = tempfile::tempdir().expect("cwd");
+        let _guard = EnvGuard::set_up(home.path(), cwd.path());
+
+        run_config_set(SCOPES_ALLOW_KEY, "murmur, acme", true).expect("set should succeed");
+        let allow = |config: MurConfig| config.registry.scopes.and_then(|scopes| scopes.allow);
+        assert_eq!(
+            allow(load_mur_config().unwrap()),
+            Some(vec!["murmur".to_string(), "acme".to_string()])
+        );
+        run_config_set(SCOPES_ALLOW_KEY, "*", true).expect("set should succeed");
+        assert_eq!(
+            allow(load_mur_config().unwrap()),
+            Some(vec!["*".to_string()])
+        );
+        run_config_set(SCOPES_ALLOW_KEY, "", true).expect("set should succeed");
+        assert_eq!(allow(load_mur_config().unwrap()), Some(vec![]));
+    }
+
+    #[test]
+    fn set_scopes_allow_refuses_an_entry_that_is_no_scope() {
+        let home = tempfile::tempdir().expect("home");
+        let cwd = tempfile::tempdir().expect("cwd");
+        let _guard = EnvGuard::set_up(home.path(), cwd.path());
+
+        let error = run_config_set(SCOPES_ALLOW_KEY, "murmur,local", true).expect_err("refused");
+        assert_eq!(error.code, E_CFG_003);
+        assert!(
+            error
+                .message
+                .starts_with("registry.scopes.allow entry 2 is 'local'"),
+            "{error:?}"
+        );
+        assert!(load_mur_config().unwrap().registry.scopes.is_none());
+    }
 
     #[test]
     fn set_rejects_unknown_key() {
