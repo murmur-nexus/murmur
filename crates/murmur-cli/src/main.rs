@@ -723,6 +723,12 @@ fn main() {
     if let Some(entry) = capsule_runtime::guest_worker::entry_kind(std::env::args_os()) {
         std::process::exit(capsule_runtime::guest_worker::worker_main(entry));
     }
+    // The capsule test class's check is a contributor tool, kept out of the command tree and
+    // reading no configuration.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if commands::capsule_class_check::selected(&args) {
+        std::process::exit(commands::capsule_class_check::main(args));
+    }
     // Every guest a command runs runs in a guest worker; a store created in this process is
     // refused from here on.
     capsule_runtime::guest_worker::use_worker_processes();

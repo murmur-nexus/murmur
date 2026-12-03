@@ -8,7 +8,7 @@ with plain nextest, and read the whole classification from one checked-in list.
 
 | Class | A test belongs here when | How the class is checked |
 |---|---|---|
-| `capsule` | It gives a true result as a command inside a contained Murmur capsule: it creates no namespace, writes no cgroup, binds no `AF_UNIX` socket file, reaches no systemd user manager, needs no network beyond loopback and no real `$HOME` | It passes, with no host-skip line, under the [capsule-shaped construction](#the-capsule-shaped-construction) |
+| `capsule` | It passes as a command inside a contained Murmur capsule given only what a capsule manifest can grant: the reference manifest `.config/capsule-class.yaml` | [`mur __capsule-class-check`](#check-the-capsule-class) runs it under that capsule's limits and reports `PASS` |
 | `isolation` | It needs kernel isolation an unprivileged user gets on a host prepared like CI's `contained` job: user, mount, network or pid namespaces, a Landlock or seccomp assertion, a delegated cgroup scope, or a real contained `mur run` launch | It runs on the prepared host, in a delegated scope |
 | `host` | It needs what a prepared host does not hand an unprivileged test process: root or `sudo`, a sysctl or AppArmor change, a program installed outside the repo and the Rust toolchain (a browser, `node`), internet egress or a provider key, the operator's real home, or a property of one machine | It runs on the host |
 
@@ -94,33 +94,119 @@ python3 -I scripts/test-classes.py audit target/nextest/class-capsule/junit.xml 
 A `[SKIP]` line marks a missing local program or fixture, such as `no python3 on PATH`; `audit`
 counts it and does not fail on it.
 
-### The capsule-shaped construction
+## Check the capsule class
 
-The `capsule` class is checked by running it in a transient systemd user service shaped like a
-capsule's command:
+A test is `capsule` class when it passes under the limits of the reference capsule,
+`.config/capsule-class.yaml`, a capsule manifest:
+
+| Setting | Value | Why |
+|---|---|---|
+| `containment` | absent: the default floor, `scoped` | the tier a capsule gets unless it asks for more |
+| `network` | absent: loopback only | |
+| `filesystem.workdir_exec` | `true` | a capsule that builds and runs its tests runs them from its work folder, and tests run programs they write to their temporary folder. The session is reported `advisory`; the tier stays `scoped`'s |
+| `resources` | `memory_bytes` 64 GiB, `cgroup_memory_bytes` 8 GiB, `cgroup_pids_max` 2048 | the runtime reserves far more address space than it uses, and one capsule runs `--jobs` tests at once |
+| `shell.allow` | the programs capsule-class tests start | each entry is commented with the tests that need it |
+
+The reference capsule is lent nothing: `host_paths` is a key of `~/.murmur/config.yaml`, not of a
+manifest.
+
+`mur __capsule-class-check` runs every test of a nextest list under those limits:
 
 ```bash
-systemd-run --user --wait --pipe --collect --same-dir --quiet \
-  -p RestrictNamespaces=yes -p NoNewPrivileges=yes \
-  -p PrivateNetwork=yes -p PrivateTmp=yes -p RestrictAddressFamilies=~AF_UNIX \
-  --setenv=PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin \
-  --setenv=CARGO_HOME=$HOME/.cargo --setenv=RUSTUP_HOME=$HOME/.rustup \
-  --setenv=CARGO_TARGET_DIR=$PWD/target \
-  --setenv=HOME=$SCRATCH/home --setenv=XDG_RUNTIME_DIR=$SCRATCH/xdg \
-  -- /usr/bin/env -u DBUS_SESSION_BUS_ADDRESS \
-  cargo nextest run --profile class-capsule --workspace --features beta-all --no-fail-fast
+cargo nextest list --profile class-capsule --workspace --features beta-all \
+  --message-format json > /tmp/capsule-class.json
+target/debug/mur __capsule-class-check --nextest-list /tmp/capsule-class.json
 ```
 
-`$SCRATCH/home` and `$SCRATCH/xdg` are empty directories.
+| Flag | Default | Effect |
+|---|---|---|
+| `--nextest-list <file>` | required | `cargo nextest list --message-format json` output, or `-` for stdin. Only tests whose `filter-match` is `matches` run; an `ignored` one runs with `--include-ignored` |
+| `--reference <manifest>` | `.config/capsule-class.yaml` | the reference capsule |
+| `--work-folder <dir>` | the current directory | the tests' accessible root, as a capsule's work folder |
+| `--json` | off | one JSON object, format `murmur.capsule-class-check/1` |
+| `--jobs <n>` | the available cores | test processes run at once |
+| `--timeout <secs>` | `120` | how long one test runs alone before it is `timed-out` |
 
-| Property | What it withholds |
+| Exit code | Meaning |
 |---|---|
-| `RestrictNamespaces=yes`, `NoNewPrivileges=yes` | creating any namespace, as a capsule's seccomp filter does |
-| `PrivateNetwork=yes` | every network but loopback |
-| `PrivateTmp=yes` | the host's `/tmp` |
-| `RestrictAddressFamilies=~AF_UNIX` | `AF_UNIX` sockets |
-| empty `HOME` and `XDG_RUNTIME_DIR`, no `DBUS_SESSION_BUS_ADDRESS` | the operator's home and the systemd user manager |
-| no `Delegate=yes` | a cgroup the test may write |
+| 0 | every test passes |
+| 1 | a test does not pass |
+| 2 | unusable input, or a host where the reference capsule's sandbox cannot be installed; the reason carries the diagnostic code and hint |
+
+The report:
+
+```text
+ran in: host
+limits: .config/capsule-class.yaml as mur run applies it here (containment advisory, landlock+seccomp)
+wider than that capsule:
+  - /work/target/debug/deps/capsule_runtime-5a12… runs as an allowed program (folder /work/target/debug/deps) (the test binary of capsule-runtime)
+refused: capsule-runtime formation_launch::tests::a_door_naming_another_session_is_not_ready: denied read /etc/resolv.conf (no manifest key grants it; containment: sealed binds it)
+run 29 passes 24 refused 5 fails-on-host 0 fails 0 timed-out 0
+CHECK FAILED
+```
+
+### Where it runs
+
+| `ran in` | When | Limits the tests run under |
+|---|---|---|
+| `host` | anywhere but inside a capsule | the reference manifest's policy, Landlock rules, seccomp filter, namespaces and cgroup scope, made by the runtime's own code as `mur run` makes them on this host |
+| `capsule` | inside a Murmur capsule's command: `MURMUR_RUNTIME_DIR` is set and the process has `no_new_privs` and a seccomp filter | the enclosing capsule's, narrowed by the reference capsule's Landlock rules. Network reach and environment stay the enclosing capsule's |
+
+`wider than that capsule` lists every place the limits are wider than the reference capsule's:
+
+- each test binary, and each program of its package the list names, runs as an allowed program
+- a package folder or build output folder outside the work folder is readable, and the build
+  output's `tmp/` (`CARGO_TARGET_TMPDIR`) writable
+- inside a capsule: the enclosing capsule's network reach, environment, temporary and home
+  folders, and its whole filesystem when the Landlock narrowing is refused, with the error
+
+### Verdicts
+
+Each suite's tests run in batches, one test at a time per process. A test that fails or does not
+report in its batch runs again alone, and only a test that fails alone fails.
+
+| Verdict | Meaning |
+|---|---|
+| `passes` | it passes under the reference capsule's limits |
+| `refused` | it fails alone under them. On the host it passes alone unconfined; inside a capsule, a denied access is named for it |
+| `fails-on-host` | on the host, it fails alone unconfined too: a host problem, not a capsule one |
+| `fails` | inside a capsule, it fails alone and no denied access could be named. Run the check on the host to tell the two apart |
+| `timed-out` | it runs past `--timeout` alone |
+
+### How a denied access is named
+
+A refused test runs alone again under the reference capsule with one candidate added at a time.
+The candidate that alone makes it pass is the denied access, reported with
+`how: "passes when only this is added"`:
+
+1. each path the test's output reports as `Permission denied` or `could not be read`
+2. each `/etc` file the `sealed` tier binds and `scoped` does not grant, read
+3. the invoking user's real `$HOME`, read
+4. the host `/tmp`, write
+5. an unconfined launch: `unconfined-only`
+
+Each path the output names is reported too, with `how: "named in the test's output"`. Each
+denied access carries the grant that gives it:
+
+| `grant` | Means |
+|---|---|
+| `no manifest key grants it; containment: sealed binds it` | an `/etc` file only the `sealed` tier's composed root carries |
+| `no manifest key grants it; host_paths in ~/.murmur/config.yaml lends a folder` | a folder outside the work folder only the operator can lend |
+| `only an unconfined launch` | nothing short of `containment: unconfined` |
+
+Inside a capsule a candidate cannot widen past the enclosing capsule, so the output-named paths
+are what names most denied accesses there.
+
+### A refused test
+
+A refused test is changed so it needs only what the reference capsule grants, or moved, and then
+the list is [regenerated](#regenerate-the-list):
+
+| Refused for | Do |
+|---|---|
+| a program on `PATH` | add it to the reference's `shell.allow`, with a comment naming the test |
+| `/etc/resolv.conf`, for a name such as `localhost` | connect to an address literal such as `127.0.0.1` |
+| anything else no manifest key grants | in `.config/nextest.toml`, add a `binary_id(…) & test(=<name>)` term to the `not (…)` group that ends `class-capsule`'s filter and to the last group of `class-isolation`; a small binary moves whole |
 
 ## Classify a new test binary
 
@@ -139,7 +225,8 @@ binary_id(mur-roost::zz_new) to one class profile's default-filter in .config/ne
    each class; otherwise put the whole binary in the higher class.
 3. A new `murmur-cli` binary that does not run `mur`, or a `mur-roost` binary that runs
    `mur-roost`, also needs an edit to `[kinds] e2e` in `.config/test-classes.toml`.
-4. For `capsule`, run the binary under the construction and `audit` its report.
+4. For `capsule`, list the binary with `cargo nextest list --message-format json -E 'binary_id(<crate>::<binary>)'`
+   and run [`mur __capsule-class-check`](#check-the-capsule-class) on the list: it must print `PASS`.
 5. Regenerate the list and commit it with the rule.
 
 ## Regenerate the list
@@ -224,7 +311,7 @@ end tests pin down; no CI job reads it.
 | Instrumentation-only failures | an instrumented build is slower, and a test with a tight deadline can fail under it; `failed_under_instrumentation` lists each with `passes_uninstrumented` |
 | `race-windows` tests | the 4 tests compiled only with the `race-windows` feature, which `scripts/test.sh` turns on and CI does not, are outside the list. Their binaries' rules classify them (`isolation`) when they are built |
 | Five `host` tests need a host without a sealed root | the `capsule-runtime` `sandbox::linux_integration_tests::kernel_full_*` tests in `class-host` need Landlock with no sealed root. A host that can build a sealed root, as one prepared like CI's does, makes them print a host-skip line, so `audit --class host` fails there |
-| Classes are checked by running them | a `capsule` test that passes in the construction without proving anything there would be missed; the construction catches failures and host-skip lines |
+| Classes are checked by running them | a `capsule` test that passes under the reference capsule without proving anything there would be missed; `mur __capsule-class-check` catches failures, and `audit` catches host-skip lines in a nextest run's report |
 
 The `race-windows` tests:
 

@@ -1,0 +1,76 @@
+# The reference capsule of the capsule test class: a test is capsule class when it passes as a
+# command inside a contained capsule given only what this manifest grants.
+# `mur __capsule-class-check --nextest-list <file>` runs a nextest list under it, as `mur run`
+# applies it on the host (docs/content/contributing/test-classes.md).
+#
+# No `containment:` key, so the default floor, `scoped`. No `network:` block, so no network beyond
+# loopback. `host_paths` is not a manifest key: the reference capsule is lent nothing.
+name: capsule-class
+version: 0.1.0
+artifacts: []
+capabilities:
+  filesystem:
+    # A capsule that builds and runs its own tests runs them from its work folder, and tests run
+    # programs they write to their temporary folder: capsule-runtime's formation_launch tests start
+    # a `#!/bin/sh` stand-in for `mur` from a temporary folder. Without it the kernel refuses each
+    # such exec, and the session is reported `advisory` with it. The tier stays scoped's.
+    workdir_exec: true
+  resources:
+    # RLIMIT_AS. Wasmtime reserves address space far beyond what it uses (4 GiB and guard pages
+    # per linear memory), so every capsule-runtime test that instantiates a component fails with
+    # `mmap failed to reserve` under the 2 GiB default. 64 GiB is the value the runtime's own
+    # address-space hint names.
+    memory_bytes: 68719476736
+    # One capsule runs `--jobs` test processes at once, as a capsule running nextest does: the
+    # scope's memory and task ceilings are shared by all of them.
+    cgroup_memory_bytes: 8589934592
+    cgroup_pids_max: 2048
+  shell:
+    allow:
+      # The check starts each test in its package folder through `sh -c 'cd …'`, and
+      # capsule-runtime's formation_launch tests run `/bin/sh` stand-ins for `mur`.
+      - sh
+      # formation_launch stand-ins print their readiness line with `cat`.
+      - cat
+      # formation_launch stand-ins wait with `exec sleep`, and its prune_formations_liveness tests
+      # and a_registered_member_is_killed_by_the_panic_hooks_sweep start `sleep` as a live process.
+      - sleep
+      # formation_launch's reaped_pid() starts `true` for a process id that has just exited.
+      - "true"
+      # each_member_reads_only_its_own_credentials_and_callees_on_its_channel's stand-ins record
+      # their environment with `env`.
+      - env
+      # capsule-runtime::child_signal_disposition pipes a child's signal mask through `grep`.
+      - grep
+      # The fifo tests of capsule-runtime's resource_plane, workdir_fs, workdir_snapshot,
+      # instruction_files and trust_store make their fifo with `mkfifo`.
+      - mkfifo
+      # murmur-cli's build_commit tests, dev_version_script and version_cmd make or read a
+      # repository with `git`.
+      - git
+      # murmur-cli::closed_output's head_takes_* tests pipe `mur` into `head` under `bash`, and
+      # scripts/install.sh and scripts/check-dev-version.sh read a first line with it.
+      - head
+      # murmur-cli::closed_output's head_takes_* tests and capsule-runtime child_launch's lifeline
+      # tests run `bash -c`.
+      - bash
+      # murmur-cli's build_commit tests unpack a `git archive` with `tar`.
+      - tar
+      # capsule-runtime token_table's simultaneous_launches_write_the_table_once prints the table's
+      # folder with `ls -la` and the table's hash with `sha256sum` as evidence.
+      - ls
+      # murmur-cli::install_script runs scripts/install.sh, which names the platform with `uname`
+      # and `id`, makes and fills the install folder with `mkdir`, `mktemp`, `cp`, `mv`, `chmod`
+      # and `rm`, reads the checksum file with `awk` and checks it with `sha256sum`.
+      # scripts/check-dev-version.sh (murmur-cli::dev_version_script) also reads with `awk`.
+      - uname
+      - id
+      - dirname
+      - mkdir
+      - mktemp
+      - cp
+      - mv
+      - chmod
+      - rm
+      - awk
+      - sha256sum
