@@ -959,6 +959,7 @@ struct ShellEvent {
 /// or was stopped for it: [`crate::stall_watch::ShellStalledLine`] under the fields every
 /// resource-plane line carries.
 #[derive(Serialize)]
+#[cfg(target_os = "linux")]
 struct ShellStalledEvent<'a> {
     event_type: &'static str,
     event_id: String,
@@ -6015,6 +6016,7 @@ impl ResourceTraceAppender {
     /// Records one `shell_stalled`, hung off the session node, from a
     /// [`crate::stall_watch`] thread, which has no async context. Failures are swallowed: the
     /// command runs on, and is stopped when the setting says so, whether or not the line lands.
+    #[cfg(target_os = "linux")]
     pub(crate) fn write_shell_stalled(&self, line: &crate::stall_watch::ShellStalledLine) {
         let event = ShellStalledEvent {
             event_type: "shell_stalled",

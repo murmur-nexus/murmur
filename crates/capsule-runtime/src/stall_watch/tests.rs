@@ -152,6 +152,7 @@ fn stall_stop_line_names_the_setting_and_its_value() {
 
 // -- Reading /proc ---------------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn constructed_proc(entries: &[(i32, String, Option<&str>)]) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     for (pid, stat, wchan) in entries {
@@ -183,6 +184,7 @@ fn a_stat_line_with_spaces_and_parens_in_the_name_parses() {
     assert_eq!(parse_stat("not a stat line"), None);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stall_sample_holds_the_group_and_descendants_outside_it() {
     let root = constructed_proc(&[
@@ -211,6 +213,7 @@ fn a_stall_sample_holds_the_group_and_descendants_outside_it() {
     assert!(proc.sample(300, None).is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_hidden_wait_channel_is_reported_unavailable() {
     let root = constructed_proc(&[
@@ -253,6 +256,7 @@ fn a_hidden_wait_channel_is_reported_unavailable() {
     assert!(unavailable.contains("reading it failed"), "{unavailable}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_running_process_alone_causes_no_unavailable_wait() {
     let root = constructed_proc(&[(100, stat_line(100, "spin", 'R', 1, 100, 0, 10), Some("0"))]);
@@ -263,6 +267,7 @@ fn a_running_process_alone_causes_no_unavailable_wait() {
     assert_eq!(unavailable, None);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stalled_line_lists_the_leader_first_and_caps_the_processes() {
     let mut entries = vec![(
