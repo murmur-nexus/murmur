@@ -1067,6 +1067,20 @@ mod tests {
         ),
         (
             "build_cache.rs",
+            "host_dep_infos",
+            "Reads the dep-info files of the target folder the operator named to \
+             `mur build-cache add`, or of an entry's `target/` under `~/.murmur/build-cache`: a \
+             host path the operator chose or the store, outside every work folder, only read.",
+        ),
+        (
+            "build_cache.rs",
+            "host_cargo_config",
+            "Reads `.cargo/config.toml` in the lockfile's folder named to `mur build-cache add` \
+             and in the ancestors of a work folder: host folders above every work folder, only \
+             read. A work folder's own file is read through its root's descriptor.",
+        ),
+        (
+            "build_cache.rs",
             "read_entry_record",
             "Reads an entry's `entry.json` under `~/.murmur/build-cache`: the store, which only \
              `mur build-cache add` writes, outside every work folder.",

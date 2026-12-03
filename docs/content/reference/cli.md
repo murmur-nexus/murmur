@@ -12,6 +12,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur install` | Fetch and install artifacts from the global store, the configured sources, or a file |
 | `mur precompile` | Compile WASM artifact files for this machine, so their first launch skips compiling |
 | `mur build-cache add` | Import a Cargo target folder built on this host, so capsules on a matching `Cargo.lock` start warm |
+| `mur build-cache check` | Report whether a work folder's `Cargo.lock` has an entry and whether a session there is seeded with it |
 | `mur build-cache list` | List the imported Cargo target folders |
 | `mur cgroup sweep` | Remove the cgroups killed launches left under the delegated parent |
 | `mur list` | List installed artifacts in the project or global store |
@@ -942,10 +943,11 @@ A `mur` release older than this command exits with `error: unrecognized subcomma
 
 ## `mur build-cache` { #mur-build-cache }
 
-Import a Cargo target folder you built on this host into the build cache store, `~/.murmur/build-cache/`, and list what it holds. Every capsule launched with a `--workdir` whose root holds a byte-identical `Cargo.lock` starts with a private copy of the matching entry as `CARGO_TARGET_DIR`: see [Share a build cache between capsules](../how-to/share-a-build-cache.md).
+Import a Cargo target folder you built on this host into the build cache store, `~/.murmur/build-cache/`, check whether an entry applies to a work folder, and list what the store holds. Every capsule launched with a `--workdir` whose root holds a byte-identical `Cargo.lock` starts with a private copy of the matching entry as `CARGO_TARGET_DIR`: see [Share a build cache between capsules](../how-to/share-a-build-cache.md).
 
 ```bash
-mur build-cache add --lockfile <Cargo.lock> <TARGET>
+mur build-cache add --lockfile <Cargo.lock> [--workdir-max-bytes <BYTES>] <TARGET>
+mur build-cache check [--workdir-max-bytes <BYTES>] [WORKDIR]
 mur build-cache list
 ```
 
@@ -953,10 +955,46 @@ mur build-cache list
 |---|---|---|
 | `add --lockfile` | — | The `Cargo.lock` the target folder was built from (required). The entry is keyed by the SHA-256 of its bytes |
 | `add <TARGET>` | — | The target folder (required): one holding `CACHEDIR.TAG` or `.rustc_info.json`, which Cargo writes into every target folder it uses |
+| `add --workdir-max-bytes` | `10737418240` | The `capabilities.resources.workdir_max_bytes` your capsules declare. A target folder holding more bytes is refused |
+| `check [WORKDIR]` | the current directory | The work folder whose root `Cargo.lock` is looked up |
+| `check --workdir-max-bytes` | `10737418240` | The `capabilities.resources.workdir_max_bytes` the capsule declares, for the size check |
 
 `add` copies the target folder into `~/.murmur/build-cache/<sha256>/target/`, reflinked where the filesystem can share extents and copied otherwise, keeping every file's modification time and narrowing modes to `0700` for directories and executable files and `0600` for the rest. Links inside it are recreated, never followed. A file it cannot read fails the import. A second `add` of the same lockfile replaces the entry whole: the new entry is assembled in a `.partial-*` folder and moved into place by one rename. Whatever the target folder holds becomes what every later capsule on that lockfile starts from.
 
 The store is written only by `mur build-cache add`. `mur run` reads it at staging and copies nothing a capsule produced into it. To remove an entry, delete its folder.
+
+### Checks { #build-cache-checks }
+
+`add`, `check` and staging run the same checks. Nothing is built and no `cargo` or `rustc` runs for any of them.
+
+| Check | `add` | `check` | Staging (`mur run`) |
+|---|---|---|---|
+| Size: the target folder's bytes against `workdir_max_bytes` | Refused with `E-IO-005` when larger, before anything is written | Entry bytes plus what the work folder holds, against `--workdir-max-bytes` | Entry bytes plus what the work folder and the session's `tmp/` and `home/` hold; left out with `W-RUN-014` when larger |
+| Sources: the folders the dependency units were compiled from against the folder the project reads its dependencies from | Stored, with a `W-RUN-022` warning on a mismatch | Reported; a mismatch makes the entry not apply | Left out with `W-RUN-014` on a mismatch |
+| Record: `entry.json` readable | — | Reported; unreadable makes the entry not apply | Left out with `W-RUN-014` |
+
+The **seed's folders** are read from the Cargo dep-info files (`*.d`) in the target folder: for each compiled unit of a package `Cargo.lock` lists from a `registry+`, `sparse+` or `git+` source, the folder holding the package's own folder. Workspace members, path dependencies and build scripts are not counted.
+
+The **project's folder** is read from `.cargo/config.toml` (or `.cargo/config`) in the work folder and each folder above it, a deeper file's keys replacing an ancestor's:
+
+| Configuration | The project reads its dependencies from |
+|---|---|
+| `[source.crates-io] replace-with = "<name>"` and `[source.<name>] directory = "<path>"` | `<path>`; a relative path resolves against the folder holding `.cargo` |
+| No replacement of crates-io | Cargo's registry, `<CARGO_HOME>/registry/src/` (and `git/checkouts/` for git packages) |
+| Anything else: an inline table, dotted `source.` keys, a `local-registry`, `registry` or `git` source, a `.cargo` or configuration file in the work folder that is a link, a file that cannot be read | Unknown |
+
+| Seed's folders | Project's folder | Result |
+|---|---|---|
+| A directory | The same directory | Match |
+| A directory | Another directory, or Cargo's registry | Mismatch: Cargo compiles every dependency again |
+| Cargo's registry | A directory | Mismatch |
+| Cargo's registry | Cargo's registry | Match, when the capsule reads the same Cargo home at the same path |
+| Not recorded (an entry added by an earlier `mur`) | any | Unknown |
+| any | Unknown | Unknown |
+
+A seed with several folders mismatches only when every folder does. Unknown is treated as a match everywhere, so an entry is never left out on a guess; `check` says it could not tell.
+
+At staging, the seed loses the output of any test unit that compiled a path inside the operator's target folder (`CARGO_BIN_EXE_<name>` or `CARGO_TARGET_TMPDIR`), so Cargo compiles that unit again against the seed's own path. Without that, an integration test that starts the crate's binary would start the operator's copy, which the capsule cannot reach. Linking the test again needs the linker in the capsule.
 
 ### Entry layout { #build-cache-entry }
 
@@ -975,15 +1013,20 @@ The store is written only by `mur build-cache add`. `mur run` reads it at stagin
 | `files` | integer | Regular files under `target/` |
 | `bytes` | integer | Bytes of regular-file content under `target/` |
 | `rustc` | string or `null` | The first line of the `rustc -vV` output Cargo recorded in the target folder's `.rustc_info.json`; `null` when it recorded none |
+| `project` | string, optional | The folder holding the `--lockfile`, as an absolute path |
+| `dependency_sources` | array of strings, optional | The seed's folders, sorted. Absent in an entry added by an earlier `mur`, whose sources are unknown |
+| `dependency_units` | integer, optional | How many dependency units the target folder holds |
 
 ### Output { #build-cache-output }
 
-| Command | Prints on stdout |
+| Command | Prints |
 |---|---|
-| `add` | `added <sha256> (<n> files, <m> bytes) from <source>` |
-| `list`, entries stored | One line per entry, sorted by key: `<sha256>  <n> files  <m> bytes  <rustc or ->  <added_at>  <source>` |
-| `list`, an entry whose `entry.json` cannot be read | `<sha256>  unreadable entry record: <reason>` |
-| `list`, nothing stored | `no build cache entries in <store>` |
+| `add` | stdout: `added <sha256> (<n> files, <m> bytes) from <source>` |
+| `add`, sources mismatch | also, on stderr: `warning[W-RUN-022]: mur build-cache add: it was built from dependency sources in <seed's folders> but the project at <project> reads its dependencies from <project's folder>, so a capsule seeded with it gets no reused units: Cargo compiles every dependency again (<link>)` |
+| `check` | stdout: the report below |
+| `list`, entries stored | stdout: one line per entry, sorted by key: `<sha256>  <n> files  <m> bytes  <rustc or ->  <added_at>  <source>` |
+| `list`, an entry whose `entry.json` cannot be read | stdout: `<sha256>  unreadable entry record: <reason>` |
+| `list`, nothing stored | stdout: `no build cache entries in <store>` |
 
 ```text
 $ mur build-cache add --lockfile ~/src/app/Cargo.lock ~/build/app-target
@@ -992,15 +1035,43 @@ $ mur build-cache list
 3f1c…9a2e  2140 files  812736410 bytes  rustc 1.0.0 (abcdef012 2026-01-01)  2026-11-20T21:00:00Z  /home/alice/build/app-target
 ```
 
+`check` prints one line per check, and stops after `Cargo.lock:` or `entry:` when there is nothing further to check:
+
+| Line | Holds |
+|---|---|
+| `work folder:` | The work folder, as an absolute path |
+| `Cargo.lock:` | The SHA-256 of its root `Cargo.lock`, or `none at the work folder's root` |
+| `entry:` | The entry folder with its files, bytes and `rustc`; or `none for this Cargo.lock in <store>`; or why its record cannot be read |
+| `size:` | `<entry> bytes in the entry + <held> bytes in the work folder = <sum> of <limit> bytes (capabilities.resources.workdir_max_bytes): fits` or `does not fit` |
+| `sources:` | The seed's folders and the project's folder, then `they match`, `they do not match, so a seed gives no reused units`, or `cannot tell: <why>` |
+| `reuse:` | `<reused> of <total> dependency units would be reused; workspace members always rebuild` |
+| `result:` | `the entry applies: a session here is seeded with it`, `the entry does not apply: <reasons>`, or `no entry applies: <reason>` |
+
+```text
+$ mur build-cache check ~/src/app
+work folder: /home/alice/src/app
+Cargo.lock:  3f1c…9a2e
+entry:       /home/alice/.murmur/build-cache/3f1c…9a2e (2140 files, 812736410 bytes, rustc 1.0.0 (abcdef012 2026-01-01))
+size:        812736410 bytes in the entry + 1840221 bytes in the work folder = 814576631 of 10737418240 bytes (capabilities.resources.workdir_max_bytes): fits
+sources:     built from /srv/vendor; this work folder reads its dependencies from /srv/vendor: they match
+reuse:       212 of 212 dependency units would be reused; workspace members always rebuild
+result:      the entry applies: a session here is seeded with it
+```
+
+| `check` exit status | When |
+|---|---|
+| `0` | An entry exists for the work folder's `Cargo.lock` and applies |
+| `1` | No `Cargo.lock`, no entry, or the entry does not apply |
+
 ### Refusals { #build-cache-refusals }
 
 Each exits non-zero, names the path and the reason, and leaves the store unchanged.
 
 | Code | Refused when |
 |---|---|
-| [`E-IO-001`](diagnostics.md#index) | The `--lockfile` or the target folder does not exist |
-| [`E-IO-005`](diagnostics.md#e-io-005) | The `--lockfile` is not a regular file; the target folder holds neither `CACHEDIR.TAG` nor `.rustc_info.json`, or is not a directory; or it lies inside `~/.murmur`, where every session's records and home folder live |
-| [`E-IO-002`](diagnostics.md#index) | A file of the target folder cannot be read for lack of permission |
+| [`E-IO-001`](diagnostics.md#index) | The `--lockfile`, the target folder or the `check` work folder does not exist |
+| [`E-IO-005`](diagnostics.md#e-io-005) | The `--lockfile` is not a regular file; the target folder holds neither `CACHEDIR.TAG` nor `.rustc_info.json`, or is not a directory; it lies inside `~/.murmur`, where every session's records and home folder live; or it holds more bytes than `--workdir-max-bytes` (default `10737418240`, the default `capabilities.resources.workdir_max_bytes`) |
+| [`E-IO-002`](diagnostics.md#index) | A file of the target folder, or the `check` work folder, cannot be read for lack of permission |
 | [`E-IO-003`](diagnostics.md#index) | Any other read or write failed |
 
 ---

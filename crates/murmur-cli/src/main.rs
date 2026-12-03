@@ -279,7 +279,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Import and list the Cargo build caches capsules start warm from (~/.murmur/build-cache/)
+    /// Import, check and list the Cargo build caches capsules start warm from
+    /// (~/.murmur/build-cache/)
     BuildCache {
         #[command(subcommand)]
         command: BuildCacheCommand,

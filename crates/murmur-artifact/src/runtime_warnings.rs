@@ -169,6 +169,14 @@ pub const W_RUN_020: &str = "W-RUN-020";
 /// outcome, exit status and record are unchanged. Printed once, by the session that failed.
 pub const W_RUN_021: &str = "W-RUN-021";
 
+/// `mur build-cache add` stored an entry whose dependency units were compiled from folders the
+/// lockfile's project does not read its dependencies from: a vendored `directory` source at
+/// another path, Cargo's registry against a `directory` source, or the reverse. Cargo compiles
+/// every dependency again in a capsule seeded with it, so the seed gives no reused units, and
+/// staging leaves it out (`W-RUN-014`) in a work folder that reads from elsewhere. The warning
+/// names both folders. The entry is stored all the same.
+pub const W_RUN_022: &str = "W-RUN-022";
+
 /// Builds the doc link for a `W-RUN-*` code, e.g. `.../diagnostics/#w-run-001`.
 pub fn runtime_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -185,7 +193,7 @@ mod tests {
         let codes = [
             W_RUN_001, W_RUN_002, W_RUN_003, W_RUN_004, W_RUN_007, W_RUN_008, W_RUN_009, W_RUN_010,
             W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016, W_RUN_017, W_RUN_018,
-            W_RUN_019, W_RUN_020, W_RUN_021,
+            W_RUN_019, W_RUN_020, W_RUN_021, W_RUN_022,
         ];
         for code in codes {
             assert!(code.starts_with("W-RUN-"), "malformed code: {code}");
