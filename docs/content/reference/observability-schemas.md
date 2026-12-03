@@ -113,7 +113,7 @@ before the first task begins
 | Key | Type | Notes |
 |---|---|---|
 | `outcome` | string | `"seeded"`: the entry was copied whole and every command of the session reads `CARGO_TARGET_DIR`. `"skipped"`: it could not be used ([`W-RUN-014`](diagnostics.md#w-run-014)) and nothing was copied |
-| `reason` | string \| null | Why the entry was skipped, the same text as the warning; `null` when seeded |
+| `reason` | string \| null | Why the entry was skipped, the same text as the warning; `null` when seeded. The causes, including an entry built from dependency folders the work folder does not read, are listed under [`W-RUN-014`](diagnostics.md#w-run-014) |
 | `lockfile_sha256` | string | SHA-256 of the work folder's `Cargo.lock`, the entry's key |
 | `entry` | string | The entry folder, `~/.murmur/build-cache/<sha256>`, as an absolute path |
 | `target_dir` | string \| null | The seed, `<records_dir>/home/.cache/cargo-target`, and the value of `CARGO_TARGET_DIR`; `null` when skipped. Removed when the session ends |

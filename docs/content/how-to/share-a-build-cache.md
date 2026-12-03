@@ -44,6 +44,9 @@ directory = "/srv/vendor/app"
 A shared `CARGO_HOME` registry at a fixed path works the same way. A vendored folder inside each
 clone does not: its path differs per clone, so every dependency compiles again.
 
+Build the seed in Step 2 against the same folder the capsules' clones read. `mur build-cache add`
+compares the two and warns when they differ, and `mur run` leaves such an entry out.
+
 ## Step 2 — build the project on the host
 
 Build in one clone, with an empty `CARGO_HOME` and the toolchain the capsules will use, into a
@@ -72,6 +75,20 @@ added 3f1c…9a2e (2140 files, 812736410 bytes) from /home/alice/build/app-targe
 The entry is keyed by the SHA-256 of that `Cargo.lock` and kept under `~/.murmur/build-cache/`.
 Run `add` again after the lockfile or the toolchain changes; it replaces the entry for the same
 lockfile whole. To remove an entry, delete its folder.
+
+Before copying anything, `add` checks the target folder:
+
+| Check | On failure |
+|---|---|
+| Its size against [`capabilities.resources.workdir_max_bytes`](../reference/resource-limits.md#host-resource-limits), `10737418240` bytes unless you pass `--workdir-max-bytes <BYTES>` with the value your capsules declare | Refused with [`E-IO-005`](../reference/diagnostics.md#e-io-005), naming both sizes; the store is unchanged |
+| The folders its dependencies were compiled from, read from Cargo's dep-info files, against the folder the lockfile's project reads its dependencies from (its `.cargo/config.toml`, or Cargo's registry) | Stored, with a [`W-RUN-022`](../reference/diagnostics.md#w-run-022) warning naming both folders: a seed built from other sources gives no reused units |
+
+```text
+warning[W-RUN-022]: mur build-cache add: it was built from dependency sources in /home/alice/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f but the project at /home/alice/src/app reads its dependencies from /srv/vendor/app, so a capsule seeded with it gets no reused units: Cargo compiles every dependency again (https://docs.murmur.nexus/reference/diagnostics/#w-run-022)
+```
+
+[Checks](../reference/cli.md#build-cache-checks) lists how each folder is read and when two
+folders match.
 
 ## Step 4 — lend the toolchain and the vendored folder
 
@@ -102,6 +119,7 @@ or procedural macros needs more:
 |---|---|
 | Linking build scripts and procedural macros | `cc`, `ld`, `as` and `ar` on `shell.allow`, and an `interpreter_runtime` entry for `cc` naming the folders it reads, as [Derived interpreter runtimes](../reference/containment.md#derived-interpreter-runtime) describes |
 | Compiling large crates | A larger [`capabilities.resources.memory_bytes`](../reference/resource-limits.md#address-space-and-memory): `rustc` on a large crate needs more address space than the default |
+| Running a test that starts the crate's own binary | `cc` and `ld` on `shell.allow` and the `interpreter_runtime` entry for `cc`, plus `workdir_exec: true`. The seed's copy of such a test names the host build's target folder, which the capsule cannot reach, so the copy is dropped at staging and Cargo links the test again in the capsule |
 | Running build scripts | [`capabilities.filesystem.workdir_exec: true`](../reference/containment.md#field-workdir-exec), which caps the achieved class at `advisory`: a build script is a program the capsule compiled, and `scoped` and `sealed` run none. Commands still run under Landlock on Linux, so the store stays out of their reach. Every workspace crate with a `build.rs` compiles and runs it again in each clone, so this applies even when every dependency is seeded |
 
 [Cargo and rustup](../reference/capsule-limits.md#cargo) lists the error each missing grant gives
@@ -111,7 +129,29 @@ Put the toolchain's own `bin` folder first on `PATH` when you run `mur`, so `car
 resolve to the toolchain you lent rather than to the rustup proxies in `~/.cargo/bin`, which read
 `~/.rustup` outside it.
 
-## Step 5 — run a capsule on another clone
+## Step 5 — check a clone
+
+```bash
+mur build-cache check ~/clones/app-2
+```
+
+```text
+work folder: /home/alice/clones/app-2
+Cargo.lock:  3f1c…9a2e
+entry:       /home/alice/.murmur/build-cache/3f1c…9a2e (2140 files, 812736410 bytes, rustc 1.0.0 (abcdef012 2026-01-01))
+size:        812736410 bytes in the entry + 1840221 bytes in the work folder = 814576631 of 10737418240 bytes (capabilities.resources.workdir_max_bytes): fits
+sources:     built from /srv/vendor/app; this work folder reads its dependencies from /srv/vendor/app: they match
+reuse:       212 of 212 dependency units would be reused; workspace members always rebuild
+result:      the entry applies: a session here is seeded with it
+```
+
+`check` reads only: it builds nothing and writes nothing. It exits `0` when the entry applies and
+`1` when there is no `Cargo.lock`, no entry, or the entry does not apply. Pass
+`--workdir-max-bytes <BYTES>` when the capsule declares its own
+`capabilities.resources.workdir_max_bytes`. [`mur build-cache`](../reference/cli.md#build-cache-output)
+lists every line.
+
+## Step 6 — run a capsule on another clone
 
 ```bash
 mur run --task task.md --workdir ~/clones/app-2
@@ -131,7 +171,16 @@ sources are newer than the seed. `session_start.build_cache` in the trace record
 [fields](../reference/observability-schemas.md#session-start-build-cache).
 
 When the entry matches but cannot be used, the run prints
-[`W-RUN-014`](../reference/diagnostics.md#w-run-014) with the reason and builds without it.
+[`W-RUN-014`](../reference/diagnostics.md#w-run-014) with the reason and builds without it. That
+includes an entry whose dependencies were compiled from folders this clone does not read:
+
+```text
+warning[W-RUN-014]: build cache entry /home/alice/.murmur/build-cache/3f1c…9a2e matches this work folder's Cargo.lock but was not seeded: it was built from dependency sources in /srv/vendor/app but this work folder reads its dependencies from /srv/vendor/app-2, so Cargo would reuse none of its units; this run builds without it (https://docs.murmur.nexus/reference/diagnostics/#w-run-014)
+```
+
+An entry added by an earlier `mur` records no folders, and a configuration `mur` cannot read (an
+inline table, a `local-registry` source, a `.cargo` that is a link) gives an unknown result; both
+are seeded as if they matched.
 
 ## Limits
 
@@ -139,6 +188,7 @@ When the entry matches but cannot be used, the run prints
 |---|---|
 | Exact lockfile match | A `Cargo.lock` that differs by one byte finds no entry and builds cold. No nearest match is tried |
 | Same inputs as the host build | A unit is `Fresh` only with the same `rustc`, the same effective Cargo configuration and its sources at the same absolute path. A `~/.cargo/config.toml` the host build read but the capsule cannot changes the profile and rebuilds everything: lend it, or build without it |
+| Same dependency folder | An entry built from other dependency folders is stored with `W-RUN-022` and left out at staging with `W-RUN-014`. The check reads `.cargo/config.toml` in the work folder and its parents; it cannot see a `CARGO_HOME` or `--config` the capsule's commands set themselves |
 | The store is yours to fill | Only `mur build-cache add` writes the store; nothing a capsule produces is copied into it. Whatever folder you import becomes what every later capsule on that lockfile starts from. `add` refuses a folder inside `~/.murmur` |
 | Containment | On a Linux host with Landlock no command can open the store, whatever class the capsule declares, `workdir_exec: true` included. On a host without Landlock (macOS, older Linux) and under `mur run --unconfined`, nothing in the kernel stops a command that names the store by its path; the seed is still provided |
 | Disk | The seed counts against `capabilities.resources.workdir_max_bytes` at its full size, reflinked or not. An entry that would pass the ceiling is not seeded. On btrfs and XFS the copy shares extents with the store and costs almost nothing; on other filesystems it is a full copy. A `mur` process killed before its session ends leaves the seed in the session's records directory until [`trace.retain`](../reference/manifest.md#trace-retain) removes it |
@@ -149,7 +199,9 @@ When the entry matches but cannot be used, the run prints
 | Feature / setting | How it works |
 |---|---|
 | `mur build-cache add --lockfile <lock> <target>` | Imports a host-built target folder, keyed by the lockfile's SHA-256 |
+| `mur build-cache add --workdir-max-bytes <bytes>` | Refuses a target folder larger than the capsules' `workdir_max_bytes` (`E-IO-005`) |
+| `mur build-cache check [workdir]` | Reports whether an entry applies: size, sources, reused units; exit `0` or `1` |
 | `mur build-cache list` | Shows every entry: key, files, bytes, `rustc`, when added, source |
 | Matching | `Cargo.lock` at the `--workdir` root, byte for byte |
 | The seed | A private copy in `<records_dir>/home/.cache/cargo-target`, named by `CARGO_TARGET_DIR` in every command, removed when the session ends |
-| Reporting | One `build cache:` line on stderr, `session_start.build_cache` in the trace, `W-RUN-014` when an entry was not used |
+| Reporting | One `build cache:` line on stderr, `session_start.build_cache` in the trace, `W-RUN-014` when an entry was not used, `W-RUN-022` when `add` stores an entry built from other sources |
