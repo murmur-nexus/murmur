@@ -37,7 +37,7 @@ use crate::{
 pub(crate) const E_RUN_027: &str = "E-RUN-027";
 
 /// What [`GatewayCredential::redact`] puts where a credential value stood.
-pub(crate) const REDACTED: &str = "[redacted]";
+pub(crate) const REDACTED: &str = crate::secret_mask::MARKER;
 
 /// Where a gateway credential comes from. Carries names and paths, never a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +157,15 @@ fn read_entry(path: &Path, name: &str) -> (Option<FileStamp>, EntryRead) {
         Some(value) => EntryRead::Value(value.clone()),
     };
     (stamp, read)
+}
+
+/// The whole text of the config file at `path`, or `None` when it cannot be opened or read as
+/// UTF-8. For [`crate::secret_mask::register_config_credentials`], which registers every value
+/// beneath `credentials:` whatever its shape.
+pub(crate) fn read_config_text(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    fs::File::open(path).ok()?.read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 /// Whether the config file at `path` holds a non-empty `credentials.<name>`. Reads nothing else,
@@ -286,6 +295,7 @@ impl GatewayCredential {
     }
 
     fn new(artifact: &str, source: CredentialSource, value: String) -> Self {
+        crate::secret_mask::register(&value);
         Self {
             artifact: artifact.to_string(),
             source,
@@ -393,6 +403,9 @@ impl GatewayCredential {
                 if value == state.value {
                     None
                 } else {
+                    // The old value stays registered: records written before the rotation may
+                    // be followed by output still echoing it.
+                    crate::secret_mask::register(&value);
                     state.value = value;
                     Some(CredentialChange::Rotated {
                         trigger: if after_rejection {
@@ -626,6 +639,43 @@ mod tests {
         assert_eq!(reads(&credential), 6);
         assert_eq!(credential.refresh_locked(false).1, None);
         assert_eq!(reads(&credential), 7);
+    }
+
+    /// The resolved value joins the process-wide mask, and a re-read that finds a new value adds
+    /// it while the old one stays.
+    #[tokio::test]
+    async fn gateway_credential_rotation_keeps_old_and_new_values_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(crate::secret_mask::mask_text(OLD), OLD);
+        let (path, credential) = config_credential(&dir);
+        assert_eq!(crate::secret_mask::mask_text(OLD), REDACTED);
+        assert_eq!(crate::secret_mask::mask_text(NEW), NEW);
+        replace_config(&path, NEW);
+        assert_eq!(credential.current().await.unwrap(), NEW);
+        assert_eq!(
+            crate::secret_mask::mask_text(&format!("{OLD} {NEW}")),
+            format!("{REDACTED} {REDACTED}")
+        );
+    }
+
+    /// Environment and literal values are registered when they are resolved.
+    #[tokio::test]
+    async fn gateway_credential_environment_and_literal_values_join_the_mask() {
+        let literal = format!("{NEW}-literal");
+        GatewayCredential::resolve("tool", &ApiKeyReference::Literal(literal.clone()), None)
+            .unwrap();
+        assert_eq!(crate::secret_mask::mask_text(&literal), REDACTED);
+        let name = "UNIT_CREDENTIAL_MASK_ENV_KEY";
+        let from_env = format!("{OLD}-environment");
+        std::env::set_var(name, &from_env);
+        GatewayCredential::resolve("tool", &ApiKeyReference::Environment(name.into()), None)
+            .unwrap();
+        assert_eq!(crate::secret_mask::mask_text(&from_env), REDACTED);
+    }
+
+    #[test]
+    fn redacted_is_the_masking_marker() {
+        assert!(std::ptr::eq(REDACTED, crate::secret_mask::MARKER));
     }
 
     #[tokio::test]

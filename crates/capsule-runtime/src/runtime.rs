@@ -2767,6 +2767,18 @@ pub fn stage_session(
     mut request: StageRequest,
 ) -> Result<StagedSession, RuntimeError> {
     validate_capability_policy(&request.capability_policy)?;
+    // Before the first record is written: every credential the session can know about joins the
+    // process-wide mask, so no record, log or printed line holds one.
+    if let Some(path) = request.credentials_file.as_deref() {
+        crate::secret_mask::register_config_credentials(path);
+    }
+    crate::secret_mask::register_manifest_secrets(
+        &request.capability_policy,
+        request
+            .artifacts
+            .iter()
+            .filter_map(|artifact| artifact.gateway.as_ref()?.api_key.as_ref()),
+    );
     let has_script_component =
         request.inference.is_none() && !request.capsule_component_bytes.is_empty();
     let staged_worker_kinds = guest_worker_kinds(&request.artifacts, has_script_component);

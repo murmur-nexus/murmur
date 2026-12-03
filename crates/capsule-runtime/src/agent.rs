@@ -4381,6 +4381,7 @@ fn dump_compaction_summary(
         "summary": summary,
     }))
     .map_err(|e| format!("failed to encode compaction summary: {e}"))?;
+    let line = crate::secret_mask::mask_json_line(&line);
     let mut file = records_root
         .open_append("out/compaction-summaries.jsonl", DEFAULT_FILE_MODE)
         .map_err(|e| format!("failed to open compaction summary log: {e}"))?;
@@ -6382,17 +6383,21 @@ pub(crate) fn record_standing_answer(
     Ok(())
 }
 
+/// Writes `out/result.txt` with every registered credential value masked.
 pub(crate) fn write_result(records_root: &WorkdirRoot, value: &str) -> Result<(), String> {
+    let value = crate::secret_mask::mask_text(value);
     records_root
         .write_file("out/result.txt", value.as_bytes(), DEFAULT_FILE_MODE)
         .map_err(|e| format!("failed to write result output: {e}"))
 }
 
+/// Writes `out/result_<task>.txt` with every registered credential value masked.
 pub(crate) fn write_result_for_task(
     records_root: &WorkdirRoot,
     task_id: &str,
     value: &str,
 ) -> Result<(), String> {
+    let value = crate::secret_mask::mask_text(value);
     records_root
         .write_file(
             format!("out/result_{task_id}.txt"),
@@ -6414,6 +6419,29 @@ fn extract_text_content(content: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn results_and_compaction_summaries_are_masked() {
+        let value = crate::secret_mask::registered_test_value("result");
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkdirRoot::open(dir.path()).unwrap();
+        write_result(&root, &format!("answer {value}")).unwrap();
+        write_result_for_task(&root, "tsk_1", &format!("task answer {value}")).unwrap();
+        let summary = json!({"role": "user", "content": [{"type": "text", "text": format!("summary {value}")}]});
+        dump_compaction_summary(true, &root, 1, 10, 5, &[summary]).unwrap();
+        let out = dir.path().join("out");
+        assert_eq!(
+            std::fs::read_to_string(out.join("result.txt")).unwrap(),
+            "answer [redacted]"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("result_tsk_1.txt")).unwrap(),
+            "task answer [redacted]"
+        );
+        let summaries = std::fs::read_to_string(out.join("compaction-summaries.jsonl")).unwrap();
+        assert!(!summaries.contains(&value), "{summaries}");
+        serde_json::from_str::<Value>(summaries.trim()).unwrap();
+    }
 
     /// While no image is in the context the driver is handed `payload_json` itself, byte for byte:
     /// nothing is rendered and no store is opened. Once one is, the image's reference is rendered.

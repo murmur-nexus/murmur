@@ -258,10 +258,27 @@ impl Tally {
     }
 
     /// The byte count and what `trace.capture` keeps, as of every frame counted so far.
+    ///
+    /// A kept copy is masked with [`crate::secret_mask`] and, when masking changed it, hashed
+    /// again, so the digest names the bytes stored as the blob. Without a copy the digest names
+    /// the body as it passed.
     fn finish(self) -> (u64, Option<CapturedBody>) {
-        let captured = self.digest.map(|digest| CapturedBody {
-            sha256: digest.finish_hex(),
-            bytes: self.copy,
+        let copy = self.copy;
+        let captured = self.digest.map(|digest| match copy {
+            Some(copy) => match crate::secret_mask::mask_bytes(&copy) {
+                std::borrow::Cow::Borrowed(_) => CapturedBody {
+                    sha256: digest.finish_hex(),
+                    bytes: Some(copy),
+                },
+                std::borrow::Cow::Owned(masked) => CapturedBody {
+                    sha256: murmur_artifact::sha256_hex(&masked),
+                    bytes: Some(masked),
+                },
+            },
+            None => CapturedBody {
+                sha256: digest.finish_hex(),
+                bytes: None,
+            },
         });
         (self.bytes, captured)
     }
@@ -602,6 +619,31 @@ impl<B> Drop for NetworkRequestBody<B> {
 mod tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
+
+    /// A kept body is masked and its digest names the masked bytes; without a copy the digest
+    /// names the body as it passed.
+    #[test]
+    fn a_captured_body_is_masked_before_its_digest() {
+        let value = crate::secret_mask::registered_test_value("netbody");
+        let body = format!("{{\"auth\":\"Bearer {value}\"}}");
+        let mut content = Tally::new(TraceCapture::Content);
+        content.update(body.as_bytes());
+        let (bytes, captured) = content.finish();
+        assert_eq!(bytes, body.len() as u64);
+        let captured = captured.unwrap();
+        let kept = captured.bytes.unwrap();
+        assert_eq!(kept, b"{\"auth\":\"Bearer [redacted]\"}");
+        assert_eq!(captured.sha256, murmur_artifact::sha256_hex(&kept));
+
+        let mut meta = Tally::new(TraceCapture::Meta);
+        meta.update(body.as_bytes());
+        let captured = meta.finish().1.unwrap();
+        assert!(captured.bytes.is_none());
+        assert_eq!(
+            captured.sha256,
+            murmur_artifact::sha256_hex(body.as_bytes())
+        );
+    }
 
     fn scope(requests: &NetworkRequests) -> NetworkRequestScope {
         NetworkRequestScope::new(

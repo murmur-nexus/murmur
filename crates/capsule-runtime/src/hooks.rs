@@ -2771,7 +2771,7 @@ async fn log_hook_error(records_root: &WorkdirRoot, hook_name: &str, error: &str
     use std::io::Write;
     let records_root = records_root.clone();
     let hook_name = hook_name.to_string();
-    let line = format!("{error}\n");
+    let line = format!("{}\n", crate::secret_mask::mask_text(error));
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(mut file) =
             records_root.open_append(format!("logs/hook-{hook_name}.log"), DEFAULT_FILE_MODE)
@@ -2923,6 +2923,18 @@ mod tests {
     use super::*;
     use crate::inference_import::INFERENCE_IFACE_VERSIONED;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn a_hook_error_is_logged_masked() {
+        let value = crate::secret_mask::registered_test_value("hooklog");
+        let dir = TempDir::new().unwrap();
+        let root = WorkdirRoot::open(dir.path()).unwrap();
+        log_hook_error(&root, "probe", &format!("failed with {value}")).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("logs/hook-probe.log")).unwrap(),
+            "failed with [redacted]\n"
+        );
+    }
     use wasmtime::component::Component;
 
     /// A retired lifecycle instance name. The host accepts [`LIFECYCLE_IFACE`] and

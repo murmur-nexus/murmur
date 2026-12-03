@@ -737,8 +737,13 @@ impl InlineChain {
     }
 
     /// Appends one serialized JSON object as one line ending in `"prev_hash"`.
+    ///
+    /// Every registered credential value in the object's strings and keys is replaced by
+    /// [`crate::secret_mask::MARKER`] before the line is built, so the hash chains the masked
+    /// line.
     pub fn append_json(&self, json: &str) -> std::io::Result<()> {
-        let body = json.trim_end();
+        let masked = crate::secret_mask::mask_json_line(json);
+        let body = masked.trim_end();
         if !body.starts_with('{') || !body.ends_with('}') {
             return Err(std::io::Error::other("a trace line must be a JSON object"));
         }

@@ -270,9 +270,7 @@ impl CheckRunner {
             .as_ref()
             .map(|shell| (shell.stdout.as_str(), shell.stderr.as_str()))
             .unwrap_or_default();
-        let mut output = Vec::with_capacity(stdout.len() + stderr.len());
-        output.extend_from_slice(stdout.as_bytes());
-        output.extend_from_slice(stderr.as_bytes());
+        let output = check_output(stdout, stderr);
         let (output_log, log_error) = match self.records_root.write_file_exact_mode(
             CHECK_LOG_FILE,
             &output,
@@ -527,9 +525,27 @@ pub fn copy_tree_into(source: &Path, workdir: &WorkdirRoot) -> Result<(), String
     Ok(())
 }
 
+/// The check's captured output as [`CHECK_LOG_FILE`] and the outcome's tail hold it: standard
+/// output then standard error, with every registered credential value masked.
+fn check_output(stdout: &str, stderr: &str) -> Vec<u8> {
+    let mut output = Vec::with_capacity(stdout.len() + stderr.len());
+    output.extend_from_slice(stdout.as_bytes());
+    output.extend_from_slice(stderr.as_bytes());
+    crate::secret_mask::mask_bytes(&output).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_check_output_is_masked() {
+        let value = crate::secret_mask::registered_test_value("check");
+        assert_eq!(
+            check_output(&format!("ok {value}\n"), "warn\n"),
+            b"ok [redacted]\nwarn\n"
+        );
+    }
 
     #[test]
     fn a_command_splits_as_the_shell_tool_splits_it() {

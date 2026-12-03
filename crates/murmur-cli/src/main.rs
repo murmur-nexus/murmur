@@ -726,6 +726,11 @@ fn main() {
     // Every guest a command runs runs in a guest worker; a store created in this process is
     // refused from here on.
     capsule_runtime::guest_worker::use_worker_processes();
+    // Before any command reads or reports anything: every value under the global config's
+    // `credentials:` is masked in whatever this process prints, a config parse error included.
+    if let Ok(path) = config::mur_config_path() {
+        capsule_runtime::secret_mask::register_config_credentials(&path);
+    }
 
     #[cfg(any(
         feature = "beta-mur-new",

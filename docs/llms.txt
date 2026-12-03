@@ -88,6 +88,7 @@ Read the summary links first. If the page links are not enough, use `/llms-full.
 - [CLI Commands](/reference/cli.md): The currently implemented `mur` CLI surface in this repository.
 - [Manifest Schema](/reference/manifest.md): `murmur.yaml`'s two roles — an artifact's own manifest, and a capsule's manifest that packages them.
 - [Configuration](/reference/config.md): The up-to-two YAML files `mur` reads and resolves into one effective config.
+- [Credential Masking](/reference/credential-masking.md): The credential values `mur` replaces with `[redacted]` in records, logs, printed output and what the model reads, and what masking does not cover.
 
 ### Runtime & Security
 

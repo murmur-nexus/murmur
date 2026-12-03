@@ -20,6 +20,8 @@ print_stdout = "deny"
 print_stderr = "deny"
 
 [dependencies]
+# `secret_mask`: one leftmost-longest scan over every registered credential value.
+aho-corasick = "1.1"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

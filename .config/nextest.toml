@@ -195,6 +195,8 @@ default-filter = """
     | binary_id(murmur-cli::control_surface)
     | binary_id(murmur-cli::conversation)
     | binary_id(murmur-cli::credential_gateway)
+    | binary_id(murmur-cli::credential_masking)
+    | binary_id(murmur-cli::credential_masking_doc)
     | binary_id(murmur-cli::declared_needs)
     | binary_id(murmur-cli::delegated_parent)
     | binary_id(murmur-cli::delegated_scope)

@@ -331,9 +331,15 @@ impl Delivery {
 ///
 /// The last [`crate::shell::MAX_SHELL_OUTPUT_BYTES`] bytes of the section are also kept here, so
 /// a status read never opens the file.
+///
+/// The header and the output section reach the file through one
+/// [`crate::secret_mask::StreamMasker`], so a credential value is masked even when it arrives
+/// split across chunks; the kept tail is unmasked, and is masked where it is fenced for the model.
 pub(crate) struct LiveOutput {
     /// `None` once a write failed, or when the log could not be opened.
     file: Option<std::fs::File>,
+    /// `None` once the section has ended.
+    masker: Option<crate::secret_mask::StreamMasker>,
     tail: VecDeque<u8>,
     /// Bytes appended to the output section, counted whether or not they reached the file.
     section_bytes: u64,
@@ -353,6 +359,7 @@ impl LiveOutput {
     ) -> Self {
         let mut live = Self {
             file: None,
+            masker: Some(crate::secret_mask::stream_masker()),
             tail: VecDeque::new(),
             section_bytes: 0,
             write_error: None,
@@ -368,6 +375,19 @@ impl LiveOutput {
     }
 
     fn write(&mut self, bytes: &[u8]) {
+        match self.masker.as_mut() {
+            Some(masker) => {
+                let masked = masker.push(bytes);
+                self.write_out(&masked);
+            }
+            None => self.write_out(bytes),
+        }
+    }
+
+    fn write_out(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let Some(file) = self.file.as_mut() else {
             return;
         };
@@ -396,7 +416,10 @@ impl LiveOutput {
     /// Appends the `Exit code:` trailer and closes the log. Returns the first write failure, if
     /// any write to this log failed.
     pub(crate) fn finish(&mut self, exit_code: i32) -> Option<String> {
-        self.write(format!("\n\nExit code: {exit_code}\n").as_bytes());
+        if let Some(masker) = self.masker.take() {
+            self.write_out(&masker.finish());
+        }
+        self.write_out(format!("\n\nExit code: {exit_code}\n").as_bytes());
         self.file = None;
         self.write_error.clone()
     }
@@ -409,9 +432,13 @@ impl LiveOutput {
 /// The log gets `preamble` and then [`AFTER_EXIT_HEADING`] when it is opened, so the file the
 /// model is told about exists even before anything more is printed, and every later byte follows
 /// the heading in the order the reader threads append whole chunks.
+///
+/// Every byte reaches the file through one [`crate::secret_mask::StreamMasker`], whose held tail
+/// is written when the log is dropped.
 pub(crate) struct AfterExitLog {
     /// `None` once a write failed, when the log could not be opened, and when there is no log.
     file: Option<std::fs::File>,
+    masker: crate::secret_mask::StreamMasker,
 }
 
 /// The line in a shell command's log above the output its leftover processes printed after the
@@ -431,22 +458,47 @@ impl AfterExitLog {
         let file = records_root
             .open_append(relative, crate::workdir_fs::DEFAULT_FILE_MODE)
             .ok();
-        let mut log = Self { file };
+        let mut log = Self {
+            file,
+            masker: crate::secret_mask::stream_masker(),
+        };
         log.append(format!("{preamble}{AFTER_EXIT_HEADING}").as_bytes());
         log
     }
 
     /// A sink with no log: every byte is dropped.
     pub(crate) fn discard() -> Self {
-        Self { file: None }
+        Self {
+            file: None,
+            masker: crate::secret_mask::stream_masker(),
+        }
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8]) {
+        if self.file.is_none() {
+            return;
+        }
+        let masked = self.masker.push(bytes);
+        self.write_out(&masked);
+    }
+
+    fn write_out(&mut self, bytes: &[u8]) {
         if let Some(file) = self.file.as_mut() {
             if file.write_all(bytes).is_err() {
                 self.file = None;
             }
         }
+    }
+}
+
+impl Drop for AfterExitLog {
+    fn drop(&mut self) {
+        if self.file.is_none() {
+            return;
+        }
+        let masker = std::mem::replace(&mut self.masker, crate::secret_mask::stream_masker());
+        let rest = masker.finish();
+        self.write_out(&rest);
     }
 }
 
@@ -1156,6 +1208,41 @@ mod tests {
             shell_allow: vec!["bash".to_string()],
             ..Default::default()
         }
+    }
+
+    /// A background command's log masks its `Command:` header and a value split across two
+    /// appended chunks, and every held byte reaches the file by the trailer.
+    #[test]
+    fn a_live_log_masks_a_value_split_across_chunks() {
+        let value = crate::secret_mask::registered_test_value("livelog");
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap();
+        let mut live = LiveOutput::open(&root, "logs/wrk_mask.log", &format!("echo {value}"));
+        let (head, tail) = value.split_at(7);
+        live.append(format!("out {head}").as_bytes());
+        live.append(format!("{tail} end").as_bytes());
+        assert_eq!(live.finish(0), None);
+        let text = std::fs::read_to_string(dir.path().join("logs/wrk_mask.log")).unwrap();
+        assert_eq!(
+            text,
+            "Command: echo [redacted]\n\nout [redacted] end\n\nExit code: 0\n"
+        );
+    }
+
+    /// Output appended after the command exited is masked, and the held tail is written when
+    /// the log is dropped.
+    #[test]
+    fn an_after_exit_log_masks_and_flushes_on_drop() {
+        let value = crate::secret_mask::registered_test_value("afterexit");
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap();
+        let mut log = AfterExitLog::open(&root, "logs/shell-1.log", "Command: x\n");
+        let (head, tail) = value.split_at(5);
+        log.append(head.as_bytes());
+        log.append(tail.as_bytes());
+        drop(log);
+        let text = std::fs::read_to_string(dir.path().join("logs/shell-1.log")).unwrap();
+        assert_eq!(text, format!("Command: x\n{AFTER_EXIT_HEADING}[redacted]"));
     }
 
     /// The records directory [`crate::sandbox::test_runtime_dir`] creates under `base`.
@@ -1974,6 +2061,7 @@ mod tests {
             format!("/records/logs/{work_id}.log"),
             Arc::new(Mutex::new(LiveOutput {
                 file: None,
+                masker: None,
                 tail: VecDeque::new(),
                 section_bytes: 0,
                 write_error: None,

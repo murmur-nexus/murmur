@@ -1896,6 +1896,7 @@ fn write_shell_output_log(
     let content = format!(
         "Command: {command}\nExit code: {exit_code}\n\nStdout:\n{stdout}\n\nStderr:\n{stderr}\n"
     );
+    let content = crate::secret_mask::mask_text(&content);
 
     records_root
         .write_file(&log.relative, content.as_bytes(), DEFAULT_FILE_MODE)

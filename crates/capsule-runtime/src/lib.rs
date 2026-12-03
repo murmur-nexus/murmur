@@ -138,6 +138,7 @@ pub mod runtime;
 pub mod runtime_dir;
 pub(crate) mod sandbox;
 pub mod sealed;
+pub mod secret_mask;
 pub mod security;
 pub mod session_check;
 pub(crate) mod session_process;
