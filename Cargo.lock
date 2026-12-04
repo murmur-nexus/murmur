@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "capsule-runtime"
-version = "0.14.0-dev"
+version = "0.14.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "mur-roost"
-version = "0.14.0-dev"
+version = "0.14.0"
 dependencies = [
  "capsule-runtime",
  "murmur-artifact",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "murmur-artifact"
-version = "0.14.0-dev"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "http",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "murmur-cli"
-version = "0.14.0-dev"
+version = "0.14.0"
 dependencies = [
  "assert_cmd",
  "base64 0.22.1",
