@@ -4,6 +4,7 @@ All notable changes to Murmur are documented here. Each release has a detailed c
 
 ## Releases
 
+- [v0.14.0](./CHANGELOG/v0.14.0.md)
 - [v0.13.0](./CHANGELOG/v0.13.0.md)
 - [v0.12.0](./CHANGELOG/v0.12.0.md)
 - [v0.11.0](./CHANGELOG/v0.11.0.md)
