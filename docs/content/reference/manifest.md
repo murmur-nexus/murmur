@@ -1143,7 +1143,7 @@ A shell tool call, a plan's `shell` step, or a program a WASM tool runs through 
 | Order | Source | Variables |
 |---|---|---|
 | 1 | Baseline | The host's value of each of `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `CARGO_HOME`, `RUSTUP_HOME` and `TERM` the host sets |
-| 2 | The session's identity | A shell tool call in a session with `inference:` only: `MURMUR_CAPSULE_NAME`, `MURMUR_CAPSULE_VERSION`, `MURMUR_SESSION_ID`, `MURMUR_CAPSULE_URL` and the [`MURMUR_INFERENCE_*` variables](default-artifacts.md#driver-environment) |
+| 2 | The session's identity | A shell tool call in a session with `inference:` only: `MURMUR_CAPSULE_NAME`, `MURMUR_CAPSULE_VERSION`, `MURMUR_SESSION_ID`, `MURMUR_CAPSULE_URL` and the [`MURMUR_INFERENCE_*` variables](murmur-artifacts.md#driver-environment) |
 | 3 | `capabilities.shell.baseline_env` | The host's value of each listed name the host sets |
 | 4 | Credential backstop and `capabilities.shell.strip_env` | Removes every name that matches a [credential pattern](../how-to/lock-down-capsule.md#step-2-manage-the-subprocess-environment) or a `strip_env` pattern, baseline names such as `USER` and `LOGNAME` included |
 | 5 | The session's home folder | `HOME` and `USERPROFILE`, both the session's [home folder](containment.md#home-folder), `home/` in its records directory, never the host's home |
@@ -1239,7 +1239,9 @@ A pull resolves from the project artifact store, falling back to the global stor
 `~/.murmur`: what [`mur install`](cli.md#mur-install) or [`mur publish`](cli.md#mur-publish) has
 already placed on this host. With `from: [stores, sources]`, a version neither store holds is
 fetched from the scope's [source](config.md) with the checks `mur install` makes, and pinned in
-`murmur.lock` with the scope's owner id; no store gains it. A pull names a full artifact name and
+`murmur.lock` with the scope's owner id; no store gains it. Only a scope the host's
+[`registry.scopes.allow`](config.md#allowed-scopes) allows is fetched from: the install entries
+cannot widen it. A pull names a full artifact name and
 a version that is a single path segment; a bare name, a `github:` reference, a path, or a version
 containing `/` or `..` is refused. A pull with no version takes the newest version, by semver
 precedence, that fits the [WIT level](wit-levels.md#fit) this `mur` serves; on a tie the store wins. A version that does not fit is refused with
@@ -2048,7 +2050,7 @@ The two blocks reach different environments:
 | `artifacts[].config` | `MURMUR_ARTIFACT_CONFIG` | The declaring artifact alone. |
 
 For the rest of what a driver or a tool is handed, see
-[Driver and tool environment](default-artifacts.md#driver-environment).
+[Driver and tool environment](murmur-artifacts.md#driver-environment).
 
 ### Yes — any driver would act on it { #which-config-block-yes }
 

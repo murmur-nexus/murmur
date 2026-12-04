@@ -316,12 +316,12 @@ terminal, which `/dev/tty` answers regardless of where the streams were redirect
 `--roster` cannot be combined with `<task description>`; together they are a usage error, exit
 status 2. Both forms take `--index`.
 
-Both forms write every default artifact at the newest version that fits this `mur` in a published
-[artifact index](artifact-index.md), chosen as [`mur install <scope>/<name>`](#mur-install) chooses
-a version: the index on the latest default-artifacts release, read through the built-in `murmur`
-source `mur install` reads it from, or the index `--index` names. `mur new` has no version of its
-own: with no index to read it refuses with `E-NEW-006`, and with no fitting version in it with
-`E-NEW-007`.
+Both forms write every artifact they declare at the newest version that fits this `mur` in a
+published [artifact index](artifact-index.md), chosen as
+[`mur install <scope>/<name>`](#mur-install) chooses a version: the index on the latest
+murmur-artifacts release, read through the built-in `murmur` source `mur install` reads it from, or
+the index `--index` names. `mur new` has no version of its own: with no index to read it refuses
+with `E-NEW-006`, and with no fitting version in it with `E-NEW-007`.
 
 ### `mur new --roster` { #mur-new-roster }
 
@@ -337,7 +337,7 @@ mur new --roster <NAME> [--index <PATH|URL>]
 | Argument / Flag | Required | Description |
 |---|---|---|
 | `--roster <NAME>` | yes | The formation's name: the directory written, and the prefix of each member's capsule name. `<NAME>`, `<NAME>-lead` and `<NAME>-worker` must all be artifact names: lowercase letters, digits and `-`, not starting or ending with `-`, at most 100 characters. Anything else is `E-NEW-002` |
-| `--index <PATH\|URL>` | no | The artifact index the driver version comes from; see [Driver version](#mur-new-roster-driver-version). Default: the index on the latest default-artifacts release |
+| `--index <PATH\|URL>` | no | The artifact index the driver version comes from; see [Driver version](#mur-new-roster-driver-version). Default: the index on the latest murmur-artifacts release |
 
 #### Layout { #mur-new-roster-layout }
 
@@ -423,12 +423,14 @@ as [`mur search`](#mur-search) lists in its `VERSION` column and
 
 | `--index` | Index read |
 |---|---|
-| Omitted | `artifacts-index.json` on the latest release of `murmur-nexus/default-artifacts`, through the built-in `murmur` source. A `GITHUB_TOKEN`, or the source's `token:`, is sent as `mur install` sends it |
+| Omitted | `artifacts-index.json` on the latest release of `murmur-nexus/murmur-artifacts`, through the built-in `murmur` source. A `GITHUB_TOKEN`, or the source's `token:`, is sent as `mur install` sends it |
 | A value starting `http://` or `https://` | That URL, fetched by `mur` |
 | `local` | Refused with `E-NEW-005` before the config is read: the global store is not a published index |
 | Any other value | A file path, relative to the working directory or absolute |
 
-The index must be a schema 2 index (`E-IDX-002` otherwise) of the driver's scope, `murmur`.
+The index must be a schema 1 [artifact index](artifact-index.md) (`E-IDX-002` otherwise). The
+driver is looked up as `murmur/<name>`, so an index that lists other scopes beside `murmur` also
+serves.
 
 #### Output { #mur-new-roster-output }
 
@@ -440,7 +442,7 @@ Scaffolded formation 'crew' in ./crew
   crew/roster.yaml          lead is the entry member; lead may call worker
   crew/lead/murmur.yaml     capsule local/crew-lead@0.1.0
   crew/worker/murmur.yaml   capsule local/crew-worker@0.1.0, serves peers
-  Driver: murmur/driver-anthropic@1.0.0, the newest that fits this mur in github:murmur-nexus/default-artifacts v1.0.0
+  Driver: murmur/driver-anthropic@1.0.0, the newest that fits this mur in github:murmur-nexus/murmur-artifacts v1.0.0
 
 Next:
   mur config set -g credentials.ANTHROPIC_API_KEY <your key>
@@ -483,8 +485,8 @@ None of the steps changes a generated file.
 | `E-NEW-004` | `inference.provider` names a provider other than `anthropic` or `openai` |
 | `E-NEW-005` | `--index local`: the global store is not a published artifact index |
 | `E-NEW-006` | The artifact index could not be read: the default source did not answer, or the `--index` URL or file could not be read. The hint names `--index` |
-| `E-NEW-007` | The index is of another scope, does not list the driver, or lists no version of it that fits this `mur`. The message names the driver and the index |
-| `E-IDX-002` | The index is not a schema 2 index |
+| `E-NEW-007` | The default source's index lists another scope, or the index does not list the driver or lists no version of it that fits this `mur`. The message names the driver and the index |
+| `E-IDX-002` | The index is not a schema 1 index |
 | `E-MAN-003` | `inference.endpoint` is not a usable `gateway.endpoint` |
 | `E-IO-003` | `~/.murmur/config.yaml` could not be read or parsed, or a file could not be written |
 
@@ -505,7 +507,7 @@ mur new "<task description>" [--index <PATH|URL>]
 | Argument / Flag | Required | Description |
 |---|---|---|
 | `<task description>` | yes | Plain-language description of what the capsule should do |
-| `--index` | no | Artifact index the generator searches and its artifacts' versions come from; see [The `--index` value](#mur-new-task-index). Omit for the index on the latest default-artifacts release. `--registry` is refused with exit status 2 and a hint naming `--index` |
+| `--index` | no | Artifact index the generator searches and its artifacts' versions come from; see [The `--index` value](#mur-new-task-index). Omit for the index on the latest murmur-artifacts release. `--registry` is refused with exit status 2 and a hint naming `--index` |
 
 **Prerequisites:**
 
@@ -539,10 +541,10 @@ cannot be read, `E-NEW-007` naming the first artifact it lists no fitting versio
 
 | Value | What the generator's `murmur/tool-registry-search` reads |
 |---|---|
-| Omitted | The index on the latest default-artifacts release, `https://github.com/murmur-nexus/default-artifacts/releases/latest/download/artifacts-index.json`, passed as the tool's `index` input |
+| Omitted | The index on the latest murmur-artifacts release, `https://github.com/murmur-nexus/murmur-artifacts/releases/latest/download/artifacts-index.json`, passed as the tool's `index` input |
 | A value starting `http://` or `https://` | That URL, passed as the tool's `index` input. Its origin, `<scheme>://<host>[:<port>]`, is added to the generator's `capabilities.network.allow` unless it is `https://github.com` or `https://release-assets.githubusercontent.com`, which the generator always lists |
 | `local` | Refused with `E-NEW-005`: the global store is not a published index, and the generator capsule cannot read it. `mur search <query> --index local` lists it |
-| Any other value | A file path, relative to the working directory or absolute. `mur` reads it once and checks it is a schema 2 [artifact index](artifact-index.md), then copies it unchanged into the generator's work folder as `artifacts-index.json` and passes `artifacts-index.json` as the tool's `index` input |
+| Any other value | A file path, relative to the working directory or absolute. `mur` reads it once and checks it is a schema 1 [artifact index](artifact-index.md), then copies it unchanged into the generator's work folder as `artifacts-index.json` and passes `artifacts-index.json` as the tool's `index` input |
 
 **Output:**
 
@@ -556,7 +558,7 @@ cannot be read, `E-NEW-007` naming the first artifact it lists no fitting versio
 mur new "review this PR for security issues"
 
 # Search another source's index
-mur new "summarise a document" --index https://github.com/ana/my-artifacts/releases/latest/download/artifacts-index.json
+mur new "summarise a document" --index https://github.com/ana/murmur-artifacts/releases/latest/download/artifacts-index.json
 
 # Search an index file in the working directory
 mur new "summarise a document" --index ./artifacts-index.json
@@ -593,7 +595,7 @@ mur run --manifest murmur.yaml  # run it locally
 |---|---|
 | `E-NEW-005` | `--index local` was given |
 | `E-IO-003` | The `--index` file could not be read |
-| `E-IDX-002` | The `--index` file is not a schema 2 artifact index |
+| `E-IDX-002` | The `--index` file is not a schema 1 artifact index |
 | `E-CFG-001` | No inference provider configured and wizard cannot run in non-interactive mode |
 | `E-RUN-008` | A required generator artifact is not installed |
 | `E-MAN-002` | Generated YAML failed structural validation |
@@ -865,6 +867,8 @@ A `local/` artifact missing from the global store is refused without asking a so
 error[E-REG-001]: artifact local/x@1.0.0 is not in the store, and no source serves the 'local' scope
   hint: a local/ artifact is installed from its .mur.zip file: mur install ./x-1.0.0.mur.zip
 ```
+
+A scope outside [`registry.scopes.allow`](config.md#allowed-scopes) is refused with [`E-REG-018`](diagnostics.md#e-reg-018) before any request; with no config file, only `murmur` is allowed.
 
 A name that is not `<scope>/<name>` is refused with [`E-REG-007`](diagnostics.md#e-reg-007). The reference forms and what each one stores are in [Installing artifacts](installing-artifacts.md#reference-forms).
 
@@ -1487,7 +1491,7 @@ lines: errors in print order, then warnings in print order. When `verdict` is `r
 | `environment` | `Environment requirements`: [`E-CAP-014`](diagnostics.md#e-cap-014), [`E-CAP-015`](diagnostics.md#e-cap-015), [`W-REG-002`](diagnostics.md#w-reg-002), and an unreadable `.env` as `E-IO-003` |
 | `roster` | [`Roster`](#doctor-roster): its `E-ROS-*` refusal and [`W-ROS-001`](diagnostics.md#w-ros-001) |
 | `preopens` | `Filesystem preopens`: [`E-CAP-002`](diagnostics.md#e-cap-002) |
-| `artifacts` | The checklist (`E-RUN-008`, `E-RUN-003`, [`E-REG-002`](diagnostics.md#e-reg-002), [`E-RUN-043`](diagnostics.md#e-run-043), [`E-RUN-061`](diagnostics.md#e-run-061), [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001), [`W-REG-004`](diagnostics.md#w-reg-004)), `Declared needs` ([`E-RUN-062`](diagnostics.md#e-run-062), [`W-RUN-011`](diagnostics.md#w-run-011)) and `Pinned programs` ([`W-RUN-012`](diagnostics.md#w-run-012)) |
+| `artifacts` | The checklist (`E-RUN-008`, `E-RUN-003`, [`E-REG-002`](diagnostics.md#e-reg-002), [`E-RUN-043`](diagnostics.md#e-run-043), [`E-RUN-061`](diagnostics.md#e-run-061), [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001), [`W-REG-004`](diagnostics.md#w-reg-004), [`W-REG-007`](diagnostics.md#w-reg-007)), `Declared needs` ([`E-RUN-062`](diagnostics.md#e-run-062), [`W-RUN-011`](diagnostics.md#w-run-011)) and `Pinned programs` ([`W-RUN-012`](diagnostics.md#w-run-012)) |
 | `model-limits` | `Model limits`: [`E-RUN-052`](diagnostics.md#e-run-052), [`E-RUN-054`](diagnostics.md#e-run-054), [`E-RUN-055`](diagnostics.md#e-run-055), [`W-RUN-009`](diagnostics.md#w-run-009) |
 | `harness` | [`Process harness`](#doctor-process-harness) |
 | `resources` | [`W-RUN-010`](diagnostics.md#w-run-010) |
@@ -1752,6 +1756,13 @@ the bundle the store keeps beside it. None changes the exit code:
 | `⚠ name@version   installed · attested by <signer>; murmur.lock recorded <other>` | Warning [`W-REG-006`](diagnostics.md#w-reg-006): `Fix: mur install name@version` |
 | `⚠ name@version   installed · no attestation` | Warning [`W-REG-005`](diagnostics.md#w-reg-005) |
 | `⚠ name@version   installed · attestation does not verify: <reason>` | Warning [`W-REG-005`](diagnostics.md#w-reg-005): `Fix: mur install name@version` |
+
+A further line follows when the artifact's scope is outside
+[`registry.scopes.allow`](config.md#allowed-scopes). It does not change the exit code either:
+
+| Line | Finding |
+|---|---|
+| `⚠ name@version   scope '<scope>' is not in registry.scopes.allow: it launches from the store, and mur install refuses to fetch it` | Warning [`W-REG-007`](diagnostics.md#w-reg-007) |
 
 When `MUR_SIGSTORE_TRUSTED_ROOT` replaces the built-in trusted root, the checklist names the file
 it reads.
@@ -5352,8 +5363,9 @@ The generated HTML is self-contained: all graph data is embedded as `window.TOPO
 
 ## `mur search`
 
-Search an [artifact index](artifact-index.md) for artifacts matching a keyword, and show each at the
-newest version that fits this `mur`.
+Search MAP, the public listing of Murmur artifacts at `https://map.murmur.nexus`, or an
+[artifact index](artifact-index.md), for artifacts matching a keyword, and show each at the newest
+version that fits this `mur`.
 
 ```bash
 mur search <query> [--index <PATH|URL|local>] [--limit <n>]
@@ -5362,17 +5374,20 @@ mur search <query> [--index <PATH|URL|local>] [--limit <n>]
 | Argument / Flag | Default | Description |
 |---|---|---|
 | `<query>` | required | Case-insensitive keyword matched against the artifact's full name `<scope>/<name>`, its description, and its tags. `""` matches every artifact |
-| `--index` | `registry.index_url`, else the index on the latest default-artifacts release | `local` lists the global store `~/.murmur/artifacts/`; a value starting `http://` or `https://` is fetched; any other value is a file path, relative to the working directory or absolute. `--registry` is refused with exit status 2 and a hint naming `--index` |
+| `--index` | `registry.index_url`, else `https://map.murmur.nexus/facts.json` | `local` lists the global store `~/.murmur/artifacts/`; a value starting `http://` or `https://` is fetched; any other value is a file path, relative to the working directory or absolute. `--registry` is refused with exit status 2 and a hint naming `--index` |
 | `--limit` | `10` | Maximum number of rows to show |
 
-**Default behaviour (no `--index`):** fetches the artifact index from `registry.index_url`, else
-from the latest default-artifacts release,
-`https://github.com/murmur-nexus/default-artifacts/releases/latest/download/artifacts-index.json`.
-Override the URL with `registry.index_url` in the
+**Default behaviour (no `--index`):** fetches `registry.index_url`, else
+[MAP's index](artifact-index.md#map), `https://map.murmur.nexus/facts.json`, which lists every
+artifact MAP has found, in every scope. Override the URL with `registry.index_url` in the
 effective (global + project-level, merged) config — see
 [Artifact index and custom registry URL](config.md#artifact-index-and-custom-registry-url) and
-[Configuration files](config.md#configuration-files). The index must be schema 2; a schema 1 index
-is refused with [`E-IDX-002`](diagnostics.md#e-idx-002).
+[Configuration files](config.md#configuration-files).
+
+A file or URL must be a schema 1 [artifact index](artifact-index.md), or it is refused with
+[`E-IDX-002`](diagnostics.md#e-idx-002). Every version it lists is a candidate. `mur search` only
+lists: `mur install` resolves each scope through
+[its own source](installing-artifacts.md#sources-and-scopes), whatever the search read.
 
 **Output format:**
 
@@ -5384,15 +5399,14 @@ murmur/tool-git     0.2.0    tool     Structured git interface.
 
 murmur/hook-old: 1.0.0 needs murmur:hook/lifecycle@0.8.0, this mur serves murmur:hook@0.9.0
 murmur/tool-editor: 0.8.0 needs murmur:tool/run@0.3.0, this mur serves murmur:tool@0.2.0
-murmur/tool-git: 0.3.0 has no payload for linux-x86_64
 ```
 
 | Column | Value |
 |---|---|
-| `NAME` | The full name, `<scope>/<name>`. From an index, the scope is the index's `scope` |
+| `NAME` | The full name, `<scope>/<name>` |
 | `VERSION` | The newest version that [fits](artifact-index.md#fit) this `mur` on this host, or `—` when none does |
 | `RUNTIME` | The artifact's role |
-| `DESCRIPTION` | The description, or `—` when there is none |
+| `DESCRIPTION` | The description, or `—` when there is none. A control character in any column prints as a space |
 
 Under the table, each artifact whose newest version does not fit gets one line naming that
 version and the reason:
@@ -5401,6 +5415,7 @@ version and the reason:
 |---|---|
 | `<scope>/<name>: <version> needs <interface>, this mur serves <package>@<version>` | The version names an interface at a version this `mur` does not serve. `(+N more)` follows when more than one interface is affected |
 | `<scope>/<name>: <version> needs <interface>, this mur serves no version of <package>` | This `mur` serves no version of the interface's package |
+| ``<scope>: not in registry.scopes.allow, so `mur install` refuses its artifacts`` | A listed artifact's scope is outside [`registry.scopes.allow`](config.md#allowed-scopes). One line per scope. Not printed with `--index local` |
 
 With `--index local`, rows are the global store's artifacts under their full names. A version's
 interfaces are the ones its store record lists, or read from its payload when the record lists
@@ -5411,14 +5426,14 @@ When no artifacts match, prints `No results found.` and exits `0`.
 **Examples:**
 
 ```bash
-# Search the latest default-artifacts release for git-related artifacts
+# Search every artifact MAP lists for git-related ones
 mur search "git"
 
 # Search only locally installed artifacts
 mur search "editor" --index local
 
 # Search another source's index
-mur search "git" --index https://github.com/ana/my-artifacts/releases/latest/download/artifacts-index.json
+mur search "git" --index https://github.com/ana/murmur-artifacts/releases/latest/download/artifacts-index.json
 
 # Read an index file in the working directory
 mur search "git" --index ./artifacts-index.json
@@ -5432,7 +5447,7 @@ mur search "tool" --limit 3
 | Code | When |
 |---|---|
 | `E-IO-003` | The index file is missing or unreadable, the URL cannot be reached, or the server answers with a non-2xx status. The message names the path or URL |
-| [`E-IDX-002`](diagnostics.md#e-idx-002) | The index is not a schema 2 index: schema 1, another `schema_version`, not JSON, or a field that breaks the [format](artifact-index.md#fields). The message names the path or URL |
+| [`E-IDX-002`](diagnostics.md#e-idx-002) | The document is not a schema 1 index: another `schema`, a `schema_version` key, not JSON, or a field that breaks the [format](artifact-index.md#fields). The message names the path or URL |
 
 ---
 
@@ -5447,9 +5462,9 @@ mur index <DIR> --repo <OWNER/REPO> --release <TAG> [--merge <INDEX>] [-o <FILE>
 | Argument / Flag | Default | Description |
 |---|---|---|
 | `<DIR>` | required | Directory holding the release's assets. Every regular file directly in it whose name ends `.mur.zip` is indexed; every other entry is ignored |
-| `--repo` | required | The GitHub repository `<owner>/<repo>` the release belongs to. The index's scope is `murmur` for `murmur-nexus/default-artifacts`, otherwise the owner lowercased |
+| `--repo` | required | The GitHub repository `<owner>/<repo>` the release belongs to. The index's scope is `murmur` for `murmur-nexus/murmur-artifacts`, otherwise the owner lowercased |
 | `--release` | required | The release tag holding the assets, recorded on every version in `<DIR>`. Must be non-empty with no whitespace |
-| `--merge` | none | An earlier schema 2 index of the same scope. Every version it lists that `<DIR>` does not hold is kept unchanged. May name the output file |
+| `--merge` | none | An earlier index of the same scope. Every version it lists that `<DIR>` does not hold is kept unchanged. May name the output file |
 | `-o`, `--output` | `artifacts-index.json` | File to write. Replaced whole, through a temporary file beside it, so a refusal leaves an existing file as it was |
 
 Each `.mur.zip` must hold a packed `murmur.yaml` whose `name:` and `version:` match its file name,
@@ -5458,14 +5473,8 @@ carry a component `mur index` can read — its `capsule.wasm` or one root `*.was
 with [`E-IDX-001`](diagnostics.md#e-idx-001) naming why. How each field is derived is under
 [How `mur index` derives each field](artifact-index.md#derivation).
 
-Each version's `built_at_level` is the level its files record in `murmur-build.json`. A version
-whose files record none gets the newest [WIT level](wit-levels.md) this `mur` knows that its
-`interfaces` fit, and no `built_at_level` when they fit none. Files of one version that record
-different levels are refused with [`E-IDX-001`](diagnostics.md#e-idx-001).
-
-With `--merge`, a version both indexes hold is written from `<DIR>`, keeping the earlier index's
-`built_at_level` when it has one. When its files differ from the ones the earlier index lists, it
-is counted as replaced. A kept version with no `built_at_level` is given the derived one.
+With `--merge`, a version both indexes hold is written from `<DIR>`. When its digest differs from
+the one the earlier index lists, it is counted as replaced.
 
 **Output:**
 
@@ -5478,7 +5487,7 @@ The part after `;` is printed only with `--merge`.
 **Example:**
 
 ```bash
-mur index release --repo ana/my-artifacts --release v1.1.0 --merge previous/artifacts-index.json -o release/artifacts-index.json
+mur index release --repo ana/murmur-artifacts --release v1.1.0 --merge previous/artifacts-index.json -o release/artifacts-index.json
 ```
 
 **Errors:**
@@ -5486,7 +5495,7 @@ mur index release --repo ana/my-artifacts --release v1.1.0 --merge previous/arti
 | Code | When |
 |---|---|
 | [`E-IDX-001`](diagnostics.md#e-idx-001) | A `.mur.zip` in `<DIR>` cannot be indexed, or `<DIR>` holds none |
-| [`E-IDX-002`](diagnostics.md#e-idx-002) | The `--merge` index is not a schema 2 index |
+| [`E-IDX-002`](diagnostics.md#e-idx-002) | The `--merge` index is not a schema 1 index |
 | [`E-IDX-003`](diagnostics.md#e-idx-003) | `--repo` or `--release` is unusable, or the `--merge` index has another scope |
 | `E-IO-003` | `<DIR>` or the `--merge` file cannot be read, or the output cannot be written |
 
@@ -5638,6 +5647,7 @@ Read and write individual keys in the CLI config files described in
 
 ```bash
 mur config set <key> <value> [-g|--global]
+mur config scopes
 ```
 
 ### `mur config set <key> <value>`
@@ -5650,6 +5660,7 @@ These dotted keys are settable:
 | Key | Maps to |
 |---|---|
 | `registry.index_url` | `registry.index_url` |
+| `registry.scopes.allow` | [`registry.scopes.allow`](config.md#allowed-scopes), from a comma-separated value: `murmur,acme`, `'*'` for every scope, or `''` for none. Replaces the whole list. An entry that is no scope, or `local`, is refused with [`E-CFG-003`](diagnostics.md#e-cfg-003) and nothing is written |
 | `inference.provider` | `inference.provider` |
 | `inference.model` | `inference.model` |
 | `inference.api_key` | `inference.api_key`. Also prints a note that `mur run` reads provider keys from `credentials.<NAME>` |
@@ -5676,7 +5687,7 @@ nothing:
 ```bash
 mur config set nonsense.field value
 # error[E-CFG-002]: unsupported config key 'nonsense.field'
-#   hint: supported keys: registry.index_url, inference.provider, inference.model, inference.api_key, inference.endpoint, credentials.<NAME>
+#   hint: supported keys: registry.index_url, registry.scopes.allow, inference.provider, inference.model, inference.api_key, inference.endpoint, credentials.<NAME>
 ```
 
 `credentials.<NAME>` without `-g`, or with a `NAME` outside the grammar, is refused with the same
@@ -5701,3 +5712,36 @@ mur config set credentials.ANTHROPIC_API_KEY sk-ant-...
 
     No warning is printed for a `${VAR}`-shaped value — see
     [`inference.api_key` is always global](config.md#inferenceapi_key-is-always-global).
+
+### `mur config scopes` { #mur-config-scopes }
+
+Prints the scopes `mur` may fetch artifacts from, the effective
+[`registry.scopes.allow`](config.md#allowed-scopes), then each file it read and what that file
+sets. It writes nothing and asks no source.
+
+```text
+Allowed scopes: acme, murmur
+  system   /etc/murmur/config.yaml          no file
+  global   /home/ana/.murmur/config.yaml    acme, murmur, tools
+  project  /home/ana/work/.murmur/config.yaml  does not set registry.scopes.allow
+```
+
+| First line | When |
+|---|---|
+| `Allowed scopes: murmur (no config file sets registry.scopes.allow)` | No file sets the key |
+| `Allowed scopes: <scope>, …` | The scopes every file that sets the key allows, sorted |
+| `Allowed scopes: every scope` | Every file that sets the key holds `'*'` |
+| `Allowed scopes: no scope` | The files leave no scope in common, or one holds `[]` |
+
+Each file line names the layer (`system`, `global`, `project`), the path, and one of:
+
+| Value | Meaning |
+|---|---|
+| `no file` | The file does not exist |
+| `does not set registry.scopes.allow` | The file exists and has no `registry.scopes.allow` |
+| `<scope>, …` | The file's list |
+| `*, every scope` | The file holds `'*'` |
+| `[], no scope` | The file holds `[]` |
+
+A file that cannot be read or holds an invalid list is refused as every other command refuses it:
+`E-IO-003` or [`E-CFG-003`](diagnostics.md#e-cfg-003).

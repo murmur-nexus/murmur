@@ -236,7 +236,7 @@ artifacts:
             additionalProperties: false
 ```
 
-See [`murmur/tool-corpus`](../reference/default-artifacts.md#murmur-tool-corpus) for its five operations, and [Durable state store](../reference/workdir.md#state-store) for where the grant actually points and how it differs from the conversation record. Confirm the grant resolved before relying on it:
+See [`murmur/tool-corpus`](../reference/murmur-artifacts.md#murmur-tool-corpus) for its five operations, and [Durable state store](../reference/workdir.md#state-store) for where the grant actually points and how it differs from the conversation record. Confirm the grant resolved before relying on it:
 
 ```bash
 mur run --explain-scope

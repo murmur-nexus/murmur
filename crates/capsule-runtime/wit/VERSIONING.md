@@ -409,7 +409,7 @@ and script capsule built for level 2 is refused at staging with
 `E-WIT-LEVEL-001` the moment `mur` upgrades: it does not fit WIT level 3, it
 exports `murmur:tool/run@0.1.0` or imports `murmur:tool-registry/invoke@0.1.0`,
 and level 3 has `murmur:tool@0.2.0` and `murmur:tool-registry@0.2.0`. That is
-every such artifact in the default-artifacts release current at the bump, until
+every such artifact in the murmur-artifacts release current at the bump, until
 it publishes level-3 builds; hooks and process drivers name neither package and
 fit level 3 unchanged. One `@0.1.0` tool stays committed under
 `crates/murmur-cli/tests/fixtures/tool-v1/`, so the refusal stays testable.
@@ -508,8 +508,8 @@ added.
 The cost was paid knowingly. Every tool that imports
 `murmur:process/process@0.1.0` is refused at staging with `E-WIT-LEVEL-001` the
 moment `mur` upgrades: it does not fit WIT level 7, and level 7 has
-`murmur:process@0.2.0`. That includes default-artifacts 0.38.0's `tool-git`,
-`tool-browser` and `tool-computer`, until default-artifacts publishes builds
+`murmur:process@0.2.0`. That includes murmur-artifacts 0.38.0's `tool-git`,
+`tool-browser` and `tool-computer`, until murmur-artifacts publishes builds
 against `0.2.0`. One `@0.1.0` component stays committed under
 `crates/murmur-cli/tests/fixtures/process-probe-v1/`, so the refusal stays
 testable. No other package moved, so an artifact whose interfaces are all
@@ -603,7 +603,7 @@ makes it:
    stale, with the command that rebuilds it; the components and the WIT
    subtree each builds against are listed in
    [components.list](components.list).
-3. Rebuild the artifacts in `default-artifacts` (see the sync note in
+3. Rebuild the artifacts in `murmur-artifacts` (see the sync note in
    [README.md](README.md)), and republish.
 
 Do not reach for a fallback to defer that work.
@@ -640,5 +640,5 @@ registered under the versioned name only.
 
 An artifact that still exports (or imports) only the unversioned name now
 **fails to instantiate** with a hard error naming the versioned interface the
-host expected and pointing at rebuilding — `mur install` for a default artifact,
+host expected and pointing at rebuilding — `mur install` for one Murmur publishes,
 or a source rebuild otherwise. Rebuild and republish any such artifact.

@@ -51,7 +51,7 @@ Scaffolded formation 'crew' in ./crew
   crew/roster.yaml          lead is the entry member; lead may call worker
   crew/lead/murmur.yaml     capsule local/crew-lead@0.1.0
   crew/worker/murmur.yaml   capsule local/crew-worker@0.1.0, serves peers
-  Driver: murmur/driver-openai@{{ v.murmur_driver_openai }}, the newest that fits this mur in github:murmur-nexus/default-artifacts <release>
+  Driver: murmur/driver-openai@{{ v.murmur_driver_openai }}, the newest that fits this mur in github:murmur-nexus/murmur-artifacts <release>
 
 Next:
   mur config set -g credentials.OPENAI_API_KEY <your key>
@@ -199,7 +199,7 @@ Install the driver both members declare:
     ```
 
 ```text
-Installed murmur/driver-openai@{{ v.murmur_driver_openai }} from github:murmur-nexus/default-artifacts
+Installed murmur/driver-openai@{{ v.murmur_driver_openai }} from github:murmur-nexus/murmur-artifacts
 ```
 
 --8<-- "includes/mur-pull-info.md"

@@ -5,7 +5,7 @@
 //! under test is a host path *outside* every session workdir: two launches that share nothing but
 //! a home directory and a context id have to land in one file, and only a real launch can show
 //! that. The hook components are hand-authored WAT compiled in-test, so nothing here depends on a
-//! `default-artifacts` checkout and no case is `#[ignore]`d.
+//! `murmur-artifacts` checkout and no case is `#[ignore]`d.
 
 #[path = "common/mod.rs"]
 mod common;

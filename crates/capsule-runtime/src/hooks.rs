@@ -61,7 +61,7 @@ fn resolve_lifecycle_iface(
 /// resolution fails.
 fn missing_lifecycle_msg(subject: &str) -> String {
     format!(
-        "hook {subject} does not export {LIFECYCLE_IFACE}; rebuild the hook against the current WIT (run `mur install` for a default artifact, or rebuild from source otherwise)"
+        "hook {subject} does not export {LIFECYCLE_IFACE}; rebuild the hook against the current WIT (run `mur install` for one Murmur publishes, or rebuild from source otherwise)"
     )
 }
 

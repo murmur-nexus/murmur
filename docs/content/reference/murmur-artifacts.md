@@ -1,10 +1,11 @@
-# Default Artifacts
+# Murmur Artifacts
 
-Murmur publishes the artifacts below from `murmur-nexus/default-artifacts`, in the `murmur` scope:
+Murmur publishes the artifacts below from `murmur-nexus/murmur-artifacts`, in the `murmur` scope:
 each is named `murmur/<name>`, and a capsule's model calls a tool by `<name>` alone — see
 [Artifact names](../concepts/registry.md#artifact-names). Declare one in `artifacts:` and install
 it with [`mur install`](installing-artifacts.md) — none of them has to be built locally.
-[`mur search`](cli.md#mur-search) reads the same index from the terminal.
+[`mur search`](cli.md#mur-search) lists them from the terminal, beside the artifacts of every other
+scope MAP lists.
 
 This page also documents the environment the runtime hands hook and driver components.
 
@@ -182,7 +183,7 @@ mid-session. It takes three inputs:
 | Input | Required | Notes |
 |---|---:|---|
 | `query` | yes | Matched case-insensitively against the full name `<scope>/<name>`, the bare name, the description and the tags |
-| `index` | no | An `http://` or `https://` URL, or a path to an `artifacts-index.json` inside the capsule's workdir, relative to it or absolute. Omit for the index on the latest default-artifacts release. `local` is refused: the capsule cannot see the global artifact store |
+| `index` | no | An `http://` or `https://` URL, or a path to an index file inside the capsule's workdir, relative to it or absolute. Omit for the index on the latest murmur-artifacts release. `local` is refused: the capsule cannot see the global artifact store |
 | `limit` | no | Maximum results to return. Default: 10 |
 
 It returns:
@@ -190,10 +191,9 @@ It returns:
 | Field | Value |
 |---|---|
 | `index` | The URL or path it read |
-| `scope` | The index's `scope` |
 | `count` | The number of results |
 | `results` | One entry per matching artifact: `name` (`<scope>/<name>`), `runtime`, `description`, `tags`, and `versions` |
-| `results[].versions` | Every version the index lists, newest first, each with `version`, `release` and `built_at_level` |
+| `results[].versions` | Every version the index lists, newest first, each with `version` and `release` |
 
 `mur` decides whether a version fits when it installs it; the tool lists every published version.
 

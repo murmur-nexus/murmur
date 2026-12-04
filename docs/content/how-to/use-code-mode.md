@@ -135,7 +135,7 @@ passed passed true
 ```
 
 The artifact's
-[README](https://github.com/murmur-nexus/default-artifacts/tree/main/tools/tool-repl-js) holds
+[README](https://github.com/murmur-nexus/murmur-artifacts/tree/main/tools/tool-repl-js) holds
 each global's errors, how values print, and its one config key, `output_limit_bytes`.
 
 ## Step 5 — when a call moves to the background

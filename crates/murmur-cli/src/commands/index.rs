@@ -1,4 +1,4 @@
-//! `mur index`: the schema 2 artifact index for one release's `.mur.zip` assets.
+//! `mur index`: the artifact index for one release's `.mur.zip` assets.
 
 use std::fs;
 use std::io::Write;
@@ -39,13 +39,12 @@ pub(crate) fn run_index(
         Some(path) => {
             let shown = path.display().to_string();
             let previous = read_index_file(&shown)?;
-            if previous.scope != scope {
+            if let Some(listed) = previous.foreign_scope(&scope) {
                 return Err(CliError::new(
                     E_IDX_003,
                     format!(
-                        "--merge {shown} indexes scope '{}', and --repo {repo} names scope \
-                         '{scope}'",
-                        previous.scope
+                        "--merge {shown} lists scope '{listed}', and --repo {repo} names scope \
+                         '{scope}'"
                     ),
                 ));
             }
@@ -54,11 +53,10 @@ pub(crate) fn run_index(
         None => None,
     };
 
-    let levels = capsule_runtime::wit_levels();
-    let fresh = index_directory(dir, &scope, release, levels).map_err(build_error)?;
+    let fresh = index_directory(dir, &scope, release).map_err(build_error)?;
     let (index, merged) = match previous {
         Some((shown, previous)) => {
-            let (index, report) = merge_indexes(fresh, previous, levels).map_err(build_error)?;
+            let (index, report) = merge_indexes(&scope, fresh, previous).map_err(build_error)?;
             (index, Some((shown, report)))
         }
         None => (fresh, None),
@@ -70,7 +68,7 @@ pub(crate) fn run_index(
         "Indexed {} artifacts ({} versions) for scope {} into {}",
         index.artifacts.len(),
         index.version_count(),
-        index.scope,
+        scope,
         output.display()
     );
     if let Some((shown, MergeReport { kept, replaced })) = merged {

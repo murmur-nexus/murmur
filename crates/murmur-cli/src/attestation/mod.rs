@@ -48,6 +48,7 @@ const EKU_CODE_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03
 const EXT_ISSUER: u8 = 8;
 const EXT_BUILD_SIGNER_URI: u8 = 9;
 const EXT_SOURCE_REPOSITORY_URI: u8 = 12;
+const EXT_SOURCE_REPOSITORY_ID: u8 = 15;
 const EXT_SOURCE_REPOSITORY_OWNER_ID: u8 = 17;
 
 /// What the bundle has to bind the payload to.
@@ -58,10 +59,20 @@ pub struct Expected<'a> {
     /// GitHub's numeric id of the repository owner, compared with the certificate's source
     /// repository owner id. `None` skips the comparison.
     pub owner_id: Option<u64>,
-    /// `<owner>/<repo>` the payload was served from, compared ASCII-case-insensitively with the
-    /// certificate's source repository. `None` skips the comparison: a stored payload records no
-    /// repository.
-    pub repo: Option<&'a str>,
+    /// The repository the payload was served from. `None` skips the comparison: a stored payload
+    /// records no repository.
+    pub repo: Option<ExpectedRepo<'a>>,
+}
+
+/// A GitHub repository as [`Expected`] holds a certificate to it.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedRepo<'a> {
+    /// `<owner>/<repo>`, which messages name.
+    pub name: &'a str,
+    /// GitHub's numeric id of the repository, compared with the certificate's source repository
+    /// id. The id survives a rename, so a payload signed before the repository was renamed still
+    /// verifies; the certificate's repository URI keeps the old name.
+    pub id: u64,
 }
 
 /// The answer [`verify_bundle`] gives.
@@ -519,22 +530,44 @@ fn verify_parsed(
                 .to_string(),
         ));
     };
+    let repository_id = match expected.repo {
+        None => None,
+        Some(_) => match certificate.fulcio_extension(EXT_SOURCE_REPOSITORY_ID) {
+            Some(id) => Some(id),
+            None => {
+                return Ok(Verdict::Unverifiable(
+                    "its certificate names no source repository id (extension \
+                     1.3.6.1.4.1.57264.1.15)"
+                        .to_string(),
+                ))
+            }
+        },
+    };
     let owner_matches = expected
         .owner_id
         .is_none_or(|expected| owner_id == expected.to_string());
-    let repo_matches = expected.repo.is_none_or(|expected| {
-        repository.eq_ignore_ascii_case(&format!("https://github.com/{expected}"))
-    });
+    let repo_matches = expected
+        .repo
+        .zip(repository_id.as_deref())
+        .is_none_or(|(expected, id)| id == expected.id.to_string());
     if !owner_matches || !repo_matches {
+        let issued = match &repository_id {
+            Some(id) => format!("{repository} (repository id {id}) with owner id {owner_id}"),
+            None => format!("{repository} with owner id {owner_id}"),
+        };
         let wanted = match (expected.repo, expected.owner_id) {
-            (Some(repo), Some(id)) => format!("github.com/{repo} with owner id {id}"),
-            (Some(repo), None) => format!("github.com/{repo}"),
+            (Some(repo), Some(id)) => format!(
+                "github.com/{} (repository id {}) with owner id {id}",
+                repo.name, repo.id
+            ),
+            (Some(repo), None) => {
+                format!("github.com/{} (repository id {})", repo.name, repo.id)
+            }
             (None, Some(id)) => format!("owner id {id}"),
             (None, None) => String::new(),
         };
         return Err(format!(
-            "its certificate was issued for {repository} with owner id {owner_id}, not \
-             {wanted}"
+            "its certificate was issued for {issued}, not {wanted}"
         ));
     }
 

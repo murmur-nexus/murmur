@@ -502,7 +502,7 @@ fn ana_source_config(home: &TempDir) {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("config.yaml"),
-        "registry:\n  sources:\n    - repo: ana/artifacts\n",
+        "registry:\n  scopes:\n    allow: [murmur, ana]\n  sources:\n    - repo: ana/artifacts\n",
     )
     .unwrap();
 }
@@ -545,9 +545,10 @@ fn a_scoped_install_asks_its_scopes_source_for_the_bare_name_and_stores_the_full
 fn a_github_release_is_stored_under_the_scope_of_its_repository() {
     for (owner, repo, scope, owner_id) in [
         ("ana", "repo", "ana", 1111),
-        ("murmur-nexus", "default-artifacts", "murmur", 190_196_424),
+        ("murmur-nexus", "murmur-artifacts", "murmur", 190_196_424),
     ] {
         let home = tempfile::tempdir().unwrap();
+        common::write_scopes_config(home.path(), &[scope]);
         let cwd = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
         let first = packed_tool(staging.path(), "tool-x", "1.0.0", "tool-x-1.0.0.mur.zip");
@@ -599,18 +600,19 @@ fn an_asset_packed_under_another_name_is_refused_and_stores_nothing() {
     // `mur index` refuses a file whose name disagrees with its packed name, so this index is
     // written by hand, with the file's real digest.
     let index = json!({
-        "schema_version": 2,
-        "scope": "ana",
+        "schema": 1,
         "artifacts": [{
+            "scope": "ana",
             "name": "tool-x",
-            "runtime": "tool",
+            "kind": "tool",
+            "description": "",
             "tags": ["tool"],
-            "versions": [{
-                "version": "1.0.0",
-                "release": "v1.0.0",
-                "interfaces": [],
-                "assets": [{ "file": "tool-x-1.0.0.mur.zip", "sha256": sha256_hex(&bytes) }],
-            }],
+            "version": "1.0.0",
+            "release": "v1.0.0",
+            "sha256": sha256_hex(&bytes),
+            "exports": [],
+            "imports": [],
+            "previous_versions": [],
         }],
     });
     let release = MockGitHub::start();

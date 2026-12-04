@@ -1,6 +1,6 @@
 //! Hand-authored WAT hook components, compiled in-test.
 //!
-//! Every hook fixture in this suite is built here rather than pulled from a `default-artifacts`
+//! Every hook fixture in this suite is built here rather than pulled from a `murmur-artifacts`
 //! checkout, so no test that drives a lifecycle arm is `#[ignore]`d on a bare host.
 
 use std::{

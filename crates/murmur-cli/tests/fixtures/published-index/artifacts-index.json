@@ -1,37 +1,31 @@
 {
-  "schema_version": 2,
-  "scope": "murmur",
+  "schema": 1,
   "artifacts": [
     {
+      "scope": "murmur",
       "name": "driver-anthropic",
-      "runtime": "driver",
+      "kind": "driver",
       "description": "Anthropic Messages API inference driver for Murmur agent capsules.",
       "tags": [
         "driver",
         "inference",
         "anthropic"
       ],
-      "versions": [
-        {
-          "version": "0.10.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:stream/events@0.1.0",
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "driver-anthropic-0.10.0.mur.zip",
-              "sha256": "fefbc69acd172f3dad00b23c4b1271ced0a3bd8ae48405d592c561eac147399d"
-            }
-          ]
-        }
-      ]
+      "version": "0.10.0",
+      "release": "v0.25.0",
+      "sha256": "fefbc69acd172f3dad00b23c4b1271ced0a3bd8ae48405d592c561eac147399d",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [
+        "murmur:stream/events@0.1.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "driver-claude-code",
-      "runtime": "driver",
+      "kind": "driver",
       "description": "Process driver for Claude Code.",
       "tags": [
         "driver",
@@ -39,659 +33,396 @@
         "claude",
         "code"
       ],
-      "versions": [
-        {
-          "version": "0.4.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:driver/process@0.3.0"
-          ],
-          "assets": [
-            {
-              "file": "driver-claude-code-0.4.0.mur.zip",
-              "sha256": "369771a525b24cc665cd80d61fec5d214d8e8d552a4e7a82b7fc275007c0bb96"
-            }
-          ]
-        }
-      ]
+      "version": "0.4.0",
+      "release": "v0.25.0",
+      "sha256": "369771a525b24cc665cd80d61fec5d214d8e8d552a4e7a82b7fc275007c0bb96",
+      "exports": [
+        "murmur:driver/process@0.3.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "driver-deepseek",
-      "runtime": "driver",
+      "kind": "driver",
       "description": "DeepSeek inference driver — deepseek-v4-flash and deepseek-v4-pro with thinking mode",
       "tags": [
         "driver",
         "inference",
         "deepseek"
       ],
-      "versions": [
-        {
-          "version": "0.8.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:stream/events@0.1.0",
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "driver-deepseek-0.8.0.mur.zip",
-              "sha256": "74f777bdfa08ecb72aeb54cd3003085019a7b3dc47a0ca41c65bb7a02daa16cd"
-            }
-          ]
-        }
-      ]
+      "version": "0.8.0",
+      "release": "v0.25.0",
+      "sha256": "74f777bdfa08ecb72aeb54cd3003085019a7b3dc47a0ca41c65bb7a02daa16cd",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [
+        "murmur:stream/events@0.1.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "driver-moonshotai",
-      "runtime": "driver",
+      "kind": "driver",
       "description": "Moonshot AI inference driver — kimi-k3 on the Chat Completions surface, with reasoning_effort and response_format config keys",
       "tags": [
         "driver",
         "inference",
         "moonshotai"
       ],
-      "versions": [
-        {
-          "version": "0.7.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:stream/events@0.1.0",
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "driver-moonshotai-0.7.0.mur.zip",
-              "sha256": "776874140e8f787c44f04c30f3fc6b7e4e4a2f816323a48785f45edbd2b1ffa4"
-            }
-          ]
-        }
-      ]
+      "version": "0.7.0",
+      "release": "v0.25.0",
+      "sha256": "776874140e8f787c44f04c30f3fc6b7e4e4a2f816323a48785f45edbd2b1ffa4",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [
+        "murmur:stream/events@0.1.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "driver-openai",
-      "runtime": "driver",
+      "kind": "driver",
       "description": "OpenAI inference driver for Murmur agent capsules — Chat Completions, with Responses API for gpt-5 and later models.",
       "tags": [
         "driver",
         "inference",
         "openai"
       ],
-      "versions": [
-        {
-          "version": "0.9.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:stream/events@0.1.0",
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "driver-openai-0.9.0.mur.zip",
-              "sha256": "7514723a10cdd81163a3eb35f2d0d77b1e812221eb8d1ed107b157e1a591fa6d"
-            }
-          ]
-        }
-      ]
+      "version": "0.9.0",
+      "release": "v0.25.0",
+      "sha256": "7514723a10cdd81163a3eb35f2d0d77b1e812221eb8d1ed107b157e1a591fa6d",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [
+        "murmur:stream/events@0.1.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-compact",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Summarises conversation history when the session token threshold is reached.",
       "tags": [
         "hook",
         "compact"
       ],
-      "versions": [
-        {
-          "version": "0.8.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:hook/lifecycle@0.9.0",
-            "murmur:runtime/inference@0.4.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-compact-0.8.0.mur.zip",
-              "sha256": "ce3cd5519094965e4f6cdee2c1daee518788d68b9a0deb3473ddb94a59656111"
-            }
-          ]
-        }
-      ]
+      "version": "0.8.0",
+      "release": "v0.25.0",
+      "sha256": "ce3cd5519094965e4f6cdee2c1daee518788d68b9a0deb3473ddb94a59656111",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [
+        "murmur:hook/lifecycle@0.9.0",
+        "murmur:runtime/inference@0.4.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-debug",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Writes hook lifecycle events to hook-debug.jsonl in the capsule workdir.",
       "tags": [
         "hook",
         "debug"
       ],
-      "versions": [
-        {
-          "version": "0.7.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:hook/lifecycle@0.9.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-debug-0.7.0.mur.zip",
-              "sha256": "dbdc0cd02000be40774654d1d3eb0d5dd02412510c21e294591dcd19d6c38633"
-            }
-          ]
-        }
-      ]
+      "version": "0.7.0",
+      "release": "v0.25.0",
+      "sha256": "dbdc0cd02000be40774654d1d3eb0d5dd02412510c21e294591dcd19d6c38633",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-diff-summary",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Snapshots files before each editor tool call and emits a structured unified-diff summary as an artifact event at end of turn.",
       "tags": [
         "hook",
         "diff",
         "summary"
       ],
-      "versions": [
-        {
-          "version": "0.8.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:hook/lifecycle@0.9.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-diff-summary-0.8.0.mur.zip",
-              "sha256": "ca771ee5faf8d0217e43ff1c4bdcf4a0a84e182e1b0633fc06cf0671c62edf6d"
-            }
-          ]
-        }
-      ]
+      "version": "0.8.0",
+      "release": "v0.25.0",
+      "sha256": "ca771ee5faf8d0217e43ff1c4bdcf4a0a84e182e1b0633fc06cf0671c62edf6d",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-eval",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Structured evaluation hook — scores capsule sessions against configured scorers and writes eval.jsonl.",
       "tags": [
         "hook",
         "eval"
       ],
-      "versions": [
-        {
-          "version": "0.8.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:hook/lifecycle@0.9.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-eval-0.8.0.mur.zip",
-              "sha256": "aff0c5f278f61ddcb78de9d0fdd8c2b9eb4b00dc7be2b9add25dcf4b146b2cd0"
-            }
-          ]
-        }
-      ]
+      "version": "0.8.0",
+      "release": "v0.25.0",
+      "sha256": "aff0c5f278f61ddcb78de9d0fdd8c2b9eb4b00dc7be2b9add25dcf4b146b2cd0",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-grafana",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Emits OTel spans to a Grafana Tempo OTLP/HTTP endpoint for each capsule lifecycle event.",
       "tags": [
         "hook",
         "grafana"
       ],
-      "versions": [
-        {
-          "version": "0.8.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:hook/lifecycle@0.9.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-grafana-0.8.0.mur.zip",
-              "sha256": "bdb1969cf1aca7bdfc6f18967bd37301b3091747a260361493447b3863e541a8"
-            }
-          ]
-        }
-      ]
+      "version": "0.8.0",
+      "release": "v0.25.0",
+      "sha256": "bdb1969cf1aca7bdfc6f18967bd37301b3091747a260361493447b3863e541a8",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-memory",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Seeds a task with the relevant part of the conversation that came before it — pages the runtime's durable conversation record read-only, selects a budget-bounded chronological slice, and stamps each seeded message with the record message it came from.",
       "tags": [
         "hook",
         "memory"
       ],
-      "versions": [
-        {
-          "version": "0.9.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:conversation/read@0.2.0",
-            "murmur:hook/lifecycle@0.9.0",
-            "murmur:runtime/tokens@0.4.0",
-            "murmur:task-io/read@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-memory-0.9.0.mur.zip",
-              "sha256": "a863702500ceabd1985b5280fd9f02599316c63b845a08a4237bd19824c7890c"
-            }
-          ]
-        }
-      ]
+      "version": "0.9.0",
+      "release": "v0.25.0",
+      "sha256": "a863702500ceabd1985b5280fd9f02599316c63b845a08a4237bd19824c7890c",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [
+        "murmur:conversation/read@0.2.0",
+        "murmur:hook/lifecycle@0.9.0",
+        "murmur:runtime/tokens@0.4.0",
+        "murmur:task-io/read@0.1.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-regression-verifier",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Watches a task's test runs, and at task end reopens the task when a change broke previously-passing tests (including wholesale \"collection failure\" module breaks).",
       "tags": [
         "hook",
         "regression",
         "verifier"
       ],
-      "versions": [
-        {
-          "version": "0.6.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:hook/lifecycle@0.9.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-regression-verifier-0.6.0.mur.zip",
-              "sha256": "794baed29eedc1e9d521040c11c7d52a857c34ff13f251f87c19861af1a8fc52"
-            }
-          ]
-        }
-      ]
+      "version": "0.6.0",
+      "release": "v0.25.0",
+      "sha256": "794baed29eedc1e9d521040c11c7d52a857c34ff13f251f87c19861af1a8fc52",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "hook-shell-desc",
-      "runtime": "hook",
+      "kind": "hook",
       "description": "Returns enriched tool manifests for common shell binaries at staging time.",
       "tags": [
         "hook",
         "shell",
         "desc"
       ],
-      "versions": [
-        {
-          "version": "0.6.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:hook/lifecycle@0.9.0"
-          ],
-          "assets": [
-            {
-              "file": "hook-shell-desc-0.6.0.mur.zip",
-              "sha256": "6725fb96f328ee98ef0f4c396949ac5f7401c0d644bd4e3b8aed7912960827cd"
-            }
-          ]
-        }
-      ]
+      "version": "0.6.0",
+      "release": "v0.25.0",
+      "sha256": "6725fb96f328ee98ef0f4c396949ac5f7401c0d644bd4e3b8aed7912960827cd",
+      "exports": [
+        "murmur:hook/lifecycle@0.9.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "skill-create-manifest",
-      "runtime": "skill",
+      "kind": "skill",
       "description": "Skill artifact: complete knowledge for generating valid murmur manifest files",
       "tags": [
         "skill",
         "create",
         "manifest"
       ],
-      "versions": [
-        {
-          "version": "0.1.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "skill-create-manifest-0.1.0.mur.zip",
-              "sha256": "d9a1119dd47a324a348fe48103e12f053efd7bffdd629e9d7442ede98bb17771"
-            }
-          ]
-        }
-      ]
+      "version": "0.1.0",
+      "release": "v0.25.0",
+      "sha256": "d9a1119dd47a324a348fe48103e12f053efd7bffdd629e9d7442ede98bb17771",
+      "exports": [],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "skill-investigation-checkpoint",
-      "runtime": "skill",
+      "kind": "skill",
       "description": "Skill artifact: the investigations convention for checkpoints/decisions.json — record and reuse investigative verdicts (ruled-out/confirmed/uncertain) across a session",
       "tags": [
         "skill",
         "investigation",
         "checkpoint"
       ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "skill-investigation-checkpoint-0.2.0.mur.zip",
-              "sha256": "598e55a31ef3f9d552478bc73b42ba05b8067efcb038f0fa7c3f6c3d6b38b7ce"
-            }
-          ]
-        }
-      ]
+      "version": "0.2.0",
+      "release": "v0.25.0",
+      "sha256": "598e55a31ef3f9d552478bc73b42ba05b8067efcb038f0fa7c3f6c3d6b38b7ce",
+      "exports": [],
+      "imports": [],
+      "previous_versions": []
     },
     {
-      "name": "tool-code-coverage",
-      "runtime": "tool",
-      "description": "Spectrum-based fault localization (Ochiai / Tarantula) over a Rust repository",
-      "tags": [
-        "tool",
-        "code",
-        "coverage"
-      ],
-      "versions": [
-        {
-          "version": "0.1.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "tool-code-coverage-0.1.0-darwin-aarch64.mur.zip",
-              "platform": "darwin-aarch64",
-              "sha256": "3ace2e8a9ca65a781767c04a1e5679234d324c1241f5192555e0d18278c31bf3"
-            },
-            {
-              "file": "tool-code-coverage-0.1.0-linux-x86_64.mur.zip",
-              "platform": "linux-x86_64",
-              "sha256": "b36c0173db0d9e80276952d328d00f0d0d511d288004ffc7eb1607ec07110735"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "name": "tool-code-graph",
-      "runtime": "tool",
-      "description": "Indexes a Rust and/or Python repository into a SQLite-backed symbol/edge graph",
-      "tags": [
-        "tool",
-        "code",
-        "graph"
-      ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "tool-code-graph-0.2.0-darwin-aarch64.mur.zip",
-              "platform": "darwin-aarch64",
-              "sha256": "d4d5dcbffbc10430ba4206d80920049e987f9ab2ce4bc3d333c382ca202ed03e"
-            },
-            {
-              "file": "tool-code-graph-0.2.0-linux-x86_64.mur.zip",
-              "platform": "linux-x86_64",
-              "sha256": "1305c21c8c0a53011644d804cd2f4bb8a7d3ab634218b3c89aaa0e641cf1435d"
-            }
-          ]
-        }
-      ]
-    },
-    {
+      "scope": "murmur",
       "name": "tool-corpus",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "Append-only record store for Murmur capsules.",
       "tags": [
         "tool",
         "corpus"
       ],
-      "versions": [
-        {
-          "version": "0.3.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "tool-corpus-0.3.0.mur.zip",
-              "sha256": "889242e4f003ade7af6682547327f229a81f4a59b0e33b3535cf232364e8cfc0"
-            }
-          ]
-        }
-      ]
+      "version": "0.3.0",
+      "release": "v0.25.0",
+      "sha256": "889242e4f003ade7af6682547327f229a81f4a59b0e33b3535cf232364e8cfc0",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "tool-create",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "Scaffolds a new tool artifact directory with murmur.yaml, stub implementation, and README.md.",
       "tags": [
         "tool",
         "create"
       ],
-      "versions": [
-        {
-          "version": "0.5.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "tool-create-0.5.0.mur.zip",
-              "sha256": "3dcada8598b1208f53f7ba90d6621707614782a1f22a843f1c239b8f460e974f"
-            }
-          ]
-        }
-      ]
+      "version": "0.5.0",
+      "release": "v0.25.0",
+      "sha256": "3dcada8598b1208f53f7ba90d6621707614782a1f22a843f1c239b8f460e974f",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "tool-editor",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "Structured file editing interface for Murmur capsules.",
       "tags": [
         "tool",
         "editor"
       ],
-      "versions": [
-        {
-          "version": "0.6.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "tool-editor-0.6.0.mur.zip",
-              "sha256": "2276c3bfa6895e4ff2408822f27f16ac789d03a035dd1a8364886d10b35cda5b"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "name": "tool-git",
-      "runtime": "tool",
-      "description": "Structured git interface for Murmur capsules.",
-      "tags": [
-        "tool",
-        "git"
+      "version": "0.6.0",
+      "release": "v0.25.0",
+      "sha256": "2276c3bfa6895e4ff2408822f27f16ac789d03a035dd1a8364886d10b35cda5b",
+      "exports": [
+        "murmur:tool/run@0.1.0"
       ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "tool-git-0.2.0-darwin-aarch64.mur.zip",
-              "platform": "darwin-aarch64",
-              "sha256": "506e15dff3617565624b63d2744a901b96c433324294d8ba7e6a7ffb2fddae34"
-            },
-            {
-              "file": "tool-git-0.2.0-linux-x86_64.mur.zip",
-              "platform": "linux-x86_64",
-              "sha256": "867a74aae54f62b2986fab3a3070584e5a1d65f40b901d7af0226c72718f3f2c"
-            }
-          ]
-        }
-      ]
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "tool-registry-search",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "Search a Murmur artifact index (schema 2) for artifacts matching a keyword.",
       "tags": [
         "tool",
         "registry",
         "search"
       ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "tool-registry-search-0.2.0-darwin-aarch64.mur.zip",
-              "platform": "darwin-aarch64",
-              "sha256": "afbbbcbe9b4f690f86f1d11953f8905086715c91fa2428e2211f5e977e977389"
-            },
-            {
-              "file": "tool-registry-search-0.2.0-linux-x86_64.mur.zip",
-              "platform": "linux-x86_64",
-              "sha256": "a45af7cece8294ac6536ecace5f9cc1c101d925dc1e1da9f2cc8f0d0ddb4b4ca"
-            }
-          ]
-        }
-      ]
+      "version": "0.6.0",
+      "release": "v0.37.0",
+      "sha256": "7a951b1f0e6ce884ad274c381e09eed89f9b2be4a6eb274004a9674f9a1dd1fd",
+      "exports": [
+        "murmur:tool/run@0.2.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "tool-report",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "State this capsule's own conclusion where a consumer can find it.",
       "tags": [
         "tool",
         "report"
       ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "tool-report-0.2.0.mur.zip",
-              "sha256": "c89fda36432cc378008ebb03688018c32c6cbc3573a7875dc5a88675a4a7d95b"
-            }
-          ]
-        }
-      ]
+      "version": "0.2.0",
+      "release": "v0.25.0",
+      "sha256": "c89fda36432cc378008ebb03688018c32c6cbc3573a7875dc5a88675a4a7d95b",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "tool-request-input",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "Pauses the agent loop and requests external input via A2A.",
       "tags": [
         "tool",
         "request",
         "input"
       ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:task/task@0.1.0",
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "tool-request-input-0.2.0.mur.zip",
-              "sha256": "4db8203749dbc67cba0b6d7204760c5e9d2214ff9bb46251c77fb5b25eec47ac"
-            }
-          ]
-        }
-      ]
+      "version": "0.2.0",
+      "release": "v0.25.0",
+      "sha256": "4db8203749dbc67cba0b6d7204760c5e9d2214ff9bb46251c77fb5b25eec47ac",
+      "exports": [
+        "murmur:tool/run@0.1.0"
+      ],
+      "imports": [
+        "murmur:task/task@0.1.0"
+      ],
+      "previous_versions": []
     },
     {
+      "scope": "murmur",
       "name": "tool-tavily",
-      "runtime": "tool",
+      "kind": "tool",
       "description": "Search the web with Tavily and return a bounded, fenced text result — the Tavily key is bound by the operator and attached by the runtime, never held by the tool.",
       "tags": [
         "tool",
         "tavily"
       ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [
-            "murmur:tool/run@0.1.0"
-          ],
-          "assets": [
-            {
-              "file": "tool-tavily-0.2.0.mur.zip",
-              "sha256": "27cfc8a5f497b605455adcae1771a62b86287e882cfae9f588dcb0232c39acea"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "name": "tool-test-report",
-      "runtime": "tool",
-      "description": "Parses a raw test-runner output file (already captured on disk by the agent's",
-      "tags": [
-        "tool",
-        "test",
-        "report"
+      "version": "0.2.0",
+      "release": "v0.25.0",
+      "sha256": "27cfc8a5f497b605455adcae1771a62b86287e882cfae9f588dcb0232c39acea",
+      "exports": [
+        "murmur:tool/run@0.1.0"
       ],
-      "versions": [
-        {
-          "version": "0.1.0",
-          "release": "v0.25.0",
-          "built_at_level": 1,
-          "interfaces": [],
-          "assets": [
-            {
-              "file": "tool-test-report-0.1.0-darwin-aarch64.mur.zip",
-              "platform": "darwin-aarch64",
-              "sha256": "0161f511864c54eefdd9046c7735fc9ce6fc5129b13394d6c9fb827b31c3856f"
-            },
-            {
-              "file": "tool-test-report-0.1.0-linux-x86_64.mur.zip",
-              "platform": "linux-x86_64",
-              "sha256": "d9703655e5e0aa881d1db0f80ed12fdcb0f277081d3a3900d59cf78802b0fdbe"
-            }
-          ]
-        }
-      ]
+      "imports": [],
+      "previous_versions": []
     }
   ]
 }

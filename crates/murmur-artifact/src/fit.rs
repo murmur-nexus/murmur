@@ -34,14 +34,13 @@ impl FitSubject {
         Self { contracts }
     }
 
-    /// An index version: its `interfaces`, which merge both directions, as imports. Fit treats
-    /// exports and imports alike, so which list the interfaces go in does not change it.
+    /// An index version: its recorded `exports` and `imports`.
     #[must_use]
     pub fn indexed(version: &IndexedVersion) -> Self {
         Self {
             contracts: WitContracts {
-                exports: Vec::new(),
-                imports: version.interfaces.clone(),
+                exports: version.exports.clone(),
+                imports: version.imports.clone(),
             },
         }
     }
@@ -94,10 +93,7 @@ mod tests {
     use zip::{write::SimpleFileOptions, ZipWriter};
 
     use super::*;
-    use crate::{
-        level_has_phrase, parse_wit_levels, ArtifactName, ContractDirection, IndexedAsset,
-        RuntimeType,
-    };
+    use crate::{level_has_phrase, parse_wit_levels, ArtifactName, ContractDirection, RuntimeType};
 
     const LEVEL_1: &str = "\
 1 murmur:artifact-manager@0.1.0
@@ -199,19 +195,17 @@ mod tests {
     }
 
     #[test]
-    fn fit_indexed_reads_interfaces() {
+    fn fit_indexed_reads_exports_and_imports() {
         let version = IndexedVersion {
             version: "1.0.0".to_string(),
             release: "v1".to_string(),
-            built_at_level: None,
-            interfaces: vec!["murmur:tool/run@0.1.0".to_string()],
-            assets: vec![IndexedAsset {
-                file: "tool-x-1.0.0.mur.zip".to_string(),
-                sha256: "a".repeat(64),
-            }],
+            sha256: "a".repeat(64),
+            exports: vec!["murmur:tool/run@0.1.0".to_string()],
+            imports: vec!["murmur:runtime/tokens@0.4.0".to_string()],
         };
         let subject = FitSubject::indexed(&version);
-        assert_eq!(subject.contracts.imports, version.interfaces);
+        assert_eq!(subject.contracts.exports, version.exports);
+        assert_eq!(subject.contracts.imports, version.imports);
     }
 
     #[test]

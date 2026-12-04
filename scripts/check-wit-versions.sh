@@ -4,9 +4,9 @@
 #
 #   scripts/check-wit-versions.sh
 #
-# Scope: THIS repo only. It never reads default-artifacts and never writes
+# Scope: THIS repo only. It never reads murmur-artifacts and never writes
 # anything, so it does not touch the direction of authority — murmur declares
-# the versions, artifacts follow. Not to be confused with default-artifacts'
+# the versions, artifacts follow. Not to be confused with murmur-artifacts'
 # `scripts/check-wit-sync.sh`, which is the cross-repo check: it byte-diffs that
 # repo's vendored `wit/{guest,hook}` against a pinned murmur commit. That one
 # answers "has the artifacts repo copied the current WIT?"; this one answers

@@ -31,7 +31,8 @@ const DRIVER_NAME: &str = "local/murmur-driver-anthropic";
 const DRIVER_VERSION: &str = "0.1.4";
 const ANA: &str = "ana/artifacts";
 const ANA_OWNER_ID: u64 = 4242;
-const ANA_CONFIG: &str = "registry:\n  sources:\n    - repo: ana/artifacts\n";
+const ANA_CONFIG: &str =
+    "registry:\n  scopes:\n    allow: [murmur, ana]\n  sources:\n    - repo: ana/artifacts\n";
 
 // ── harness ──────────────────────────────────────────────────────────────────
 
@@ -499,6 +500,7 @@ fn s2_a_github_release_installs_its_wasm_tool_and_reports_the_native_one_failed(
         "name: p\nversion: 0.0.1\nartifacts: []\n",
     )
     .unwrap();
+    common::write_scopes_config(home.path(), &["ana"]);
 
     let assert = mur(home.path(), project.path(), Some(&stub))
         .args(["install", "--no-precompile", "github:ana/artifacts@v1"])
@@ -811,15 +813,6 @@ fn s6_an_index_of_correctly_named_files_carries_no_platform() {
 
     let index: Value = serde_json::from_slice(&mur_index(dir.path(), ANA, "v1", None)).unwrap();
 
-    let assets: Vec<&Value> = index["artifacts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|artifact| artifact["versions"].as_array().unwrap())
-        .flat_map(|version| version["assets"].as_array().unwrap())
-        .collect();
-    assert_eq!(assets.len(), 2, "{index:#}");
-    for asset in assets {
-        assert!(asset.get("platform").is_none(), "{asset}");
-    }
+    assert_eq!(index["artifacts"].as_array().unwrap().len(), 2, "{index:#}");
+    assert!(!index.to_string().contains("platform"), "{index:#}");
 }

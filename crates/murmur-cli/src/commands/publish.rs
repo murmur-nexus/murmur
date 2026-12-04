@@ -100,7 +100,7 @@ fn resolve_publish_artifact_path(artifact_path_arg: Option<&Path>) -> Result<Pat
         return Err(CliError::new(
             E_IO_001,
             format!(
-                "default artifact path {} not found. Run 'mur build' first or pass an explicit artifact path.",
+                "no artifact at {}, the path mur build writes. Run 'mur build' first or pass an explicit artifact path.",
                 inferred.display()
             ),
         ));

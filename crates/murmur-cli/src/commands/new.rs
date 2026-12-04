@@ -16,7 +16,8 @@ use murmur_artifact::{
 };
 
 use super::new_roster::{Provider, ANTHROPIC, OPENAI};
-use super::search::{IndexSource, DEFAULT_INDEX_URL};
+use super::search::IndexSource;
+use crate::source::MURMUR_INDEX_URL;
 use crate::{
     config::{load_mur_config, save_mur_config, InferenceConfig},
     default_versions::{read_index_text, refuse_global_store, DefaultVersions},
@@ -79,8 +80,8 @@ fn inject_driver_key(runtime_manifest: &mut RuntimeManifest, key: &str) {
     }
 }
 
-/// The origins `murmur/tool-registry-search` reads the index on the latest default-artifacts
-/// release from: the release download URL, and the asset host it redirects to. A tool's outbound
+/// The origins `murmur/tool-registry-search` reads [`MURMUR_INDEX_URL`] from: the release download
+/// URL, and the asset host it redirects to. A tool's outbound
 /// requests are held to the capsule's `capabilities.network.allow`, so the generator capsule lists
 /// both.
 pub(crate) const REGISTRY_SEARCH_ORIGINS: [&str; 2] = [
@@ -91,7 +92,7 @@ pub(crate) const REGISTRY_SEARCH_ORIGINS: [&str; 2] = [
 /// The index `--index` names, as the generator capsule's search tool reads it.
 #[derive(Debug, PartialEq, Eq)]
 enum GeneratorIndex {
-    /// No `--index`: the index on the latest default-artifacts release, the tool's own default.
+    /// No `--index`: [`MURMUR_INDEX_URL`], the tool's own default.
     Default,
     /// An `http(s)` URL the tool fetches, and its `<scheme>://<host>[:<port>]` origin.
     Url { url: String, origin: String },
@@ -135,7 +136,7 @@ impl GeneratorIndex {
     }
 
     /// The index the generator's artifact versions come from: the one its search tool reads.
-    /// `E-IDX-002` for a file that is not a schema 2 index; see [`DefaultVersions::load`] for the
+    /// `E-IDX-002` for a file that is not an index this mur reads; see [`DefaultVersions::load`] for the
     /// others.
     fn default_versions(&self) -> Result<DefaultVersions, CliError> {
         match self {
@@ -150,7 +151,7 @@ impl GeneratorIndex {
     /// every property, and the tool reads an empty `index` as a file path.
     fn tool_input(&self) -> &str {
         match self {
-            Self::Default => DEFAULT_INDEX_URL,
+            Self::Default => MURMUR_INDEX_URL,
             Self::Url { url, .. } => url,
             Self::File { .. } => ARTIFACT_INDEX_FILE_NAME,
         }
@@ -1121,7 +1122,7 @@ mod tests {
     fn a_file_index_reaches_the_tool_as_its_work_folder_copy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("my-index.json");
-        let text = "{\"schema_version\":2,\"scope\":\"ana\",\"artifacts\":[]}\n";
+        let text = "{\"schema\":1,\"artifacts\":[]}\n";
         std::fs::write(&path, text).unwrap();
         let index = GeneratorIndex::resolve(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(
@@ -1143,14 +1144,14 @@ mod tests {
     }
 
     #[test]
-    fn no_index_names_the_latest_default_artifacts_release() {
+    fn no_index_names_the_latest_murmur_artifacts_release() {
         let index = GeneratorIndex::resolve(None).unwrap();
         assert_eq!(index, GeneratorIndex::Default);
         assert!(index.extra_network_allow().is_empty());
         for config in [anthropic_inf(), openai_inf()] {
             let prompt = build_task_prompt("summarise a document", index.tool_input(), &config);
             assert!(
-                prompt.contains(&format!("\"index\": \"{DEFAULT_INDEX_URL}\"")),
+                prompt.contains(&format!("\"index\": \"{MURMUR_INDEX_URL}\"")),
                 "{prompt}"
             );
             assert!(!prompt.contains("\"registry\""), "{prompt}");
@@ -1367,7 +1368,7 @@ mod tests {
         }
     }
 
-    /// Over the committed copy of a default-artifacts release's index, its `murmur:tool` and
+    /// Over the committed copy of a murmur-artifacts release's index, its `murmur:tool` and
     /// `murmur:tool-registry` interfaces moved to WIT level 3 as a level-3 release publishes
     /// them, the generator pins the newest fitting version of each artifact that index lists.
     #[test]
@@ -1399,7 +1400,7 @@ mod tests {
                 GeneratorVersions {
                     driver: driver.to_string(),
                     artifacts: [
-                        "0.2.0".to_string(),
+                        "0.6.0".to_string(),
                         "0.6.0".to_string(),
                         "0.1.0".to_string()
                     ],
@@ -1413,7 +1414,7 @@ mod tests {
     #[test]
     fn build_task_prompt_does_not_contain_inline_schema() {
         for config in [anthropic_inf(), openai_inf()] {
-            let prompt = build_task_prompt("summarise a document", DEFAULT_INDEX_URL, &config);
+            let prompt = build_task_prompt("summarise a document", MURMUR_INDEX_URL, &config);
             assert!(
                 !prompt.contains("api_key:"),
                 "prompt must not embed api_key inline schema field ({} provider)",
@@ -1436,7 +1437,7 @@ mod tests {
     /// offered by.
     #[test]
     fn build_task_prompt_calls_only_the_generator_tools() {
-        let prompt = build_task_prompt("summarise a document", DEFAULT_INDEX_URL, &anthropic_inf());
+        let prompt = build_task_prompt("summarise a document", MURMUR_INDEX_URL, &anthropic_inf());
         let offered: Vec<&str> = GENERATOR_ARTIFACTS
             .iter()
             .map(|artifact| murmur_artifact::tool_name_of(artifact.name))
@@ -1459,7 +1460,7 @@ mod tests {
 
     #[test]
     fn build_task_prompt_writes_through_tool_editor() {
-        let prompt = build_task_prompt("summarise a document", DEFAULT_INDEX_URL, &anthropic_inf());
+        let prompt = build_task_prompt("summarise a document", MURMUR_INDEX_URL, &anthropic_inf());
         assert!(
             prompt.contains("Call the tool-editor tool with operation write_file"),
             "prompt:\n{prompt}"
@@ -1473,7 +1474,7 @@ mod tests {
     /// The generated agent capsule keeps `session-status`, which exists only under its grant.
     #[test]
     fn build_task_prompt_grants_session_status() {
-        let prompt = build_task_prompt("summarise a document", DEFAULT_INDEX_URL, &anthropic_inf());
+        let prompt = build_task_prompt("summarise a document", MURMUR_INDEX_URL, &anthropic_inf());
         let line = prompt
             .lines()
             .find(|line| line.contains("capabilities.session_status"))

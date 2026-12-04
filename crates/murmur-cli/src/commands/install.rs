@@ -18,7 +18,7 @@ use murmur_artifact::{
 use rayon::prelude::*;
 
 use crate::{
-    attestation::{self, AttestationState, Expected},
+    attestation::{self, AttestationState, Expected, ExpectedRepo},
     error::{
         artifact_name_arg, artifact_name_error, local_store_miss, native_payload_refusal,
         native_tool_install_error, CliError, E_IO_001, E_IO_003, E_REG_004, E_REG_005, E_REG_006,
@@ -481,7 +481,9 @@ fn install_github_release(
     stored: &mut Vec<Stored>,
 ) -> Result<(), CliError> {
     let scope = github_scope(owner, repo)?;
-    let token = Sources::load()?.token_for(owner, repo);
+    let sources = Sources::load()?;
+    sources.check_scope(&scope, &format!("github:{owner}/{repo}@{tag}"))?;
+    let token = sources.token_for(owner, repo);
     let source = GitHubSource::new(owner, repo, &scope, token);
     let label = source.label().to_string();
     let lock = match lock_path {
@@ -543,7 +545,10 @@ fn install_github_release(
                     let expected = Expected {
                         sha256: &sha256,
                         owner_id: Some(owner_id),
-                        repo: Some(source.repo()),
+                        repo: Some(ExpectedRepo {
+                            name: source.repo(),
+                            id: source.repo_id().map_err(unanswered)?,
+                        }),
                     };
                     attestation::assess(Some(bundle), &expected, attestation::trusted_root()?)
                         .map_err(|reason| {
@@ -1665,6 +1670,9 @@ fn check_owners(
                 lock,
             )?,
             Ok(Held::Source) => {
+                if !name.is_local() {
+                    sources.check_scope(name.scope(), &format!("{name}@{}", artifact.version))?;
+                }
                 if !asked.insert(name.scope().to_string()) {
                     continue;
                 }
@@ -1689,7 +1697,7 @@ fn check_owners(
 
 /// `E-WIT-LEVEL-001` for the whole install when a pinned version does not fit the WIT level this
 /// mur serves, wherever its payload would come from: a store's payload is read for its contracts,
-/// and a source's index for the version's `interfaces`, before anything is fetched or written. A
+/// and a source's index for the version's interfaces, before anything is fetched or written. A
 /// version a source's index cannot be read for is left for its own fetch to report.
 fn check_fits(
     names: &[ArtifactName],

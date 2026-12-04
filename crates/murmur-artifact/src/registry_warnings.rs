@@ -46,6 +46,14 @@ pub const W_REG_005: &str = "W-REG-005";
 /// workflow that published them now and the one recorded before.
 pub const W_REG_006: &str = "W-REG-006";
 
+/// A declared artifact, installed from a source, whose scope `registry.scopes.allow` does not
+/// allow.
+///
+/// `mur run` launches it from the store, so nothing is refused; `mur install` would refuse to fetch
+/// it again (`E-REG-018`). `mur doctor` names it so the operator either allows the scope or drops
+/// the artifact.
+pub const W_REG_007: &str = "W-REG-007";
+
 /// Builds the doc link for a `W-REG-*` code, e.g. `.../diagnostics/#w-reg-001`.
 pub fn registry_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -59,7 +67,9 @@ mod tests {
     /// on. A duplicated or misspelled constant would silently point two warnings at one anchor.
     #[test]
     fn every_code_is_unique_and_well_formed() {
-        let codes = [W_REG_002, W_REG_003, W_REG_004, W_REG_005, W_REG_006];
+        let codes = [
+            W_REG_002, W_REG_003, W_REG_004, W_REG_005, W_REG_006, W_REG_007,
+        ];
         for code in codes {
             assert!(code.starts_with("W-REG-"), "malformed code: {code}");
             assert_eq!(code.len(), 9, "malformed code: {code}");

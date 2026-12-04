@@ -16,9 +16,8 @@ use zip::ZipWriter;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-const SCHEMA_1_HINT: &str = "hint: this is a schema 1 artifact index, which this mur does not \
-                             read; its publisher regenerates it with `mur index <dir> --repo \
-                             <owner>/<repo> --release <tag>`";
+const SUPERSEDED_HINT: &str = "hint: its publisher regenerates it with `mur index <dir> --repo \
+    <owner>/<repo> --release <tag>`";
 
 fn served(package: &str) -> &'static str {
     SERVED_WIT_PACKAGES
@@ -28,12 +27,14 @@ fn served(package: &str) -> &'static str {
         .1
 }
 
-fn version(name: &str, version: &str, interfaces: &[&str]) -> Value {
+/// One version of an index entry, importing `imports`.
+fn version(version: &str, imports: &[&str]) -> Value {
     json!({
         "version": version,
         "release": format!("v{version}"),
-        "interfaces": interfaces,
-        "assets": [{ "file": format!("{name}-{version}.mur.zip"), "sha256": "0".repeat(64) }],
+        "sha256": "0".repeat(64),
+        "exports": [],
+        "imports": imports,
     })
 }
 
@@ -43,22 +44,38 @@ fn tool_entry(name: &str) -> Value {
         "runtime": "tool",
         "description": format!("The {name} tool."),
         "tags": ["tool", name],
-        "versions": [version(name, "1.0.0", &[])],
+        "versions": [version("1.0.0", &[])],
     })
 }
 
+/// The index listing `entries` under the `murmur` scope. Each entry is written with `name`,
+/// `runtime`, an optional `description`, `tags` and `versions` newest first; the index carries the
+/// runtime as `kind`, the newest version inline and the rest as `previous_versions`.
 fn index_json(entries: &[Value]) -> String {
     let mut entries = entries.to_vec();
     entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    serde_json::to_string_pretty(&json!({
-        "schema_version": 2,
-        "scope": "murmur",
-        "artifacts": entries,
-    }))
-    .unwrap()
+    let artifacts: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let versions = entry["versions"].as_array().unwrap();
+            let mut artifact = json!({
+                "scope": "murmur",
+                "name": entry["name"],
+                "kind": entry["runtime"],
+                "description": entry.get("description").cloned().unwrap_or(json!("")),
+                "tags": entry["tags"],
+                "previous_versions": versions[1..],
+            });
+            for (key, value) in versions[0].as_object().unwrap() {
+                artifact[key] = value.clone();
+            }
+            artifact
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({ "schema": 1, "artifacts": artifacts })).unwrap()
 }
 
-/// Write a schema 2 `artifacts-index.json` into `dir` and return its path.
+/// Write an `artifacts-index.json` into `dir` and return its path.
 fn write_index(dir: &TempDir, entries: &[Value]) -> String {
     let path = dir.path().join("artifacts-index.json");
     fs::write(&path, index_json(entries)).unwrap();
@@ -77,8 +94,8 @@ fn fit_index_entries() -> Vec<Value> {
             "description": "Read, write and patch files in the workdir.",
             "tags": ["tool", "editor"],
             "versions": [
-                version("tool-editor", "0.8.0", &["murmur:tool/run@9.9.9"]),
-                version("tool-editor", "0.7.0", &[&tool_run]),
+                version("0.8.0", &["murmur:tool/run@9.9.9"]),
+                version("0.7.0", &[&tool_run]),
             ],
         }),
         json!({
@@ -87,21 +104,21 @@ fn fit_index_entries() -> Vec<Value> {
             "description": "Structured git interface.",
             "tags": ["tool", "git"],
             "versions": [
-                version("tool-git", "0.2.0", &[]),
+                version("0.2.0", &[]),
             ],
         }),
         json!({
             "name": "hook-old",
             "runtime": "hook",
             "tags": ["hook", "old"],
-            "versions": [version("hook-old", "1.0.0", &["murmur:nowhere/x@1.0.0"])],
+            "versions": [version("1.0.0", &["murmur:nowhere/x@1.0.0"])],
         }),
         json!({
             "name": "skill-x",
             "runtime": "skill",
             "description": "A skill.",
             "tags": ["skill", "x"],
-            "versions": [version("skill-x", "0.4.0", &[])],
+            "versions": [version("0.4.0", &[])],
         }),
     ]
 }
@@ -338,80 +355,180 @@ fn search_without_index_fetches_the_configured_index_url() {
     assert_eq!(server.requests().len(), 1);
 }
 
+// ── MAP's index ───────────────────────────────────────────────────────────────
+
+/// An index as MAP publishes it, of two scopes and with the fields only MAP's crawl writes: a tool
+/// whose newest version names an interface version no `mur` serves, with an older version that
+/// fits, and a skill whose description carries an escape sequence.
+fn map_index_json() -> String {
+    let crawled = |name: &str, version: &str| {
+        json!({
+            "file_url": format!("https://github.com/ana/murmur-artifacts/releases/download/v{version}/{name}-{version}.mur.zip"),
+            "published_at": "2026-11-13T00:04:57Z", "immutable": true, "attested": true,
+        })
+    };
+    let mut drift = json!({
+        "id": "ana/tool-drift", "name": "tool-drift", "scope": "ana", "owner_id": 7,
+        "kind": "tool", "version": "0.3.0", "release": "v0.3.0", "description": "Drifts.",
+        "tags": ["drift"], "sha256": "0".repeat(64), "exports": ["murmur:tool/run@999.0.0"],
+        "imports": [], "grants": [], "source_repo": "ana/murmur-artifacts",
+        "previous_versions": [{
+            "version": "0.2.0", "release": "v0.2.0", "sha256": "1".repeat(64), "exports": [],
+            "imports": []
+        }]
+    });
+    let mut style = json!({
+        "id": "murmur/skill-style", "name": "skill-style", "scope": "murmur",
+        "owner_id": 190196424, "kind": "skill", "version": "1.0.0", "release": "v1.0.0",
+        "description": "Writes \u{1b}[31min style.", "tags": [], "sha256": "2".repeat(64),
+        "exports": [], "imports": [], "grants": [], "source_repo": "murmur-nexus/murmur-artifacts",
+        "previous_versions": []
+    });
+    for (artifact, name, version) in [
+        (&mut drift, "tool-drift", "0.3.0"),
+        (&mut style, "skill-style", "1.0.0"),
+    ] {
+        for (key, value) in crawled(name, version).as_object().unwrap() {
+            artifact[key] = value.clone();
+        }
+    }
+    serde_json::to_string_pretty(&json!({
+        "schema": 1,
+        "generated_at": "2026-12-02T05:00:29.422Z",
+        "artifacts": [drift, style]
+    }))
+    .unwrap()
+}
+
+/// MAP's index read from disk lists every scope under full names, at the newest version that fits,
+/// with control characters printed as spaces.
+#[test]
+fn maps_index_lists_every_scope_it_holds() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("facts.json");
+    fs::write(&path, map_index_json()).unwrap();
+    let stdout = stdout_of(&mur_search(&home, &["", "--index", path.to_str().unwrap()]).success());
+    assert_eq!(
+        rows(&stdout),
+        pairs(&[("ana/tool-drift", "0.2.0"), ("murmur/skill-style", "1.0.0")])
+    );
+    assert!(stdout.contains("Writes  [31min style."), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout}");
+    assert_eq!(notes(&stdout).len(), 2, "{stdout}");
+    assert!(
+        notes(&stdout)[0].starts_with("ana/tool-drift: 0.3.0 needs "),
+        "{stdout}"
+    );
+    assert_eq!(
+        notes(&stdout)[1],
+        "ana: not in registry.scopes.allow, so `mur install` refuses its artifacts"
+    );
+}
+
+/// A scope `registry.scopes.allow` allows gets no line under the table.
+#[test]
+fn an_allowed_scope_is_listed_without_a_note() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("facts.json");
+    fs::write(&path, map_index_json()).unwrap();
+    common::write_scopes_config(home.path(), &["murmur", "ana"]);
+    let stdout = stdout_of(&mur_search(&home, &["", "--index", path.to_str().unwrap()]).success());
+    assert_eq!(notes(&stdout).len(), 1, "{stdout}");
+    assert!(
+        notes(&stdout)[0].starts_with("ana/tool-drift: 0.3.0 needs "),
+        "{stdout}"
+    );
+}
+
+/// MAP's index at the configured `registry.index_url` prints what the same file prints.
+#[test]
+fn maps_index_is_fetched_from_the_configured_index_url() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("facts.json");
+    fs::write(&path, map_index_json()).unwrap();
+    let from_file =
+        stdout_of(&mur_search(&home, &["", "--index", path.to_str().unwrap()]).success());
+    let server = common::ScriptedServer::start(vec![map_index_json()]);
+    write_config_index_url(&home, &format!("{}/facts.json", server.endpoint));
+    assert_eq!(stdout_of(&mur_search(&home, &[""]).success()), from_file);
+    assert_eq!(server.requests().len(), 1);
+}
+
 // ── Indexes this mur does not read ────────────────────────────────────────────
 
-const SCHEMA_1: &str = r#"{
-  "schema_version": "1",
-  "updated_at": "2026-06-07T00:00:00Z",
-  "artifacts": [{"name": "murmur-tool-git", "version": "1.0.0", "runtime": "tool", "tags": [], "platforms": []}]
+/// An index in the format before schema 1.
+const SCHEMA_VERSION_2: &str = r#"{
+  "schema_version": 2,
+  "scope": "murmur",
+  "artifacts": [{"name": "tool-git", "runtime": "tool", "tags": [], "versions": []}]
 }"#;
 
-fn assert_schema_1_refused(assert: assert_cmd::assert::Assert, source: &str) {
+fn assert_superseded_refused(assert: assert_cmd::assert::Assert, source: &str) {
     let stderr = stderr_of(&assert.failure());
     assert!(
         stderr.contains(&format!(
-            "error[E-IDX-002]: artifact index {source} is a schema 1 index"
+            "error[E-IDX-002]: artifact index {source} is a schema_version 2 index, and this mur \
+             reads only the schema 1 index"
         )),
         "{stderr}"
     );
-    assert!(stderr.contains(SCHEMA_1_HINT), "{stderr}");
+    assert!(stderr.contains(SUPERSEDED_HINT), "{stderr}");
 }
 
 #[test]
-fn a_schema_1_index_is_refused_with_a_hint_from_a_file() {
+fn a_schema_version_index_is_refused_with_a_hint_from_a_file() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("old.json");
-    fs::write(&path, SCHEMA_1).unwrap();
+    fs::write(&path, SCHEMA_VERSION_2).unwrap();
     let path = path.to_str().unwrap();
-    assert_schema_1_refused(mur_search(&dir, &["git", "--index", path]), path);
+    assert_superseded_refused(mur_search(&dir, &["git", "--index", path]), path);
 }
 
 #[test]
-fn a_schema_1_index_is_refused_with_a_hint_over_http() {
+fn a_schema_version_index_is_refused_with_a_hint_over_http() {
     let home = TempDir::new().unwrap();
-    let server = common::ScriptedServer::start(vec![SCHEMA_1.to_string()]);
+    let server = common::ScriptedServer::start(vec![SCHEMA_VERSION_2.to_string()]);
     let url = format!("{}/artifacts-index.json", server.endpoint);
-    assert_schema_1_refused(mur_search(&home, &["git", "--index", &url]), &url);
+    assert_superseded_refused(mur_search(&home, &["git", "--index", &url]), &url);
 }
 
 #[test]
-fn a_schema_1_index_is_refused_with_a_hint_from_the_configured_url() {
+fn a_schema_version_index_is_refused_with_a_hint_from_the_configured_url() {
     let home = TempDir::new().unwrap();
-    let server = common::ScriptedServer::start(vec![SCHEMA_1.to_string()]);
+    let server = common::ScriptedServer::start(vec![SCHEMA_VERSION_2.to_string()]);
     let url = format!("{}/artifacts-index.json", server.endpoint);
     write_config_index_url(&home, &url);
-    assert_schema_1_refused(mur_search(&home, &["git"]), &url);
+    assert_superseded_refused(mur_search(&home, &["git"]), &url);
 }
 
 #[test]
-fn another_schema_version_is_refused_by_number() {
+fn another_schema_is_refused_by_number() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("bad.json");
-    fs::write(&path, r#"{"schema_version": 99, "artifacts": []}"#).unwrap();
+    fs::write(&path, r#"{"schema": 99, "artifacts": []}"#).unwrap();
     let path = path.to_str().unwrap();
     mur_search(&dir, &["git", "--index", path])
         .failure()
         .stderr(predicate::str::contains(format!(
-            "error[E-IDX-002]: artifact index {path} has schema_version 99"
+            "error[E-IDX-002]: artifact index {path} has schema 99, and this mur reads only \
+             schema 1"
         )));
 }
 
 #[test]
-fn an_invalid_schema_2_index_names_the_json_location() {
+fn an_invalid_index_names_the_json_location() {
     let dir = TempDir::new().unwrap();
     let mut value: Value = serde_json::from_str(&index_json(&[tool_entry("tool-git")])).unwrap();
-    value["artifacts"][0]["versions"][0]
+    value["artifacts"][0]
         .as_object_mut()
         .unwrap()
-        .remove("assets");
+        .remove("sha256");
     let path = dir.path().join("bad.json");
     fs::write(&path, value.to_string()).unwrap();
     mur_search(&dir, &["git", "--index", path.to_str().unwrap()])
         .failure()
         .stderr(predicate::str::contains("error[E-IDX-002]"))
-        .stderr(predicate::str::contains(
-            "artifacts[0].versions[0].assets is missing",
-        ));
+        .stderr(predicate::str::contains("artifacts[0].sha256 is missing"));
 }
 
 /// A missing index file fails with E-IO-003 naming the path.

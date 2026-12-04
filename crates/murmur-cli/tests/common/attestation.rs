@@ -37,6 +37,19 @@ pub fn signer_for(repo: &str, workflow: &str) -> String {
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
+/// The repository id test fakes give `repo` (`<owner>/<repo>`): one fixed number per name,
+/// ignoring case as GitHub does, so a minted certificate and a mocked `GET /repos/<o>/<r>`
+/// agree without a table.
+pub fn repo_id_for(repo: &str) -> u64 {
+    let hash = repo
+        .to_ascii_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    hash % 1_000_000_000 + 1
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }
@@ -56,6 +69,8 @@ pub struct BundleSpec {
     pub issuer: Option<String>,
     pub owner_id: Option<String>,
     pub source_repository_uri: Option<String>,
+    /// The source repository id; [`repo_id_for`] of `repo` by default.
+    pub source_repository_id: Option<String>,
     pub build_signer_uri: Option<String>,
     pub san_uri: String,
     /// Sign the leaf with an authority outside the trusted root.
@@ -103,6 +118,7 @@ impl BundleSpec {
             issuer: Some(GITHUB_ISSUER.to_string()),
             owner_id: Some(owner_id.to_string()),
             source_repository_uri: Some(format!("https://github.com/{repo}")),
+            source_repository_id: Some(repo_id_for(repo).to_string()),
             build_signer_uri: Some(signer.clone()),
             san_uri: signer,
             foreign_ca: false,
@@ -232,6 +248,7 @@ impl Minter {
             (8u8, &spec.issuer),
             (9, &spec.build_signer_uri),
             (12, &spec.source_repository_uri),
+            (15, &spec.source_repository_id),
             (17, &spec.owner_id),
         ] {
             if let Some(value) = value {

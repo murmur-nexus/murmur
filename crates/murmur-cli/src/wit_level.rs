@@ -146,13 +146,15 @@ fn fitting_hint(full_name: &str, level: u64) -> String {
             )
         }
     };
-    let Some(source) = sources.for_scope(name.scope()) else {
+    if let Err(refused) = sources.check_scope(name.scope(), full_name) {
         return format!(
-            "no source serves the '{}' scope, so no index can name a version of {full_name} that \
-             fits level {level}; add the repository it publishes from under registry.sources and \
-             run `mur search {full_name}`, or {rebuild}",
-            name.scope()
+            "{}; no source was asked for a version that fits level {level}: allow the scope, or \
+             {rebuild}",
+            refused.message
         );
+    }
+    let Some(source) = sources.for_scope(name.scope()) else {
+        return search_hint(full_name, level);
     };
     let label = source.label();
     let published = match source.index() {

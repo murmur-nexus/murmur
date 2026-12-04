@@ -37,11 +37,11 @@ six on every PR; the rest are release-time only.
 | Smoke | `/space/_murmur/smoke/smoke` — the maintainer-local smoke suite: real capsules against the built `mur`. Run it before every release cut and after merging any card that touches staging, install or launch. Exit 3 is SKIPPED, a host that could not measure, and is not a pass: re-run on a quiet baseline host, or rebaseline deliberately |
 
 **If `wit-versions-changed-since.sh` fails, the release has work in another
-repo.** Every artifact in `default-artifacts` built against a package whose
+repo.** Every artifact in `murmur-artifacts` built against a package whose
 version moved must be rebuilt and republished *before* the tag is pushed. The
 host keeps **no fallback**: a stale artifact fails at instantiation rather than
 degrading. See `crates/capsule-runtime/wit/VERSIONING.md`. The script reports
-and fails only — it never touches `default-artifacts`, which is a deliberate
+and fails only — it never touches `murmur-artifacts`, which is a deliberate
 act in that repo.
 
 **Release-note labels.** Every merged PR in the range needs one; the changelog

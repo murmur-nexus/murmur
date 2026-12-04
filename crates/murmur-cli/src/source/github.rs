@@ -55,7 +55,8 @@ pub(crate) struct GitHubSource {
     token: Option<String>,
     client: Agent,
     api_base: String,
-    owner_id: OnceLock<Result<u64, SourceError>>,
+    /// `GET /repos/<owner>/<repo>`, which answers both the owner id and the repository id.
+    repository: OnceLock<Result<GitHubRepository, SourceError>>,
     latest: OnceLock<Result<GitHubRelease, SourceError>>,
     index: OnceLock<Result<Arc<PublishedIndex>, SourceError>>,
     /// Releases looked up by tag. Held across the request, so two threads asking for one tag make
@@ -81,7 +82,7 @@ impl GitHubSource {
             token,
             client: blocking_agent(std::time::Duration::from_secs(30)),
             api_base: github_api_base(),
-            owner_id: OnceLock::new(),
+            repository: OnceLock::new(),
             latest: OnceLock::new(),
             index: OnceLock::new(),
             tagged: Mutex::new(HashMap::new()),
@@ -306,6 +307,15 @@ impl GitHubSource {
         )
     }
 
+    fn repository(&self) -> Result<GitHubRepository, SourceError> {
+        self.repository
+            .get_or_init(|| {
+                let url = format!("{}/repos/{}", self.api_base, self.repo);
+                self.get_json::<GitHubRepository>(&url)
+            })
+            .clone()
+    }
+
     fn effective_token(&self) -> Option<String> {
         self.token.clone().or_else(|| {
             env::var("GITHUB_TOKEN")
@@ -332,13 +342,13 @@ impl ArtifactSource for GitHubSource {
     /// `owner.id` of `GET /repos/<owner>/<repo>`, which a public repository answers without a
     /// token.
     fn owner_id(&self) -> Result<u64, SourceError> {
-        self.owner_id
-            .get_or_init(|| {
-                let url = format!("{}/repos/{}", self.api_base, self.repo);
-                self.get_json::<GitHubRepository>(&url)
-                    .map(|repository| repository.owner.id)
-            })
-            .clone()
+        self.repository().map(|repository| repository.owner.id)
+    }
+
+    /// `id` of `GET /repos/<owner>/<repo>`. GitHub answers a renamed repository's old name with
+    /// the renamed repository, whose id is unchanged.
+    fn repo_id(&self) -> Result<u64, SourceError> {
+        self.repository().map(|repository| repository.id)
     }
 
     fn index(&self) -> Result<Arc<PublishedIndex>, SourceError> {
@@ -360,12 +370,13 @@ impl ArtifactSource for GitHubSource {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GitHubRepository {
+    id: u64,
     owner: GitHubOwner,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GitHubOwner {
     id: u64,
 }

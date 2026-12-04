@@ -150,10 +150,24 @@ pub struct RegistryConfig {
     pub removed_default: Option<serde_norway::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceConfig>,
+    /// The scopes this file lets a command fetch from. Each file's value is a layer of the
+    /// [`ScopePolicy`](crate::source::scope_policy::ScopePolicy), which reads the files itself:
+    /// a project file narrows what the global file allows and never widens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<ScopesConfig>,
     /// Override URL for the public artifact index fetched by `mur search`.
     /// Key: registry.index_url in ~/.murmur/config.yaml
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_url: Option<String>,
+}
+
+/// `registry.scopes` in one config file.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ScopesConfig {
+    /// Scope names and `*`. `None` is a `scopes:` block with no `allow:` key, which the policy
+    /// refuses with `E-CFG-003`; `Some(vec![])` allows no scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
 }
 
 /// One `registry.sources` entry: the GitHub repository that serves its owner's scope.
@@ -312,6 +326,9 @@ pub fn merge_mur_configs(global: MurConfig, project: Option<MurConfig>) -> MurCo
                 .removed_default
                 .or(global.registry.removed_default),
             sources: merge_sources(global.registry.sources, project.registry.sources),
+            // The global file's value: the scope policy is built from each file on its own, so
+            // it can name the file that refuses a scope.
+            scopes: global.registry.scopes,
             index_url: pick_non_empty(project.registry.index_url, global.registry.index_url),
         },
         inference: merge_inference(global.inference, project.inference),

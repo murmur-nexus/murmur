@@ -96,6 +96,9 @@ impl SourceSupply for CliSourceSupply {
     }
 
     fn index(&self, scope: &str) -> Result<ArtifactIndex, String> {
+        self.sources
+            .check_scope(scope, &format!("{scope}/*"))
+            .map_err(one_line)?;
         let source = self
             .sources
             .for_scope(scope)
@@ -104,11 +107,11 @@ impl SourceSupply for CliSourceSupply {
         let published = source
             .index()
             .map_err(|error| one_line(unanswered(source.as_ref(), &target, error)))?;
-        if published.index.scope != source.scope() {
+        if let Some(claimed) = published.index.foreign_scope(source.scope()) {
             return Err(one_line(CliError::from(ResolveError::ScopeClaimed {
                 source: source.label().to_string(),
                 target,
-                claimed: published.index.scope.clone(),
+                claimed: claimed.to_string(),
                 scope: source.scope().to_string(),
             })));
         }
@@ -210,7 +213,11 @@ mod tests {
             supply.source_label("ana").as_deref(),
             Some("github:ana/artifacts")
         );
-        assert_eq!(supply.source_label("bob"), None);
+        assert_eq!(
+            supply.source_label("bob").as_deref(),
+            Some("github:bob/murmur-artifacts")
+        );
+        assert_eq!(supply.source_label("local"), None);
         assert!(supply.scopes().contains(&"ana".to_string()));
         assert_eq!(supply.index("ana").unwrap().artifacts.len(), 1);
 
@@ -221,6 +228,43 @@ mod tests {
         assert_eq!(sourced.resolved.meta.runtime, RuntimeType::Wasm);
         assert_eq!(sourced.resolved.meta.artifact_runtime, "tool");
         assert_eq!(sourced.resolved.meta.version, "0.3.0");
+    }
+
+    /// A scope `registry.scopes.allow` refuses is not listed, indexed or fetched from, and the
+    /// refusal reaches the session as one line.
+    #[test]
+    fn a_scope_outside_the_allowed_list_is_never_asked() {
+        let mut source = MemorySource::new("ana/artifacts", "ana", 4242, "v1");
+        source.publish(
+            "v1",
+            "tool-editor",
+            "0.3.0",
+            &[],
+            tool_zip("tool-editor", "0.3.0"),
+        );
+        let source = Arc::new(source);
+        let supply = CliSourceSupply::new(
+            Sources::from_sources(vec![source.clone()])
+                .with_policy(super::super::scope_policy::ScopePolicy::default()),
+        );
+        let name = ArtifactName::parse("ana/tool-editor").unwrap();
+
+        assert!(supply.scopes().is_empty());
+        assert_eq!(supply.source_label("ana"), None);
+        let refusal = supply.index("ana").unwrap_err();
+        assert!(
+            refusal
+                .starts_with("[E-REG-018] ana/* cannot be fetched: the scope 'ana' is not allowed"),
+            "{refusal}"
+        );
+        let refusal = supply.fetch(&name, "0.3.0", &empty_lock()).unwrap_err();
+        assert!(
+            refusal.starts_with(
+                "[E-REG-018] ana/tool-editor@0.3.0 cannot be fetched: the scope 'ana' is not allowed"
+            ),
+            "{refusal}"
+        );
+        assert!(source.fetched().is_empty(), "{:?}", source.fetched());
     }
 
     /// A refusal is one line carrying the CLI error's code, message and hint.
@@ -256,8 +300,8 @@ mod tests {
         );
         assert!(refusal.contains("; hint: "), "{refusal}");
         assert_eq!(
-            supply.index("bob").unwrap_err(),
-            "no source serves the 'bob' scope"
+            supply.index("local").unwrap_err(),
+            "no source serves the 'local' scope"
         );
     }
 }

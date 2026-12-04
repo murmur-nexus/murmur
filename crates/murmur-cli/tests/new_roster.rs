@@ -3,7 +3,7 @@
 //!
 //! Every case runs the real `mur` binary in an empty scratch directory, under a scratch `HOME`,
 //! with no provider key in its environment. Each scaffold takes its driver version from the
-//! committed copy of a default-artifacts release's index, named with `--index`, unless the case
+//! committed copy of a murmur-artifacts release's index, named with `--index`, unless the case
 //! is about where that version comes from.
 
 mod common;
@@ -209,7 +209,7 @@ fn store_key(scratch: &Scratch, step: &str, key_var: &str) {
     assert!(!set.stdout.contains(TEST_KEY) && !set.stderr.contains(TEST_KEY));
 }
 
-/// The committed verbatim copy of a default-artifacts release's index, with every
+/// The committed verbatim copy of a murmur-artifacts release's index, with every
 /// `murmur:tool/run` and `murmur:tool-registry/invoke` interface moved to the version WIT level 3
 /// serves: the index a release built for level 3 publishes. The release it copies was built for
 /// level 2, so read as committed it lists no driver this mur fits.
@@ -1409,8 +1409,8 @@ fn a_name_that_is_not_an_artifact_name_is_refused() {
 
 // ── Where the driver version comes from ──────────────────────────────────────
 
-/// The default-artifacts repository and its owner's GitHub id, as the built-in source checks.
-const DEFAULT_REPO: &str = "murmur-nexus/default-artifacts";
+/// The murmur-artifacts repository and its owner's GitHub id, as the built-in source checks.
+const DEFAULT_REPO: &str = "murmur-nexus/murmur-artifacts";
 const MURMUR_OWNER_ID: u64 = 190_196_424;
 
 /// An interface list naming a package version this mur does not serve, sorted.
@@ -1420,27 +1420,33 @@ const UNSERVED: &str =
 /// Interfaces this mur serves.
 const SERVED: &str = r#"["murmur:stream/events@0.1.0", "murmur:tool/run@0.2.0"]"#;
 
-/// A schema 2 index of `scope` listing `name` at each `(version, interfaces)`, newest first.
+/// An index listing `scope`/`name` at each `(version, imports)`, newest first.
 fn index_json(scope: &str, name: &str, versions: &[(&str, &str)]) -> String {
     let versions: Vec<String> = versions
         .iter()
-        .map(|(version, interfaces)| {
+        .map(|(version, imports)| {
             format!(
-                r#"{{"version": "{version}", "release": "v0.99.0", "interfaces": {interfaces},
-                    "assets": [{{"file": "{name}-{version}.mur.zip", "sha256": "{}"}}]}}"#,
+                r#""version": "{version}", "release": "v0.99.0", "sha256": "{}",
+                    "exports": [], "imports": {imports}"#,
                 "ab".repeat(32)
             )
         })
         .collect();
+    let (newest, previous) = versions.split_first().unwrap();
+    let previous: Vec<String> = previous
+        .iter()
+        .map(|fields| format!("{{{fields}}}"))
+        .collect();
     format!(
-        r#"{{"schema_version": 2, "scope": "{scope}", "artifacts": [
-            {{"name": "{name}", "runtime": "driver", "tags": [], "versions": [{}]}}]}}"#,
-        versions.join(", ")
+        r#"{{"schema": 1, "artifacts": [
+            {{"scope": "{scope}", "name": "{name}", "kind": "driver", "description": "",
+              "tags": [], {newest}, "previous_versions": [{}]}}]}}"#,
+        previous.join(", ")
     )
 }
 
 /// With no `--index`, the version is the newest that fits this mur in the index on the latest
-/// default-artifacts release, read through the built-in source: a newer version needing an
+/// murmur-artifacts release, read through the built-in source: a newer version needing an
 /// interface this mur does not serve is passed over, and no payload is downloaded.
 #[test]
 fn the_default_source_decides_the_driver_version_by_fit() {
@@ -1482,14 +1488,14 @@ fn the_default_source_decides_the_driver_version_by_fit() {
     assert_eq!(
         driver_line(&stdout),
         "  Driver: murmur/driver-anthropic@0.11.0, the newest that fits this mur in \
-         github:murmur-nexus/default-artifacts v0.99.0"
+         github:murmur-nexus/murmur-artifacts v0.99.0"
     );
     let paths = stub.paths();
     assert!(
         !paths.is_empty()
             && paths
                 .iter()
-                .all(|path| path.starts_with("/repos/murmur-nexus/default-artifacts")),
+                .all(|path| path.starts_with("/repos/murmur-nexus/murmur-artifacts")),
         "{paths:?}"
     );
     assert!(!stub.downloaded_a_payload(), "{paths:?}");
@@ -1549,7 +1555,7 @@ fn no_index_reachable_is_refused_naming_index() {
         &source,
         "E-NEW-006",
         &[
-            "could not read the artifact index of github:murmur-nexus/default-artifacts:",
+            "could not read the artifact index of github:murmur-nexus/murmur-artifacts:",
             "hint: pass --index <PATH|URL>",
         ],
     );
@@ -1611,7 +1617,7 @@ fn an_index_with_no_fitting_driver_is_refused() {
                 "murmur:driver/process@9.9.9",
             ],
         ),
-        (&foreign, vec!["'ana' scope", "murmur/driver-anthropic"]),
+        (&foreign, vec!["lists no murmur/driver-anthropic"]),
     ] {
         let refused = scratch.run(&["new", "--roster", "crew", "--index", index]);
         let mut said = said;
@@ -1620,7 +1626,10 @@ fn an_index_with_no_fitting_driver_is_refused() {
         assert_refused(&scratch, &refused, "E-NEW-007", &said);
     }
 
-    let old = write("old.json", r#"{"schema_version":"1","artifacts":[]}"#);
+    let old = write(
+        "old.json",
+        r#"{"schema_version":2,"scope":"murmur","artifacts":[]}"#,
+    );
     let refused = scratch.run(&["new", "--roster", "crew", "--index", &old]);
     assert_refused(&scratch, &refused, "E-IDX-002", &[old.as_str()]);
 }
@@ -1763,7 +1772,7 @@ fn the_task_form_checks_an_index_file_on_the_host_first() {
 
     std::fs::write(
         scratch.path().join("old.json"),
-        r#"{"schema_version":"1","artifacts":[]}"#,
+        r#"{"schema_version":2,"scope":"murmur","artifacts":[]}"#,
     )
     .unwrap();
     let old = scratch.run(&["new", "a capsule that greps logs", "--index", "./old.json"]);
@@ -1771,7 +1780,7 @@ fn the_task_form_checks_an_index_file_on_the_host_first() {
     assert!(old.stderr.contains("E-IDX-002"), "{}", old.stderr);
     assert!(
         old.stderr
-            .contains("hint: this is a schema 1 artifact index, which this mur does not read"),
+            .contains("hint: its publisher regenerates it with `mur index"),
         "{}",
         old.stderr
     );

@@ -130,7 +130,7 @@ The model lists what it may pull by passing a pattern ending in `*`:
 The result names each tool, its versions newest first, the version a pull would choose, and where it is held. A pattern pulls nothing:
 
 ```json
-{"pattern": "murmur/tool-*", "matches": [{"artifact": "murmur/tool-edit", "runtime": "tool", "description": "Replaces text in a file. Edits apply in order, each to the result of the one before; each old must match exactly once. All or nothing: if one fails, the file is unchanged and the error names its position, from 1. path is relative to the work folder; an absolute path is refused.\n", "versions": ["{{ v.murmur_tool_edit }}"], "newest_fitting": "{{ v.murmur_tool_edit }}", "held_in": ["github:murmur-nexus/default-artifacts"]}], "omitted": 0, "notes": []}
+{"pattern": "murmur/tool-*", "matches": [{"artifact": "murmur/tool-edit", "runtime": "tool", "description": "Replaces text in a file. Edits apply in order, each to the result of the one before; each old must match exactly once. All or nothing: if one fails, the file is unchanged and the error names its position, from 1. path is relative to the work folder; an absolute path is refused.\n", "versions": ["{{ v.murmur_tool_edit }}"], "newest_fitting": "{{ v.murmur_tool_edit }}", "held_in": ["github:murmur-nexus/murmur-artifacts"]}], "omitted": 0, "notes": []}
 ```
 
 It pulls `tool-edit` by name. With no version, the runtime takes the newest version that fits this `mur`:
@@ -141,7 +141,7 @@ It pulls `tool-edit` by name. With no version, the runtime takes the newest vers
 
 ```text
 <untrusted-content source=tool:pull-artifact>
-{"artifact":"murmur/tool-edit","fetched_from":"github:murmur-nexus/default-artifacts","runtime":"tool","tool_name":"tool-edit","version":"{{ v.murmur_tool_edit }}"}
+{"artifact":"murmur/tool-edit","fetched_from":"github:murmur-nexus/murmur-artifacts","runtime":"tool","tool_name":"tool-edit","version":"{{ v.murmur_tool_edit }}"}
 </untrusted-content>
 tool-edit is in your tool list from your next turn.
 ```
@@ -189,7 +189,7 @@ mur trace show
 
 ```
 ── Pulled at runtime ────────────────────────────
-  murmur/tool-edit@{{ v.murmur_tool_edit }}  tool  runtime/untrusted  from github:murmur-nexus/default-artifacts
+  murmur/tool-edit@{{ v.murmur_tool_edit }}  tool  runtime/untrusted  from github:murmur-nexus/murmur-artifacts
 ```
 
 `trace.jsonl` holds the detail: an `artifact_pulled` line with `fetched_from` and `owner_id`, and a `tools_refreshed` line with `trigger: "agent"` before each inference call whose tool list the model changed — see [Session trace](../reference/observability-schemas.md#tools-refreshed).

@@ -80,7 +80,7 @@ use commands::{
 /// `mur new --index` as `mur new --roster` reads it.
 const ROSTER_INDEX_HELP: &str = "Artifact index whose newest version that fits this mur the \
      members' driver is pinned at: an http:// or https:// URL is fetched; any other value is an \
-     index file. \"local\" is refused. Omitted, the index on the latest default-artifacts release";
+     index file. \"local\" is refused. Omitted, the index on the latest murmur-artifacts release";
 
 /// `--resume-mode`'s value vocabulary. Separate from [`ResumeMode`] so the runtime enum carries
 /// no clap derive and the CLI owns the spelling of its own values.
@@ -153,24 +153,24 @@ enum Commands {
         /// Plain-language task description for the capsule to generate (beta: mur-new)
         task: Option<String>,
 
-        /// Artifact index to take default-artifact versions from: with --roster, the members'
+        /// Artifact index to take the written artifacts' versions from: with --roster, the members'
         /// driver is pinned at its newest version that fits this mur; with a task, so are the
         /// generator's driver, tools and skill, and the generator searches it. An http:// or
         /// https:// URL is fetched; any other value is an index file, which the generator reads
         /// from a copy in its work folder. "local" is refused. Omitted, the index on the latest
-        /// default-artifacts release
+        /// murmur-artifacts release
         #[arg(long, value_name = "PATH|URL")]
         index: Option<String>,
     },
-    /// Search the public artifact index for artifacts matching a keyword
+    /// Search MAP, the public artifact listing, for artifacts matching a keyword
     Search {
         /// Search query — matched case-insensitively against name, description, and tags
         query: String,
 
         /// Artifact index to search: "local" lists the global store ~/.murmur/artifacts/; an
         /// http:// or https:// URL is fetched; anything else is a file path. Defaults to
-        /// registry.index_url in ~/.murmur/config.yaml, else the index on the latest
-        /// default-artifacts release.
+        /// registry.index_url in ~/.murmur/config.yaml, else MAP's index,
+        /// https://map.murmur.nexus/facts.json.
         #[arg(long, value_name = "PATH|URL|local")]
         index: Option<String>,
 
@@ -192,7 +192,7 @@ enum Commands {
         #[arg(long, value_name = "TAG")]
         release: String,
 
-        /// Earlier schema 2 index whose versions not in DIR are kept; may be the output file
+        /// Earlier index whose versions not in DIR are kept; may be the output file
         #[arg(long, value_name = "INDEX")]
         merge: Option<PathBuf>,
 

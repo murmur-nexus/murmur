@@ -24,8 +24,9 @@ use serde_json::json;
 use tempfile::TempDir;
 
 const ANA: &str = "ana/artifacts";
-const ANA_CONFIG: &str = "registry:\n  sources:\n    - repo: ana/artifacts\n";
-const DEFAULT_REPO: &str = "murmur-nexus/default-artifacts";
+const ANA_CONFIG: &str =
+    "registry:\n  scopes:\n    allow: [murmur, ana]\n  sources:\n    - repo: ana/artifacts\n";
+const DEFAULT_REPO: &str = "murmur-nexus/murmur-artifacts";
 const MURMUR_OWNER_ID: u64 = 190_196_424;
 
 /// `mur` under `home`, run from `cwd`, against `stub`, with no GitHub token in reach.
@@ -335,7 +336,7 @@ fn an_index_claiming_another_scope_is_refused() {
     let cwd = tempfile::tempdir().unwrap();
     write_config(
         home.path(),
-        "registry:\n  sources:\n    - repo: ana/claims-bob\n",
+        "registry:\n  scopes:\n    allow: [ana]\n  sources:\n    - repo: ana/claims-bob\n",
     );
     let stderr = refused(
         install(
@@ -350,7 +351,7 @@ fn an_index_claiming_another_scope_is_refused() {
     assert_contains(
         &stderr,
         &[
-            "github:ana/claims-bob publishes an index for scope 'bob'",
+            "github:ana/claims-bob publishes an index listing scope 'bob'",
             "serves scope 'ana'",
         ],
     );
@@ -366,7 +367,7 @@ fn an_index_claiming_another_scope_is_refused() {
     stub.release("murmur-nexus/other", "v1", assets);
     write_config(
         home.path(),
-        "registry:\n  sources:\n    - repo: murmur-nexus/other\n",
+        "registry:\n  scopes:\n    allow: [murmur-nexus]\n  sources:\n    - repo: murmur-nexus/other\n",
     );
     let stderr = refused(
         install(
@@ -382,7 +383,7 @@ fn an_index_claiming_another_scope_is_refused() {
         &stderr,
         &[
             "scope 'murmur'",
-            "murmur-nexus/default-artifacts",
+            "murmur-nexus/murmur-artifacts",
             "scope 'murmur-nexus'",
         ],
     );
@@ -518,7 +519,7 @@ fn an_owner_other_than_the_lock_records_is_refused() {
     assert!(stub.paths().is_empty(), "{:?}", stub.paths());
 }
 
-/// The default source, `murmur-nexus/default-artifacts`, holding `tool-x@0.1.0` on release
+/// The default source, `murmur-nexus/murmur-artifacts`, holding `tool-x@0.1.0` on release
 /// `v0.25.0` with a `mur index` index, owned by `owner_id`.
 fn default_source(stub: &MockGitHub, owner_id: u64) -> TempDir {
     let staging = tempfile::tempdir().unwrap();
@@ -548,7 +549,7 @@ fn the_murmur_scope_refuses_any_owner_but_its_own() {
     assert_contains(&stderr, &["190196424", "owner id 1"]);
     assert_eq!(
         stub.paths(),
-        ["/repos/murmur-nexus/default-artifacts".to_string()]
+        ["/repos/murmur-nexus/murmur-artifacts".to_string()]
     );
 }
 
@@ -563,11 +564,12 @@ fn served_tool_run() -> String {
     format!("{package}/run@{version}")
 }
 
-/// One version of a hand-written index: `(version, interfaces, [(file, bytes)])`.
+/// One version of a hand-written index: `(version, imports, [(file, bytes)])`. The first file is
+/// the version's payload.
 type HandVersion<'a> = (&'a str, Vec<String>, Vec<(String, Vec<u8>)>);
 
-/// Publish a hand-written schema 2 index of `scope` on release `tag` of `repo`, with the real
-/// SHA-256 of every file, and every file as an asset.
+/// Publish a hand-written index of `scope` on release `tag` of `repo`, with the real SHA-256 of
+/// every payload, and every file as an asset.
 fn publish_hand_index(
     stub: &MockGitHub,
     repo: &str,
@@ -579,27 +581,30 @@ fn publish_hand_index(
     let mut listed = Vec::new();
     for (name, versions) in artifacts {
         let mut versions_json = Vec::new();
-        for (version, interfaces, files) in versions {
-            let mut assets_json = Vec::new();
-            for (file, bytes) in files {
-                assets_json.push(json!({ "file": file, "sha256": sha256_hex(&bytes) }));
-                assets.push((file, bytes));
-            }
+        for (version, imports, files) in versions {
             versions_json.push(json!({
                 "version": version,
                 "release": tag,
-                "interfaces": interfaces,
-                "assets": assets_json,
+                "sha256": sha256_hex(&files[0].1),
+                "exports": [],
+                "imports": imports,
             }));
+            assets.extend(files);
         }
-        listed.push(json!({
+        let mut artifact = json!({
+            "scope": scope,
             "name": name,
-            "runtime": "tool",
+            "kind": "tool",
+            "description": "",
             "tags": ["tool"],
-            "versions": versions_json,
-        }));
+            "previous_versions": versions_json[1..],
+        });
+        for (key, value) in versions_json[0].as_object().unwrap() {
+            artifact[key] = value.clone();
+        }
+        listed.push(artifact);
     }
-    let index = json!({ "schema_version": 2, "scope": scope, "artifacts": listed });
+    let index = json!({ "schema": 1, "artifacts": listed });
     assets.push((
         "artifacts-index.json".to_string(),
         serde_json::to_vec_pretty(&index).unwrap(),
@@ -670,7 +675,10 @@ fn an_unversioned_reference_installs_the_newest_version_that_fits() {
 
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    write_config(home.path(), "registry:\n  sources:\n    - repo: ana/fits\n");
+    write_config(
+        home.path(),
+        "registry:\n  scopes:\n    allow: [ana]\n  sources:\n    - repo: ana/fits\n",
+    );
     write_project(project.path(), &[]);
 
     let assert = install(home.path(), project.path(), &stub, &["ana/tool-x"])
@@ -1055,12 +1063,12 @@ fn the_murmur_scope_is_served_with_no_config_file() {
 }
 
 #[test]
-fn an_empty_source_list_leaves_only_the_murmur_scope() {
+fn an_empty_source_list_leaves_other_scopes_to_their_murmur_artifacts_repository() {
     let stub = MockGitHub::start();
     let _staging = default_source(&stub, MURMUR_OWNER_ID);
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    common::write_no_source_config(home.path());
+    common::write_scopes_config(home.path(), &["murmur", "ana"]);
 
     install(
         home.path(),
@@ -1074,29 +1082,25 @@ fn an_empty_source_list_leaves_only_the_murmur_scope() {
     stub.clear_requests();
     let stderr = refused(
         install(home.path(), cwd.path(), &stub, &["-g", "ana/tool-x@1.0.0"]),
-        "E-REG-008",
+        "E-REG-001",
         &[&global_store(home.path())],
     );
     assert_contains(
         &stderr,
-        &[
-            "no source serves the 'ana' scope",
-            "ana/tool-x@1.0.0",
-            "    registry:\n      sources:\n        - repo: ana/<repository>",
-        ],
+        &["could not resolve ana/tool-x@1.0.0: github:ana/murmur-artifacts has no such repository"],
     );
-    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
+    assert_eq!(stub.paths(), ["/repos/ana/murmur-artifacts"]);
 }
 
 #[test]
-fn a_default_artifacts_entry_lends_the_built_in_source_its_token() {
+fn a_murmur_artifacts_entry_lends_the_built_in_source_its_token() {
     let stub = MockGitHub::start();
     let _staging = default_source(&stub, MURMUR_OWNER_ID);
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     write_config(
         home.path(),
-        "registry:\n  sources:\n    - repo: murmur-nexus/default-artifacts\n      token: ${MY_TOKEN}\n",
+        "registry:\n  sources:\n    - repo: murmur-nexus/murmur-artifacts\n      token: ${MY_TOKEN}\n",
     );
 
     install(
@@ -1203,7 +1207,10 @@ fn a_project_source_replaces_the_global_one_for_its_scope() {
 
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    write_config(home.path(), "registry:\n  sources:\n    - repo: ana/a\n");
+    write_config(
+        home.path(),
+        "registry:\n  scopes:\n    allow: [ana]\n  sources:\n    - repo: ana/a\n",
+    );
     write_config(project.path(), "registry:\n  sources:\n    - repo: ana/b\n");
 
     let assert = install(
@@ -1244,7 +1251,7 @@ fn config_set_refuses_the_removed_default_key() {
 // ─── no schema 2 index ───────────────────────────────────────────────────────
 
 #[test]
-fn a_source_without_a_schema_2_index_is_refused() {
+fn a_source_without_a_usable_index_is_refused() {
     let stub = MockGitHub::start();
     let staging = tempfile::tempdir().unwrap();
     wasm_tool_zip(staging.path(), "tool-git", "1.0.0");
@@ -1277,7 +1284,7 @@ fn a_source_without_a_schema_2_index_is_refused() {
     let mut assets = release_assets(staging.path());
     assets.push((
         "artifacts-index.json".to_string(),
-        br#"{"schema_version":"1","artifacts":[]}"#.to_vec(),
+        br#"{"schema_version":2,"scope":"ana","artifacts":[]}"#.to_vec(),
     ));
     stub.release(ANA, "v3", assets);
     let stderr = refused(
@@ -1293,17 +1300,17 @@ fn a_source_without_a_schema_2_index_is_refused() {
     assert_contains(
         &stderr,
         &[
-            "github:ana/artifacts release v3 is a schema 1 index",
-            "this is a schema 1 artifact index",
+            "github:ana/artifacts release v3 is a schema_version 2 index",
+            "its publisher regenerates it with `mur index",
         ],
     );
 
     let index = String::from_utf8(mur_index(staging.path(), ANA, "v4", None)).unwrap();
     let mut value: serde_json::Value = serde_json::from_str(&index).unwrap();
-    value["artifacts"][0]["versions"][0]
+    value["artifacts"][0]
         .as_object_mut()
         .unwrap()
-        .remove("assets");
+        .remove("sha256");
     let mut assets = release_assets(staging.path());
     assets.push((
         "artifacts-index.json".to_string(),
@@ -1322,7 +1329,7 @@ fn a_source_without_a_schema_2_index_is_refused() {
     );
     assert_contains(
         &stderr,
-        &["github:ana/artifacts release v4", "assets", "--release v4"],
+        &["github:ana/artifacts release v4", "sha256", "--release v4"],
     );
     assert!(!stub.downloaded_a_payload(), "{:?}", stub.paths());
 }
@@ -1336,6 +1343,7 @@ fn a_github_release_install_records_and_checks_the_owner() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     write_project(project.path(), &[]);
+    common::write_scopes_config(home.path(), &["ana"]);
 
     install(
         home.path(),
@@ -1486,4 +1494,239 @@ fn a_source_served_version_change_re_pins_but_new_bytes_for_the_pinned_version_a
     assert_contains(&stderr, &["murmur.lock conflict for 'ana/tool-x'"]);
     assert_eq!(fs::read(&lock_path).unwrap(), lock_bytes);
     assert!(!project_store.join("ana/tool-x/1.1.0").exists());
+}
+
+// ─── registry.scopes.allow ───────────────────────────────────────────────────
+
+/// With no config file only the `murmur` scope is fetched from: any other is refused before a
+/// request, and the hint names the command that allows it.
+#[test]
+fn with_no_config_file_only_the_murmur_scope_is_fetched_from() {
+    let stub = MockGitHub::start();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+
+    let stderr = refused(
+        install(home.path(), cwd.path(), &stub, &["-g", "ana/tool-x@1.0.0"]),
+        "E-REG-018",
+        &[&global_store(home.path())],
+    );
+    assert_contains(
+        &stderr,
+        &[
+            "ana/tool-x@1.0.0 cannot be fetched: the scope 'ana' is not allowed, because no \
+             config file sets registry.scopes.allow, so only the murmur scope is allowed",
+            "`mur config set -g registry.scopes.allow murmur,ana`",
+        ],
+    );
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
+}
+
+/// A `registry.sources` entry says where a scope comes from, not that it may be fetched from.
+#[test]
+fn a_configured_source_does_not_allow_its_scope() {
+    let stub = MockGitHub::start();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "registry:\n  sources:\n    - repo: ana/artifacts\n",
+    );
+
+    let stderr = refused(
+        install(home.path(), cwd.path(), &stub, &["-g", "ana/tool-git"]),
+        "E-REG-018",
+        &[&global_store(home.path())],
+    );
+    assert_contains(
+        &stderr,
+        &["ana/tool-git cannot be fetched: the scope 'ana' is not allowed"],
+    );
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
+}
+
+/// A `github:` reference installs in its owner's scope, so the owner's scope is the one checked.
+#[test]
+fn a_github_release_install_is_held_to_its_owners_scope() {
+    let stub = MockGitHub::start();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let config = write_config(home.path(), "registry:\n  scopes:\n    allow: [murmur]\n");
+
+    let stderr = refused(
+        install(
+            home.path(),
+            cwd.path(),
+            &stub,
+            &["-g", "github:ana/artifacts@v1"],
+        ),
+        "E-REG-018",
+        &[&global_store(home.path())],
+    );
+    assert_contains(
+        &stderr,
+        &[
+            &format!(
+                "github:ana/artifacts@v1 cannot be fetched: the scope 'ana' is not allowed, \
+                 because {} allows only murmur",
+                config.display()
+            ),
+            "`mur config set -g registry.scopes.allow ana,murmur`",
+        ],
+    );
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
+}
+
+/// A project file narrows the global list: it refuses a scope the global file allows, and a
+/// scope only it lists has no effect and is named in a warning.
+#[test]
+fn a_project_file_narrows_the_global_list_and_never_widens_it() {
+    let stub = MockGitHub::start();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "registry:\n  scopes:\n    allow: [murmur, ana]\n",
+    );
+    let project_config = write_config(
+        project.path(),
+        "registry:\n  scopes:\n    allow: [murmur, bob]\n",
+    );
+
+    let stderr = refused(
+        install(
+            home.path(),
+            project.path(),
+            &stub,
+            &["-g", "ana/tool-x@1.0.0"],
+        ),
+        "E-REG-018",
+        &[&global_store(home.path())],
+    );
+    assert_contains(
+        &stderr,
+        &[
+            &format!(
+                "the scope 'ana' is not allowed, because {} allows only bob, murmur",
+                project_config.display()
+            ),
+            &format!(
+                "warning: {} allows the scope 'bob' in registry.scopes.allow, which the files \
+                 above it do not, so it has no effect",
+                project_config.display()
+            ),
+        ],
+    );
+    let stderr = refused(
+        install(
+            home.path(),
+            project.path(),
+            &stub,
+            &["-g", "bob/tool-x@1.0.0"],
+        ),
+        "E-REG-018",
+        &[&global_store(home.path())],
+    );
+    assert_contains(&stderr, &["the scope 'bob' is not allowed, because"]);
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
+}
+
+/// The administrator's file is a ceiling over a user's `*`, and holds nothing but the list.
+#[test]
+fn the_system_file_is_a_ceiling_over_every_user_list() {
+    let stub = MockGitHub::start();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let etc = tempfile::tempdir().unwrap();
+    let system = etc.path().join("config.yaml");
+    fs::write(&system, "registry:\n  scopes:\n    allow: [murmur]\n").unwrap();
+    write_config(home.path(), "registry:\n  scopes:\n    allow: ['*']\n");
+
+    let mut command = install(home.path(), cwd.path(), &stub, &["-g", "ana/tool-x@1.0.0"]);
+    command.env("MURMUR_DEBUG_SYSTEM_CONFIG", &system);
+    let stderr = refused(command, "E-REG-018", &[&global_store(home.path())]);
+    assert_contains(
+        &stderr,
+        &[
+            &format!(
+                "the scope 'ana' is not allowed, because {} allows only murmur",
+                system.display()
+            ),
+            "this host's administrator sets registry.scopes.allow",
+        ],
+    );
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
+
+    fs::write(
+        &system,
+        "registry:\n  scopes:\n    allow: [murmur]\n  index_url: https://example.com\n",
+    )
+    .unwrap();
+    let mut command = install(home.path(), cwd.path(), &stub, &["-g", "ana/tool-x@1.0.0"]);
+    command.env("MURMUR_DEBUG_SYSTEM_CONFIG", &system);
+    let stderr = refused(command, "E-CFG-003", &[&global_store(home.path())]);
+    assert_contains(&stderr, &[&format!("{} cannot be used", system.display())]);
+}
+
+/// `mur install` refuses a project whose manifest declares a refused scope before any payload is
+/// downloaded, even for the artifacts it would have been allowed to fetch.
+#[test]
+fn a_manifest_install_refuses_a_disallowed_scope_before_any_download() {
+    let stub = MockGitHub::start();
+    let _staging = default_source(&stub, MURMUR_OWNER_ID);
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_project(
+        project.path(),
+        &[("murmur/tool-x", "0.1.0"), ("ana/tool-git", "1.0.0")],
+    );
+
+    let stderr = refused(
+        install(home.path(), project.path(), &stub, &[]),
+        "E-REG-018",
+        &[&global_store(home.path()), &project.path().join(".murmur")],
+    );
+    assert_contains(
+        &stderr,
+        &["ana/tool-git@1.0.0 cannot be fetched: the scope 'ana' is not allowed"],
+    );
+    assert!(!stub.downloaded_a_payload(), "{:?}", stub.paths());
+}
+
+/// `mur config scopes` prints the scopes allowed, then each file read and what it sets.
+#[test]
+fn config_scopes_names_the_allowed_scopes_and_each_file() {
+    let stub = MockGitHub::start();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let etc = tempfile::tempdir().unwrap();
+    let system = etc.path().join("config.yaml");
+    let global = write_config(
+        home.path(),
+        "registry:\n  scopes:\n    allow: [murmur, ana]\n",
+    );
+    let project_config = write_config(project.path(), "registry:\n  scopes:\n    allow: [ana]\n");
+
+    let assert = mur(home.path(), project.path(), &stub)
+        .env("MURMUR_DEBUG_SYSTEM_CONFIG", &system)
+        .args(["config", "scopes"])
+        .assert()
+        .success();
+    let stdout = stdout_of(&assert);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert_eq!(lines[0], "Allowed scopes: ana");
+    for (line, (role, path, sets)) in lines[1..].iter().zip([
+        ("system", &system, "no file"),
+        ("global", &global, "ana, murmur"),
+        ("project", &project_config, "ana"),
+    ]) {
+        assert!(
+            line.trim_start().starts_with(role)
+                && line.contains(&path.display().to_string())
+                && line.ends_with(&format!("  {sets}")),
+            "{line}"
+        );
+    }
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
 }

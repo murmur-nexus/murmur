@@ -1421,12 +1421,12 @@ mod tests {
     #[test]
     fn the_summary_names_the_files_the_driver_and_the_steps() {
         assert_eq!(
-            render_summary("crew", &default_choice(), "github:murmur-nexus/default-artifacts v1.0.0"),
+            render_summary("crew", &default_choice(), "github:murmur-nexus/murmur-artifacts v1.0.0"),
             "Scaffolded formation 'crew' in ./crew
   crew/roster.yaml          lead is the entry member; lead may call worker
   crew/lead/murmur.yaml     capsule local/crew-lead@0.1.0
   crew/worker/murmur.yaml   capsule local/crew-worker@0.1.0, serves peers
-  Driver: murmur/driver-anthropic@7.8.9, the newest that fits this mur in github:murmur-nexus/default-artifacts v1.0.0
+  Driver: murmur/driver-anthropic@7.8.9, the newest that fits this mur in github:murmur-nexus/murmur-artifacts v1.0.0
 
 Next:
   mur config set -g credentials.ANTHROPIC_API_KEY <your key>

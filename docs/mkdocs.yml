@@ -81,11 +81,12 @@ plugins:
         reference/capsule-io.md: reference/workdir.md
         reference/verification.md: reference/containment.md
         reference/nexus-api.md: concepts/registry.md
+        reference/default-artifacts.md: reference/murmur-artifacts.md
         language-guides/python-native.md: language-guides/python.md
 
 hooks:
-  # Sets extra.v.murmur_* to the newest version of each default artifact the
-  # index on the latest default-artifacts release lists. Fetches the index, so
+  # Sets extra.v.murmur_* to the newest version of each murmur-scope artifact the
+  # index on the latest murmur-artifacts release lists. Fetches the index, so
   # the build needs network access, and fails without it.
   - hooks/artifact_versions.py
   # Replaces the marker on reference/wit-levels.md with the WIT level tables,
@@ -196,8 +197,8 @@ nav:
       - Run Bundles: reference/run-bundle.md
       - Streaming Protocol: reference/streaming-protocol.md
       - Untrusted Fence: reference/untrusted-fence.md
+      - Murmur Artifacts: reference/murmur-artifacts.md
       - Credential Masking: reference/credential-masking.md
-      - Default Artifacts: reference/default-artifacts.md
       - Installing Artifacts: reference/installing-artifacts.md
       - Artifact Index: reference/artifact-index.md
       - WIT Interfaces: reference/wit-interfaces.md

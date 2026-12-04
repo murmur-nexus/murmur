@@ -23,7 +23,8 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 const REPO: &str = "ana/drivers";
-const CONFIG: &str = "registry:\n  sources:\n    - repo: ana/drivers\n";
+const CONFIG: &str =
+    "registry:\n  scopes:\n    allow: [murmur, ana]\n  sources:\n    - repo: ana/drivers\n";
 
 /// The process driver this mur serves, and the one built against `murmur:driver@0.4.0`, the
 /// version before it.
@@ -177,13 +178,12 @@ fn a_launch_names_the_newest_version_of_the_driver_that_fits() {
     let previous = pack_previous(staging.path());
     let index = publish(&stub, "v2", staging.path());
 
-    // The built artifact's label is in the index as written; the hand-packed one is given the
-    // newest level its interfaces fit: level 4, the last to have `murmur:driver@0.4.0`.
-    let versions = &index["artifacts"][0]["versions"];
-    assert_eq!(versions[0]["version"], "1.1.0");
-    assert_eq!(versions[0]["built_at_level"], served_wit_level().level);
-    assert_eq!(versions[1]["version"], "1.0.0");
-    assert_eq!(versions[1]["built_at_level"], 4, "{versions}");
+    let driver = &index["artifacts"][0];
+    assert_eq!(driver["version"], "1.1.0");
+    assert_eq!(
+        driver["previous_versions"][0]["version"], "1.0.0",
+        "{driver}"
+    );
 
     let (home, project) = fixture("ana/process-driver");
     seed_global(home.path(), &previous);
@@ -312,8 +312,51 @@ fn a_launch_of_a_driver_installed_from_a_file_asks_no_source() {
 }
 
 #[test]
-fn a_launch_says_when_no_source_serves_the_scope() {
-    if common::skip_without_host_support("a_launch_says_when_no_source_serves_the_scope") {
+fn a_launch_asks_the_murmur_artifacts_repository_of_an_unconfigured_scope() {
+    if common::skip_without_host_support(
+        "a_launch_asks_the_murmur_artifacts_repository_of_an_unconfigured_scope",
+    ) {
+        return;
+    }
+    let stub = MockGitHub::start();
+    stub.repository(REPO, 1111);
+    let staging = TempDir::new().unwrap();
+    let previous = pack_previous(staging.path());
+    publish(&stub, "v1", staging.path());
+
+    let (home, project) = fixture("ana/process-driver");
+    seed_global(home.path(), &previous);
+    common::write_scopes_config(home.path(), &["ana"]);
+
+    stub.clear_requests();
+    let stderr = run_refused(
+        home.path(),
+        project.path(),
+        &stub.api_base,
+        "ana/process-driver",
+    );
+    let hint = hint(&stderr);
+    assert!(
+        hint.starts_with("the index of github:ana/murmur-artifacts could not be read ("),
+        "{hint}"
+    );
+    let paths = stub.paths();
+    assert!(
+        !paths.is_empty()
+            && paths
+                .iter()
+                .all(|path| path.starts_with("/repos/ana/murmur-artifacts")),
+        "{paths:?}"
+    );
+}
+
+/// A launch names no fitting version for a scope `registry.scopes.allow` refuses, and asks no
+/// source for one.
+#[test]
+fn a_launch_asks_no_source_of_a_scope_outside_the_allowed_list() {
+    if common::skip_without_host_support(
+        "a_launch_asks_no_source_of_a_scope_outside_the_allowed_list",
+    ) {
         return;
     }
     let stub = MockGitHub::start();
@@ -333,15 +376,13 @@ fn a_launch_says_when_no_source_serves_the_scope() {
         &stub.api_base,
         "ana/process-driver",
     );
-    let level = served_wit_level().level;
-    assert_eq!(
-        hint(&stderr),
-        format!(
-            "no source serves the 'ana' scope, so no index can name a version of \
-             ana/process-driver that fits level {level}; add the repository it publishes from \
-             under registry.sources and run `mur search ana/process-driver`, or rebuild it \
-             against level {level}'s packages (`mur version` lists them)"
-        )
+    let hint = hint(&stderr);
+    assert!(
+        hint.starts_with(
+            "ana/process-driver cannot be fetched: the scope 'ana' is not allowed, because no \
+             config file sets registry.scopes.allow"
+        ) && hint.contains("; no source was asked for a version that fits level"),
+        "{hint}"
     );
     assert!(stub.paths().is_empty(), "{:?}", stub.paths());
 }

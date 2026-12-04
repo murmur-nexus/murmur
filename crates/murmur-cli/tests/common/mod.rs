@@ -357,13 +357,31 @@ pub fn assert_nothing_runs_in_within(workdir: &Path, limit: std::time::Duration)
     }
 }
 
-/// Write `home/.murmur/config.yaml` with `registry.sources: []`, the config that gives no
-/// third-party scope a source. Only the built-in `murmur` scope still has one, so a miss in any
-/// other scope fails with `E-REG-008` without a request.
+/// Write `home/.murmur/config.yaml` with `registry.sources: []`, the config that names no
+/// third-party source: the built-in `murmur` source stays, and every other scope is served by its
+/// owner's `murmur-artifacts` repository.
 pub fn write_no_source_config(home: &Path) {
     let dir = home.join(".murmur");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("config.yaml"), "registry:\n  sources: []\n").unwrap();
+}
+
+/// Write `home/.murmur/config.yaml` allowing `scopes` in `registry.scopes.allow`, `*` for every
+/// scope, and naming no third-party source: each allowed scope but `murmur` is served by its
+/// owner's `murmur-artifacts` repository.
+pub fn write_scopes_config(home: &Path, scopes: &[&str]) {
+    let dir = home.join(".murmur");
+    fs::create_dir_all(&dir).unwrap();
+    let allow = scopes
+        .iter()
+        .map(|scope| format!("'{scope}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        dir.join("config.yaml"),
+        format!("registry:\n  sources: []\n  scopes:\n    allow: [{allow}]\n"),
+    )
+    .unwrap();
 }
 
 /// The full name `local/<name>`: what an artifact installed from its `.mur.zip` file or by
