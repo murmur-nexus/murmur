@@ -5673,6 +5673,7 @@ Read and write individual keys in the CLI config files described in
 
 ```bash
 mur config set <key> <value> [-g|--global]
+mur config get <key> [-g|--global]
 mur config scopes
 ```
 
@@ -5691,11 +5692,26 @@ These dotted keys are settable:
 | `inference.model` | `inference.model` |
 | `inference.api_key` | `inference.api_key`. Also prints a note that `mur run` reads provider keys from `credentials.<NAME>` |
 | `inference.endpoint` | `inference.endpoint` |
+| `spend.machine_tokens_per_day` | [`spend.machine_tokens_per_day`](config.md#spend), from a positive whole number of tokens such as `20000000`. Any other value, `0` included, is refused with [`E-CFG-006`](diagnostics.md#e-cfg-006) and nothing is written. A project file's value only lowers the global one |
 | `credentials.<NAME>` | One entry of [`credentials:`](config.md#credentials). `-g` only; `NAME` matches `[A-Z_][A-Z0-9_]*`. Running capsules use a replaced entry on their next inference request |
 
-`registry.sources` and `beta.enabled` are list-typed and **not** settable with `config set` —
-edit `registry.sources` by hand in the YAML file, and use
-[`mur beta enable`/`mur beta disable`](#mur-beta-enable-feature) for `beta.enabled`.
+The config file holds these keys too. `mur config set` and `mur config get` refuse each one, and
+any path inside it such as `host_paths[0].path`, with `E-CFG-002` and a hint naming the file to
+edit; nothing is written:
+
+| Key | Why it is edited by hand | File to edit |
+|---|---|---|
+| [`registry.sources`](config.md#registry-section) | A list of sources, each a `repo:` and a `token:` | The file the command targets |
+| [`beta.enabled`](config.md#beta-section) | A list of feature names. [`mur beta enable`/`mur beta disable`](#mur-beta-enable-feature) write it in `~/.murmur/config.yaml` | The project file, by hand; the global file through `mur beta` |
+| [`containment`](containment.md#field-containment) | A containment class, checked when the config is loaded | The file the command targets |
+| [`host_paths`](config.md#host-paths) | A list of host folders that only the global config may hold | `~/.murmur/config.yaml`, with or without `-g` |
+| [`cgroup.user_scope`](config.md#cgroup) | A systemd unit name that only the global config may set | `~/.murmur/config.yaml`, with or without `-g` |
+
+```bash
+mur config set -g host_paths ~/src
+# error[E-CFG-002]: mur config set does not write host_paths
+#   hint: host_paths is a list of host folders that only the global config may hold; edit ~/.murmur/config.yaml to change it
+```
 
 Setting a key never clobbers other keys already present in the target file:
 
@@ -5713,7 +5729,7 @@ nothing:
 ```bash
 mur config set nonsense.field value
 # error[E-CFG-002]: unsupported config key 'nonsense.field'
-#   hint: supported keys: registry.index_url, registry.scopes.allow, inference.provider, inference.model, inference.api_key, inference.endpoint, credentials.<NAME>
+#   hint: supported keys: registry.index_url, registry.scopes.allow, inference.provider, inference.model, inference.api_key, inference.endpoint, spend.machine_tokens_per_day, credentials.<NAME>
 ```
 
 `credentials.<NAME>` without `-g`, or with a `NAME` outside the grammar, is refused with the same
@@ -5738,6 +5754,44 @@ mur config set credentials.ANTHROPIC_API_KEY sk-ant-...
 
     No warning is printed for a `${VAR}`-shaped value — see
     [`inference.api_key` is always global](config.md#inferenceapi_key-is-always-global).
+
+### `mur config get <key>` { #mur-config-get }
+
+Prints `<key>`'s value from the file `mur config set` writes: `<cwd>/.murmur/config.yaml` by
+default, `~/.murmur/config.yaml` with `-g`/`--global`. It reads that one file, not the merged
+config, and never creates or changes a file.
+
+```bash
+mur config get -g spend.machine_tokens_per_day
+# 20000000
+```
+
+| Key | Prints on stdout |
+|---|---|
+| `registry.index_url`, `inference.provider`, `inference.model`, `inference.endpoint` | The value. An empty `inference` value is unset |
+| `registry.scopes.allow` | The entries joined with `,`, the form `mur config set` takes back: `murmur,acme`, `*`, or an empty line for `[]` |
+| `spend.machine_tokens_per_day` | The number |
+
+An unset key, or a missing file, prints nothing on stdout, one line on stderr, and exits `0`:
+
+```bash
+mur config get -g spend.machine_tokens_per_day
+# spend.machine_tokens_per_day is not set in ~/.murmur/config.yaml
+```
+
+Every refusal is `E-CFG-002` and exits `1`:
+
+| Key | Refusal |
+|---|---|
+| `inference.api_key`, `credentials.<NAME>` | `mur config get does not print <key>`: the value is a secret, and the hint names the file to open |
+| A key the config file holds that is edited by hand (the table above) | `mur config get does not read <key>`, with a hint naming the file |
+| Any other key | `unsupported config key '<key>'`, with a hint listing the keys `get` reads |
+
+```bash
+mur config get -g credentials.ANTHROPIC_API_KEY
+# error[E-CFG-002]: mur config get does not print credentials.ANTHROPIC_API_KEY
+#   hint: it holds a secret; open ~/.murmur/config.yaml to read it
+```
 
 ### `mur config scopes` { #mur-config-scopes }
 

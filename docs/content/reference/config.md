@@ -367,8 +367,9 @@ Where the list is checked:
 ### `beta:` section
 
 The beta features opted into with `mur beta enable` / `mur beta disable`. Those commands read and
-write the global file only, and `beta.enabled` is not a [`mur config set`](cli.md#mur-config) key
-— a project-level entry can only be added by editing `<cwd>/.murmur/config.yaml` by hand.
+write the global file only. [`mur config set`](cli.md#mur-config-set-key-value) refuses
+`beta.enabled` with `E-CFG-002` and a hint to edit the file, so a project-level entry is added by
+editing `<cwd>/.murmur/config.yaml` by hand.
 
 ```yaml
 beta:
@@ -406,8 +407,8 @@ host_paths:
 | `path` | string | yes | An absolute path, or `~` / `~/…`, expanded against the `HOME` `mur` runs with. Write `~` alone quoted, `"~"`: unquoted it is YAML's null. `~user` and `$VAR` are not expanded, so such a path is relative and refused. Must name an existing directory |
 | `access` | string | yes | `read` or `read-write`. No default |
 
-`mur config set` does not write this key: it is an unsupported key (`E-CFG-002`). Edit the file.
-A malformed entry is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004), naming its index and
+[`mur config set`](cli.md#mur-config-set-key-value) refuses this key with `E-CFG-002` and a
+hint to edit `~/.murmur/config.yaml`. A malformed entry is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004), naming its index and
 its path as written, by `mur run` and `mur run --explain-scope`; `mur doctor` reports it as a
 warning.
 
@@ -426,7 +427,8 @@ cgroup:
 | `user_scope` | string | no | A persistent delegated user unit, `<name>.service` or `<name>.scope`, installed once. A launch that would ask the systemd user manager for a scope of its own is attached to the unit's `launches` leaf instead and builds its cgroups under the unit. The unit is used only when every check in [Persistent user scope](resource-limits.md#persistent-user-scope) passes; otherwise the launch prints one warning line and asks for a scope of its own, as without the key. No default |
 
 A project file's `cgroup.user_scope` is ignored, with one line on stderr naming that file.
-`mur config set` does not write this key: it is an unsupported key (`E-CFG-002`). Edit the file.
+[`mur config set`](cli.md#mur-config-set-key-value) refuses this key with `E-CFG-002` and a hint to
+edit `~/.murmur/config.yaml`.
 `mur doctor` prints the commands that install and remove the named unit.
 
 ### `spend:` section { #spend }
@@ -441,6 +443,20 @@ spend:
 | Key | Type | Required | Description |
 |---|---|---|---|
 | `machine_tokens_per_day` | integer | no | Most tokens every run on this `~/.murmur` may spend per UTC day. No default: absent sets no machine ceiling. `0` is refused with `E-IO-003` when the config is loaded |
+
+[`mur config set`](cli.md#mur-config-set-key-value) writes the key and
+[`mur config get`](cli.md#mur-config-get) reads it back:
+
+```bash
+mur config set -g spend.machine_tokens_per_day 5000000
+# Set spend.machine_tokens_per_day in ~/.murmur/config.yaml
+
+mur config get -g spend.machine_tokens_per_day
+# 5000000
+```
+
+A value that is not a positive whole number, `0` included, is refused with
+[`E-CFG-006`](diagnostics.md#e-cfg-006) and nothing is written.
 
 It charges every agent turn and every hook's `run-inference` call what
 [`inference.max_session_tokens`](manifest.md#inference-max-session-tokens)

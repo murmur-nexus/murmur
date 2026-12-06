@@ -38,6 +38,7 @@ const DRIVER_VERSION: &str = "0.1.0";
 /// `inference.max_tokens` in every manifest here, so each agent turn reserves exactly this much
 /// output.
 const MAX_OUTPUT: u64 = 1_000;
+const MACHINE_KEY: &str = "spend.machine_tokens_per_day";
 
 // ── Scripted provider responses ───────────────────────────────────────────────
 //
@@ -96,13 +97,27 @@ fn home_with_driver() -> TempDir {
     home
 }
 
-/// Put `spend.machine_tokens_per_day: ceiling` in `home`'s global config.
+/// `mur config` with `HOME` and the working directory at `home`.
+fn mur_config(home: &TempDir, args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .arg("config")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Put `spend.machine_tokens_per_day: ceiling` in `home`'s global config with
+/// `mur config set -g`.
 fn set_machine_ceiling(home: &TempDir, ceiling: u64) {
-    let path = home.path().join(".murmur").join("config.yaml");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut config = fs::read_to_string(&path).unwrap_or_default();
-    config.push_str(&format!("spend:\n  machine_tokens_per_day: {ceiling}\n"));
-    fs::write(&path, config).unwrap();
+    let output = mur_config(home, &["set", "-g", MACHINE_KEY, &ceiling.to_string()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn http_manifest(name: &str, endpoint: &str, inference_extra: &str) -> String {
@@ -314,6 +329,71 @@ fn exit_status(trace: &[Value], event_type: &str) -> String {
 /// moves the count by. The second turn's input alone exceeds that slack.
 fn ceiling_between_first_and_second_call(first_input: u64) -> u64 {
     first_input + MAX_OUTPUT + first_input / 2
+}
+
+// ── The machine ceiling through `mur config` ──────────────────────────────────
+
+/// `mur config set -g` writes the machine ceiling and `mur config get -g` reads it back; a value
+/// that is no positive whole number, a key edited by hand and an unknown key are each refused and
+/// leave the file as it was.
+#[test]
+fn machine_ceiling_is_set_and_read_through_mur_config() {
+    let home = TempDir::new().unwrap();
+    let config = home.path().join(".murmur").join("config.yaml");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    let set = mur_config(&home, &["set", "-g", MACHINE_KEY, "20000000"]);
+    assert!(set.status.success(), "{}", text(&set.stderr));
+    assert_eq!(
+        text(&set.stdout),
+        "Set spend.machine_tokens_per_day in ~/.murmur/config.yaml\n"
+    );
+    let written = fs::read(&config).unwrap();
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let get = |home: &TempDir| mur_config(home, &["get", "-g", MACHINE_KEY]);
+    let read = get(&home);
+    assert!(read.status.success(), "{}", text(&read.stderr));
+    assert_eq!(text(&read.stdout), "20000000\n");
+
+    for value in ["abc", "0"] {
+        let refused = mur_config(&home, &["set", "-g", MACHINE_KEY, value]);
+        assert!(!refused.status.success(), "{value}");
+        let stderr = text(&refused.stderr);
+        assert!(stderr.contains("E-CFG-006"), "{value}: {stderr}");
+        assert!(stderr.contains(MACHINE_KEY), "{value}: {stderr}");
+        assert!(stderr.contains(&format!("'{value}'")), "{value}: {stderr}");
+        assert_eq!(fs::read(&config).unwrap(), written, "{value}");
+        assert_eq!(text(&get(&home).stdout), "20000000\n");
+    }
+
+    let refused = mur_config(&home, &["set", "-g", "host_paths", "x"]);
+    assert!(!refused.status.success());
+    let stderr = text(&refused.stderr);
+    assert!(stderr.contains("E-CFG-002"), "{stderr}");
+    assert!(stderr.contains("edit ~/.murmur/config.yaml"), "{stderr}");
+    assert_eq!(fs::read(&config).unwrap(), written);
+
+    let refused = mur_config(&home, &["set", "-g", "nonsense.field", "x"]);
+    assert!(!refused.status.success());
+    let stderr = text(&refused.stderr);
+    assert!(stderr.contains("E-CFG-002"), "{stderr}");
+    assert!(stderr.contains("supported keys: "), "{stderr}");
+    assert!(stderr.contains(MACHINE_KEY), "{stderr}");
+    assert_eq!(fs::read(&config).unwrap(), written);
+
+    let unset = TempDir::new().unwrap();
+    let read = get(&unset);
+    assert!(read.status.success(), "{}", text(&read.stderr));
+    assert_eq!(text(&read.stdout), "");
+    assert_eq!(
+        text(&read.stderr),
+        "spend.machine_tokens_per_day is not set in ~/.murmur/config.yaml\n"
+    );
+    assert!(!unset.path().join(".murmur").exists());
 }
 
 // ── S1–S3: the session ceiling ────────────────────────────────────────────────

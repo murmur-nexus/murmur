@@ -658,8 +658,8 @@ enum Commands {
         #[command(subcommand)]
         command: BetaCommand,
     },
-    /// Manage mur configuration (global ~/.murmur/config.yaml and project-level
-    /// <cwd>/.murmur/config.yaml)
+    /// Set and read mur configuration keys, such as spend.machine_tokens_per_day (global
+    /// ~/.murmur/config.yaml and project-level <cwd>/.murmur/config.yaml)
     Config {
         #[command(subcommand)]
         command: ConfigCommand,

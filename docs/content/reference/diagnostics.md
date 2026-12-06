@@ -43,10 +43,11 @@ section that explains it.
 | `E-CNV-003` | `mur conversation truncate --keep` is not a usable number of messages to keep | [E-CNV-003](#e-cnv-003) |
 | `E-CNV-004` | `mur conversation truncate --keep` would leave the record breaking a structural rule | [E-CNV-004](#e-cnv-004) |
 | `E-CFG-001` | No inference provider configured and wizard cannot run in non-interactive mode | [`mur new`](cli.md#mur-new) |
-| `E-CFG-002` | `mur config set` given an unsupported dotted key | [`mur config`](cli.md#mur-config) |
+| `E-CFG-002` | `mur config set` or `mur config get` given a key it does not write or read: an unknown key, a key the config file holds that is edited by hand, or a secret `get` does not print | [`mur config`](cli.md#mur-config) |
 | `E-CFG-003` | `registry:` in a config file cannot be used: a removed `default:` key, a source's `name:`, `type:` or `url:`, a `repo` that is not `<owner>/<repo>`, a reserved scope claimed, two sources for one scope, or a `scopes.allow` entry that is no scope; or `/etc/murmur/config.yaml` holds more than `registry.scopes.allow` | [E-CFG-003](#e-cfg-003) |
 | `E-CFG-004` | A `host_paths` entry cannot be used: it is malformed, it is named outside `~/.murmur/config.yaml`, or it cannot be honoured on this host | [E-CFG-004](#e-cfg-004) |
 | `E-CFG-005` | A project's `.murmur/config.yaml` says `containment: unconfined`, which only the global config may | [E-CFG-005](#e-cfg-005) |
+| `E-CFG-006` | `mur config set` given a value its key cannot hold | [E-CFG-006](#e-cfg-006) |
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-003` | SSH connection or remote command failed | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-004` | Capsule did not emit usable startup JSON within 120s | [`mur deploy run`](cli.md#mur-deploy-run) |
@@ -2939,6 +2940,21 @@ it is refused, naming the file, by every command that reads the config.
 error[E-CFG-005]: /home/ana/project/.murmur/config.yaml says containment: unconfined, which a project config cannot choose
   hint: only the operator chooses unconfined, with `mur run --unconfined` or `containment: unconfined` in ~/.murmur/config.yaml; remove the key or name a floor (advisory, scoped, sealed)
 ```
+
+### E-CFG-006 — a `mur config set` value its key cannot hold { #e-cfg-006 }
+
+[`mur config set`](cli.md#mur-config-set-key-value) checks the value before it reads or writes
+the config file. A value the key cannot hold is refused, naming the key and quoting the value, and
+the file is left as it was.
+
+```text
+error[E-CFG-006]: spend.machine_tokens_per_day must be a positive whole number of tokens, not '1.5'
+  hint: give a whole number above 0 with no separators, such as 20000000 — see https://docs.murmur.nexus/reference/diagnostics/#e-cfg-006
+```
+
+| Key | Accepted value | Fix |
+|---|---|---|
+| [`spend.machine_tokens_per_day`](config.md#spend) | A whole number from `1` to `18446744073709551615`, digits only | Give the ceiling as digits, such as `20000000`. To remove the ceiling, delete the key from the file |
 
 ---
 
