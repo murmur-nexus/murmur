@@ -950,8 +950,8 @@ A `mur` release older than this command exits with `error: unrecognized subcomma
 Import a Cargo target folder you built on this host into the build cache store, `~/.murmur/build-cache/`, check whether an entry applies to a work folder, and list what the store holds. Every capsule launched with a `--workdir` whose root holds a byte-identical `Cargo.lock` starts with a private copy of the matching entry as `CARGO_TARGET_DIR`: see [Share a build cache between capsules](../how-to/share-a-build-cache.md).
 
 ```bash
-mur build-cache add --lockfile <Cargo.lock> [--workdir-max-bytes <BYTES>] <TARGET>
-mur build-cache check [--workdir-max-bytes <BYTES>] [WORKDIR]
+mur build-cache add --lockfile <Cargo.lock> [--manifest <PATH>] [--workdir-max-bytes <BYTES>] <TARGET>
+mur build-cache check [--manifest <PATH>] [--workdir-max-bytes <BYTES>] [WORKDIR]
 mur build-cache list
 ```
 
@@ -959,9 +959,18 @@ mur build-cache list
 |---|---|---|
 | `add --lockfile` | — | The `Cargo.lock` the target folder was built from (required). The entry is keyed by the SHA-256 of its bytes |
 | `add <TARGET>` | — | The target folder (required): one holding `CACHEDIR.TAG` or `.rustc_info.json`, which Cargo writes into every target folder it uses |
-| `add --workdir-max-bytes` | `10737418240` | The `capabilities.resources.workdir_max_bytes` your capsules declare. A target folder holding more bytes is refused |
+| `add --manifest`, `check --manifest` | — | The capsule's `murmur.yaml`, or a folder holding one. Its [`capabilities.resources.workdir_max_bytes`](resource-limits.md#host-resource-limits) is the work folder limit unless `--workdir-max-bytes` is given. Always read, so a manifest that cannot be read is refused even beside `--workdir-max-bytes` |
+| `add --workdir-max-bytes`, `check --workdir-max-bytes` | `10737418240` | The work folder limit in bytes. Wins over `--manifest` |
 | `check [WORKDIR]` | the current directory | The work folder whose root `Cargo.lock` is looked up |
-| `check --workdir-max-bytes` | `10737418240` | The `capabilities.resources.workdir_max_bytes` the capsule declares, for the size check |
+
+The work folder limit is the one `add` refuses a larger target folder by and `check` judges the size by:
+
+| Given | Limit |
+|---|---|
+| `--workdir-max-bytes` | The flag's value, with or without `--manifest` |
+| `--manifest` only, declaring `workdir_max_bytes` | The manifest's value |
+| `--manifest` only, declaring none | `10737418240` |
+| Neither | `10737418240` |
 
 `add` copies the target folder into `~/.murmur/build-cache/<sha256>/target/`, reflinked where the filesystem can share extents and copied otherwise, keeping every file's modification time and narrowing modes to `0700` for directories and executable files and `0600` for the rest. Links inside it are recreated, never followed. A file it cannot read fails the import. A second `add` of the same lockfile replaces the entry whole: the new entry is assembled in a `.partial-*` folder and moved into place by one rename. Whatever the target folder holds becomes what every later capsule on that lockfile starts from.
 
@@ -973,7 +982,7 @@ The store is written only by `mur build-cache add`. `mur run` reads it at stagin
 
 | Check | `add` | `check` | Staging (`mur run`) |
 |---|---|---|---|
-| Size: the target folder's bytes against `workdir_max_bytes` | Refused with `E-IO-005` when larger, before anything is written | Entry bytes plus what the work folder holds, against `--workdir-max-bytes` | Entry bytes plus what the work folder and the session's `tmp/` and `home/` hold; left out with `W-RUN-014` when larger |
+| Size: the target folder's bytes against `workdir_max_bytes` | Refused with `E-IO-005` when larger, before anything is written | Entry bytes plus what the work folder holds, against the work folder limit | Entry bytes plus what the work folder and the session's `tmp/` and `home/` hold; left out with `W-RUN-014` when larger |
 | Sources: the folders the dependency units were compiled from against the folder the project reads its dependencies from | Stored, with a `W-RUN-022` warning on a mismatch | Reported; a mismatch makes the entry not apply | Left out with `W-RUN-014` on a mismatch |
 | Record: `entry.json` readable | — | Reported; unreadable makes the entry not apply | Left out with `W-RUN-014` |
 
@@ -1025,7 +1034,7 @@ At staging, the seed loses the output of any test unit that compiled a path insi
 
 | Command | Prints |
 |---|---|
-| `add` | stdout: `added <sha256> (<n> files, <m> bytes) from <source>` |
+| `add` | stdout: `added <sha256> (<n> files, <m> bytes) from <source>`, then `limit: <limit>` |
 | `add`, sources mismatch | also, on stderr: `warning[W-RUN-022]: mur build-cache add: it was built from dependency sources in <seed's folders> but the project at <project> reads its dependencies from <project's folder>, so a capsule seeded with it gets no reused units: Cargo compiles every dependency again (<link>)` |
 | `check` | stdout: the report below |
 | `list`, entries stored | stdout: one line per entry, sorted by key: `<sha256>  <n> files  <m> bytes  <rustc or ->  <added_at>  <source>` |
@@ -1035,15 +1044,27 @@ At staging, the seed loses the output of any test unit that compiled a path insi
 ```text
 $ mur build-cache add --lockfile ~/src/app/Cargo.lock ~/build/app-target
 added 3f1c…9a2e (2140 files, 812736410 bytes) from /home/alice/build/app-target
+limit: 10737418240 bytes, the default: no --manifest or --workdir-max-bytes given
 $ mur build-cache list
 3f1c…9a2e  2140 files  812736410 bytes  rustc 1.0.0 (abcdef012 2026-01-01)  2026-11-20T21:00:00Z  /home/alice/build/app-target
 ```
+
+The `limit:` line of `add` and `check` names the work folder limit and where it came from. A manifest is named by its absolute path:
+
+| Source | `<limit>` |
+|---|---|
+| Neither flag | `<n> bytes, the default: no --manifest or --workdir-max-bytes given` |
+| `--manifest`, declaring none | `<n> bytes, the default: <manifest> declares no capabilities.resources.workdir_max_bytes` |
+| `--manifest` | `<n> bytes, declared by <manifest>` |
+| `--workdir-max-bytes` | `<n> bytes, from --workdir-max-bytes` |
+| `--workdir-max-bytes` and `--manifest` | `<n> bytes, from --workdir-max-bytes, which wins over the <m> bytes <manifest> declares`, or `<n> bytes, from --workdir-max-bytes; <manifest> declares none` |
 
 `check` prints one line per check, and stops after `Cargo.lock:` or `entry:` when there is nothing further to check:
 
 | Line | Holds |
 |---|---|
 | `work folder:` | The work folder, as an absolute path |
+| `limit:` | The work folder limit and its source, as above |
 | `Cargo.lock:` | The SHA-256 of its root `Cargo.lock`, or `none at the work folder's root` |
 | `entry:` | The entry folder with its files, bytes and `rustc`; or `none for this Cargo.lock in <store>`; or why its record cannot be read |
 | `size:` | `<entry> bytes in the entry + <held> bytes in the work folder = <sum> of <limit> bytes (capabilities.resources.workdir_max_bytes): fits` or `does not fit` |
@@ -1052,8 +1073,9 @@ $ mur build-cache list
 | `result:` | `the entry applies: a session here is seeded with it`, `the entry does not apply: <reasons>`, or `no entry applies: <reason>` |
 
 ```text
-$ mur build-cache check ~/src/app
+$ mur build-cache check --manifest ~/capsules/app ~/src/app
 work folder: /home/alice/src/app
+limit:       10737418240 bytes, the default: /home/alice/capsules/app/murmur.yaml declares no capabilities.resources.workdir_max_bytes
 Cargo.lock:  3f1c…9a2e
 entry:       /home/alice/.murmur/build-cache/3f1c…9a2e (2140 files, 812736410 bytes, rustc 1.0.0 (abcdef012 2026-01-01))
 size:        812736410 bytes in the entry + 1840221 bytes in the work folder = 814576631 of 10737418240 bytes (capabilities.resources.workdir_max_bytes): fits
@@ -1073,10 +1095,14 @@ Each exits non-zero, names the path and the reason, and leaves the store unchang
 
 | Code | Refused when |
 |---|---|
-| [`E-IO-001`](diagnostics.md#index) | The `--lockfile`, the target folder or the `check` work folder does not exist |
-| [`E-IO-005`](diagnostics.md#e-io-005) | The `--lockfile` is not a regular file; the target folder holds neither `CACHEDIR.TAG` nor `.rustc_info.json`, or is not a directory; it lies inside `~/.murmur`, where every session's records and home folder live; or it holds more bytes than `--workdir-max-bytes` (default `10737418240`, the default `capabilities.resources.workdir_max_bytes`) |
-| [`E-IO-002`](diagnostics.md#index) | A file of the target folder, or the `check` work folder, cannot be read for lack of permission |
+| [`E-IO-001`](diagnostics.md#index) | The `--lockfile`, the `--manifest`, the target folder or the `check` work folder does not exist |
+| [`E-IO-005`](diagnostics.md#e-io-005) | The `--lockfile` is not a regular file; the target folder holds neither `CACHEDIR.TAG` nor `.rustc_info.json`, or is not a directory; it lies inside `~/.murmur`, where every session's records and home folder live; or it holds more bytes than the work folder limit. The size refusal ends with `; limit used: <limit>` |
+| [`E-IO-002`](diagnostics.md#index) | A file of the target folder, the `--manifest` or the `check` work folder cannot be read for lack of permission |
 | [`E-IO-003`](diagnostics.md#index) | Any other read or write failed |
+| [`E-MAN-002`](diagnostics.md#index) | The `--manifest` is not valid YAML |
+| [`E-MAN-003`](diagnostics.md#e-man-003) | The `--manifest` declares a `capabilities.resources.workdir_max_bytes` that is not a non-negative integer |
+
+A `--manifest` refusal comes before anything is read or written: `check` prints nothing on stdout.
 
 ---
 

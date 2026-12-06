@@ -290,15 +290,41 @@ pub fn extract_declared_workdir_max_bytes(
     artifact_version: &str,
     manifest_yaml: &str,
 ) -> Result<Option<u64>, RuntimeError> {
-    let declared: DeclaredResourcesManifest =
-        serde_norway::from_str(manifest_yaml).map_err(|err| RuntimeError::ArtifactArchive {
-            name: artifact_name.to_string(),
-            version: artifact_version.to_string(),
-            message: format!(
-                "cannot read capabilities.resources.workdir_max_bytes from \
-                 {PACKED_MANIFEST_ENTRY}: {err}"
-            ),
-        })?;
+    declared_workdir_max_bytes(manifest_yaml).map_err(|err| RuntimeError::ArtifactArchive {
+        name: artifact_name.to_string(),
+        version: artifact_version.to_string(),
+        message: format!(
+            "cannot read capabilities.resources.workdir_max_bytes from \
+             {PACKED_MANIFEST_ENTRY}: {err}"
+        ),
+    })
+}
+
+/// Why [`declared_workdir_max_bytes`] could not read a manifest's work folder limit. Each carries
+/// the parser's message.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeclaredLimitError {
+    /// The text is not YAML.
+    #[error("{0}")]
+    Syntax(String),
+    /// The YAML parses, but `capabilities.resources.workdir_max_bytes` (or a block above it) is
+    /// not the shape a byte count needs: a non-negative integer under two mappings.
+    #[error("{0}")]
+    NotAByteCount(String),
+}
+
+/// The `capabilities.resources.workdir_max_bytes` a `murmur.yaml` declares, reading that one key
+/// and nothing else: `None` when it declares none, which is
+/// [`crate::resources::DEFAULT_WORKDIR_MAX_BYTES`]. Every other key may hold anything, `${VAR}`
+/// references included.
+pub fn declared_workdir_max_bytes(manifest_yaml: &str) -> Result<Option<u64>, DeclaredLimitError> {
+    let value: serde_norway::Value = serde_norway::from_str(manifest_yaml)
+        .map_err(|err| DeclaredLimitError::Syntax(err.to_string()))?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let declared: DeclaredResourcesManifest = serde_norway::from_value(value)
+        .map_err(|err| DeclaredLimitError::NotAByteCount(err.to_string()))?;
     Ok(declared
         .capabilities
         .and_then(|capabilities| capabilities.resources)
@@ -551,6 +577,49 @@ mod tests {
             vec!["A_KEY".to_string()],
             "a malformed resources block does not stop env.allow being read"
         );
+    }
+
+    #[test]
+    fn declared_workdir_max_bytes_tells_a_syntax_error_from_a_value_that_is_no_byte_count() {
+        assert_eq!(
+            declared_workdir_max_bytes(
+                "name: worker\ncapabilities:\n  resources:\n    workdir_max_bytes: 42949672960\n"
+            ),
+            Ok(Some(42_949_672_960))
+        );
+        for manifest in [
+            "",
+            "name: worker\nversion: 0.1.0\n",
+            "name: worker\ncapabilities:\n  env:\n    allow: [A_KEY]\n",
+            "name: worker\ncapabilities:\n  resources:\n    cgroup_pids_max: 8\n",
+            "name: worker\ngateway:\n  api_key: ${UNSET_KEY}\ncapabilities:\n  resources: {}\n",
+        ] {
+            assert_eq!(declared_workdir_max_bytes(manifest), Ok(None), "{manifest}");
+        }
+        assert!(
+            matches!(
+                declared_workdir_max_bytes("capabilities: [unclosed"),
+                Err(DeclaredLimitError::Syntax(_))
+            ),
+            "{:?}",
+            declared_workdir_max_bytes("capabilities: [unclosed")
+        );
+        for manifest in [
+            "capabilities:\n  resources:\n    workdir_max_bytes: lots\n",
+            "capabilities:\n  resources:\n    workdir_max_bytes: -1\n",
+            "capabilities:\n  resources:\n    workdir_max_bytes: 1.5\n",
+            "capabilities:\n  resources: [1]\n",
+            "- a list\n",
+        ] {
+            assert!(
+                matches!(
+                    declared_workdir_max_bytes(manifest),
+                    Err(DeclaredLimitError::NotAByteCount(_))
+                ),
+                "{manifest}: {:?}",
+                declared_workdir_max_bytes(manifest)
+            );
+        }
     }
 
     #[test]
