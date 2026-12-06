@@ -359,7 +359,7 @@ fn machine_ceiling_is_set_and_read_through_mur_config() {
     assert!(read.status.success(), "{}", text(&read.stderr));
     assert_eq!(text(&read.stdout), "20000000\n");
 
-    for value in ["abc", "0"] {
+    for value in ["abc", "0", "-5"] {
         let refused = mur_config(&home, &["set", "-g", MACHINE_KEY, value]);
         assert!(!refused.status.success(), "{value}");
         let stderr = text(&refused.stderr);

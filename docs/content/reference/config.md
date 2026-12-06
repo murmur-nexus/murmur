@@ -408,9 +408,9 @@ host_paths:
 | `access` | string | yes | `read` or `read-write`. No default |
 
 [`mur config set`](cli.md#mur-config-set-key-value) refuses this key with `E-CFG-002` and a
-hint to edit `~/.murmur/config.yaml`. A malformed entry is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004), naming its index and
-its path as written, by `mur run` and `mur run --explain-scope`; `mur doctor` reports it as a
-warning.
+hint to edit `~/.murmur/config.yaml`. A malformed entry is refused with
+[`E-CFG-004`](diagnostics.md#e-cfg-004), naming its index and its path as written, by `mur run` and
+`mur run --explain-scope`; `mur doctor` reports it as a warning.
 
 ### `cgroup:` section { #cgroup }
 

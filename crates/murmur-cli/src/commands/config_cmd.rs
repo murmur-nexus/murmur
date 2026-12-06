@@ -8,6 +8,7 @@ use crate::{
     },
     error::{CliError, E_CFG_002, E_CFG_003, E_CFG_006},
     source::scope_policy::{parse_allow, ScopePolicy},
+    stance::GLOBAL_CONFIG,
 };
 
 /// Every key `mur config set` writes: the list its unsupported-key hint prints. `mur config get`
@@ -35,8 +36,6 @@ const SCOPES_ALLOW_KEY: &str = "registry.scopes.allow";
 /// Set from a positive whole number of tokens; `0` is refused here because loading the file
 /// refuses it too.
 const SPEND_MACHINE_KEY: &str = "spend.machine_tokens_per_day";
-
-const GLOBAL_CONFIG_LABEL: &str = "~/.murmur/config.yaml";
 
 /// Printed whenever `inference.api_key` is set: `mur new` reads that scalar, and `mur run` does
 /// not.
@@ -122,6 +121,8 @@ pub enum ConfigCommand {
         key: String,
 
         /// Value to write
+        // `-5` must reach the key's own value check, not be refused as an unknown flag.
+        #[arg(allow_negative_numbers = true)]
         value: String,
 
         /// Write to the global config (~/.murmur/config.yaml) instead of the
@@ -246,7 +247,7 @@ fn refuse_hand_edit_key(key: &str, global: bool, verb: Verb) -> Result<(), CliEr
 /// The file a command with or without `-g` reads or writes, as its messages name it.
 fn config_file_label(global: bool) -> Result<String, CliError> {
     Ok(if global {
-        GLOBAL_CONFIG_LABEL.to_string()
+        GLOBAL_CONFIG.to_string()
     } else {
         project_mur_config_path()?.display().to_string()
     })
@@ -839,7 +840,7 @@ mod tests {
         for &(key, global_only) in cases {
             for global in [true, false] {
                 let expected_file = if global || global_only {
-                    GLOBAL_CONFIG_LABEL
+                    GLOBAL_CONFIG
                 } else {
                     project.as_str()
                 };
@@ -925,7 +926,7 @@ mod tests {
             let hint = err.hint.unwrap_or_default();
             assert!(hint.contains("secret"), "{hint}");
             let file = if global || key.starts_with(CREDENTIALS_PREFIX) {
-                GLOBAL_CONFIG_LABEL.to_string()
+                GLOBAL_CONFIG.to_string()
             } else {
                 project_mur_config_path().unwrap().display().to_string()
             };
