@@ -1721,7 +1721,7 @@ fn build_cache_add_reads_the_work_folder_limit_from_a_manifest() {
         words
     };
 
-    // S1: the manifest's limit.
+    // The manifest's limit.
     assert_refused(
         &world,
         "add",
@@ -1745,7 +1745,7 @@ fn build_cache_add_reads_the_work_folder_limit_from_a_manifest() {
         format!("{bytes} bytes, declared by {}", exact.display()),
     );
 
-    // S2: the flag wins over the manifest, either way.
+    // The flag wins over the manifest, either way.
     accepted(
         &[
             "--manifest",
@@ -1787,7 +1787,7 @@ fn build_cache_add_reads_the_work_folder_limit_from_a_manifest() {
         },
     );
 
-    // S3: the default, and why it applies.
+    // The default, and why it applies.
     accepted(
         &[],
         "10737418240 bytes, the default: no --manifest or --workdir-max-bytes given".to_string(),
@@ -1840,7 +1840,7 @@ fn build_cache_add_reads_the_work_folder_limit_from_a_manifest() {
     );
 }
 
-/// The round 7 case: a work folder over the default limit is judged `does not fit` at the
+/// A work folder over the default limit is judged `does not fit` at the
 /// default and `fits` under the 40 GiB its capsule's manifest declares, with every source of the
 /// limit named on the `limit:` line; `check` writes nothing.
 #[test]
