@@ -69,6 +69,7 @@ mur build-cache list
 
 ```text
 added 3f1c…9a2e (2140 files, 812736410 bytes) from /home/alice/build/app-target
+limit: 10737418240 bytes, the default: no --manifest or --workdir-max-bytes given
 3f1c…9a2e  2140 files  812736410 bytes  rustc 1.0.0 (abcdef012 2026-01-01)  2026-11-20T21:00:00Z  /home/alice/build/app-target
 ```
 
@@ -76,11 +77,15 @@ The entry is keyed by the SHA-256 of that `Cargo.lock` and kept under `~/.murmur
 Run `add` again after the lockfile or the toolchain changes; it replaces the entry for the same
 lockfile whole. To remove an entry, delete its folder.
 
+When your capsules declare a larger `workdir_max_bytes` than the default, pass the capsule's
+`murmur.yaml`, or the folder holding it, as `--manifest`, so the target folder is judged by the
+limit those capsules really have.
+
 Before copying anything, `add` checks the target folder:
 
 | Check | On failure |
 |---|---|
-| Its size against [`capabilities.resources.workdir_max_bytes`](../reference/resource-limits.md#host-resource-limits), `10737418240` bytes unless you pass `--workdir-max-bytes <BYTES>` with the value your capsules declare | Refused with [`E-IO-005`](../reference/diagnostics.md#e-io-005), naming both sizes; the store is unchanged |
+| Its size against the work folder limit on the `limit:` line: `--workdir-max-bytes <BYTES>`, else the [`capabilities.resources.workdir_max_bytes`](../reference/resource-limits.md#host-resource-limits) of the capsule `--manifest <PATH>` names, else `10737418240` bytes | Refused with [`E-IO-005`](../reference/diagnostics.md#e-io-005), naming both sizes and where the limit came from; the store is unchanged |
 | The folders its dependencies were compiled from, read from Cargo's dep-info files, against the folder the lockfile's project reads its dependencies from (its `.cargo/config.toml`, or Cargo's registry) | Stored, with a [`W-RUN-022`](../reference/diagnostics.md#w-run-022) warning naming both folders: a seed built from other sources gives no reused units |
 
 ```text
@@ -103,7 +108,8 @@ host_paths:
     access: read
 ```
 
-Then create the capsule's `murmur.yaml` with a containment class and the programs Cargo runs:
+Then create the capsule's `murmur.yaml`, here in `~/capsules/app`, with a containment class and
+the programs Cargo runs:
 
 ```yaml
 capabilities:
@@ -132,11 +138,12 @@ resolve to the toolchain you lent rather than to the rustup proxies in `~/.cargo
 ## Step 5 — check a clone
 
 ```bash
-mur build-cache check ~/clones/app-2
+mur build-cache check --manifest ~/capsules/app ~/clones/app-2
 ```
 
 ```text
 work folder: /home/alice/clones/app-2
+limit:       10737418240 bytes, the default: /home/alice/capsules/app/murmur.yaml declares no capabilities.resources.workdir_max_bytes
 Cargo.lock:  3f1c…9a2e
 entry:       /home/alice/.murmur/build-cache/3f1c…9a2e (2140 files, 812736410 bytes, rustc 1.0.0 (abcdef012 2026-01-01))
 size:        812736410 bytes in the entry + 1840221 bytes in the work folder = 814576631 of 10737418240 bytes (capabilities.resources.workdir_max_bytes): fits
@@ -146,10 +153,11 @@ result:      the entry applies: a session here is seeded with it
 ```
 
 `check` reads only: it builds nothing and writes nothing. It exits `0` when the entry applies and
-`1` when there is no `Cargo.lock`, no entry, or the entry does not apply. Pass
-`--workdir-max-bytes <BYTES>` when the capsule declares its own
-`capabilities.resources.workdir_max_bytes`. [`mur build-cache`](../reference/cli.md#build-cache-output)
-lists every line.
+`1` when there is no `Cargo.lock`, no entry, or the entry does not apply. The size is judged
+against the same limit as `add`: `--workdir-max-bytes` when given, else what the `--manifest`
+declares, else `10737418240` bytes. Name the capsule's manifest whenever it declares a larger
+`workdir_max_bytes`: without it, a work folder only that capsule can hold reports `does not fit`.
+[`mur build-cache`](../reference/cli.md#build-cache-output) lists every line.
 
 ## Step 6 — run a capsule on another clone
 
@@ -199,8 +207,9 @@ are seeded as if they matched.
 | Feature / setting | How it works |
 |---|---|
 | `mur build-cache add --lockfile <lock> <target>` | Imports a host-built target folder, keyed by the lockfile's SHA-256 |
-| `mur build-cache add --workdir-max-bytes <bytes>` | Refuses a target folder larger than the capsules' `workdir_max_bytes` (`E-IO-005`) |
-| `mur build-cache check [workdir]` | Reports whether an entry applies: size, sources, reused units; exit `0` or `1` |
+| `mur build-cache add --manifest <murmur.yaml>` | Refuses a target folder larger than the capsule's `workdir_max_bytes` (`E-IO-005`); the `limit:` line names the manifest |
+| `--workdir-max-bytes <bytes>` on `add` or `check` | The work folder limit in bytes; wins over `--manifest`. With neither, `10737418240` |
+| `mur build-cache check [--manifest <murmur.yaml>] [workdir]` | Reports whether an entry applies: limit, size, sources, reused units; exit `0` or `1` |
 | `mur build-cache list` | Shows every entry: key, files, bytes, `rustc`, when added, source |
 | Matching | `Cargo.lock` at the `--workdir` root, byte for byte |
 | The seed | A private copy in `<records_dir>/home/.cache/cargo-target`, named by `CARGO_TARGET_DIR` in every command, removed when the session ends |

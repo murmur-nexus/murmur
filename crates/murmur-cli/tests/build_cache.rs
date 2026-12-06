@@ -508,11 +508,15 @@ fn build_cache_add_stores_an_operator_built_target_and_list_shows_it() {
         record["bytes"].as_u64().unwrap(),
     );
     assert_eq!(
-        stdout(&output).trim(),
-        format!(
-            "added {key} ({files} files, {bytes} bytes) from {}",
-            warm.display()
-        )
+        stdout(&output).lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "added {key} ({files} files, {bytes} bytes) from {}",
+                warm.display()
+            ),
+            "limit: 10737418240 bytes, the default: no --manifest or --workdir-max-bytes given"
+                .to_string(),
+        ]
     );
     assert_eq!(record["lockfile_sha256"], json!(key));
     assert_eq!(record["source"], json!(warm.display().to_string()));
@@ -1242,13 +1246,17 @@ fn build_cache_add_records_the_dependency_folders_the_seed_was_built_from() {
     let key = sha256_hex(lockfile("").as_bytes());
     let record = entry_record(&world.store().join(&key));
     assert_eq!(
-        stdout(&output).trim(),
-        format!(
-            "added {key} ({} files, {} bytes) from {}",
-            record["files"],
-            record["bytes"],
-            warm.display()
-        )
+        stdout(&output).lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "added {key} ({} files, {} bytes) from {}",
+                record["files"],
+                record["bytes"],
+                warm.display()
+            ),
+            "limit: 10737418240 bytes, the default: no --manifest or --workdir-max-bytes given"
+                .to_string(),
+        ]
     );
     for old in [
         "lockfile_sha256",
@@ -1586,6 +1594,414 @@ fn build_cache_check_reports_whether_an_entry_applies_to_a_work_folder() {
     );
 
     assert_eq!(digest(&world.store()), store_before);
+    assert_eq!(digest(&clone_a), clone_before);
+    assert!(!clone_a.join("target").exists());
+}
+
+// ── the work folder limit can come from a manifest ────────────────────────────
+
+/// A `murmur.yaml` at `path` declaring `workdir_max_bytes` (no `resources:` block when `None`);
+/// returns its canonical path, the form the `limit:` text names.
+fn limit_manifest(path: &Path, workdir_max_bytes: Option<u64>) -> PathBuf {
+    let capabilities = match workdir_max_bytes {
+        Some(bytes) => format!("  resources:\n    workdir_max_bytes: {bytes}\n"),
+        None => "  env:\n    allow: [A_KEY]\n".to_string(),
+    };
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        format!(
+            "name: big-capsule\nversion: 0.1.0\ngateway:\n  api_key: ${{UNSET_LIMIT_KEY}}\n\
+             capabilities:\n{capabilities}"
+        ),
+    )
+    .unwrap();
+    path.canonicalize().unwrap()
+}
+
+/// The `.partial-*` folders in the store.
+fn partials(store: &Path) -> usize {
+    fs::read_dir(store)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".partial-"))
+        .count()
+}
+
+/// Every entry under `dir` with its length and modification time, links not followed: a digest
+/// that never reads a sparse file's bytes.
+fn meta_digest(dir: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut entries = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path.clone());
+            }
+            entries.push((
+                path.strip_prefix(dir).unwrap().display().to_string(),
+                meta.len(),
+                meta.modified().unwrap(),
+            ));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// `run` is refused with `code` by `mur build-cache <command>`, with every one of `words` on
+/// stderr, and leaves the store as it was.
+fn assert_refused(
+    world: &World,
+    command: &str,
+    code: &str,
+    words: &[String],
+    run: impl FnOnce() -> Output,
+) -> Output {
+    let before = digest(&world.store());
+    let output = run();
+    let text = stderr(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains(&format!("error[{code}]: mur build-cache {command}: ")),
+        "{code}: {text}"
+    );
+    for words in words {
+        assert!(text.contains(words.as_str()), "{words}: {text}");
+    }
+    assert_eq!(digest(&world.store()), before, "{text}");
+    assert_eq!(partials(&world.store()), 0, "{text}");
+    output
+}
+
+/// `add` judges the target folder by the limit `--manifest` declares, `--workdir-max-bytes` wins
+/// over it, and with neither (or a manifest declaring none) the default applies; every outcome
+/// names the limit and its source.
+#[test]
+fn build_cache_add_reads_the_work_folder_limit_from_a_manifest() {
+    const TEST: &str = "build_cache_add_reads_the_work_folder_limit_from_a_manifest";
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let clone = world.clone("clone-a", &lockfile(""));
+    let warm = world.operator_build(&clone);
+    world.add(&clone, &warm);
+    let key = sha256_hex(&fs::read(clone.join("Cargo.lock")).unwrap());
+    let bytes = tree_bytes(&warm);
+    let manifests = world.base.join("manifests");
+    let small = limit_manifest(&manifests.join("small.yaml"), Some(bytes - 1));
+    let exact = limit_manifest(&manifests.join("exact.yaml"), Some(bytes));
+    let none = limit_manifest(&manifests.join("none.yaml"), None);
+    let accepted = |extra: &[&str], limit: String| {
+        let output = add_output(&world, &clone, &warm, extra);
+        let text = stdout(&output);
+        assert!(output.status.success(), "{text}{}", stderr(&output));
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with(&format!("added {key} (")),
+            "the added line stays first: {text}"
+        );
+        assert!(
+            lines[0].ends_with(&format!(" bytes) from {}", warm.display())),
+            "{text}"
+        );
+        assert_eq!(lines[1], format!("limit: {limit}"), "{text}");
+        assert_eq!(partials(&world.store()), 0, "{text}");
+    };
+    let refusal_words = |extra: &[String]| {
+        let mut words = vec![
+            "capabilities.resources.workdir_max_bytes".to_string(),
+            "--manifest".to_string(),
+            "--workdir-max-bytes".to_string(),
+            "; limit used: ".to_string(),
+        ];
+        words.extend_from_slice(extra);
+        words
+    };
+
+    // The manifest's limit.
+    assert_refused(
+        &world,
+        "add",
+        "E-IO-005",
+        &refusal_words(&[
+            format!("holds {bytes} bytes"),
+            format!("the {} bytes", bytes - 1),
+            format!("declared by {}", small.display()),
+        ]),
+        || {
+            add_output(
+                &world,
+                &clone,
+                &warm,
+                &["--manifest", small.to_str().unwrap()],
+            )
+        },
+    );
+    accepted(
+        &["--manifest", exact.to_str().unwrap()],
+        format!("{bytes} bytes, declared by {}", exact.display()),
+    );
+
+    // The flag wins over the manifest, either way.
+    accepted(
+        &[
+            "--manifest",
+            small.to_str().unwrap(),
+            "--workdir-max-bytes",
+            &bytes.to_string(),
+        ],
+        format!(
+            "{bytes} bytes, from --workdir-max-bytes, which wins over the {} bytes {} declares",
+            bytes - 1,
+            small.display()
+        ),
+    );
+    assert_refused(
+        &world,
+        "add",
+        "E-IO-005",
+        &refusal_words(&[
+            format!("holds {bytes} bytes"),
+            "the 1000 bytes".to_string(),
+            format!(
+                "1000 bytes, from --workdir-max-bytes, which wins over the {bytes} bytes {} \
+                 declares",
+                exact.display()
+            ),
+        ]),
+        || {
+            add_output(
+                &world,
+                &clone,
+                &warm,
+                &[
+                    "--manifest",
+                    exact.to_str().unwrap(),
+                    "--workdir-max-bytes",
+                    "1000",
+                ],
+            )
+        },
+    );
+
+    // The default, and why it applies.
+    accepted(
+        &[],
+        "10737418240 bytes, the default: no --manifest or --workdir-max-bytes given".to_string(),
+    );
+    let declares_none = format!(
+        "10737418240 bytes, the default: {} declares no capabilities.resources.workdir_max_bytes",
+        none.display()
+    );
+    accepted(
+        &["--manifest", none.to_str().unwrap()],
+        declares_none.clone(),
+    );
+    let huge = world.base.join("huge");
+    fs::create_dir_all(&huge).unwrap();
+    fs::write(huge.join("CACHEDIR.TAG"), b"").unwrap();
+    fs::File::create(huge.join("big"))
+        .unwrap()
+        .set_len(10_737_418_241)
+        .unwrap();
+    let huge_words = |limit: String| {
+        refusal_words(&[
+            "holds 10737418241 bytes".to_string(),
+            "the 10737418240 bytes".to_string(),
+            limit,
+        ])
+    };
+    assert_refused(
+        &world,
+        "add",
+        "E-IO-005",
+        &huge_words(
+            "10737418240 bytes, the default: no --manifest or --workdir-max-bytes given"
+                .to_string(),
+        ),
+        || add_output(&world, &clone, &huge, &[]),
+    );
+    assert_refused(
+        &world,
+        "add",
+        "E-IO-005",
+        &huge_words(declares_none),
+        || {
+            add_output(
+                &world,
+                &clone,
+                &huge,
+                &["--manifest", none.to_str().unwrap()],
+            )
+        },
+    );
+}
+
+/// A work folder over the default limit is judged `does not fit` at the
+/// default and `fits` under the 40 GiB its capsule's manifest declares, with every source of the
+/// limit named on the `limit:` line; `check` writes nothing.
+#[test]
+fn build_cache_check_reads_the_work_folder_limit_from_a_manifest() {
+    const TEST: &str = "build_cache_check_reads_the_work_folder_limit_from_a_manifest";
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let clone_a = world.clone("clone-a", &lockfile(""));
+    let warm = world.operator_build(&clone_a);
+    world.add(&clone_a, &warm);
+    let clone_big = world.clone("clone-big", &lockfile(""));
+    fs::File::create(clone_big.join("big"))
+        .unwrap()
+        .set_len(10_737_418_241)
+        .unwrap();
+    let manifests = world.base.join("manifests");
+    let forty = limit_manifest(&manifests.join("forty.yaml"), Some(42_949_672_960));
+    let none = limit_manifest(&manifests.join("none.yaml"), None);
+    let folder = world.base.join("capsule");
+    let in_folder = limit_manifest(&folder.join("murmur.yaml"), Some(42_949_672_960));
+    let store_before = digest(&world.store());
+    let clone_before = meta_digest(&clone_big);
+
+    let forty_arg = forty.to_str().unwrap();
+    let none_arg = none.to_str().unwrap();
+    let cases: [(&[&str], String, bool); 6] = [
+        (
+            &[],
+            "10737418240 bytes, the default: no --manifest or --workdir-max-bytes given"
+                .to_string(),
+            false,
+        ),
+        (
+            &["--manifest", forty_arg],
+            format!("42949672960 bytes, declared by {}", forty.display()),
+            true,
+        ),
+        (
+            &["--manifest", none_arg],
+            format!(
+                "10737418240 bytes, the default: {} declares no \
+                 capabilities.resources.workdir_max_bytes",
+                none.display()
+            ),
+            false,
+        ),
+        (
+            &["--manifest", forty_arg, "--workdir-max-bytes", "1000"],
+            format!(
+                "1000 bytes, from --workdir-max-bytes, which wins over the 42949672960 bytes {} \
+                 declares",
+                forty.display()
+            ),
+            false,
+        ),
+        (
+            &["--workdir-max-bytes", "42949672960"],
+            "42949672960 bytes, from --workdir-max-bytes".to_string(),
+            true,
+        ),
+        (
+            &["--manifest", folder.to_str().unwrap()],
+            format!("42949672960 bytes, declared by {}", in_folder.display()),
+            true,
+        ),
+    ];
+    for (args, limit, fits) in cases {
+        let output = check_output(&world, &clone_big, args);
+        let text = stdout(&output);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!("work folder: {}", clone_big.display()),
+            "{args:?}: {text}"
+        );
+        assert_eq!(
+            lines[1],
+            format!("limit:       {limit}"),
+            "{args:?}: {text}"
+        );
+        let size = line_of(&text, "size:");
+        let max = limit.split(' ').next().unwrap();
+        let verdict = if fits { "fits" } else { "does not fit" };
+        assert!(
+            size.ends_with(&format!(
+                "of {max} bytes (capabilities.resources.workdir_max_bytes): {verdict}"
+            )),
+            "{args:?}: {size}"
+        );
+        if fits {
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {text}");
+            assert!(
+                line_of(&text, "result:").contains("the entry applies"),
+                "{args:?}: {text}"
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {text}");
+            assert!(
+                line_of(&text, "result:").contains("does not apply"),
+                "{args:?}: {text}"
+            );
+        }
+    }
+
+    assert_eq!(digest(&world.store()), store_before);
+    assert_eq!(meta_digest(&clone_big), clone_before);
+    assert!(!clone_big.join("target").exists());
+}
+
+/// A named manifest that cannot be read, is not YAML, or does not hold a byte count is refused
+/// before `add` reads the target folder or `check` opens the work folder, even when
+/// `--workdir-max-bytes` is given.
+#[test]
+fn build_cache_add_and_check_refuse_a_manifest_they_cannot_read_a_limit_from() {
+    const TEST: &str = "build_cache_add_and_check_refuse_a_manifest_they_cannot_read_a_limit_from";
+    let Some(world) = World::new(TEST) else {
+        return;
+    };
+    let clone_a = world.clone("clone-a", &lockfile(""));
+    let warm = world.operator_build(&clone_a);
+    world.add(&clone_a, &warm);
+    let manifests = world.base.join("manifests");
+    fs::create_dir_all(&manifests).unwrap();
+    let missing = manifests.join("missing.yaml");
+    let broken = manifests.join("broken.yaml");
+    fs::write(&broken, "capabilities: [unclosed\n").unwrap();
+    let lots = manifests.join("lots.yaml");
+    fs::write(
+        &lots,
+        "name: c\nversion: 0.1.0\ncapabilities:\n  resources:\n    workdir_max_bytes: lots\n",
+    )
+    .unwrap();
+    let clone_before = digest(&clone_a);
+
+    let lots_named = [
+        lots.display().to_string(),
+        "capabilities.resources.workdir_max_bytes".to_string(),
+    ];
+    let cases: [(&Path, &[&str], &str, &[String]); 4] = [
+        (&missing, &[], "E-IO-001", &[missing.display().to_string()]),
+        (&broken, &[], "E-MAN-002", &[broken.display().to_string()]),
+        (&lots, &[], "E-MAN-003", &lots_named),
+        (
+            &lots,
+            &["--workdir-max-bytes", "1000"],
+            "E-MAN-003",
+            &lots_named,
+        ),
+    ];
+    for (manifest, extra, code, words) in cases {
+        let mut args = vec!["--manifest", manifest.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        assert_refused(&world, "add", code, words, || {
+            add_output(&world, &clone_a, &warm, &args)
+        });
+        let output = assert_refused(&world, "check", code, words, || {
+            check_output(&world, &clone_a, &args)
+        });
+        assert_eq!(stdout(&output), "", "check prints nothing on a refusal");
+    }
     assert_eq!(digest(&clone_a), clone_before);
     assert!(!clone_a.join("target").exists());
 }

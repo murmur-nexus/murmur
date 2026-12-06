@@ -139,7 +139,8 @@ pub enum AddError {
     #[error(
         "{} holds {bytes} bytes, more than the {max_bytes} bytes a capsule's work folder may \
          hold (capabilities.resources.workdir_max_bytes), so no session could be seeded with \
-         it; pass --workdir-max-bytes <BYTES> with the value your capsules declare",
+         it; pass --manifest <the capsule's murmur.yaml> or --workdir-max-bytes <BYTES> with \
+         the value your capsules declare",
         path.display()
     )]
     SourceTooLarge {
@@ -2720,6 +2721,7 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("--workdir-max-bytes"), "{message}");
+        assert!(message.contains("--manifest"), "{message}");
         assert!(!fixture.murmur_home.exists(), "{message}");
         add(
             &fixture.store,
