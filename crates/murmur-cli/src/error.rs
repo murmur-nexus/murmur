@@ -292,10 +292,11 @@ pub const E_CNV_004: &str = "E-CNV-004"; // truncating would leave the record br
 // Config
 #[cfg(feature = "beta-mur-new")]
 pub const E_CFG_001: &str = "E-CFG-001"; // inference provider not configured; wizard requires TTY
-pub const E_CFG_002: &str = "E-CFG-002"; // `mur config set` given an unsupported dotted key
+pub const E_CFG_002: &str = "E-CFG-002"; // `mur config set` or `mur config get` given a key it does not write or read: an unknown key, a key the config file holds that is edited by hand, or a secret `get` does not print
 pub const E_CFG_003: &str = "E-CFG-003"; // registry: in a config file cannot be used: a removed key, a repo that is not <owner>/<repo>, a reserved scope claimed, two sources for one scope, or a registry.scopes.allow entry that is no scope; or /etc/murmur/config.yaml holds more than registry.scopes.allow
 pub const E_CFG_004: &str = "E-CFG-004"; // a host_paths entry is malformed, named outside ~/.murmur/config.yaml, or cannot be honoured on this host
 pub const E_CFG_005: &str = "E-CFG-005"; // a project config says containment: unconfined, which only the global config may
+pub const E_CFG_006: &str = "E-CFG-006"; // mur config set given a value its key cannot hold
 
 #[derive(Debug, Clone)]
 pub struct CliError {

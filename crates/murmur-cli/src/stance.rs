@@ -16,8 +16,8 @@ use murmur_artifact::{effective_containment_floor, ContainmentClass};
 
 use crate::error::{CliError, E_IO_003, E_RUN_059, E_RUN_060, E_RUN_063};
 
-/// Where the global file is named in a refusal.
-const GLOBAL_CONFIG: &str = "~/.murmur/config.yaml";
+/// The global config file as messages name it.
+pub(crate) const GLOBAL_CONFIG: &str = "~/.murmur/config.yaml";
 /// Where the project file is named in a refusal.
 const PROJECT_CONFIG: &str = ".murmur/config.yaml";
 /// Where the manifest's floor is named in a refusal.
