@@ -388,6 +388,25 @@ pub enum RuntimeError {
         entries: Vec<crate::runtime::StrippedEnvAllowEntry>,
     },
 
+    /// An http capsule's `capabilities.shell.allow` holds names a provider refuses as API tool
+    /// names.
+    ///
+    /// Each entry becomes a synthetic tool under its own name, which the driver sends verbatim; a
+    /// name outside [`crate::tool_names::PROVIDER_TOOL_NAME_PATTERN`] fails the first model call.
+    /// Names are not renamed, so the capsule is refused before anything is resolved.
+    #[error(
+        "{manifest}: {} cannot be sent as a tool name under inference.transport: http; a provider \
+         accepts only tool names matching {}, so the first model call would be refused",
+        crate::tool_names::describe_refused_tool_names(entries),
+        crate::tool_names::PROVIDER_TOOL_NAME_PATTERN
+    )]
+    ProviderToolNameRefused {
+        /// The manifest the entries come from, as the caller labels it.
+        manifest: String,
+        /// Every offending entry, in declaration order.
+        entries: Vec<crate::tool_names::RefusedToolName>,
+    },
+
     /// A `host_paths` entry in `~/.murmur/config.yaml` cannot be honoured for this session: at
     /// launch (missing, not a directory, a system path, read-write over murmur's own home, inside
     /// the work folder, the same directory twice) or at staging, read-write over a folder the

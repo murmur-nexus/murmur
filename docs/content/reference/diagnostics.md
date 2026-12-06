@@ -38,6 +38,7 @@ section that explains it.
 | `E-CAP-020` | Two declared artifacts share a tool name, the part of their names after the `/` | [E-CAP-020](#e-cap-020) |
 | `E-CAP-021` | A process driver's harness needs a path or host the capsule manifest does not allow | [E-CAP-021](#e-cap-021) |
 | `E-CAP-022` | An artifact imports `murmur:bus` but is not the `runtime: tool` artifact `code_mode.repl` names | [E-CAP-022](#e-cap-022) |
+| `E-CAP-023` | A `capabilities.shell.allow` entry of an `inference.transport: http` capsule is not a tool name a provider accepts | [E-CAP-023](#e-cap-023) |
 | `E-CNV-001` | No such record store or context id under `~/.murmur/conversations/` | [E-CNV-001](#e-cnv-001) |
 | `E-CNV-002` | A context id is present under more than one record store | [E-CNV-002](#e-cnv-002) |
 | `E-CNV-003` | `mur conversation truncate --keep` is not a usable number of messages to keep | [E-CNV-003](#e-cnv-003) |
@@ -2475,6 +2476,38 @@ error[E-CAP-022]: artifact 'local/bus-repl-copy' imports murmur:bus but is not t
 The artifact `code_mode.repl` names, importing a `murmur:bus` version other than `0.1.0`, is
 refused with [`E-WIT-LEVEL-001`](#e-wit-level-001) instead, as any artifact that does not fit the
 served level.
+
+### E-CAP-023 — a shell allow name a provider refuses as a tool name { #e-cap-023 }
+
+Under `inference.transport: http`, each [`capabilities.shell.allow`](manifest.md#shell-allow) entry
+is offered to the model as a tool under its own name, and the driver sends that name to the provider
+as an API tool name. Anthropic and OpenAI accept only names matching `^[a-zA-Z0-9_-]{1,128}$`:
+
+```text
+error[E-CAP-023]: /home/ana/build-agent/murmur.yaml: capabilities.shell.allow[25] 'ld.bfd', capabilities.shell.allow[26] 'ld.lld' cannot be sent as a tool name under inference.transport: http; a provider accepts only tool names matching ^[a-zA-Z0-9_-]{1,128}$, so the first model call would be refused
+  hint: remove these entries from capabilities.shell.allow, or run the capsule under inference.transport: process, which sends no tool names. murmur does not rename shell tools: under http each entry is the tool name the model is offered — see https://docs.murmur.nexus/reference/diagnostics/#e-cap-023
+```
+
+**Fires when:** the capsule's `inference.transport` is `http` and a `shell.allow` entry is empty,
+longer than 128 bytes, or holds any byte other than an ASCII letter, an ASCII digit, `_` or `-`:
+`ld.bfd`, `ld.lld` and `g++` among them. The error names the manifest, then every such entry once,
+in declaration order, with its index. A capsule installed by name is named as
+`<scope>/<name>@<version>!/murmur.yaml`. A `transport: process` capsule and a script capsule send
+no tool names and are not checked.
+
+| Surface | Outcome |
+|---|---|
+| `mur run`, `mur new`, `mur eval`, and every capsule `mur-roost` launches | Refused at staging, before any artifact is resolved or pulled, before a session directory is created and before any request reaches the provider |
+| `mur run --explain-scope` | Refused, by the same code |
+| [`mur doctor`](cli.md#mur-doctor) | `error[E-CAP-023]`, followed by `` `mur run` will refuse this capsule ``; the rest of the checklist still runs, and `mur doctor` exits `1` |
+
+**Why it is a refusal:** the provider answers the first model call that carries such a name with
+HTTP 400, which the session reports as [`E-RUN-040`](#e-run-040) after it has started.
+
+**What to do:** remove the entries, or run the capsule under `inference.transport: process`. murmur
+does not rename shell tools. Under Landlock a program one of the allowed binaries starts still
+needs its own entry, so a toolchain that runs `ld.bfd` or `g++` underneath cannot be allowed under
+`http`.
 
 ## Conversation record errors
 

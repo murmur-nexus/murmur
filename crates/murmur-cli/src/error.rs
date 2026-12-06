@@ -150,6 +150,7 @@ pub const E_CAP_022: &str = "E-CAP-022"; // an artifact imports murmur:bus but i
 pub const E_CAP_022_HINT: &str = "murmur:bus is linked only into the runtime: tool artifact \
                                   code_mode.repl names — name this artifact in code_mode.repl, or \
                                   use a build of it that does not import murmur:bus";
+pub const E_CAP_023: &str = "E-CAP-023"; // a capabilities.shell.allow entry is not a tool name a provider accepts, under transport: http
 
 /// The hint on every `E-CAP-018` refusal, from the manifest parser and from staging alike.
 pub(crate) const GATEWAY_WITHOUT_CREDENTIAL_HINT: &str =
@@ -724,6 +725,17 @@ impl From<RuntimeError> for CliError {
                      env.allow: the runtime presents it itself through the artifact's \
                      gateway.api_key — see {}",
                     murmur_artifact::diagnostic_link("E-CAP-016")
+                ),
+            ),
+            error @ RuntimeError::ProviderToolNameRefused { .. } => CliError::with_hint(
+                E_CAP_023,
+                error.to_string(),
+                format!(
+                    "remove these entries from capabilities.shell.allow, or run the capsule under \
+                     inference.transport: process, which sends no tool names. murmur does not \
+                     rename shell tools: under http each entry is the tool name the model is \
+                     offered — see {}",
+                    murmur_artifact::diagnostic_link("E-CAP-023")
                 ),
             ),
             RuntimeError::HostPathRefused(refusal) => host_path_refusal_to_cli(&refusal),
@@ -1818,6 +1830,38 @@ mod tests {
             rendered.contains(&format!("hint: {E_CAP_022_HINT}")),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn e_cap_023_names_each_entry_and_links_its_entry() {
+        let cli = CliError::from(RuntimeError::ProviderToolNameRefused {
+            manifest: "/p/murmur.yaml".to_string(),
+            entries: vec![capsule_runtime::tool_names::RefusedToolName {
+                index: 1,
+                name: "ld.bfd".to_string(),
+            }],
+        });
+        assert_eq!(cli.code, E_CAP_023);
+        let rendered = cli.to_string();
+        assert!(
+            rendered.starts_with(
+                "error[E-CAP-023]: /p/murmur.yaml: capabilities.shell.allow[1] 'ld.bfd' cannot be \
+                 sent as a tool name under inference.transport: http"
+            ),
+            "{rendered}"
+        );
+        let hint = rendered
+            .lines()
+            .find(|line| line.contains("hint:"))
+            .unwrap_or_else(|| panic!("no hint: {rendered}"));
+        for part in [
+            "remove these entries from capabilities.shell.allow",
+            "inference.transport: process",
+            "murmur does not rename shell tools",
+            "/reference/diagnostics/#e-cap-023",
+        ] {
+            assert!(hint.contains(part), "{part:?} missing from: {hint}");
+        }
     }
 
     #[test]

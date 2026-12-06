@@ -2927,6 +2927,16 @@ pub fn stage_session(
     // A grant the credential backstop empties before any guest is built is refused on the same
     // terms, ahead of every resolve and pull: the manifest yields, the backstop does not.
     check_env_allow_reaches_guests(&request.capability_policy)?;
+    // A `shell.allow` name the http driver would send as a tool name the provider refuses fails
+    // the first model call; refused here instead, on the same terms and at the same seam.
+    crate::tool_names::check_provider_tool_names(
+        &staged_manifest_label(&request),
+        request
+            .inference
+            .as_ref()
+            .map(|inference| inference.transport.as_str()),
+        &request.capability_policy.shell_allow,
+    )?;
     // Resolved here for the same reason `state_stores` above is: a malformed `config:` block
     // refuses the launch before any registry pull, workdir creation or component instantiation,
     // and through the identical function `mur run --explain-scope` calls on the identical inputs.
@@ -14094,6 +14104,27 @@ pub fn stripped_env_allow_entries(policy: &CapabilityPolicy) -> Vec<StrippedEnvA
     entries
 }
 
+/// How a staging refusal names the capsule's manifest: `<manifest_dir>/murmur.yaml` for a project
+/// capsule, with any `.` component dropped (`mur run`'s default `./murmur.yaml` leaves one in
+/// `manifest_dir`), and `<scope>/<name>@<version>!/murmur.yaml` for one launched by name, the form
+/// [`crate::manifest_files`] gives every path inside a package.
+fn staged_manifest_label(request: &StageRequest) -> String {
+    match &request.capsule_artifact {
+        Some(capsule) => format!(
+            "{}!/{}",
+            capsule.label(),
+            murmur_artifact::MANIFEST_FILENAME
+        ),
+        None => request
+            .manifest_dir
+            .join(murmur_artifact::MANIFEST_FILENAME)
+            .components()
+            .collect::<PathBuf>()
+            .display()
+            .to_string(),
+    }
+}
+
 /// Refuses a capsule whose `capabilities.env.allow` names a variable the credential backstop
 /// strips, naming every such entry at once.
 ///
@@ -18064,6 +18095,72 @@ mod tests {
         }
         assert!(!project.path().join("workdir").exists());
         assert_eq!(fs::read_dir(empty_store.path()).unwrap().count(), 0);
+    }
+
+    /// An http capsule whose `shell.allow` holds a name a provider refuses as a tool name is
+    /// refused naming the entry, before the registry is read and before the workdir exists.
+    #[test]
+    fn stage_session_provider_tool_name_refuses_a_dotted_shell_name_before_any_resolve() {
+        let project = tempfile::tempdir().unwrap();
+        let empty_store = tempfile::tempdir().unwrap();
+        let mut request = tool_name_stage_request(project.path(), &["murmur/tool-editor"]);
+        request.inference = Some(inference_without_prompt());
+        request.capability_policy.shell_allow = vec!["bash".to_string(), "ld.bfd".to_string()];
+
+        let error = match stage_session(
+            Arc::new(murmur_artifact::LocalRegistry::new(empty_store.path())),
+            request,
+        ) {
+            Ok(_) => panic!("a dotted shell.allow name under http must be refused"),
+            Err(error) => error,
+        };
+
+        match &error {
+            RuntimeError::ProviderToolNameRefused { manifest, entries } => {
+                assert_eq!(
+                    manifest,
+                    &project.path().join("murmur.yaml").display().to_string()
+                );
+                let found: Vec<(usize, &str)> = entries
+                    .iter()
+                    .map(|entry| (entry.index, entry.name.as_str()))
+                    .collect();
+                assert_eq!(found, [(1, "ld.bfd")]);
+            }
+            other => panic!("expected ProviderToolNameRefused, got {other:?}"),
+        }
+        assert!(error
+            .to_string()
+            .contains("capabilities.shell.allow[1] 'ld.bfd'"));
+        assert!(!project.path().join("workdir").exists());
+        assert_eq!(fs::read_dir(empty_store.path()).unwrap().count(), 0);
+    }
+
+    /// A capsule launched by name labels its manifest by the package path, as every other path
+    /// read out of the package is shown.
+    #[test]
+    fn stage_session_labels_an_installed_capsule_manifest_by_its_package_path() {
+        let project = tempfile::tempdir().unwrap();
+        let mut request = tool_name_stage_request(project.path(), &[]);
+        assert_eq!(
+            super::staged_manifest_label(&request),
+            project.path().join("murmur.yaml").display().to_string()
+        );
+        request.manifest_dir = project.path().join(".");
+        assert_eq!(
+            super::staged_manifest_label(&request),
+            project.path().join("murmur.yaml").display().to_string(),
+            "a `.` component is dropped"
+        );
+        request.capsule_artifact = Some(crate::manifest_files::InstalledCapsule {
+            artifact: "ana/helper".to_string(),
+            version: "1.2.3".to_string(),
+            package: bytes::Bytes::new(),
+        });
+        assert_eq!(
+            super::staged_manifest_label(&request),
+            "ana/helper@1.2.3!/murmur.yaml"
+        );
     }
 
     /// A reserved name is refused on the bare part, whatever the scope.

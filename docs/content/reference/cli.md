@@ -1413,6 +1413,7 @@ saying that `mur run` will refuse the capsule:
 | Code | Finding | `Fix:` |
 |---|---|---|
 | [`E-CAP-016`](diagnostics.md#e-cap-016) | A `capabilities.env.allow` entry the credential backstop strips | Remove the named entries from `capabilities.env.allow` |
+| [`E-CAP-023`](diagnostics.md#e-cap-023) | A `capabilities.shell.allow` entry of an `inference.transport: http` capsule that a provider refuses as a tool name | Remove the named entries from `capabilities.shell.allow`, or run the capsule under `inference.transport: process` |
 | [`E-RUN-059`](diagnostics.md#e-run-059) | `containment: unconfined` in `~/.murmur/config.yaml` with a declared containment floor | Remove the declared floor to run unconfined, or pass `--containment <class>` to run contained |
 | [`E-RUN-063`](diagnostics.md#e-run-063) | `containment: unconfined` in `~/.murmur/config.yaml` while `mur doctor` runs as root | Run `mur` as a normal user, or pass `--containment <class>` to run contained |
 | [`E-CAP-004`](diagnostics.md#e-cap-004) | `capabilities.shell.staged_runtime` without an effective `sealed` floor | Set `capabilities.containment: sealed`, set `containment: sealed` in `.murmur/config.yaml`, or pass `--containment sealed` |
@@ -1510,7 +1511,7 @@ lines: errors in print order, then warnings in print order. When `verdict` is `r
 | `block` | Findings from |
 |---|---|
 | `project` | Finding the project and reading `murmur.yaml` |
-| `capabilities` | The manifest's `capabilities`: [`E-CAP-016`](diagnostics.md#e-cap-016), [`E-CAP-004`](diagnostics.md#e-cap-004), [`E-CAP-006`](diagnostics.md#e-cap-006) |
+| `capabilities` | The manifest's `capabilities`: [`E-CAP-016`](diagnostics.md#e-cap-016), [`E-CAP-023`](diagnostics.md#e-cap-023), [`E-CAP-004`](diagnostics.md#e-cap-004), [`E-CAP-006`](diagnostics.md#e-cap-006) |
 | `containment` | The containment stance: [`E-RUN-059`](diagnostics.md#e-run-059) |
 | `host` | The host's network namespace: [`E-CAP-005`](diagnostics.md#e-cap-005) |
 | `roost` | The `mur-roost` daemon: [`E-RUN-019`](diagnostics.md#e-run-019) |
@@ -2251,7 +2252,7 @@ resolves everything it is asked for still exits `0`.
 | `E-RUN-043` | A declared artifact's pin was written by `manage.pull()` and `murmur.yaml` declares it as a hook, a driver, or with `gateway:` — reported on the checklist line; `mur run` refuses the same artifact at staging |
 | `E-CAP-014` | A variable the spawn closure's `capabilities.env.allow` declares is unset in this environment |
 | `E-CAP-015` | A capsule in the spawn closure declares a `capabilities.env.allow` entry the capsule that spawns it does not hold |
-| `E-CAP-002`, `E-CAP-004`, `E-CAP-005`, `E-CAP-006`, `E-CAP-016`, `E-CFG-004`, `E-RUN-019`, `E-RUN-059` | A refusal `mur run` will make of this capsule — see [Refusals and the exit code](#doctor-refusals) |
+| `E-CAP-002`, `E-CAP-004`, `E-CAP-005`, `E-CAP-006`, `E-CAP-016`, `E-CAP-023`, `E-CFG-004`, `E-RUN-019`, `E-RUN-059` | A refusal `mur run` will make of this capsule — see [Refusals and the exit code](#doctor-refusals) |
 | `W-REG-002` | A capsule in the spawn closure could not be inspected, so what it declares is missing from the report — a warning; the exit code is unchanged |
 | `W-REG-003` | An installed artifact this project does not declare speaks an interface version this `mur` does not serve — a warning; the exit code is unchanged |
 

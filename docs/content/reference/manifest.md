@@ -3038,6 +3038,10 @@ the same terms. Omit the key to deliver no variable.
 - A synthetic tool manifest is written to `tools/<binary>/murmur.yaml` in the session's
   [runtime directory](workdir.md#runtime-directory) at session start for
   each listed binary; the agent discovers these alongside artifact-backed tools.
+- Under `inference.transport: http` each entry is also the tool name the driver sends to the
+  provider, so it must match `^[a-zA-Z0-9_-]{1,128}$`: `ld.bfd` and `g++` do not. A capsule with
+  such an entry is refused with [`E-CAP-023`](diagnostics.md#e-cap-023) before any request; entries
+  are not renamed. `transport: process` sends no tool names, so the rule does not apply there.
 - The tool's `command` argument carries the arguments alone — the runtime supplies the binary. A
   shell interpreter (`bash`, `sh`, `zsh`, `fish`, `dash`, `ksh`) is the exception: its `command` is
   a whole shell line, run as the interpreter's `-c` argument.

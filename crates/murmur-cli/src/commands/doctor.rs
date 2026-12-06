@@ -45,8 +45,8 @@ use crate::env_requirements::{
 };
 use crate::error::{
     CliError, E_CAP_002, E_CAP_004, E_CAP_005, E_CAP_006, E_CAP_014, E_CAP_015, E_CAP_016,
-    E_IO_003, E_MAN_004, E_REG_002, E_RUN_003, E_RUN_008, E_RUN_012, E_RUN_019, E_RUN_043,
-    E_RUN_064, E_WIT_LEVEL_001,
+    E_CAP_023, E_IO_003, E_MAN_004, E_REG_002, E_RUN_003, E_RUN_008, E_RUN_012, E_RUN_019,
+    E_RUN_043, E_RUN_064, E_WIT_LEVEL_001,
 };
 use crate::stores::{installed_contracts, interface_label, served_phrase, FallbackRegistry};
 
@@ -2840,6 +2840,42 @@ fn check_project(
                 "remove {names} from capabilities.env.allow; the credential backstop strips them \
                  whatever the manifest says"
             ),
+            },
+        );
+    }
+
+    // A `shell.allow` name the http driver would send as a tool name the provider refuses is an
+    // `E-CAP-023` refusal at `mur run`, in the same words, and an error here.
+    if let Err(error) = capsule_runtime::tool_names::check_provider_tool_names(
+        &manifest_path.display().to_string(),
+        runtime_manifest
+            .inference
+            .as_ref()
+            .map(|inference| inference.transport.as_str()),
+        &capability_policy_from_runtime_manifest(&runtime_manifest).shell_allow,
+    ) {
+        let names = match &error {
+            capsule_runtime::RuntimeError::ProviderToolNameRefused { entries, .. } => entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => "the refused names".to_string(),
+        };
+        findings.predict(
+            DoctorBlock::Capabilities,
+            Some(names.clone()),
+            PredictedRefusal {
+                code: E_CAP_023,
+                message: error.to_string(),
+                consequence: "`mur run` will refuse this capsule: the http driver sends each \
+                              capabilities.shell.allow entry as a tool name, and the provider \
+                              refuses the first request that carries one of these."
+                    .to_string(),
+                fix: format!(
+                    "remove {names} from capabilities.shell.allow, or run the capsule under \
+                     inference.transport: process; murmur does not rename shell tools"
+                ),
             },
         );
     }
