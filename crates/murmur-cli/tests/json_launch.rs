@@ -203,6 +203,13 @@ fn build_json_line(
 /// Test 1: The on_url closure produces a valid JSON line with the required fields.
 #[test]
 fn json_launch_emits_parseable_json() {
+    // The launch has no task, so the session waits `MURMUR_A2A_TIMEOUT_SECS` (30 s by default) for
+    // one before it ends and the join below returns. The variable is process-wide and read by the
+    // in-process runtime, so it is shortened only where this test has its process to itself:
+    // under nextest, never under a shared `cargo test` process whose other cases launch `mur`.
+    if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test") {
+        std::env::set_var("MURMUR_A2A_TIMEOUT_SECS", "1");
+    }
     let server = end_turn_server("done");
     let (home, manifest_path) = setup_agent_project(&server.endpoint);
     let staged = stage_agent(&home, &manifest_path);

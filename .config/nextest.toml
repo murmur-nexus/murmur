@@ -22,9 +22,13 @@ formation-launch = { max-threads = 1 }
 filter = """
 binary_id(murmur-cli::formation_launch)
 | binary_id(murmur-cli::formation_calls)
+| binary_id(murmur-cli::formation_retention)
 | (binary_id(murmur-cli::new_roster)
     & (test(=the_scaffold_installs_and_launches_as_printed)
-       | test(=the_scaffolded_lead_hands_the_worker_a_task)))
+       | test(=the_scaffolded_lead_hands_the_worker_a_task)
+       | test(=the_entry_members_launch_task_is_on_its_door_while_it_runs)
+       | test(=a_formation_launched_without_a_task_stays_up_until_stopped)
+       | test(=a_hand_resume_of_a_members_session_joins_no_formation)))
 | (binary_id(murmur-cli::spawner_lifeline_kill)
     & test(=a_formation_member_killed_outright_takes_its_child_with_it))
 """

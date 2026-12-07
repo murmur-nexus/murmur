@@ -52,20 +52,11 @@ fn response(id: &str, tool_command: Option<&str>, text: &str) -> String {
     .to_string()
 }
 
-/// One session of scenario 6: the error it ended with, if any, and how many of the 200 files the
-/// command had written when it ended.
-fn run_scenario_6() -> (Result<(), String>, usize) {
-    let server = ScriptedServer::start_with_delay(
-        vec![
-            response("msg_1", Some(SCENARIO_6), ""),
-            response("msg_2", None, "exit code 0"),
-        ],
-        std::time::Duration::ZERO,
-    );
+/// A scratch home with the driver published, shared by every run: staging only reads its
+/// artifact store, and each run has its own project, work folder and provider.
+fn driver_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     let artifacts = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let work = tempfile::tempdir().unwrap();
     let driver = common::create_driver_artifact(
         artifacts.path(),
         DRIVER_NAME,
@@ -73,6 +64,21 @@ fn run_scenario_6() -> (Result<(), String>, usize) {
         &common::fixture_path("drivers/anthropic/driver/murmur-driver-anthropic.wasm"),
     );
     common::publish_local(&home, &driver).success();
+    home
+}
+
+/// One session of scenario 6 staged from `home`: the error it ended with, if any, and how many of
+/// the 200 files the command had written when it ended.
+fn run_scenario_6(home: &tempfile::TempDir) -> (Result<(), String>, usize) {
+    let server = ScriptedServer::start_with_delay(
+        vec![
+            response("msg_1", Some(SCENARIO_6), ""),
+            response("msg_2", None, "exit code 0"),
+        ],
+        std::time::Duration::ZERO,
+    );
+    let project = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
     let endpoint = &server.endpoint;
     let manifest = project.path().join("murmur.yaml");
     fs::write(
@@ -88,7 +94,7 @@ fn run_scenario_6() -> (Result<(), String>, usize) {
     )
     .unwrap();
     let staged =
-        common::stage_agent_session_with_workdir(&home, project.path(), &manifest, work.path());
+        common::stage_agent_session_with_workdir(home, project.path(), &manifest, work.path());
     staged.write_task_input(b"Run the command.").unwrap();
     let outcome = launch_session(staged, |_| {})
         .map(|_| ())
@@ -104,9 +110,10 @@ fn scenario_6_ends_with_the_ceiling_error_every_time() {
     if common::skip_without_host_support("scenario_6_ends_with_the_ceiling_error_every_time") {
         return;
     }
+    let home = driver_home();
     let mut wrong = Vec::new();
     for run in 1..=RUNS {
-        let (outcome, written) = run_scenario_6();
+        let (outcome, written) = run_scenario_6(&home);
         match outcome {
             Ok(()) => wrong.push(format!("run {run}: ended ok after {written} files")),
             Err(error)

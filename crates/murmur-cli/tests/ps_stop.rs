@@ -1463,14 +1463,21 @@ fn stop_names_the_detached_command_its_session_end_kills() {
         return;
     }
     // A duration no other test runs, so the `ps` check below cannot mistake another test's
-    // sleeper for this one.
-    let server = common::ScriptedServer::start_with_delay(
-        vec![
-            tool_call_response("msg_1", "toolu_1", "bash", json!({"command": "sleep 173"})),
-            end_turn_response("msg_2", "never delivered"),
-        ],
-        Duration::from_secs(30),
-    );
+    // sleeper for this one. The first turn is answered at once; the second, asked once the
+    // command is demoted, is held, so the session is mid-task when it is stopped.
+    let mut responses = vec![
+        tool_call_response("msg_1", "toolu_1", "bash", json!({"command": "sleep 173"})),
+        end_turn_response("msg_2", "never delivered"),
+    ]
+    .into_iter();
+    let mut asked = 0;
+    let server = common::ScriptedServer::start_answering(2, move |_| {
+        asked += 1;
+        if asked == 2 {
+            thread::sleep(Duration::from_secs(30));
+        }
+        responses.next().expect("one response per request")
+    });
     let home = driver_home();
     let capsule = start_agent_with(&home, &server, "stop-residue", shell_extra());
     let trace_path = capsule.trace_path();
@@ -1956,13 +1963,44 @@ fn watch_names_the_session_and_what_ctrl_c_does() {
     let capsule = start_agent(&home, &server, "watch-banner");
     submit(&capsule.url(), "msg-1", "answer once");
 
-    let watched = mur(home.path())
+    // A watch ends only on Ctrl-C. The banner is its first stderr line, written before it reads
+    // the stream; once it is there the watch runs a second longer, so a banner written to stdout
+    // as well would land, and is then killed (after 20 s at most).
+    let mut watcher = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .env("HOME", home.path())
         .args(["watch", "@1"])
-        .timeout(Duration::from_secs(20))
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("mur watch should run");
-    let stderr = String::from_utf8_lossy(&watched.stderr).to_string();
-    let stdout = String::from_utf8_lossy(&watched.stdout).to_string();
+    let (banner, first_line) = mpsc::channel();
+    let watch_stderr = watcher.stderr.take().unwrap();
+    let err_reader = thread::spawn(move || {
+        let mut printed = String::new();
+        for line in BufReader::new(watch_stderr).lines().map_while(Result::ok) {
+            printed.push_str(&line);
+            printed.push('\n');
+            let _ = banner.send(());
+        }
+        printed
+    });
+    let watch_stdout = watcher.stdout.take().unwrap();
+    let out_reader = thread::spawn(move || {
+        let mut printed = String::new();
+        for line in BufReader::new(watch_stdout).lines().map_while(Result::ok) {
+            printed.push_str(&line);
+            printed.push('\n');
+        }
+        printed
+    });
+    if first_line.recv_timeout(Duration::from_secs(20)).is_ok() {
+        thread::sleep(Duration::from_secs(1));
+    }
+    let _ = watcher.kill();
+    let _ = watcher.wait();
+    let stderr = err_reader.join().unwrap();
+    let stdout = out_reader.join().unwrap();
 
     let first = stderr.lines().next().unwrap_or("");
     assert!(first.contains(&capsule.session_id()), "{stderr}");

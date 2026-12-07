@@ -923,7 +923,8 @@ fn a_formation_launched_without_a_task_stays_up_until_stopped() {
     let lead_pid = readiness["pid"].as_u64().unwrap() as u32;
     let worker_pid = formation["peers"][0]["pid"].as_u64().unwrap() as u32;
 
-    thread::sleep(Duration::from_secs(8));
+    // More than twice the 2 s idle timeout, which ends a session left with no task.
+    thread::sleep(Duration::from_secs(5));
     assert!(run.running(), "the launcher ended with no task to run");
     assert!(common::formation::alive(lead_pid) && common::formation::alive(worker_pid));
     let listing = ps_json(&scratch);

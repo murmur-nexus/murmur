@@ -452,7 +452,9 @@ fn a_spend_ceiling_ends_a_kept_working_task_with_the_last_answer() {
 
 // ── S7: the deadline ──────────────────────────────────────────────────────────
 
-const DEADLINE_SECS: u64 = 45;
+// Staging and the first kept-working turn take about a second (each reply sleeps 1 s), so the
+// deadline falls after several keep_working records.
+const DEADLINE_SECS: u64 = 15;
 
 /// A deadline that falls while the task is kept working ends the task with the last turn end's
 /// answer as its result, and both `task_end` and `session_end` name the deadline.

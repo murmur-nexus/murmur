@@ -157,7 +157,7 @@ to bridge: the `session-status` and `quota` profiles' `session-status` calls nee
 | Profile | What it does |
 | --- | --- |
 | `happy` | One `text` and one `end`, result `HAPPY-RESULT` |
-| `held` | `happy` with the turn held open first for `FIXTURE_HARNESS_HOLD_SECS` seconds (1 by default), result `HELD-RESULT` |
+| `held` | `happy` with the turn held open first for `FIXTURE_HARNESS_HOLD_SECS` seconds (1 by default), or until the path `FIXTURE_HARNESS_RELEASE` names exists when that is set and comes first, result `HELD-RESULT` |
 | `usage` | Two cumulative `usage` lines around one `text`, ending at `in=120 out=30` with `cache-read=900 cache-creation=64 thinking=2`, then `end USAGE-RESULT` |
 | `usage-zero` | One `usage in=0 out=0`, then `end ZERO-RESULT`: a harness reporting that it spent nothing |
 | `usage-turns` | Two turns, reporting `in=40 out=20` and then `in=100 out=50` — totals, not increments |
@@ -168,7 +168,7 @@ to bridge: the `session-status` and `quota` profiles' `session-status` calls nee
 | `exit-3` | `boom-on-stderr` on stderr, then exit `3` |
 | `silent` | Says nothing and sleeps, so the inactivity window kills it |
 | `chatty` | Six lines half a second apart, then `end CHATTY-RESULT` |
-| `bridge-call` | `FIXTURE_BRIDGE_CALLS` bridged calls to `FIXTURE_BRIDGE_CALL_TOOL` with `FIXTURE_BRIDGE_CALL_ARGS`, each reported as its own tool result, then the last answer and `end` |
+| `bridge-call` | `FIXTURE_BRIDGE_CALLS` bridged calls to `FIXTURE_BRIDGE_CALL_TOOL` with `FIXTURE_BRIDGE_CALL_ARGS`, each reported as its own tool result, then the last answer and `end`; with `FIXTURE_BRIDGE_CALL_MARK` set, that file is created in the working folder just before each call is sent |
 | `bridge-bench` | `FIXTURE_BRIDGE_CALLS` bridged pings back to back inside one turn, then the last answer and `end` |
 | `bridge-parallel` | A bridged `bash` call waiting 8 s in the background, then a bridged echo ping half a second later in the foreground, reported as `c2` before `c1`, then `end PARALLEL-RESULT`. Needs `bash` under `capabilities.shell.allow`. The wait is the bash builtin `read -t 8 <> <(:)`, because the shell tool's sandbox does not let it run `/usr/bin/sleep` |
 | `bridge-busy` | Six bridge requests half a second apart with nothing on stdout, then `end BRIDGE-BUSY-RESULT` |

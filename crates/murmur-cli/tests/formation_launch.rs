@@ -1581,7 +1581,7 @@ fn precompile_driver(project: &Project) {
 #[test]
 fn a_roster_deadline_ends_every_member_at_it() {
     // Long enough to cover three members staging under load; the driver is precompiled.
-    const DEADLINE_SECS: u64 = 90;
+    const DEADLINE_SECS: u64 = 30;
     let _lock = launch_lock();
     let project = Project::with_entry_call(
         &[CODER, REVIEWER, PLANNER],

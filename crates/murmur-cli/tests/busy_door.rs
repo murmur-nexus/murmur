@@ -32,8 +32,9 @@ const DRIVER_NAME: &str = "local/murmur-driver-anthropic";
 const DRIVER_VERSION: &str = "0.1.4";
 
 /// How long the hook spins, as `capabilities.limits.deadline_seconds`. Long enough that every
-/// probe in a case lands inside one spin with room to spare on a loaded runner.
-const SPIN_SECONDS: u64 = 20;
+/// probe in a case lands inside one spin with room to spare on a loaded runner: the latest, the
+/// card case's `mur ps`, starts about 7 s in, which leaves it 7 s.
+const SPIN_SECONDS: u64 = 14;
 
 /// The budget each probe gets, connect and read together: `mur ps`'s connect timeout, and well
 /// under its read timeout, so a pass here is a pass there with margin.
