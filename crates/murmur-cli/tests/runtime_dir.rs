@@ -1175,10 +1175,12 @@ fn work_folder_ceiling_stated_without_workdir_is_enforced() {
         stderr.contains("past the 1048576 byte ceiling (capabilities.resources.workdir_max_bytes)"),
         "{stderr}"
     );
-    assert_eq!(
-        server.requests().len(),
-        3,
-        "no turn follows the command the breach was seen during"
+    // The guard can see the breach during the write (two requests) or during the sleep (three);
+    // either way no turn follows the command it was seen during.
+    let requests = server.requests().len();
+    assert!(
+        matches!(requests, 2 | 3),
+        "no turn follows the command the breach was seen during: {requests} requests"
     );
 }
 
