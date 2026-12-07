@@ -184,10 +184,23 @@ struct Capsule {
     project: TempDir,
     _artifacts: TempDir,
     manifest: PathBuf,
+    /// The file whose creation ends the hold early, for a capsule built with
+    /// [`Capsule::held_until_released`].
+    release: PathBuf,
 }
 
 impl Capsule {
     fn new(hold_secs: u32, resources: &str) -> Self {
+        Self::build(hold_secs, resources, false)
+    }
+
+    /// [`Capsule::new`] with no resources, whose turn is held for at most `max_hold_secs` and ends
+    /// as soon as a script creates [`Capsule::release`].
+    fn held_until_released(max_hold_secs: u32) -> Self {
+        Self::build(max_hold_secs, "", true)
+    }
+
+    fn build(hold_secs: u32, resources: &str, released: bool) -> Self {
         let home = common::scratch_off_tmp();
         let artifacts = TempDir::new().unwrap();
         let project = common::scratch_off_tmp();
@@ -199,10 +212,17 @@ impl Capsule {
             "",
         );
         common::publish_local(&home, &driver).success();
+        let release = project.path().join("release");
+        let release_export = if released {
+            format!("export FIXTURE_HARNESS_RELEASE={}\n", release.display())
+        } else {
+            String::new()
+        };
         let harness = common::write_fake_harness(
             &project.path().join("harness.sh"),
             &format!(
-                "export FIXTURE_HARNESS_PROFILE=held\nexport FIXTURE_HARNESS_HOLD_SECS={hold_secs}\n"
+                "export FIXTURE_HARNESS_PROFILE=held\nexport \
+                 FIXTURE_HARNESS_HOLD_SECS={hold_secs}\n{release_export}"
             ),
         );
         let resources = if resources.is_empty() {
@@ -228,6 +248,7 @@ impl Capsule {
             project,
             _artifacts: artifacts,
             manifest,
+            release,
         }
     }
 
@@ -604,7 +625,8 @@ fn a_killed_launch_is_left_by_the_next_and_removed_by_mur_cgroup_sweep() {
     if skip(test) {
         return;
     }
-    let held = Capsule::new(60, "");
+    // `live` runs from this capsule too: its hold ends once the script has looked at it.
+    let held = Capsule::held_until_released(60);
     let next = Capsule::new(1, "");
     let body = format!(
         r#"{KILLED}
@@ -624,10 +646,12 @@ doctor
 [ -d "$H" ] && echo present > "$OUT/held.after-sweep"
 [ -d "$(own live)" ] && echo present > "$OUT/live.after-sweep"
 events live
+: > '{release}'
 finish live
 leftovers
 "#,
-        next = next.manifest.display()
+        next = next.manifest.display(),
+        release = held.release.display()
     );
     let out = held.in_parent(ENABLE_CPU_MEMORY_PIDS, &script(&body));
 
@@ -725,7 +749,8 @@ fn a_killed_launchs_leftover_is_swept_when_its_pid_comes_back() {
     if skip_in(Construction::WithPids, test) {
         return;
     }
-    let held = Capsule::new(60, "");
+    // `live` runs from this capsule too: its hold ends once the script has looked at it.
+    let held = Capsule::held_until_released(60);
     let next = Capsule::new(1, "");
     let body = format!(
         r#"{KILLED}
@@ -748,11 +773,13 @@ finish next
 [ -d "$(own live)" ] && echo present > "$OUT/live.after-next"
 events live
 [ -d "/sys/fs/cgroup/murmur-$$-p" ] && echo present > "$OUT/shell.after-next"
+: > '{release}'
 finish live
 rmdir "/sys/fs/cgroup/murmur-$$-p"
 leftovers
 "#,
-        next = next.manifest.display()
+        next = next.manifest.display(),
+        release = held.release.display()
     );
     let out = held.in_construction(
         Construction::WithPids,

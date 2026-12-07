@@ -599,10 +599,12 @@ fn twelve_launches_adopt_a_delegated_user_scope_as_parent() {
 
 /// `command` started the way a terminal or login session runs it: in a `Delegate=no` user scope
 /// that also holds another process (a `sleep` standing in for the shell), with the session bus
-/// kept. The `sleep`'s pid is written to `pid_file`.
+/// kept. The `sleep`'s pid is written to `pid_file`. The `sleep` holds none of the command's
+/// standard streams, so a caller that reads them to the end (`output()`) returns when the command
+/// exits rather than when the `sleep` does.
 fn in_terminal_scope(command: &str, pid_file: &std::path::Path) -> Command {
     let script = format!(
-        "sleep 30 & echo $! > '{}'; exec {command}",
+        "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; exec {command}",
         pid_file.display()
     );
     in_user_scope("no", &["sh", "-c", &script])

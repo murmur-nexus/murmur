@@ -1491,9 +1491,10 @@ fn limits_line(request: &Value) -> String {
         .to_string()
 }
 
-/// A capsule with no `lifecycle` block sets no grace: a 30-second command stays in the
-/// foreground and its output comes back in the same call, nothing is demoted, the model is not
-/// offered `background-command`, and its limits name neither demotion nor a CPU-time limit.
+/// A capsule with no `lifecycle` block sets no grace: a 12-second command (longer than any
+/// round-number grace a default could bring in, such as 5 or 10 s) stays in the foreground and its
+/// output comes back in the same call, nothing is demoted, the model is not offered
+/// `background-command`, and its limits name neither demotion nor a CPU-time limit.
 #[test]
 fn a_command_with_no_grace_runs_in_the_foreground_until_it_exits() {
     if common::skip_without_host_support(
@@ -1502,7 +1503,7 @@ fn a_command_with_no_grace_runs_in_the_foreground_until_it_exits() {
         return;
     }
     let server = ScriptedServer::start(vec![
-        bash_call("msg_1", "toolu_long", "sleep 30; echo finished"),
+        bash_call("msg_1", "toolu_long", "sleep 12; echo finished"),
         end_turn("msg_2", "It finished."),
     ]);
 
@@ -1558,7 +1559,7 @@ fn a_command_with_no_grace_runs_in_the_foreground_until_it_exits() {
     assert_eq!(foreground.len(), 1, "one command ran to an exit");
     let duration_ms = foreground[0]["duration_ms"].as_u64().unwrap();
     assert!(
-        duration_ms >= 30_000,
+        duration_ms >= 12_000,
         "the shell record covers the whole command, got {duration_ms} ms"
     );
 

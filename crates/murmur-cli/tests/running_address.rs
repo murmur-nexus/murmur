@@ -456,6 +456,46 @@ fn mur(home: &Path) -> Command {
     command
 }
 
+/// `mur watch @1` under `home` until it prints a line ending a task as `completed`, or `limit`
+/// passes; then it is killed, since a watch ends only on Ctrl-C. Returns its stdout and stderr.
+fn watch_until_a_task_completes(home: &Path, limit: Duration) -> (String, String) {
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .env("HOME", home)
+        .args(["watch", "@1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("mur watch should run");
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (completed, seen) = mpsc::channel();
+    let out_reader = thread::spawn(move || {
+        let mut printed = String::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            printed.push_str(&line);
+            printed.push('\n');
+            if line.starts_with('[') && line.contains("completed]") {
+                let _ = completed.send(());
+            }
+        }
+        printed
+    });
+    let err_reader = thread::spawn(move || {
+        let mut printed = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            printed.push_str(&line);
+            printed.push('\n');
+        }
+        printed
+    });
+    // A watch that exits on its own drops the sender, which ends the wait at once.
+    let _ = seen.recv_timeout(limit);
+    let _ = child.kill();
+    let _ = child.wait();
+    (out_reader.join().unwrap(), err_reader.join().unwrap())
+}
+
 // ── 1. A running capsule is reachable by session address ──────────────────────
 
 /// The acceptance measurement: a second terminal that never saw the URL watches the capsule and
@@ -480,16 +520,14 @@ fn a_session_address_reaches_a_running_capsule_with_no_url() {
     let door = capsule.url();
     submit(&door, "msg-1", "answer once");
 
-    let watched = mur(home.path())
-        .args(["watch", "@1"])
-        .timeout(Duration::from_secs(20))
-        .output()
-        .expect("mur watch should run");
-    let watched_stdout = String::from_utf8_lossy(&watched.stdout).to_string();
+    // Watched until the first task's `completed` line, so the second task below starts after the
+    // first has ended, as it did when the watch always ran for the whole 20 seconds.
+    let (watched_stdout, watched_stderr) =
+        watch_until_a_task_completes(home.path(), Duration::from_secs(20));
     assert!(
         watched_stdout.contains('['),
-        "mur watch @1 printed no capsule event; stdout was {watched_stdout:?}, stderr was {:?}",
-        String::from_utf8_lossy(&watched.stderr)
+        "mur watch @1 printed no capsule event; stdout was {watched_stdout:?}, stderr was \
+         {watched_stderr:?}"
     );
 
     // A second task, stopped mid-turn: the loop would ask the provider again for the tool result.
@@ -511,9 +549,10 @@ fn a_session_address_reaches_a_running_capsule_with_no_url() {
     assert!(cancelled.contains(&task_id), "{cancelled}");
     assert!(cancelled.contains("canceled"), "{cancelled}");
 
-    // Longer than the scripted delay plus a whole further turn: the cancel is measured at the
-    // provider, not at the command that returned.
-    thread::sleep(Duration::from_secs(15));
+    // Longer than the scripted delay (5 s) plus a whole further turn: the cancel is measured at
+    // the provider, not at the command that returned. A third request is recorded as it arrives,
+    // before its own delay.
+    thread::sleep(Duration::from_secs(10));
     assert_eq!(
         server.requests().len(),
         2,

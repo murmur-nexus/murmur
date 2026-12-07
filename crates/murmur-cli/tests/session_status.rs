@@ -186,11 +186,17 @@ impl Run {
 
 /// `mur run --task … --verbose` on `project`, with `extra` arguments.
 fn run(home: &TempDir, project: &Project, extra: &[&str]) -> Run {
+    run_with_env(home, project, extra, &[])
+}
+
+/// [`run`] with `env` added to `mur run`'s environment.
+fn run_with_env(home: &TempDir, project: &Project, extra: &[&str], env: &[(&str, &str)]) -> Run {
     let started = SystemTime::now();
     let output = Command::cargo_bin("mur")
         .unwrap()
         .env("HOME", home.path())
         .env("MURMUR_A2A_TIMEOUT_SECS", "1")
+        .envs(env.iter().copied())
         .current_dir(project.dir.path())
         .args([
             "run",
@@ -719,11 +725,11 @@ fn session_status_through_the_process_bridge() {
     if common::skip_without_host_support("session_status_through_the_process_bridge") {
         return;
     }
-    // The notice falls due 30 seconds after `mur run` starts. The first two calls come right after
-    // staging, the third 28 seconds later, so the notice lands on the third unless staging alone
-    // took the whole 30.
+    // The notice falls due 15 seconds after `mur run` starts. The first two calls come right after
+    // staging (about a second in CI), the third 13 seconds later, so the notice lands on the third
+    // unless staging alone took the whole 15.
     let (home, project) =
-        process_project("session-status", 28, "  deadline_notice_secs: 90\n", true);
+        process_project("session-status", 13, "  deadline_notice_secs: 105\n", true);
     let run = run(&home, &project, &["--deadline", "120"]);
     assert_eq!(run.output.status.code(), Some(0), "{}", run.context());
 
@@ -777,13 +783,13 @@ fn session_status_through_the_process_bridge() {
         "exactly one bridged result carries the notice"
     );
     let (carrier, left) = carriers[0];
-    assert!(left <= 91, "the notice is due within the margin: {left}");
+    assert!(left <= 106, "the notice is due within the margin: {left}");
     for (_, earlier) in &statuses[..carrier] {
         assert!(
             earlier["status"]["time"]["deadline"]["left_secs"]
                 .as_u64()
                 .unwrap()
-                >= 89,
+                >= 104,
             "an earlier result inside the margin would have carried it: {earlier}"
         );
     }
@@ -901,12 +907,12 @@ fn session_status_reports_the_harness_quota_windows() {
 
 // ── One notice ────────────────────────────────────────────────────────────
 
-/// The scripted conversation of the notice case: `sleep 1`, `sleep 40`, `session-status`,
+/// The scripted conversation of the notice case: `sleep 1`, `sleep 18`, `session-status`,
 /// `sleep 1`, then the end.
 fn notice_script() -> Vec<String> {
     vec![
         tool_turn("toolu_1", "sleep", json!({"command": "1"})),
-        tool_turn("toolu_2", "sleep", json!({"command": "40"})),
+        tool_turn("toolu_2", "sleep", json!({"command": "18"})),
         tool_turn("toolu_3", "session-status", json!({})),
         tool_turn("toolu_4", "sleep", json!({"command": "1"})),
         end_turn(),
@@ -955,12 +961,13 @@ fn notice_run_granted(
     }
 }
 
-/// With 40 seconds of margin on a 75-second deadline, exactly one tool result carries the notice
+/// With 20 seconds of margin on a 38-second deadline, exactly one tool result carries the notice
 /// — the first returned inside the margin — and nothing else the conversation holds differs from
 /// the same run with no deadline; a margin of `0` sends none.
 ///
 /// The deadline counts from `mur run`'s start, staging included, so the numbers leave a loaded
-/// host room to stage: the 40-second sleep always ends inside the margin, and the run ends well
+/// host room to stage (up to about 16 seconds; staging takes about one in CI): the first result
+/// comes back before the margin, the 18-second sleep always ends inside it, and the run ends
 /// before the deadline. Which result carries the notice is read from the trace's timestamps.
 #[test]
 fn the_deadline_notice_is_sent_once() {
@@ -968,10 +975,10 @@ fn the_deadline_notice_is_sent_once() {
         return;
     }
     let with =
-        std::thread::spawn(|| notice_run("  deadline_notice_secs: 40\n", &["--deadline", "75"]));
-    let without = std::thread::spawn(|| notice_run("  deadline_notice_secs: 40\n", &[]));
+        std::thread::spawn(|| notice_run("  deadline_notice_secs: 20\n", &["--deadline", "38"]));
+    let without = std::thread::spawn(|| notice_run("  deadline_notice_secs: 20\n", &[]));
     let silent =
-        std::thread::spawn(|| notice_run("  deadline_notice_secs: 0\n", &["--deadline", "75"]));
+        std::thread::spawn(|| notice_run("  deadline_notice_secs: 0\n", &["--deadline", "38"]));
     let (with, without, silent) = (
         with.join().unwrap(),
         without.join().unwrap(),
@@ -1005,20 +1012,20 @@ fn the_deadline_notice_is_sent_once() {
                 .and_then(|rest| rest.strip_suffix(" seconds."))
                 .and_then(|n| n.parse::<i64>().ok())
                 .unwrap_or_else(|| panic!("the notice line is malformed: {notice}"));
-            assert!(left_secs <= 40, "{notice}");
+            assert!(left_secs <= 20, "{notice}");
             carrier = Some(n);
         }
     }
     let carrier = carrier.expect("one tool result carries the notice");
     let left_at = |n: usize| deadline_ms - ms(tool_calls[n]);
     assert!(
-        left_at(carrier) <= 41_000,
+        left_at(carrier) <= 21_000,
         "carried {}ms out",
         left_at(carrier)
     );
     for earlier in 0..carrier {
         assert!(
-            left_at(earlier) > 39_000,
+            left_at(earlier) > 19_000,
             "result {earlier} came back inside the margin ({}ms) without the notice",
             left_at(earlier)
         );
@@ -1027,7 +1034,7 @@ fn the_deadline_notice_is_sent_once() {
     assert_eq!(notices.len(), 1, "{trace:#?}");
     assert_eq!(notices[0]["tool_name"], tool_calls[carrier]["tool_name"]);
     assert_eq!(notices[0]["deadline_at"], deadline_at.as_str());
-    assert_eq!(notices[0]["notice_secs"], 40);
+    assert_eq!(notices[0]["notice_secs"], 20);
     assert_eq!(events(&trace, "session_status").len(), 1);
 
     // Nothing else was added: the same requests, message for message, as the run with no
@@ -1080,7 +1087,7 @@ fn the_deadline_notice_is_sent_once() {
     let show = String::from_utf8_lossy(&show.stdout);
     assert!(
         show.contains(&format!(
-            "deadline:   {deadline_at}  (75s after mur run started; notice 40s before)"
+            "deadline:   {deadline_at}  (38s after mur run started; notice 20s before)"
         )),
         "{show}"
     );
@@ -1112,7 +1119,7 @@ fn the_deadline_notice_reaches_a_capsule_without_session_status() {
         return;
     }
     let ungranted =
-        notice_run_granted("  deadline_notice_secs: 40\n", &["--deadline", "75"], false);
+        notice_run_granted("  deadline_notice_secs: 20\n", &["--deadline", "38"], false);
     assert_eq!(
         ungranted.run.output.status.code(),
         Some(0),
@@ -1150,15 +1157,16 @@ fn the_deadline_notice_reaches_a_capsule_without_session_status() {
     let notices = events(&trace, "deadline_notice");
     assert_eq!(notices.len(), 1, "{trace:#?}");
     assert_eq!(notices[0]["deadline_at"], deadline_at.as_str());
-    assert_eq!(notices[0]["notice_secs"], 40);
+    assert_eq!(notices[0]["notice_secs"], 20);
     assert!(events(&trace, "session_status").is_empty(), "{trace:#?}");
 }
 
 // ── The deadline ends the session ─────────────────────────────────────────
 
-/// The deadline the ending cases run under: long enough that staging is over well before it, so
-/// the session is in its first turn when it falls.
-const DEADLINE_SECS: u64 = 25;
+/// The deadline the ending cases run under: long enough that staging (about a second in CI, with
+/// the driver precompiled) is over well before it, so the session is in its first turn when it
+/// falls.
+const DEADLINE_SECS: u64 = 12;
 
 /// `deadline_reached`, then the wind-down, then `task_end` and `session_end` saying so, and
 /// `E-RUN-053`.
@@ -1180,6 +1188,10 @@ fn assert_ended_by_the_deadline(run: &Run) {
     assert_eq!(trace[session_end]["exit_status"], "deadline_reached");
     assert_eq!(trace[reached]["deadline_secs"], DEADLINE_SECS);
     if events(&trace, "task_start").is_empty() {
+        eprintln!(
+            "[measure] staging used the whole {DEADLINE_SECS}s deadline: the session ended before \
+             any task, so the in-flight ending was not exercised"
+        );
         assert!(reached < session_end, "{trace:#?}");
         return;
     }
@@ -1296,7 +1308,14 @@ fn the_deadline_ends_a_process_session_and_its_harness() {
         return;
     }
     let (home, project) = process_project("silent", 0, "", false);
-    let run = run(&home, &project, &["--deadline", &DEADLINE_SECS.to_string()]);
+    // The silent harness ignores the interrupt, so the runtime kills it once the interrupt grace
+    // is out; a short grace keeps the run from waiting out the real ten seconds for nothing.
+    let run = run_with_env(
+        &home,
+        &project,
+        &["--deadline", &DEADLINE_SECS.to_string()],
+        &[("MURMUR_DEBUG_INTERRUPT_GRACE_MS", "1000")],
+    );
     assert_ended_by_the_deadline(&run);
     if events(&run.trace(), "task_start").is_empty() {
         return;
@@ -1328,7 +1347,8 @@ fn an_inherited_deadline_earlier_than_its_own_ends_the_session() {
     let home = home_with_driver(common::FIXTURE_DRIVER_MODELS);
     let endpoint = common::never_replying();
     let project = project(&http_manifest(&endpoint, &Http::default()));
-    let at = millis_from_now(30);
+    // Twelve seconds out: past staging (about a second in CI) and well short of `--deadline 300`.
+    let at = millis_from_now(12);
     let begun = Instant::now();
     let run = run(
         &home,
@@ -1337,7 +1357,7 @@ fn an_inherited_deadline_earlier_than_its_own_ends_the_session() {
     );
     let took = begun.elapsed();
     assert!(
-        took >= Duration::from_secs(25) && took < Duration::from_secs(60),
+        took >= Duration::from_secs(8) && took < Duration::from_secs(60),
         "{took:?}: {}",
         run.context()
     );
@@ -1356,7 +1376,7 @@ fn an_inherited_deadline_earlier_than_its_own_ends_the_session() {
     let deadline = &first(&trace, "session_start")["deadline"];
     assert_eq!(deadline["source"], "inherited", "{deadline}");
     assert_eq!(deadline["at"], rfc3339_of_millis(at), "{deadline}");
-    assert!(deadline["secs"].as_u64().unwrap() <= 30, "{deadline}");
+    assert!(deadline["secs"].as_u64().unwrap() <= 12, "{deadline}");
     let reached = first(&trace, "deadline_reached");
     assert_eq!(reached["source"], "inherited", "{reached}");
     assert_eq!(reached["deadline_at"], deadline["at"]);

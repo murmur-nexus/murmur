@@ -669,11 +669,21 @@ fn a_member_started_by_hand_warns_once_and_runs_until_stopped() {
     let home = driver_home();
     let server = ScriptedServer::start(Vec::new());
     let formation = FormationId::mint();
-    let mut member = Member::start(home.path(), &server, Some(&formation), false, &[]);
+    // A 2 s idle timeout, which a queue/sleep member never waits on: a member that wrongly fell
+    // back to it would end inside the window below.
+    let mut member = Member::start(
+        home.path(),
+        &server,
+        Some(&formation),
+        false,
+        &[("MURMUR_A2A_TIMEOUT_SECS", "2")],
+    );
     let session_id = member.session_id();
     assert!(member.door_session_id().contains(&session_id));
 
-    thread::sleep(Duration::from_secs(30));
+    // Past the runtime's 10 s formation waits (`FORMATION_CHANNEL_FIRST_LINE_DEADLINE`,
+    // `FORMATION_ADDRESS_WAIT`) and the idle timeout above, with room for a loaded host.
+    thread::sleep(Duration::from_secs(15));
     assert!(
         member.child.try_wait().unwrap().is_none(),
         "the member did not keep running"

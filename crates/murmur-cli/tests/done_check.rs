@@ -545,7 +545,9 @@ fn a_spend_ceiling_ends_a_reopened_attempt_ok() {
 
 // ── The deadline ──────────────────────────────────────────────────────────────
 
-const DEADLINE_SECS: u64 = 45;
+// Staging (the driver is precompiled), one turn and the check's start take a second or two, so
+// the deadline falls with the check well under way.
+const DEADLINE_SECS: u64 = 15;
 
 /// A deadline that falls while the check runs kills it and ends the task with the answer as its
 /// result; `task_end` and `session_end` both name the deadline.
