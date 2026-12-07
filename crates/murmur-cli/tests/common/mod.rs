@@ -1739,3 +1739,22 @@ pub fn assert_wound_down_by_formation(events: &[Value], formation_id: &str) {
     }
     assert_eq!(kinds.last(), Some(&"session_end"), "{kinds:?}");
 }
+
+/// The one JSON value `output`'s stdout holds, ending its line, failing when stdout holds
+/// anything else.
+#[allow(dead_code)]
+pub fn json_document(output: &std::process::Output) -> serde_json::Value {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut values = serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>();
+    let value = values
+        .next()
+        .unwrap_or_else(|| panic!("stdout holds no JSON value:\n{text}\nstderr:\n{stderr}"))
+        .unwrap_or_else(|error| panic!("stdout is not JSON ({error}):\n{text}"));
+    assert!(
+        values.next().is_none(),
+        "stdout holds more than one value:\n{text}"
+    );
+    assert!(text.ends_with("}\n"), "{text:?}");
+    value
+}

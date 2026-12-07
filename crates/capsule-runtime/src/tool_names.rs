@@ -37,6 +37,90 @@ where
     Ok(())
 }
 
+/// Anthropic's rule for an API tool name, as a regular expression. OpenAI accepts the same
+/// characters.
+///
+/// [`is_provider_tool_name`] is the check; this is the text error messages and docs quote.
+pub const PROVIDER_TOOL_NAME_PATTERN: &str = "^[a-zA-Z0-9_-]{1,128}$";
+
+/// Whether a provider accepts `name` as an API tool name: 1 to 128 bytes, each an ASCII letter, an
+/// ASCII digit, `_` or `-` ([`PROVIDER_TOOL_NAME_PATTERN`]).
+#[must_use]
+pub fn is_provider_tool_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// One `capabilities.shell.allow` entry a provider would refuse as a tool name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedToolName {
+    /// The entry's position in `capabilities.shell.allow`.
+    pub index: usize,
+    /// The entry as declared.
+    pub name: String,
+}
+
+/// Refuses an http capsule whose tool array would carry a `capabilities.shell.allow` name a
+/// provider refuses as a tool name, naming every such entry at once.
+///
+/// On `inference.transport: http` the runtime writes one synthetic tool per `shell.allow` entry
+/// under the entry's own name, and the driver sends that name to the provider as an API tool name;
+/// a name outside [`PROVIDER_TOOL_NAME_PATTERN`] is answered with HTTP 400 on the first model
+/// call. `code_mode` with `tools_visible: false` limits the http tool array to the names
+/// [`crate::code_mode::offered_only_for`] returns, so there an entry is checked only if it is one
+/// of those names; no other entry reaches the provider.
+///
+/// Every entry passes under any other `transport`. Under `process` the runtime serves these names
+/// to the harness over its tool server; the check leaves them alone because the harness, not
+/// murmur, decides what the provider sees. `None` (a script capsule) has no model. `manifest`
+/// labels the manifest in the refusal.
+///
+/// Called from `stage_session` and from `mur run`, each ahead of every resolve and right after
+/// [`crate::runtime::check_env_allow_reaches_guests`], and from `mur doctor` as an error.
+pub fn check_provider_tool_names(
+    manifest: &str,
+    transport: Option<&str>,
+    shell_allow: &[String],
+    code_mode: Option<&murmur_artifact::CodeModeConfig>,
+) -> Result<(), RuntimeError> {
+    if transport != Some("http") {
+        return Ok(());
+    }
+    let offered = code_mode.and_then(crate::code_mode::offered_only_for);
+    let entries: Vec<RefusedToolName> = shell_allow
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            offered
+                .as_ref()
+                .is_none_or(|offered| offered.contains(name))
+        })
+        .filter(|(_, name)| !is_provider_tool_name(name))
+        .map(|(index, name)| RefusedToolName {
+            index,
+            name: name.clone(),
+        })
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    Err(RuntimeError::ProviderToolNameRefused {
+        manifest: manifest.to_string(),
+        entries,
+    })
+}
+
+/// The `E-CAP-023` entry list: `capabilities.shell.allow[<index>] '<name>'`, comma-joined.
+pub(crate) fn describe_refused_tool_names(entries: &[RefusedToolName]) -> String {
+    entries
+        .iter()
+        .map(|entry| format!("capabilities.shell.allow[{}] '{}'", entry.index, entry.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Rename every artifact reference in `request` to its tool name — the artifact entries, the tool
 /// allowlist, and the inference block's driver, alternate drivers and system-prompt artifact — and
 /// return each tool name's full name. Run after [`check_unique_tool_names`], which makes the map
@@ -85,6 +169,8 @@ pub(crate) fn full_name_of<'a>(full_names: &'a HashMap<String, String>, tool: &'
 
 #[cfg(test)]
 mod tests {
+    use murmur_artifact::CodeModeConfig;
+
     use super::*;
 
     #[test]
@@ -119,6 +205,113 @@ mod tests {
         assert_eq!(spawn_target(&allow, "worker"), "local/worker");
         assert_eq!(spawn_target(&allow, "reviewer"), "ana/reviewer");
         assert_eq!(spawn_target(&allow, "stranger"), "stranger");
+    }
+
+    fn allow(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn provider_tool_name_accepts_the_pattern_at_both_length_bounds() {
+        assert!(is_provider_tool_name("a"));
+        assert!(is_provider_tool_name("_"));
+        let longest: String = "aZ9_-".repeat(26).chars().take(128).collect();
+        assert_eq!(longest.len(), 128);
+        assert!(is_provider_tool_name(&longest));
+        assert!(is_provider_tool_name("x86_64-linux-gnu-gcc"));
+    }
+
+    #[test]
+    fn provider_tool_name_refuses_long_dotted_plus_and_non_ascii_names() {
+        let too_long = "a".repeat(129);
+        for name in ["", too_long.as_str(), "ld.bfd", "ld.lld", "g++", "café"] {
+            assert!(!is_provider_tool_name(name), "{name:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn provider_tool_names_pass_everything_off_http() {
+        let names = allow(&["ld.bfd", "g++", "café"]);
+        check_provider_tool_names("murmur.yaml", Some("process"), &names, None).unwrap();
+        check_provider_tool_names("murmur.yaml", None, &names, None).unwrap();
+    }
+
+    #[test]
+    fn provider_tool_names_accept_an_all_matching_http_list() {
+        let names = allow(&["bash", "x86_64-linux-gnu-gcc", "my_tool"]);
+        check_provider_tool_names("murmur.yaml", Some("http"), &names, None).unwrap();
+        check_provider_tool_names("murmur.yaml", Some("http"), &[], None).unwrap();
+    }
+
+    #[test]
+    fn provider_tool_names_report_every_bad_entry_once_in_order() {
+        let names = allow(&["bash", "ld.bfd", "git", "g++", "café", "ld.bfd"]);
+        let error =
+            check_provider_tool_names("/p/murmur.yaml", Some("http"), &names, None).unwrap_err();
+        let RuntimeError::ProviderToolNameRefused { manifest, entries } = &error else {
+            panic!("expected ProviderToolNameRefused, got {error:?}");
+        };
+        assert_eq!(manifest, "/p/murmur.yaml");
+        let found: Vec<(usize, &str)> = entries
+            .iter()
+            .map(|entry| (entry.index, entry.name.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [(1, "ld.bfd"), (3, "g++"), (4, "café"), (5, "ld.bfd")]
+        );
+        let message = error.to_string();
+        assert!(!message.contains('\n'), "{message}");
+        for part in [
+            "/p/murmur.yaml",
+            "capabilities.shell.allow[1] 'ld.bfd'",
+            "capabilities.shell.allow[3] 'g++'",
+            "capabilities.shell.allow[4] 'café'",
+            "capabilities.shell.allow[5] 'ld.bfd'",
+            "inference.transport: http",
+            PROVIDER_TOOL_NAME_PATTERN,
+        ] {
+            assert!(message.contains(part), "{part:?} missing from: {message}");
+        }
+        assert!(!message.contains("'bash'"), "{message}");
+        assert!(!message.contains("'git'"), "{message}");
+    }
+
+    fn counter_code_mode(tools_visible: bool, detach_after_secs: Option<u64>) -> CodeModeConfig {
+        CodeModeConfig {
+            repl: "local/counter-tool".into(),
+            detach_after_secs,
+            tools_visible,
+        }
+    }
+
+    #[test]
+    fn provider_tool_names_skip_names_code_mode_does_not_offer() {
+        let names = allow(&["bash", "ld.bfd"]);
+        for detach_after_secs in [None, Some(30)] {
+            let code_mode = counter_code_mode(false, detach_after_secs);
+            check_provider_tool_names("murmur.yaml", Some("http"), &names, Some(&code_mode))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn provider_tool_names_check_every_name_when_code_mode_tools_are_visible() {
+        let names = allow(&["bash", "ld.bfd"]);
+        let code_mode = counter_code_mode(true, None);
+        let error =
+            check_provider_tool_names("murmur.yaml", Some("http"), &names, Some(&code_mode))
+                .unwrap_err();
+        let RuntimeError::ProviderToolNameRefused { entries, .. } = &error else {
+            panic!("expected ProviderToolNameRefused, got {error:?}");
+        };
+        assert_eq!(
+            entries,
+            &[RefusedToolName {
+                index: 1,
+                name: "ld.bfd".to_string(),
+            }]
+        );
     }
 
     #[test]

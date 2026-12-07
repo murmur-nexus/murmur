@@ -38,6 +38,7 @@ section that explains it.
 | `E-CAP-020` | Two declared artifacts share a tool name, the part of their names after the `/` | [E-CAP-020](#e-cap-020) |
 | `E-CAP-021` | A process driver's harness needs a path or host the capsule manifest does not allow | [E-CAP-021](#e-cap-021) |
 | `E-CAP-022` | An artifact imports `murmur:bus` but is not the `runtime: tool` artifact `code_mode.repl` names | [E-CAP-022](#e-cap-022) |
+| `E-CAP-023` | A `capabilities.shell.allow` entry of an `inference.transport: http` capsule is not a tool name a provider accepts | [E-CAP-023](#e-cap-023) |
 | `E-CNV-001` | No such record store or context id under `~/.murmur/conversations/` | [E-CNV-001](#e-cnv-001) |
 | `E-CNV-002` | A context id is present under more than one record store | [E-CNV-002](#e-cnv-002) |
 | `E-CNV-003` | `mur conversation truncate --keep` is not a usable number of messages to keep | [E-CNV-003](#e-cnv-003) |
@@ -2475,6 +2476,50 @@ error[E-CAP-022]: artifact 'local/bus-repl-copy' imports murmur:bus but is not t
 The artifact `code_mode.repl` names, importing a `murmur:bus` version other than `0.1.0`, is
 refused with [`E-WIT-LEVEL-001`](#e-wit-level-001) instead, as any artifact that does not fit the
 served level.
+
+### E-CAP-023 — a shell allow name a provider refuses as a tool name { #e-cap-023 }
+
+Under `inference.transport: http`, each [`capabilities.shell.allow`](manifest.md#shell-allow) entry
+is offered to the model as a tool under its own name, and the driver sends that name to the provider
+as an API tool name. Anthropic accepts only names matching `^[a-zA-Z0-9_-]{1,128}$`, and OpenAI
+accepts the same characters:
+
+```text
+error[E-CAP-023]: /home/ana/build-agent/murmur.yaml: capabilities.shell.allow[25] 'ld.bfd', capabilities.shell.allow[26] 'ld.lld' cannot be sent as a tool name under inference.transport: http; a provider accepts only tool names matching ^[a-zA-Z0-9_-]{1,128}$, so the first model call would be refused
+  hint: remove these entries from capabilities.shell.allow, declare a code mode tool (code_mode.repl) with code_mode.tools_visible: false so the model is offered only that tool and these names are never sent, or run the capsule under inference.transport: process, where these names are not checked. murmur does not rename shell tools — see https://docs.murmur.nexus/reference/diagnostics/#e-cap-023
+```
+
+**Fires when:** the capsule's `inference.transport` is `http`, `code_mode.tools_visible` is not
+`false`, and a `shell.allow` entry is empty, longer than 128 bytes, or holds any byte other than an
+ASCII letter, an ASCII digit, `_` or `-`: `ld.bfd`, `ld.lld` and `g++` among them. The error names
+the manifest, then every such entry once, in declaration order, with its index. A capsule installed
+by name is named as `<scope>/<name>@<version>!/murmur.yaml`.
+
+These capsules are not checked:
+
+| Capsule | Why |
+|---|---|
+| [`code_mode.tools_visible: false`](manifest.md#code-mode) | The tool array holds only the code mode tool, plus `background-command` when `code_mode.detach_after_secs` is set, so no `shell.allow` entry is sent |
+| `inference.transport: process` | The runtime serves the names to the harness, and the harness decides what the provider sees |
+| A script capsule | It has no model |
+
+| Surface | Outcome |
+|---|---|
+| `mur run`, `mur new`, `mur eval`, and every capsule `mur-roost` launches | Refused at staging, before any of the capsule's artifacts is resolved or pulled, before a session directory is created and before any request reaches the provider |
+| `mur run --explain-scope` | Refused, by the same code |
+| [`mur doctor`](cli.md#mur-doctor) | `error[E-CAP-023]`, followed by `` `mur run` will refuse this capsule ``; the rest of the checklist still runs, and `mur doctor` exits `1` |
+
+**Why it is a refusal:** the provider answers the first model call that carries such a name with
+HTTP 400, which the session reports as [`E-RUN-040`](#e-run-040) after it has started.
+
+**What to do:** murmur does not rename shell tools. Pick one:
+
+- Remove the entries from `capabilities.shell.allow`.
+- Declare a [code mode](manifest.md#code-mode) tool in `code_mode.repl` and set
+  `code_mode.tools_visible: false`. The model is offered only that tool, and the entries stay
+  allowed without being sent: its programs can still run them. Use this for a toolchain that runs
+  `ld.bfd` or `g++` underneath and so needs those entries under Landlock.
+- Run the capsule under `inference.transport: process`.
 
 ## Conversation record errors
 

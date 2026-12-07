@@ -452,6 +452,18 @@ pub(crate) fn run_run(
     // emitter so a refused manifest prints no grant warning about names it cannot hold.
     capsule_runtime::check_env_allow_reaches_guests(&capability_policy)
         .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
+    // Same checker and same label as `stage_session`, so `--explain-scope` refuses what a launch
+    // refuses, in the words `mur doctor` uses.
+    capsule_runtime::tool_names::check_provider_tool_names(
+        &capsule_runtime::manifest_files::capsule_manifest_label(installed_capsule, &manifest_path),
+        runtime_manifest
+            .inference
+            .as_ref()
+            .map(|inference| inference.transport.as_str()),
+        &capability_policy.shell_allow,
+        runtime_manifest.code_mode.as_ref(),
+    )
+    .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
 
     // Parsed ahead of the `--explain-scope` return because the warning below reads the resolved
     // lifecycle, and a diagnostic that describes a launch must describe the flags it was given.

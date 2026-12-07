@@ -2927,6 +2927,25 @@ pub fn stage_session(
     // A grant the credential backstop empties before any guest is built is refused on the same
     // terms, ahead of every resolve and pull: the manifest yields, the backstop does not.
     check_env_allow_reaches_guests(&request.capability_policy)?;
+    // A `shell.allow` name the http driver would send as a tool name the provider refuses fails
+    // the first model call, so it is refused ahead of every resolve too.
+    crate::tool_names::check_provider_tool_names(
+        &crate::manifest_files::capsule_manifest_label(
+            request
+                .capsule_artifact
+                .as_ref()
+                .map(|capsule| (capsule.artifact.as_str(), capsule.version.as_str())),
+            &request
+                .manifest_dir
+                .join(murmur_artifact::MANIFEST_FILENAME),
+        ),
+        request
+            .inference
+            .as_ref()
+            .map(|inference| inference.transport.as_str()),
+        &request.capability_policy.shell_allow,
+        request.code_mode.as_ref(),
+    )?;
     // Resolved here for the same reason `state_stores` above is: a malformed `config:` block
     // refuses the launch before any registry pull, workdir creation or component instantiation,
     // and through the identical function `mur run --explain-scope` calls on the identical inputs.
@@ -18064,6 +18083,76 @@ mod tests {
         }
         assert!(!project.path().join("workdir").exists());
         assert_eq!(fs::read_dir(empty_store.path()).unwrap().count(), 0);
+    }
+
+    /// An http capsule whose `shell.allow` holds a name a provider refuses as a tool name is
+    /// refused naming the entry, before the registry is read and before the workdir exists.
+    #[test]
+    fn stage_session_provider_tool_name_refuses_a_dotted_shell_name_before_any_resolve() {
+        let project = tempfile::tempdir().unwrap();
+        let empty_store = tempfile::tempdir().unwrap();
+        let mut request = tool_name_stage_request(project.path(), &["murmur/tool-editor"]);
+        request.inference = Some(inference_without_prompt());
+        request.capability_policy.shell_allow = vec!["bash".to_string(), "ld.bfd".to_string()];
+
+        let error = match stage_session(
+            Arc::new(murmur_artifact::LocalRegistry::new(empty_store.path())),
+            request,
+        ) {
+            Ok(_) => panic!("a dotted shell.allow name under http must be refused"),
+            Err(error) => error,
+        };
+
+        match &error {
+            RuntimeError::ProviderToolNameRefused { manifest, entries } => {
+                assert_eq!(
+                    manifest,
+                    &project.path().join("murmur.yaml").display().to_string()
+                );
+                let found: Vec<(usize, &str)> = entries
+                    .iter()
+                    .map(|entry| (entry.index, entry.name.as_str()))
+                    .collect();
+                assert_eq!(found, [(1, "ld.bfd")]);
+            }
+            other => panic!("expected ProviderToolNameRefused, got {other:?}"),
+        }
+        assert!(error
+            .to_string()
+            .contains("capabilities.shell.allow[1] 'ld.bfd'"));
+        assert!(!project.path().join("workdir").exists());
+        assert_eq!(fs::read_dir(empty_store.path()).unwrap().count(), 0);
+    }
+
+    /// With `code_mode.tools_visible: false` the http tool array holds only the code mode tool,
+    /// so a dotted `shell.allow` name never reaches the provider and staging does not refuse it.
+    /// Staging gets past the check and refuses later: in-process staging has no guest workers to
+    /// run code mode in.
+    #[test]
+    fn stage_session_provider_tool_name_skips_names_code_mode_does_not_offer() {
+        let project = tempfile::tempdir().unwrap();
+        let empty_store = tempfile::tempdir().unwrap();
+        let mut request = tool_name_stage_request(project.path(), &["local/counter-tool"]);
+        request.inference = Some(inference_without_prompt());
+        request.capability_policy.shell_allow = vec!["bash".to_string(), "ld.bfd".to_string()];
+        request.code_mode = Some(murmur_artifact::CodeModeConfig {
+            repl: "local/counter-tool".to_string(),
+            detach_after_secs: None,
+            tools_visible: false,
+        });
+
+        let error = match stage_session(
+            Arc::new(murmur_artifact::LocalRegistry::new(empty_store.path())),
+            request,
+        ) {
+            Ok(_) => panic!("in-process staging cannot run code mode"),
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(error, RuntimeError::CodeModeWithoutGuestWorkers),
+            "a name code mode does not offer must not be refused: {error:?}"
+        );
     }
 
     /// A reserved name is refused on the bare part, whatever the scope.

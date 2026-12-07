@@ -46,27 +46,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// The one JSON value stdout holds, failing when it holds anything else.
-fn document(output: &Output) -> Value {
-    let text = stdout(output);
-    let mut values = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
-    let value = values
-        .next()
-        .unwrap_or_else(|| {
-            panic!(
-                "stdout holds no JSON value:\n{text}\nstderr:\n{}",
-                stderr(output)
-            )
-        })
-        .unwrap_or_else(|error| panic!("stdout is not JSON ({error}):\n{text}"));
-    assert!(
-        values.next().is_none(),
-        "stdout holds more than one value:\n{text}"
-    );
-    assert!(text.ends_with("}\n"), "{text:?}");
-    value
-}
-
 /// The document's invariants: every finding has a code, the counts are the findings', the verdict
 /// follows the errors, and the process exited with `exit_code`.
 fn assert_consistent(output: &Output, report: &Value) {
@@ -165,7 +144,7 @@ fn a_missing_artifact_and_a_warning_are_refused() {
     pulled_and_missing(&home, project.path(), true);
 
     let output = doctor(home.path(), project.path(), true, &[]);
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(report["verdict"], "refused");
@@ -214,7 +193,7 @@ fn a_clean_project_is_ready() {
     write_manifest(project.path(), "artifacts: []\n");
 
     let output = doctor(home.path(), project.path(), true, &[]);
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(report["verdict"], "ready");
@@ -312,7 +291,7 @@ fn a_low_open_file_limit_is_one_counted_warning() {
     let stderr_line = format!("[mur doctor] warning[W-RUN-016]: {message}");
 
     let output = doctor_with_open_files(home.path(), project.path(), true, 1024);
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(report["verdict"], "ready");
@@ -364,7 +343,7 @@ fn a_low_open_file_limit_is_one_counted_warning() {
          one is {hard}"
     );
     let quiet = doctor_with_open_files(home.path(), project.path(), true, 65_536);
-    let report = document(&quiet);
+    let report = common::json_document(&quiet);
     assert_consistent(&quiet, &report);
     assert_eq!(report["warnings"], 0);
     assert_eq!(report["findings"], serde_json::json!([]));
@@ -391,7 +370,7 @@ fn a_session_bus_address_naming_a_missing_socket_is_unreachable() {
         true,
         &[("DBUS_SESSION_BUS_ADDRESS", address.as_str())],
     );
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(report["cgroup_host"]["session_bus"], false, "{report:#}");
 }
@@ -427,7 +406,7 @@ fn the_json_findings_are_the_fix_lines_in_order() {
         let text_run = doctor(home.path(), project.path(), false, &[]);
         let (numbers, fixes) = text_tally(&stdout(&text_run));
         let json_run = doctor(home.path(), project.path(), true, &[]);
-        let report = document(&json_run);
+        let report = common::json_document(&json_run);
         assert_consistent(&json_run, &report);
         assert_eq!(text_run.status.code(), json_run.status.code());
         let json_fixes: Vec<String> = report["findings"]
@@ -557,7 +536,7 @@ fn a_disallowed_harness_need_is_one_e_cap_021_finding_naming_every_need() {
         ProcessProject::with_driver("process-driver/tool/process-driver-needs.wasm", None);
 
     let output = capsule.doctor(true, "happy");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(report["verdict"], "refused");
     assert_eq!(output.status.code(), Some(1), "{report:#}");
@@ -600,7 +579,7 @@ fn a_harness_that_does_not_resolve_is_refused() {
         ProcessProject::with_driver("process-driver/tool/process-driver.wasm", Some(&missing));
 
     let output = capsule.doctor(true, "happy");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(report["verdict"], "refused");
     let harness = block_findings(&report, "harness");
@@ -636,7 +615,7 @@ fn a_logged_out_harness_is_refused() {
     let capsule = ProcessProject::new();
 
     let output = capsule.doctor(true, "logged-out");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(report["verdict"], "refused");
@@ -689,7 +668,7 @@ fn a_logged_out_harness_is_refused() {
 fn login_logged_in_adds_no_finding() {
     let capsule = ProcessProject::new();
     let output = capsule.doctor(true, "happy");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert!(block_findings(&report, "harness").is_empty(), "{report:#}");
     let text = stderr(&output);
@@ -712,7 +691,7 @@ fn login_not_checked_without_a_login_command_is_a_warning() {
         None,
     );
     let output = capsule.doctor(true, "happy");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(report["verdict"], "ready", "{report:#}");
     assert_eq!(output.status.code(), Some(0));
@@ -738,7 +717,7 @@ fn login_unreadable_is_a_warning() {
     }
     let capsule = ProcessProject::new();
     let output = capsule.doctor(true, "login-unreadable");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(report["verdict"], "ready", "{report:#}");
     assert_eq!(output.status.code(), Some(0));
@@ -760,7 +739,7 @@ fn login_checked_beside_an_untested_version_warning() {
     }
     let capsule = ProcessProject::new();
     let output = capsule.doctor(true, "old-version");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(report["verdict"], "ready", "{report:#}");
     assert_eq!(output.status.code(), Some(0));
@@ -793,7 +772,7 @@ fn a_level_4_driver_fails_the_checklist_and_the_harness_is_not_checked() {
     let capsule =
         ProcessProject::with_driver("process-driver-v4/tool/process-driver-v4.wasm", None);
     let output = capsule.doctor(true, "happy");
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(report["verdict"], "refused");
     let findings = report["findings"].as_array().unwrap();
@@ -846,7 +825,7 @@ fn no_project_is_one_refused_document() {
     let home = TempDir::new().unwrap();
     let empty = TempDir::new().unwrap();
     let output = doctor(home.path(), empty.path(), true, &[]);
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(report["verdict"], "refused");
@@ -882,7 +861,7 @@ fn formation_with_a_refused_roster_is_one_refused_document() {
     )
     .unwrap();
     let output = doctor(home.path(), formation.path(), true, &[]);
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(output.status.code(), Some(1));
     let findings = report["findings"].as_array().unwrap();
