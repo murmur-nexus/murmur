@@ -574,36 +574,13 @@ fn a_worker_with_an_environment_refuses_to_start() {
     assert!(String::from_utf8_lossy(&misuse.stderr).contains("internal entry started by mur run"));
 }
 
-/// Kills the `kind` worker once `mur` has a call in flight in it, and returns the run.
-fn kill_mid_task(home: &Home, capsule: &Capsule, kind: &str, settle: Duration) -> (Run, u32) {
-    let child = home.spawn(capsule);
-    let pid = child.id();
-    let started = Instant::now();
-    let worker = loop {
-        if let Some(worker) = workers_of(pid).into_iter().find(|w| w.1 == kind) {
-            break worker.0;
-        }
-        assert!(started.elapsed() < WAIT, "no {kind} worker appeared");
-        thread::sleep(Duration::from_millis(50));
-    };
-    thread::sleep(settle);
-    // SAFETY: plain syscall on a grandchild of this test.
-    unsafe {
-        libc::kill(worker as libc::pid_t, libc::SIGKILL);
-    }
-    (finish(child, Duration::from_secs(60)), worker)
-}
-
-/// [`kill_mid_task`] for a fake harness that creates `marker` in its working folder (beneath the
-/// project) just before it sends its bridged call: the `kind` worker is killed `settle` after the
-/// marker appears, or `limit` after the worker did when it never does.
-fn kill_once_marked(
+/// Runs `capsule`, waits for its `kind` worker, calls `until_in_flight` to wait for the moment
+/// `mur` has a call in flight in it, then kills the worker. Returns the run and the worker's pid.
+fn kill_worker_when(
     home: &Home,
     capsule: &Capsule,
     kind: &str,
-    marker: &str,
-    settle: Duration,
-    limit: Duration,
+    until_in_flight: impl FnOnce(),
 ) -> (Run, u32) {
     let child = home.spawn(capsule);
     let pid = child.id();
@@ -615,23 +592,42 @@ fn kill_once_marked(
         assert!(started.elapsed() < WAIT, "no {kind} worker appeared");
         thread::sleep(Duration::from_millis(50));
     };
-    let appeared = Instant::now();
-    loop {
-        if common::find_file(capsule.project.path(), marker).is_some() {
-            thread::sleep(settle);
-            break;
-        }
-        if appeared.elapsed() >= limit {
-            eprintln!("[measure] no {marker} within {limit:?}: killing without it");
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    // SAFETY: plain syscall on a grandchild of this test.
+    until_in_flight();
+    // SAFETY: `kill` takes no pointers. `worker` is a guest worker of the `mur` this test spawned,
+    // read from the process table above.
     unsafe {
         libc::kill(worker as libc::pid_t, libc::SIGKILL);
     }
     (finish(child, Duration::from_secs(60)), worker)
+}
+
+/// [`kill_worker_when`] `settle` after the `kind` worker appears.
+fn kill_mid_task(home: &Home, capsule: &Capsule, kind: &str, settle: Duration) -> (Run, u32) {
+    kill_worker_when(home, capsule, kind, || thread::sleep(settle))
+}
+
+/// [`kill_worker_when`] for a fake harness that creates `marker` in its working folder (beneath
+/// the project) just before it sends its bridged call: the `kind` worker is killed `settle` after
+/// the marker appears, or `limit` after the worker did when it never does.
+fn kill_once_marked(
+    home: &Home,
+    capsule: &Capsule,
+    kind: &str,
+    marker: &str,
+    settle: Duration,
+    limit: Duration,
+) -> (Run, u32) {
+    kill_worker_when(home, capsule, kind, || {
+        let appeared = Instant::now();
+        while common::find_file(capsule.project.path(), marker).is_none() {
+            if appeared.elapsed() >= limit {
+                eprintln!("[measure] no {marker} within {limit:?}: killing without it");
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(settle);
+    })
 }
 
 fn assert_lost(run: &Run, kind: &str, worker: u32, call: &str) {
@@ -1198,8 +1194,8 @@ fn a_hook_starts_the_hooks_worker() {
     let upstream = Upstream::start(vec![END_TURN.to_string()]);
     let extra = format!(
         "  - name: {ECHO_TOOL}\n    version: {VERSION}\n    runtime: tool\n{}",
-        // Long enough to outlast staging and `wait_for_workers` seeing all three workers (a few
-        // seconds in CI); after the SIGTERM the wind-down waits the hook's deadline out.
+        // Long enough to outlast staging and `wait_for_workers` seeing all three workers. A
+        // wind-down that finds the hook's call in flight at the SIGTERM waits its deadline out.
         sleep_hook_entry(10)
     );
     let capsule = home.capsule(ANTHROPIC, &upstream.endpoint, &extra);
@@ -1266,7 +1262,8 @@ fn killing_the_tools_worker_under_a_bridged_call_fails_the_task() {
     .unwrap();
     let capsule = Capsule { project, manifest };
     // The call reaches the stalling tool in the tools worker milliseconds after the harness sends
-    // it; three seconds leave a loaded host room. Without the marker, the old fixed 15 s wait.
+    // it; three seconds leave a loaded host room. Without the marker the worker is killed 15 s
+    // after it appears.
     let (run, worker) = kill_once_marked(
         &home,
         &capsule,

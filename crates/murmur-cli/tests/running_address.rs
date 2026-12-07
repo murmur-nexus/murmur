@@ -521,7 +521,7 @@ fn a_session_address_reaches_a_running_capsule_with_no_url() {
     submit(&door, "msg-1", "answer once");
 
     // Watched until the first task's `completed` line, so the second task below starts after the
-    // first has ended, as it did when the watch always ran for the whole 20 seconds.
+    // first has ended.
     let (watched_stdout, watched_stderr) =
         watch_until_a_task_completes(home.path(), Duration::from_secs(20));
     assert!(

@@ -1965,7 +1965,7 @@ fn watch_names_the_session_and_what_ctrl_c_does() {
 
     // A watch ends only on Ctrl-C. The banner is its first stderr line, written before it reads
     // the stream; once it is there the watch runs a second longer, so a banner written to stdout
-    // as well would land, and is then killed (after 20 s at most, as before).
+    // as well would land, and is then killed (after 20 s at most).
     let mut watcher = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
         .env("HOME", home.path())
         .args(["watch", "@1"])

@@ -1120,7 +1120,7 @@ fn a_parent_stopped_mid_plan_ends_the_plan_steps_child_first() {
 // ── A parent with a deadline ──────────────────────────────────────────────────
 
 /// The `--deadline` a bounded parent runs under: long enough for the parent and its child to stage
-/// and the delegation to start under load (a few seconds in CI), with the driver precompiled.
+/// and the delegation to start under load, with the driver precompiled.
 const PARENT_DEADLINE_SECS: u64 = 30;
 
 /// A parent run with `--deadline`.

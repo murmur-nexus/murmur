@@ -726,8 +726,8 @@ fn session_status_through_the_process_bridge() {
         return;
     }
     // The notice falls due 15 seconds after `mur run` starts. The first two calls come right after
-    // staging (about a second in CI), the third 13 seconds later, so the notice lands on the third
-    // unless staging alone took the whole 15.
+    // staging, the third 13 seconds later, so the notice lands on the third unless staging alone
+    // took the whole 15.
     let (home, project) =
         process_project("session-status", 13, "  deadline_notice_secs: 105\n", true);
     let run = run(&home, &project, &["--deadline", "120"]);
@@ -966,9 +966,9 @@ fn notice_run_granted(
 /// the same run with no deadline; a margin of `0` sends none.
 ///
 /// The deadline counts from `mur run`'s start, staging included, so the numbers leave a loaded
-/// host room to stage (up to about 16 seconds; staging takes about one in CI): the first result
-/// comes back before the margin, the 18-second sleep always ends inside it, and the run ends
-/// before the deadline. Which result carries the notice is read from the trace's timestamps.
+/// host room to stage (up to about 16 seconds): the first result comes back before the margin,
+/// the 18-second sleep always ends inside it, and the run ends before the deadline. Which result
+/// carries the notice is read from the trace's timestamps.
 #[test]
 fn the_deadline_notice_is_sent_once() {
     if common::skip_without_host_support("the_deadline_notice_is_sent_once") {
@@ -1163,9 +1163,8 @@ fn the_deadline_notice_reaches_a_capsule_without_session_status() {
 
 // ── The deadline ends the session ─────────────────────────────────────────
 
-/// The deadline the ending cases run under: long enough that staging (about a second in CI, with
-/// the driver precompiled) is over well before it, so the session is in its first turn when it
-/// falls.
+/// The deadline the ending cases run under: long enough that staging, with the driver
+/// precompiled, is over well before it, so the session is in its first turn when it falls.
 const DEADLINE_SECS: u64 = 12;
 
 /// `deadline_reached`, then the wind-down, then `task_end` and `session_end` saying so, and
@@ -1347,7 +1346,7 @@ fn an_inherited_deadline_earlier_than_its_own_ends_the_session() {
     let home = home_with_driver(common::FIXTURE_DRIVER_MODELS);
     let endpoint = common::never_replying();
     let project = project(&http_manifest(&endpoint, &Http::default()));
-    // Twelve seconds out: past staging (about a second in CI) and well short of `--deadline 300`.
+    // Twelve seconds out: past staging and well short of `--deadline 300`.
     let at = millis_from_now(12);
     let begun = Instant::now();
     let run = run(
