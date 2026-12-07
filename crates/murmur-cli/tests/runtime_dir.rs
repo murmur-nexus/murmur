@@ -1144,7 +1144,7 @@ fn work_folder_ceiling_stated_without_workdir_is_enforced() {
             "bash",
             bash("head -c 5000000 /dev/zero > big.bin"),
         ),
-        // Longer than the guard's 10 s check interval.
+        // Keeps a command running while the guard polls, in case the write finished unseen.
         tool_call(3, "toolu_sleep", "bash", bash("sleep 12")),
         end_turn("never sent: the breach ends the session first"),
     ]);
@@ -1175,10 +1175,12 @@ fn work_folder_ceiling_stated_without_workdir_is_enforced() {
         stderr.contains("past the 1048576 byte ceiling (capabilities.resources.workdir_max_bytes)"),
         "{stderr}"
     );
-    assert_eq!(
-        server.requests().len(),
-        3,
-        "no turn follows the command the breach was seen during"
+    // The guard's poll can see the breach before the turn after the write (two requests) or only
+    // during the sleep (three). No turn follows either.
+    let requests = server.requests().len();
+    assert!(
+        matches!(requests, 2 | 3),
+        "no turn follows the command the breach was seen during: {requests} requests"
     );
 }
 

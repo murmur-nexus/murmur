@@ -36,6 +36,9 @@ fail-fast = false
 # A test that fails and then passes is reported FLAKY and does not fail the run; one that fails
 # all three attempts does. The JUnit report records every attempt.
 retries = 2
+# Most of a test's time is a wait (a deadline, a grace period, a sweep, a reply), so more threads
+# than CPUs overlap the waits: 8 on a CI runner with 4 vCPUs.
+test-threads = 8
 # Flagged SLOW after each minute, terminated after five. The slowest test,
 # `formation_launch::the_entry_members_end_or_the_launchers_signal_ends_the_formation`, takes under
 # three minutes even with unoptimized dependencies on a loaded host. Keep the limit above
