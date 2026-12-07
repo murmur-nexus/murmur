@@ -3041,8 +3041,10 @@ the same terms. Omit the key to deliver no variable.
 - Under `inference.transport: http` each entry is also the tool name the driver sends to the
   provider, so it must match `^[a-zA-Z0-9_-]{1,128}$`: `ld.bfd` and `g++` do not. A capsule with
   such an entry is refused with [`E-CAP-023`](diagnostics.md#e-cap-023) before any request; entries
-  are not renamed. The rule does not apply under `transport: process`, where the harness talks to the
-  provider itself.
+  are not renamed. The rule does not apply when
+  [`code_mode.tools_visible: false`](#code-mode), since the model is then offered only the code mode
+  tool and not the shell tools, nor under `transport: process`, where the runtime serves the names
+  to the harness and the harness decides what the provider sees.
 - The tool's `command` argument carries the arguments alone — the runtime supplies the binary. A
   shell interpreter (`bash`, `sh`, `zsh`, `fish`, `dash`, `ksh`) is the exception: its `command` is
   a whole shell line, run as the interpreter's `-c` argument.
@@ -3650,7 +3652,7 @@ code_mode:
 |---|---|---:|---|
 | `code_mode.repl` | string | yes | The full `<scope>/<name>` of one `artifacts` entry, exactly as that entry's `name`. The entry is declared with `runtime: tool`, and its installed package's own `murmur.yaml` declares `runtime: tool` (or the older `wasm` spelling, or no `runtime:`). It is the one artifact [`murmur:bus`](wit-interfaces.md#bus) is linked into, through which its programs call the capsule's other tools; any other artifact importing `murmur:bus` is refused with [`E-CAP-022`](diagnostics.md#e-cap-022). |
 | `code_mode.detach_after_secs` | integer ≥ 0 | no | Default: not set — a call runs until it returns. Seconds a call from the model runs before it moves to the background under a work id. While it is set, the [`background-command`](runtime-provided-tools.md#background-command) tool is offered. |
-| `code_mode.tools_visible` | boolean | no | Default: `true`. With `false`, the model is offered the code mode tool alone, and `background-command` beside it when `detach_after_secs` is set. Every other tool stays callable. |
+| `code_mode.tools_visible` | boolean | no | Default: `true`. With `false`, the model is offered the code mode tool alone, and `background-command` beside it when `detach_after_secs` is set. Every other tool stays callable. A `shell.allow` name the provider would refuse is then not sent, so [`E-CAP-023`](diagnostics.md#e-cap-023) does not apply. |
 
 A capsule without the block gives every call a fresh instance, offers the tool array it would
 offer anyway, and writes no code mode record. A script capsule

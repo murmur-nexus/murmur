@@ -461,6 +461,7 @@ pub(crate) fn run_run(
             .as_ref()
             .map(|inference| inference.transport.as_str()),
         &capability_policy.shell_allow,
+        runtime_manifest.code_mode.as_ref(),
     )
     .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
 

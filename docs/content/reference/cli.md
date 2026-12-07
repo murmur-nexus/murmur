@@ -1413,7 +1413,7 @@ saying that `mur run` will refuse the capsule:
 | Code | Finding | `Fix:` |
 |---|---|---|
 | [`E-CAP-016`](diagnostics.md#e-cap-016) | A `capabilities.env.allow` entry the credential backstop strips | Remove the named entries from `capabilities.env.allow` |
-| [`E-CAP-023`](diagnostics.md#e-cap-023) | A `capabilities.shell.allow` entry of an `inference.transport: http` capsule that a provider refuses as a tool name | Remove the named entries from `capabilities.shell.allow`, or run the capsule under `inference.transport: process` |
+| [`E-CAP-023`](diagnostics.md#e-cap-023) | A `capabilities.shell.allow` entry of an `inference.transport: http` capsule that a provider refuses as a tool name | Remove the named entries from `capabilities.shell.allow`, set `code_mode.tools_visible: false`, or run the capsule under `inference.transport: process` |
 | [`E-RUN-059`](diagnostics.md#e-run-059) | `containment: unconfined` in `~/.murmur/config.yaml` with a declared containment floor | Remove the declared floor to run unconfined, or pass `--containment <class>` to run contained |
 | [`E-RUN-063`](diagnostics.md#e-run-063) | `containment: unconfined` in `~/.murmur/config.yaml` while `mur doctor` runs as root | Run `mur` as a normal user, or pass `--containment <class>` to run contained |
 | [`E-CAP-004`](diagnostics.md#e-cap-004) | `capabilities.shell.staged_runtime` without an effective `sealed` floor | Set `capabilities.containment: sealed`, set `containment: sealed` in `.murmur/config.yaml`, or pass `--containment sealed` |

@@ -1,7 +1,9 @@
 //! A `capabilities.shell.allow` name a provider refuses as an API tool name (`E-CAP-023`): under
 //! `inference.transport: http` each entry is sent as a tool name, so `mur doctor` reports one
-//! outside `^[a-zA-Z0-9_-]{1,128}$` and `mur run` refuses it before any request. A
-//! `ScriptedServer` stands in for the provider; nothing here reaches a network.
+//! outside `^[a-zA-Z0-9_-]{1,128}$` and `mur run` refuses it before any request. With
+//! `code_mode.tools_visible: false` the model is offered only the code mode tool, so no entry is
+//! sent and none is checked. A `ScriptedServer` stands in for the provider; nothing here reaches a
+//! network.
 
 mod common;
 
@@ -18,6 +20,8 @@ use common::ScriptedServer;
 
 const DRIVER_ANTHROPIC_NAME: &str = "local/murmur-driver-anthropic";
 const DRIVER_ANTHROPIC_VERSION: &str = "0.1.4";
+const COUNTER_NAME: &str = "local/counter-tool";
+const COUNTER_VERSION: &str = "0.1.0";
 const PROCESS_DRIVER: &str = "local/fixture-process-driver";
 const PROCESS_DRIVER_VERSION: &str = "0.1.0";
 const PATTERN: &str = "^[a-zA-Z0-9_-]{1,128}$";
@@ -51,19 +55,38 @@ impl Project {
     /// An http capsule on the fixture anthropic driver, installed into the project, pointed at the
     /// stand-in scripted with `responses`, with `shell_allow` as `capabilities.shell.allow`.
     fn http(shell_allow: &[&str], responses: Vec<String>) -> Self {
+        Self::http_with_code_mode(shell_allow, responses, None)
+    }
+
+    /// [`Project::http`], plus `counter-tool` installed and declared as the `code_mode.repl` with
+    /// `tools_visible` as given, when `tools_visible` is `Some`.
+    fn http_with_code_mode(
+        shell_allow: &[&str],
+        responses: Vec<String>,
+        tools_visible: Option<bool>,
+    ) -> Self {
         let (home, project, dir, workdir) = Self::temp();
         let artifacts = TempDir::new().unwrap();
         let server = ScriptedServer::start(responses);
         let endpoint = &server.endpoint;
+        let (repl_artifact, code_mode) = match tools_visible {
+            Some(tools_visible) => (
+                format!(
+                    "  - name: {COUNTER_NAME}\n    version: {COUNTER_VERSION}\n    runtime: tool\n"
+                ),
+                format!("code_mode:\n  repl: {COUNTER_NAME}\n  tools_visible: {tools_visible}\n"),
+            ),
+            None => (String::new(), String::new()),
+        };
         fs::write(
             dir.join("murmur.yaml"),
             format!(
                 "name: provider-tool-names\nversion: 0.1.0\nartifacts:\n  - name: \
                  {DRIVER_ANTHROPIC_NAME}\n    version: {DRIVER_ANTHROPIC_VERSION}\n    runtime: \
                  driver\n    gateway:\n      endpoint: {endpoint}\n      api_key: test-key\n\
-                 capabilities:\n  network:\n    allow:\n      - {endpoint}\n  shell:\n    allow: \
-                 [{}]\ninference:\n  transport: http\n  model: test-model\n  driver:\n    \
-                 artifact: {DRIVER_ANTHROPIC_NAME}\n",
+                 {repl_artifact}capabilities:\n  network:\n    allow:\n      - {endpoint}\n  \
+                 shell:\n    allow: [{}]\n{code_mode}inference:\n  transport: http\n  model: \
+                 test-model\n  driver:\n    artifact: {DRIVER_ANTHROPIC_NAME}\n",
                 shell_allow.join(", ")
             ),
         )
@@ -76,6 +99,21 @@ impl Project {
         );
         common::install_artifact_to_project_with_home(&dir, &home, &driver, &["--no-precompile"])
             .success();
+        if tools_visible.is_some() {
+            let counter = common::create_tool_artifact(
+                artifacts.path(),
+                COUNTER_NAME,
+                COUNTER_VERSION,
+                &common::fixture_path("counter-tool/tool/counter-tool.wasm"),
+            );
+            common::install_artifact_to_project_with_home(
+                &dir,
+                &home,
+                &counter,
+                &["--no-precompile"],
+            )
+            .success();
+        }
         Self {
             home,
             _artifacts: artifacts,
@@ -284,12 +322,13 @@ fn doctor_reports_every_shell_name_a_provider_refuses() {
         "{text}"
     );
     assert!(
-        text.contains("`mur run` will refuse this capsule: the http driver sends each"),
+        text.contains("`mur run` will refuse this capsule: the http driver sends each of"),
         "{text}"
     );
     assert!(
         text.lines().any(|line| line.contains("Fix:")
             && line.contains("capabilities.shell.allow")
+            && line.contains("code_mode.tools_visible: false")
             && line.contains("ld.bfd")),
         "{text}"
     );
@@ -399,4 +438,62 @@ fn matching_shell_names_are_not_refused_and_launch() {
     assert!(tools.contains(&"bash"), "{tools:?}");
     // A launch that is not refused leaves a trace where the refusal test looks for none.
     assert!(!traces_under(project.home.path()).is_empty());
+}
+
+/// With `code_mode.tools_visible: false` the http tool array holds only the code mode tool, so
+/// dotted `shell.allow` names never reach the provider: no surface refuses them, and a launch
+/// offers `counter-tool` alone. With the tools visible, the same names are refused again.
+#[test]
+fn code_mode_without_visible_tools_is_not_checked() {
+    let shell_allow = ["bash", "ld.bfd", "ld.lld"];
+    let project =
+        Project::http_with_code_mode(&shell_allow, vec![one_turn_response()], Some(false));
+
+    let output = project.doctor(true);
+    let report = common::json_document(&output);
+    assert!(
+        findings_with_code(&report, "E-CAP-023").is_empty(),
+        "{report:#}"
+    );
+    assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
+
+    let output = project.run(&["--explain-scope"]);
+    assert!(output.status.success(), "{}", all(&output));
+    assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
+    assert!(project.server.requests().is_empty());
+
+    if !capsule_runtime::skip_without_egress_namespace(
+        "code_mode_without_visible_tools_is_not_checked",
+    ) {
+        let output = project.launch();
+        assert!(output.status.success(), "{}", all(&output));
+        assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
+        let requests = project.server.requests();
+        assert_eq!(requests.len(), 1, "{}", all(&output));
+        let tools: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .expect("the request offers tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(tools, ["counter-tool"]);
+    }
+
+    let project = Project::http_with_code_mode(&shell_allow, Vec::new(), Some(true));
+    let finding = the_e_cap_023_finding(&project);
+    let message = finding["message"].as_str().unwrap();
+    for part in [
+        "capabilities.shell.allow[1] 'ld.bfd'",
+        "capabilities.shell.allow[2] 'ld.lld'",
+    ] {
+        assert!(message.contains(part), "{part:?} missing from: {message}");
+    }
+    let output = project.launch();
+    assert!(!output.status.success(), "{}", all(&output));
+    assert!(
+        all(&output).contains(&format!("error[E-CAP-023]: {message}")),
+        "{}",
+        all(&output)
+    );
+    assert!(project.server.requests().is_empty());
 }

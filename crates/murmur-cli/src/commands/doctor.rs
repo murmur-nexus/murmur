@@ -2853,6 +2853,7 @@ fn check_project(
             .as_ref()
             .map(|inference| inference.transport.as_str()),
         &capability_policy_from_runtime_manifest(&runtime_manifest).shell_allow,
+        runtime_manifest.code_mode.as_ref(),
     ) {
         let names = match &error {
             capsule_runtime::RuntimeError::ProviderToolNameRefused { entries, .. } => entries
@@ -2868,13 +2869,15 @@ fn check_project(
             PredictedRefusal {
                 code: E_CAP_023,
                 message: error.to_string(),
-                consequence: "`mur run` will refuse this capsule: the http driver sends each \
-                              capabilities.shell.allow entry as a tool name, and the provider \
-                              refuses the first request that carries one of these."
+                consequence: "`mur run` will refuse this capsule: the http driver sends each of \
+                              these capabilities.shell.allow entries as a tool name, and the \
+                              provider refuses the first request that carries one."
                     .to_string(),
                 fix: format!(
-                    "remove {names} from capabilities.shell.allow, or run the capsule under \
-                     inference.transport: process; murmur does not rename shell tools"
+                    "remove {names} from capabilities.shell.allow, set code_mode.tools_visible: \
+                     false so the model is offered only the code mode tool and these names are \
+                     never sent, or run the capsule under inference.transport: process; murmur \
+                     does not rename shell tools"
                 ),
             },
         );

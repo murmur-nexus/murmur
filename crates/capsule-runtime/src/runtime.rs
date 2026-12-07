@@ -2944,6 +2944,7 @@ pub fn stage_session(
             .as_ref()
             .map(|inference| inference.transport.as_str()),
         &request.capability_policy.shell_allow,
+        request.code_mode.as_ref(),
     )?;
     // Resolved here for the same reason `state_stores` above is: a malformed `config:` block
     // refuses the launch before any registry pull, workdir creation or component instantiation,
@@ -18121,6 +18122,37 @@ mod tests {
             .contains("capabilities.shell.allow[1] 'ld.bfd'"));
         assert!(!project.path().join("workdir").exists());
         assert_eq!(fs::read_dir(empty_store.path()).unwrap().count(), 0);
+    }
+
+    /// With `code_mode.tools_visible: false` the http tool array holds only the code mode tool,
+    /// so a dotted `shell.allow` name never reaches the provider and staging does not refuse it.
+    /// Staging gets past the check and refuses later: in-process staging has no guest workers to
+    /// run code mode in.
+    #[test]
+    fn stage_session_provider_tool_name_skips_names_code_mode_does_not_offer() {
+        let project = tempfile::tempdir().unwrap();
+        let empty_store = tempfile::tempdir().unwrap();
+        let mut request = tool_name_stage_request(project.path(), &["local/counter-tool"]);
+        request.inference = Some(inference_without_prompt());
+        request.capability_policy.shell_allow = vec!["bash".to_string(), "ld.bfd".to_string()];
+        request.code_mode = Some(murmur_artifact::CodeModeConfig {
+            repl: "local/counter-tool".to_string(),
+            detach_after_secs: None,
+            tools_visible: false,
+        });
+
+        let error = match stage_session(
+            Arc::new(murmur_artifact::LocalRegistry::new(empty_store.path())),
+            request,
+        ) {
+            Ok(_) => panic!("in-process staging cannot run code mode"),
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(error, RuntimeError::CodeModeWithoutGuestWorkers),
+            "a name code mode does not offer must not be refused: {error:?}"
+        );
     }
 
     /// A reserved name is refused on the bare part, whatever the scope.
