@@ -276,6 +276,7 @@ default-filter = """
     | binary_id(murmur-cli::process_subscription_e2e)
     | binary_id(murmur-cli::protected_paths)
     | binary_id(murmur-cli::provider_tool)
+    | binary_id(murmur-cli::provider_tool_names)
     | binary_id(murmur-cli::ps_stop)
     | binary_id(murmur-cli::recipe)
     | binary_id(murmur-cli::record_check)
