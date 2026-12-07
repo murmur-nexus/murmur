@@ -5,7 +5,7 @@
 //! doors, real HTTP between members — against a scripted model per member on loopback. No
 //! provider key is used.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

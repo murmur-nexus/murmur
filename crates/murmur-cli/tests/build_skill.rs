@@ -1,8 +1,7 @@
 //! `mur build <folder>` on an Agent Skills folder: a folder named for the skill holding `SKILL.md`,
 //! whose front block alone names, describes and versions the artifact.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

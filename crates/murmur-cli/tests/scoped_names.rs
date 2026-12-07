@@ -5,8 +5,7 @@
 //! source runs with `MUR_GITHUB_API_BASE` pointing at a listener that never accepts, so a lookup
 //! shows up as a completed connection in its backlog.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

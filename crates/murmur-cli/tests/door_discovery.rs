@@ -5,8 +5,7 @@
 //! and then asks the door every method the card lists — and one it does not — so an advertisement
 //! that drifts from dispatch fails here rather than in a consumer.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,

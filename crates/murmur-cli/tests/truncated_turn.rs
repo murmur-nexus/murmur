@@ -6,8 +6,7 @@
 //! makes an HTTP call. `mur` runs as a subprocess rather than through `launch_session`, because
 //! the `W-RUN-001` warning is a property of the session's stderr.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

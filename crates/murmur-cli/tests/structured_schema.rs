@@ -7,8 +7,7 @@
 //! would arrive as prose for the model to decode. A delegating parent obeys the same contract:
 //! `plan::capsule_task_text` refuses a capsule step whose input is anything but task text.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

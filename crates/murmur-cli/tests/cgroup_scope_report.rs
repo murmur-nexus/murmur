@@ -9,8 +9,7 @@
 //! the delegated controllers are there and only the read-only mount refuses. A host where the
 //! construction cannot be built prints `[SKIP-HOST]` and the case returns.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

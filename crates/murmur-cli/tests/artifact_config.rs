@@ -6,8 +6,7 @@
 //! in-process assertion about a `WasiCtx` cannot tell you what a tool's `std::env::var` actually
 //! returns, and that resolution is the mechanism.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

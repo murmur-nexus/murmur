@@ -9,8 +9,7 @@
 //! provider, because the properties are what reaches the provider, what `session_start` records,
 //! what stderr says and what `mur doctor` reports.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::PathBuf};
 

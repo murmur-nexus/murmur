@@ -6,8 +6,7 @@
 //! a scripted inference driver. No container, no network, no `murmur-artifacts` checkout, and
 //! nothing `#[ignore]`d.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

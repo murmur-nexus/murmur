@@ -11,8 +11,7 @@
 //! launch needs no delegated cgroup scope and runs on any host. The one case that does declare a
 //! shell binary carries the usual host-support gate.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,

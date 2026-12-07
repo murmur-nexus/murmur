@@ -3,8 +3,7 @@
 //! cannot read as this member's credentials refuses the launch with `E-RUN-046` before a session
 //! exists, naming the problem without quoting the line.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd};

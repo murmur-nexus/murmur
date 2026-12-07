@@ -6,8 +6,7 @@
 //! assertion is about bytes that crossed a socket: the request head and body the upstream saw,
 //! and the streamed body the driver read back.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

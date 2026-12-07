@@ -2,8 +2,7 @@
 //! `A2A-Version` on every JSON-RPC method it serves, answers the v1.0 method names only, serves
 //! the v1.0 extended card, and answers its errors from the A2A table with a `google.rpc.ErrorInfo`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

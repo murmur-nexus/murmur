@@ -6,8 +6,7 @@
 //! Driven through the real `mur` binary against recording upstreams on loopback, so every
 //! assertion is about bytes that crossed a socket or a file the session wrote.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeMap,

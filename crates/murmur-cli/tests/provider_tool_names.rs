@@ -5,7 +5,7 @@
 //! sent and none is checked. A `ScriptedServer` stands in for the provider; nothing here reaches a
 //! network.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

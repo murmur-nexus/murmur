@@ -7,8 +7,7 @@
 //! that. The hook components are hand-authored WAT compiled in-test, so nothing here depends on a
 //! `murmur-artifacts` checkout and no case is `#[ignore]`d.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

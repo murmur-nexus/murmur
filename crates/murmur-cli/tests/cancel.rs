@@ -4,8 +4,7 @@
 //! provider, because the property under test is what the runtime stops doing: the acceptance
 //! measurement is what the provider was asked for after the cancel, not what a command printed.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,
@@ -15,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -42,22 +41,6 @@ const INPUT_TOOL_NAME: &str = "request-input-tool";
 /// The tool's full name once installed from its `.mur.zip` file.
 const INPUT_TOOL_ARTIFACT: &str = "local/request-input-tool";
 const INPUT_TOOL_VERSION: &str = "0.1.0";
-
-/// A scratch `$HOME` for this whole test binary.
-///
-/// A launch staged in-process resolves the conversation record against the test process's own
-/// `$HOME`, so without this the record cases would write into the developer's home. Set once,
-/// never per test: `set_var` is process-global and every sibling test reads it.
-fn scratch_home() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("a scratch home");
-        let path = dir.path().to_path_buf();
-        std::mem::forget(dir);
-        std::env::set_var("HOME", &path);
-        path
-    })
-}
 
 // ── Scripted provider responses ───────────────────────────────────────────────
 
@@ -93,7 +76,7 @@ fn tool_call_response(id: &str, tool_use_id: &str, name: &str, input: Value) -> 
 /// A capsule that talks to `endpoint` through the fixture driver, with `extra` spliced into its
 /// manifest — the capability, artifact and context blocks each case needs.
 fn setup_project(endpoint: &str, name: &str, extra: &str) -> (TempDir, PathBuf) {
-    scratch_home();
+    common::process_home();
     let home = tempfile::tempdir().unwrap();
     let artifacts = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -1337,7 +1320,7 @@ fn the_record_shows_the_cancelled_turn() {
         Duration::from_secs(30),
     );
 
-    let record = scratch_home()
+    let record = common::process_home()
         .join(".murmur/conversations")
         .join(record_store)
         .join(context_id)

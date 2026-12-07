@@ -3,8 +3,7 @@
 //! naming where that command reads or writes, and a `registry:` block in a `murmur.yaml` is
 //! refused by every command that reads one.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::Path};
 

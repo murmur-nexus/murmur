@@ -8,8 +8,7 @@
 //! Every stream is read through `common::stream`, so each event is also checked against the A2A
 //! v1.0 proto by the wire recorder.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

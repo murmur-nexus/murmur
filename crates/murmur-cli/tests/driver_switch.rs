@@ -7,8 +7,7 @@
 //! fixture driver, so every assertion is about bytes that crossed a socket or a file a process
 //! wrote.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

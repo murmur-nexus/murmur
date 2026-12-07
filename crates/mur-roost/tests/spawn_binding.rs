@@ -11,8 +11,7 @@
 //! approval's binding to the session that earned it is checked against the job store rather than
 //! against a second token.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use capsule_runtime::SPAWN_APPROVAL_HEADER;
 use common::{Daemon, IDENTITY_REFUSAL};

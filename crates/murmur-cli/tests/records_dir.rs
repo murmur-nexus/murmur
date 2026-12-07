@@ -8,8 +8,7 @@
 //! binary. Every `scoped` and `sealed` case runs on this host or prints a
 //! `[SKIP-HOST]` line saying why it cannot.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

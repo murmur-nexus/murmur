@@ -1,7 +1,6 @@
 //! Integration tests for input-required task state.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

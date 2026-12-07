@@ -10,8 +10,7 @@
 //! folder, the side effect these tests look for. What runs is real: the staged session, the
 //! tools, the door, the stream, the conversation record and the trace.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

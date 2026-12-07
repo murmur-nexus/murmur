@@ -7,8 +7,7 @@
 //! fixture and a scripted provider, and the env-echo script capsule, because the properties are
 //! what the process leaves on disk, its exit code and its `status:` line.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeSet,

@@ -7,8 +7,7 @@
 //! anthropic driver reaches an in-test upstream, with one WASM tool and one skill.
 #![cfg(feature = "beta-mur-deploy")]
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

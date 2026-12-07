@@ -1,8 +1,7 @@
 //! `mur precompile` stores the compiled form of every WASM artifact file it is given, reports
 //! each file in argument order, and a later launch loads what it stored.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

@@ -9,7 +9,7 @@
 //! launcher ends — its own `SIGKILL` included — every member reads EOF, writes `formation_ended`
 //! and winds down.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -2370,8 +2370,8 @@ fn children_cpu_seconds() -> f64 {
 }
 
 /// An entry member and three peers, measured end to end: run with
-/// `cargo test --release -p murmur-cli --test formation_launch -- --ignored --nocapture
-/// four_member_formation_cost`.
+/// `cargo test --release -p murmur-cli --features beta-all --test in_process_a_l -- --ignored
+/// --nocapture formation_launch::four_member_formation_cost`.
 #[test]
 #[ignore]
 fn four_member_formation_cost() {

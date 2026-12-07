@@ -6,8 +6,7 @@
 //! writes `hooks/eval.jsonl`. What runs is real: the `mur` binary, its staging, the kernel tier
 //! this host reaches, and the host key it creates under a scratch `HOME`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

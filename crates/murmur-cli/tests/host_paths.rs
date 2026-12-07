@@ -5,8 +5,7 @@
 //! under `/tmp`: a host path may not lie under `/tmp`, which a composed root and the private `/tmp`
 //! replace.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

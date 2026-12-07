@@ -6,8 +6,7 @@
 //! an ordinal means anything: each case gets its own scratch `HOME`, so `@1` in one case never
 //! counts another case's capsule.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

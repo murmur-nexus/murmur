@@ -5,8 +5,7 @@
 //! artifacts in a real registry and real MAC'd approvals. No case inspects a counter directly;
 //! each asserts the response a caller receives.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};

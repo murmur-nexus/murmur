@@ -4,9 +4,6 @@
 //! can read, before launching anything, whether the protection they declared is enforced or
 //! advisory — and whether the two surfaces say it in one voice.
 
-#[path = "common/mod.rs"]
-mod common;
-
 use std::{fs, path::Path};
 
 use assert_cmd::Command;

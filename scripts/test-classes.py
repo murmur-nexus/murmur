@@ -24,7 +24,8 @@ and the nextest configurations the list covers are in .config/test-classes.toml.
 
 Exit codes:
   0  ok
-  1  a finding: a test unclassified or in two classes, drift under --strict, an audit problem
+  1  a finding: a test unclassified or in two classes, a test file no test binary compiles,
+     drift under --strict, an audit problem
   2  unusable input: a missing or malformed TOML, TSV or JUnit file, nextest failing, an
      unknown class or kind
 
@@ -49,6 +50,9 @@ ROOT = Path(__file__).resolve().parent.parent
 NEXTEST_CONFIG = ROOT / ".config" / "nextest.toml"
 RULES = ROOT / ".config" / "test-classes.toml"
 LIST = ROOT / ".config" / "test-classes.tsv"
+# The source tree `check` looks for orphan test files in and `scan` reads; tests point it at a
+# scratch tree.
+WORKSPACE = ROOT
 
 RULES_FORMAT = "murmur.test-class-rules/1"
 LIST_FORMAT = "murmur.test-classes/1"
@@ -425,6 +429,7 @@ def command_generate(args) -> int:
 def command_check(args) -> int:
     rules = load_rules()
     rows, findings = compute(rules)
+    findings = orphan_findings() + findings
     listed = read_tsv()
     # A test without exactly one class is already a finding; it is not drift as well.
     undecided = {key for key, row in rows.items() if not row["class"]}
@@ -659,12 +664,81 @@ def propose(markers: list[tuple[str, str]]) -> str:
 
 def crate_dirs() -> dict[str, Path]:
     """Workspace members with their package names, from Cargo.toml's [workspace] members."""
-    workspace = read_toml(ROOT / "Cargo.toml").get("workspace", {}).get("members", [])
+    workspace = read_toml(WORKSPACE / "Cargo.toml").get("workspace", {}).get("members", [])
     crates = {}
     for member in workspace:
-        manifest = read_toml(ROOT / member / "Cargo.toml")
-        crates[manifest["package"]["name"]] = ROOT / member
+        manifest = read_toml(WORKSPACE / member / "Cargo.toml")
+        crates[manifest["package"]["name"]] = WORKSPACE / member
     return crates
+
+
+# A merged binary's `tests/<binary>/main.rs` declares each member file as
+# `#[path = "../<file>.rs"] mod <file>;`.
+MEMBER_DECL = re.compile(r'#\[path\s*=\s*"\.\./([A-Za-z0-9_]+)\.rs"\]\s*(?:pub(?:\(crate\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;')
+COMMON_USE = re.compile(r"\bmod\s+common\b|\buse\s+crate::common\b")
+
+
+def test_targets(directory: Path) -> list[tuple[str, Path]]:
+    """A crate's integration-test targets as Cargo builds them: (binary name, root source file).
+
+    With `autotests = false` only the `[[test]]` sections; otherwise also every `tests/*.rs` and
+    `tests/<name>/main.rs` Cargo discovers on its own.
+    """
+    manifest = read_toml(directory / "Cargo.toml")
+    targets = {}
+    tests_dir = directory / "tests"
+    if manifest.get("package", {}).get("autotests", True) and tests_dir.is_dir():
+        for path in sorted(tests_dir.glob("*.rs")):
+            targets[path.stem] = path
+        for path in sorted(tests_dir.glob("*/main.rs")):
+            targets[path.parent.name] = path
+    for entry in manifest.get("test", []):
+        name = entry["name"]
+        targets[name] = directory / entry.get("path", f"tests/{name}.rs")
+    return sorted(targets.items())
+
+
+def merged_members(main_rs: Path) -> list[tuple[str, Path]]:
+    """The member files a merged binary's `main.rs` declares: (module name, source file)."""
+    text = strip_comments(main_rs.read_text(encoding="utf-8"))
+    return [(module, main_rs.parent.parent / f"{stem}.rs") for stem, module in MEMBER_DECL.findall(text)]
+
+
+def test_files(package: str, directory: Path) -> list[dict]:
+    """Every source file of a crate's integration-test targets, one entry per file.
+
+    A target rooted at `tests/<file>.rs` is binary `<package>::<file>`; a merged binary rooted at
+    `tests/<binary>/main.rs` contributes one entry per member, `module` naming the member's module.
+    """
+    files = []
+    for name, root in test_targets(directory):
+        if root.name == "main.rs" and root.parent.parent == directory / "tests":
+            for module, path in merged_members(root):
+                files.append({"binary_id": f"{package}::{name}", "module": module, "path": path})
+        else:
+            files.append({"binary_id": f"{package}::{name}", "path": root})
+    return files
+
+
+def orphan_findings() -> list[str]:
+    """A finding for each `tests/*.rs` that no integration-test target of its crate compiles."""
+    findings = []
+    for package, directory in sorted(crate_dirs().items()):
+        tests_dir = directory / "tests"
+        if not tests_dir.is_dir():
+            continue
+        compiled = {entry["path"].resolve() for entry in test_files(package, directory)}
+        for path in sorted(tests_dir.glob("*.rs")):
+            if path.resolve() in compiled:
+                continue
+            relative = path.relative_to(WORKSPACE)
+            manifest = (directory / "Cargo.toml").relative_to(WORKSPACE)
+            findings.append(
+                f"orphan: {relative} is compiled by no test binary of {package}, so none of its tests "
+                f"run; declare it in a merged binary's tests/<binary>/main.rs as "
+                f'`#[path = "../{path.name}"] mod {path.stem};`, or give it a [[test]] target in {manifest}'
+            )
+    return findings
 
 
 def scan() -> list[dict]:
@@ -674,17 +748,19 @@ def scan() -> list[dict]:
         common = sorted((tests_dir / "common").glob("*.rs")) if (tests_dir / "common").is_dir() else []
         common_text = [path.read_text(encoding="utf-8") for path in common]
         helpers = helper_facts(common_text)
-        for path in sorted(tests_dir.glob("*.rs")) if tests_dir.is_dir() else []:
+        for entry in test_files(package, directory) if tests_dir.is_dir() else []:
+            path = entry["path"]
             source = strip_comments(path.read_text(encoding="utf-8"))
-            uses_common = bool(re.search(r"\bmod\s+common\b", source))
+            uses_common = bool(COMMON_USE.search(source))
             own = markers_in(source)
             called = sorted(called_names(source) & helpers.keys()) if uses_common else []
             through = sorted({m for name in called for m in helpers[name]["markers"]} - set(own))
             runs_mur = bool(MUR_RUNS.search(source)) or any(helpers[name]["runs_mur"] for name in called)
             results.append(
                 {
-                    "binary_id": f"{package}::{path.stem}",
-                    "source": str(path.relative_to(ROOT)),
+                    "binary_id": entry["binary_id"],
+                    **({"module": entry["module"]} if "module" in entry else {}),
+                    "source": str(path.relative_to(WORKSPACE)),
                     "markers": sorted({name for _, name in own}),
                     "helper_markers": sorted({name for _, name in through}),
                     "runs_mur": runs_mur,
@@ -720,7 +796,7 @@ def scan() -> list[dict]:
                 {
                     "binary_id": f"{package} (unit)",
                     "module": module or "(crate root)",
-                    "source": str(src.relative_to(ROOT)),
+                    "source": str(src.relative_to(WORKSPACE)),
                     "markers": sorted({name for _, name in found}),
                     "proposed_class": propose(found),
                     "proposed_kind": "unit",
@@ -743,7 +819,7 @@ def command_scan(args) -> int:
         if entry.get("helper_markers"):
             extra = f"  via helpers: {', '.join(entry['helper_markers'])}"
         print(f"{entry['proposed_class']:<9} {entry['proposed_kind']:<11} {where}  [{markers}]{extra}")
-    print("proposed " + " ".join(f"{cls} {per_class[cls]}" for cls in CLASSES) + " (binaries and lib modules)")
+    print("proposed " + " ".join(f"{cls} {per_class[cls]}" for cls in CLASSES) + " (test files and lib modules)")
     return 0
 
 

@@ -4,9 +4,6 @@
 //! Driven through the real binary, as `read_only_scope.rs` is: the claim is that an operator reads
 //! the paths a launch grants before launching anything.
 
-#[path = "common/mod.rs"]
-mod common;
-
 use std::{fs, path::Path};
 
 use assert_cmd::Command;

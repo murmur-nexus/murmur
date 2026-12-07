@@ -14,8 +14,7 @@
 //!
 //! A host where a construction cannot be built prints `[SKIP-HOST]` and the case returns.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

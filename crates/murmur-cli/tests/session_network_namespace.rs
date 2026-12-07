@@ -4,8 +4,7 @@
 //! The model is scripted. What runs is real: the staged session, the kernel-tier sandbox, the
 //! session's namespace and its cgroup scope.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

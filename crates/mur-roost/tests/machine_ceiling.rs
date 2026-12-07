@@ -5,8 +5,7 @@
 //! running, so each case builds that record by registering and deregistering rather than by
 //! setting a counter.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::process::Command;
 

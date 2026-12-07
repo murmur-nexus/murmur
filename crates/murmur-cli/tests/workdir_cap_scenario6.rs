@@ -11,8 +11,7 @@
 //! A run also checks the writer was stopped by the breach, not left to finish: fewer than all 200
 //! files exist when the session ends.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::fs;
 

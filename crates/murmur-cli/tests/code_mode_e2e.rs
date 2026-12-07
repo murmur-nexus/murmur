@@ -9,8 +9,7 @@
 //! The page is read at test time: its manifest becomes the run's, its JavaScript block is one of
 //! the programs run, and its `mur trace show` excerpt is found in the run's own.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

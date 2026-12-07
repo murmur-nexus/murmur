@@ -4,8 +4,7 @@
 //! first launch loads them, and in a project keeps the host facts of the manifest's
 //! `capabilities.shell.allow` binaries, so that launch reports every one kept.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs::{self, FileTimes},

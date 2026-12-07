@@ -6,8 +6,7 @@
 //! registration it cannot complete refuses the launch. A session that declares no spawn capability
 //! has nothing to referee, opens no connection at all, and runs with no daemon anywhere.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::fs;

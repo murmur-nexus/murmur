@@ -6,6 +6,9 @@ license.workspace = true
 description = "Loopback daemon that referees which Murmur capsules may spawn which other capsules."
 repository.workspace = true
 readme.workspace = true
+# Every integration test file is a module of `tests/roost/main.rs`; a file in `tests/` it does
+# not declare is not built, and `scripts/test-classes.py check` fails on it.
+autotests = false
 
 [lib]
 name = "mur_roost"
@@ -14,6 +17,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "mur-roost"
 path = "src/main.rs"
+
+[[test]]
+name = "roost"
+path = "tests/roost/main.rs"
 
 [dependencies]
 capsule-runtime.workspace = true

@@ -5,8 +5,7 @@
 //! are what the provider was sent and what the trace and `out/result.txt` say afterwards. The
 //! cancel case launches in-process, as `cancel.rs` does, so it can reach the capsule's door.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,
@@ -16,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -540,19 +539,6 @@ fn a_task_that_finishes_inside_the_deadlines_termination_still_ends_deadline_rea
 
 // ── S8: a person's cancel ─────────────────────────────────────────────────────
 
-/// A scratch `$HOME` for the in-process launch, set once for this whole binary: `set_var` is
-/// process-global. Every `mur run` case passes its own `HOME`, so none reads this one.
-fn scratch_home() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("a scratch home");
-        let path = dir.path().to_path_buf();
-        std::mem::forget(dir);
-        std::env::set_var("HOME", &path);
-        path
-    })
-}
-
 fn stage_agent(
     home: &TempDir,
     manifest_path: &Path,
@@ -686,7 +672,7 @@ fn wait_for_trace(path: &Path, what: &str, done: impl Fn(&[Value]) -> bool) -> V
 /// and `task_end` agree.
 #[test]
 fn a_person_s_cancel_ends_a_kept_working_task_canceled() {
-    scratch_home();
+    common::process_home();
     let server = common::ScriptedServer::start_answering(50, move |_| {
         std::thread::sleep(Duration::from_secs(3));
         end_turn("an answer")

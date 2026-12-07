@@ -9,8 +9,7 @@
 //! Every capsule is its own `mur run` process, so `mur ps` verifies a real pid and start time and
 //! `mur stop` signals a process this case owns. Each case gets its own scratch `HOME`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

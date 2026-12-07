@@ -7,8 +7,7 @@
 //! declaration does not name fails these tests, which is the whole point: a hand-maintained
 //! exclusion list is what this replaces.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeSet,

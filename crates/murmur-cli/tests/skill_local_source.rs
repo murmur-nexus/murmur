@@ -4,8 +4,7 @@
 //! the standard as `mur build` holds a skill folder, except that `metadata.version` is not read,
 //! and every refusal comes before a workdir exists.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{collections::HashSet, fs, path::Path};
 

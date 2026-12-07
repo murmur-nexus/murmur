@@ -6,8 +6,7 @@
 //! Every case runs a real `launch_session` or a real `mur run`, with a scripted inference
 //! endpoint and a real queue. What ran is read out of the capsule's own `trace.jsonl`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::fs;

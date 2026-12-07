@@ -7,8 +7,7 @@
 //!
 //! Driven through the real `mur` binary against a temp `HOME` local store and a temp project.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

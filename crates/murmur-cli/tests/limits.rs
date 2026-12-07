@@ -6,8 +6,7 @@
 //! these tests fail on the timeout instead of hanging the suite forever — which is exactly
 //! the failure mode epoch interruption exists to remove.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::Path, path::PathBuf, time::Duration};
 

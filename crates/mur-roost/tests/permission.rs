@@ -3,8 +3,7 @@
 //! The daemon holds no capsule runtime: it stages nothing, launches nothing, and takes no host
 //! probe. What a granted request leaves behind is an approval and no other trace of itself.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use common::{Daemon, IDENTITY_REFUSAL};
 

@@ -5,8 +5,7 @@
 //!
 //! Every value is a fake assembled at run time; no source line carries one.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeMap,

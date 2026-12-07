@@ -2,7 +2,7 @@
 //! with its built-at label and whether it fits that level, against a real store under a temporary
 //! `HOME`.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

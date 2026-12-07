@@ -2,7 +2,7 @@
 //! harness` block of a `transport: process` capsule, against real stores in temp directories and
 //! the fixture process driver driving its fake harness.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

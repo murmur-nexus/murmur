@@ -5,8 +5,7 @@
 //! GitHub is a loopback stub reached through `MUR_GITHUB_API_BASE`; the `mur` binary, the stores,
 //! the lock and `mur index` are real.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

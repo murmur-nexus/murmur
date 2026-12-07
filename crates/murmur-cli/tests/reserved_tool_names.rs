@@ -6,8 +6,7 @@
 //! registry rather than from the reserved-name rule, and an operator sent to `mur install` for a
 //! name no registry may serve would be sent nowhere.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::Path};
 

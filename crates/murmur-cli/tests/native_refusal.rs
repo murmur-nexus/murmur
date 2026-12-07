@@ -8,8 +8,7 @@
 //! store an older `mur` left is seeded file by file, the way that `mur` filed a native install.
 //! GitHub is the loopback stub `MockGitHub`, reached through `MUR_GITHUB_API_BASE`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

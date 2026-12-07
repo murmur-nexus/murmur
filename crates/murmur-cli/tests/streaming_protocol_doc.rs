@@ -6,8 +6,7 @@
 //! Every capsule here is its own `mur run` process: `mur watch` is attached to it from outside,
 //! and the lost-connection case needs a process to kill.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeSet,

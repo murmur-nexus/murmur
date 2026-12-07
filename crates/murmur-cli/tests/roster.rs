@@ -3,7 +3,7 @@
 //! Every case drives the `mur` binary with `HOME` pointed at a temp dir, so the global store is
 //! `<home>/.murmur/artifacts` and nothing on the machine running the suite is read.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;

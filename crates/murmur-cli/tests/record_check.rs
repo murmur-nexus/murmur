@@ -6,8 +6,7 @@
 //! scripted provider. The compaction hooks are hand-authored WAT returning exactly the messages
 //! each case names, so a refused replacement is a replacement the test wrote byte for byte.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

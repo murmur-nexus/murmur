@@ -7,8 +7,7 @@
 //!
 //! The GitHub API is a loopback stub reached through `MUR_GITHUB_API_BASE`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::Path, time::Duration};
 

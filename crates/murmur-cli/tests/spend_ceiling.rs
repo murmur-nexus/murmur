@@ -20,7 +20,7 @@ use std::{
     net::TcpStream,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -644,19 +644,6 @@ fn estimates_counted_alongside_the_call_match_those_counted_before_the_send() {
 
 // ── S4: a latched session refuses the next task ───────────────────────────────
 
-/// A scratch `$HOME` for the in-process launches below. Set once for the whole binary: the
-/// subprocess cases above pass their own `HOME` explicitly.
-fn scratch_home() {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("a scratch home");
-        let path = dir.path().to_path_buf();
-        std::mem::forget(dir);
-        std::env::set_var("HOME", &path);
-        path
-    });
-}
-
 fn stage_queue_capsule(home: &TempDir, manifest_path: &Path) -> capsule_runtime::StagedSession {
     let runtime_manifest = load_runtime_manifest(manifest_path).unwrap();
     let mut requested_artifacts = Vec::new();
@@ -828,7 +815,7 @@ fn in_process_project(endpoint: &str, ceiling: u64) -> PathBuf {
 #[test]
 fn latched_session_refuses_the_next_task() {
     println!("S4 latched_session_refuses_the_next_task");
-    scratch_home();
+    common::process_home();
     let home = home_with_driver();
 
     // Control: the same capsule and the same task text, with room for both turns.
@@ -1753,7 +1740,7 @@ fn run_no_demand_task(home: &TempDir, server: &common::ScriptedServer) -> Vec<Va
 /// takes those counts and never builds, maps or counts with the token tables.
 #[test]
 fn a_session_with_no_token_demand_never_touches_the_tables() {
-    scratch_home();
+    common::process_home();
     let home = home_with_driver();
     let reported = [(1_234_u64, 56_u64), (1_301, 7)];
     let server = common::ScriptedServer::start(vec![
@@ -1791,7 +1778,7 @@ fn a_session_with_no_token_demand_never_touches_the_tables() {
 /// call returns, then the tables are loaded to count it, and the lines say `estimate`.
 #[test]
 fn an_uncounted_call_loads_the_tables_on_demand() {
-    scratch_home();
+    common::process_home();
     let home = home_with_driver();
     let mut responses = two_turns().into_iter();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
