@@ -452,22 +452,10 @@ pub(crate) fn run_run(
     // emitter so a refused manifest prints no grant warning about names it cannot hold.
     capsule_runtime::check_env_allow_reaches_guests(&capability_policy)
         .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
-    // Same checker and same label as `stage_session`, so `--explain-scope` refuses a `shell.allow`
-    // name the provider would refuse as a tool name, and `mur doctor` words it identically. The
-    // default `--manifest` is `./murmur.yaml`; collecting the components drops that `.`, so the
-    // label is the path `mur doctor` names from the project directory.
-    let manifest_label = match installed_capsule {
-        Some((name, version)) => {
-            format!("{name}@{version}!/{}", murmur_artifact::MANIFEST_FILENAME)
-        }
-        None => manifest_path
-            .components()
-            .collect::<PathBuf>()
-            .display()
-            .to_string(),
-    };
+    // Same checker and same label as `stage_session`, so `--explain-scope` refuses what a launch
+    // refuses, in the words `mur doctor` uses.
     capsule_runtime::tool_names::check_provider_tool_names(
-        &manifest_label,
+        &capsule_runtime::manifest_files::capsule_manifest_label(installed_capsule, &manifest_path),
         runtime_manifest
             .inference
             .as_ref()

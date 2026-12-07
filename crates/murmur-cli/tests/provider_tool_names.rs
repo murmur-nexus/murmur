@@ -101,7 +101,7 @@ impl Project {
             "",
         );
         common::publish_local(&home, &artifact).success();
-        let harness = fake_harness(bin.path());
+        let harness = common::write_fake_harness(&bin.path().join("fixture-cli"), "");
         fs::write(
             dir.join("murmur.yaml"),
             format!(
@@ -148,17 +148,10 @@ impl Project {
 
     /// `mur run --manifest <project>/murmur.yaml` with `args` after it, from the project directory.
     fn run(&self, args: &[&str]) -> Output {
-        Command::cargo_bin("mur")
-            .unwrap()
-            .env("HOME", self.home.path())
-            .env("FIXTURE_HARNESS_PROFILE", "happy")
-            .env_remove("MURMUR_ROOST_URL")
-            .current_dir(&self.dir)
-            .timeout(Duration::from_secs(300))
-            .args(["run", "--manifest", self.manifest().to_str().unwrap()])
-            .args(args)
-            .output()
-            .unwrap()
+        let manifest = self.manifest();
+        let mut all = vec!["--manifest", manifest.to_str().unwrap()];
+        all.extend_from_slice(args);
+        self.run_without_manifest(&all)
     }
 
     /// `mur run` with `args` and no `--manifest`, from the project directory, so it reads the
@@ -167,6 +160,7 @@ impl Project {
         Command::cargo_bin("mur")
             .unwrap()
             .env("HOME", self.home.path())
+            .env("FIXTURE_HARNESS_PROFILE", "happy")
             .env_remove("MURMUR_ROOST_URL")
             .current_dir(&self.dir)
             .timeout(Duration::from_secs(300))
@@ -187,15 +181,6 @@ impl Project {
     }
 }
 
-/// A copy of the fixture's fake harness in `dir`, mode 0755.
-fn fake_harness(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("fixture-cli");
-    fs::copy(common::fixture_path("process-driver/fake-harness"), &path).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
-
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -207,26 +192,6 @@ fn stderr(output: &Output) -> String {
 /// Both streams, for asserting what a run printed wherever it printed it.
 fn all(output: &Output) -> String {
     format!("{}{}", stdout(output), stderr(output))
-}
-
-/// The one JSON value stdout holds, failing when it holds anything else.
-fn document(output: &Output) -> Value {
-    let text = stdout(output);
-    let mut values = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
-    let value = values
-        .next()
-        .unwrap_or_else(|| {
-            panic!(
-                "stdout holds no JSON value:\n{text}\nstderr:\n{}",
-                stderr(output)
-            )
-        })
-        .unwrap_or_else(|error| panic!("stdout is not JSON ({error}):\n{text}"));
-    assert!(
-        values.next().is_none(),
-        "stdout holds more than one value:\n{text}"
-    );
-    value
 }
 
 /// The findings of `report` carrying `code`.
@@ -263,7 +228,7 @@ fn traces_under(dir: &Path) -> Vec<PathBuf> {
 /// finding meets, and the document's own verdict.
 fn the_e_cap_023_finding(project: &Project) -> Value {
     let output = project.doctor(true);
-    let report = document(&output);
+    let report = common::json_document(&output);
     let found = findings_with_code(&report, "E-CAP-023");
     assert_eq!(found.len(), 1, "{report:#}");
     let finding = found[0].clone();
@@ -289,7 +254,7 @@ fn one_turn_response() -> String {
     .to_string()
 }
 
-/// S1: `mur doctor` names the manifest, every offending field and name, and refuses; plain
+/// `mur doctor` names the manifest, every offending field and name, and refuses; plain
 /// `mur doctor` says `mur run` will refuse and how to fix it. Doctor sends nothing.
 #[test]
 fn doctor_reports_every_shell_name_a_provider_refuses() {
@@ -331,7 +296,7 @@ fn doctor_reports_every_shell_name_a_provider_refuses() {
     assert!(project.server.requests().is_empty());
 }
 
-/// S2: `mur run` and `mur run --explain-scope` refuse with the doctor finding's message, before
+/// `mur run` and `mur run --explain-scope` refuse with the doctor finding's message, before
 /// any request and before any session record exists.
 #[test]
 fn run_refuses_a_dotted_shell_name_before_the_first_request() {
@@ -372,13 +337,14 @@ fn run_refuses_a_dotted_shell_name_before_the_first_request() {
     assert_eq!(traces_under(project.workdir.path()), Vec::<PathBuf>::new());
 }
 
-/// S4: a `transport: process` capsule sends no tool names, so the same entry is not refused.
+/// The same entry on a `transport: process` capsule is refused by no surface: doctor, the
+/// pre-flight and staging all let it through.
 #[test]
 fn process_transport_is_not_checked() {
     let project = Project::process(&["bash", "ld.bfd"]);
 
     let output = project.doctor(true);
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert!(
         findings_with_code(&report, "E-CAP-023").is_empty(),
         "{report:#}"
@@ -386,22 +352,31 @@ fn process_transport_is_not_checked() {
     assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
 
     let output = project.run(&["--explain-scope"]);
+    assert!(output.status.success(), "{}", all(&output));
+    assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
+
+    if capsule_runtime::skip_without_egress_namespace("process_transport_is_not_checked") {
+        return;
+    }
+    let output = project.launch();
+    assert!(output.status.success(), "{}", all(&output));
     assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
 }
 
-/// S5: names that all match the pattern are not refused, and an http launch offers its shell tool
+/// Names that all match the pattern are not refused, and an http launch offers its shell tool
 /// to the provider under its own name.
 #[test]
 fn matching_shell_names_are_not_refused_and_launch() {
     let project = Project::http(&["bash", "x86_64-linux-gnu-gcc", "my_tool"], Vec::new());
     let output = project.doctor(true);
-    let report = document(&output);
+    let report = common::json_document(&output);
     assert!(
         findings_with_code(&report, "E-CAP-023").is_empty(),
         "{report:#}"
     );
     assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
     let output = project.run(&["--explain-scope"]);
+    assert!(output.status.success(), "{}", all(&output));
     assert!(!all(&output).contains("E-CAP-023"), "{}", all(&output));
     assert!(project.server.requests().is_empty());
 
@@ -422,4 +397,6 @@ fn matching_shell_names_are_not_refused_and_launch() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert!(tools.contains(&"bash"), "{tools:?}");
+    // A launch that is not refused leaves a trace where the refusal test looks for none.
+    assert!(!traces_under(project.home.path()).is_empty());
 }

@@ -37,7 +37,8 @@ where
     Ok(())
 }
 
-/// The tool-name rule Anthropic and OpenAI both hold an API tool name to, as a regular expression.
+/// Anthropic's rule for an API tool name, as a regular expression. OpenAI accepts the same
+/// characters.
 ///
 /// [`is_provider_tool_name`] is the check; this is the text error messages and docs quote.
 pub const PROVIDER_TOOL_NAME_PATTERN: &str = "^[a-zA-Z0-9_-]{1,128}$";
@@ -67,8 +68,9 @@ pub struct RefusedToolName {
 /// On `inference.transport: http` the runtime writes one synthetic tool per `shell.allow` entry
 /// under the entry's own name, and the driver sends that name to the provider as an API tool name;
 /// a name outside [`PROVIDER_TOOL_NAME_PATTERN`] is answered with HTTP 400 on the first model
-/// call. Any other `transport` (`process`, or `None` for a script capsule) sends no tool names, so
-/// every entry passes. `manifest` labels the manifest in the refusal.
+/// call. Every entry passes under any other `transport`: under `process` the harness talks to the
+/// provider itself, and `None` (a script capsule) has no model. `manifest` labels the manifest in
+/// the refusal.
 ///
 /// Called from `stage_session` and from `mur run`, each ahead of every resolve and right after
 /// [`crate::runtime::check_env_allow_reaches_guests`], and from `mur doctor` as an error.

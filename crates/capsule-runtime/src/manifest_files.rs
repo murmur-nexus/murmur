@@ -39,6 +39,27 @@ const NOT_IN_PACKAGE: &str = "not in the installed package; list it under requir
 /// The reason a relative path with a `..` component fails with under `mur run --capsule`.
 const OUTSIDE_PACKAGE: &str = "names a path outside the installed package";
 
+/// How a refusal names a capsule's own manifest: `<artifact>@<version>!/murmur.yaml` for a capsule
+/// launched by name, given as `installed`, and otherwise `manifest` with its `.` components
+/// dropped. `mur run`'s default `--manifest` is `./murmur.yaml`, and every surface refusing the
+/// same capsule has to print the same path.
+#[must_use]
+pub fn capsule_manifest_label(installed: Option<(&str, &str)>, manifest: &Path) -> String {
+    match installed {
+        Some((artifact, version)) => {
+            format!(
+                "{artifact}@{version}!/{}",
+                murmur_artifact::MANIFEST_FILENAME
+            )
+        }
+        None => manifest
+            .components()
+            .collect::<PathBuf>()
+            .display()
+            .to_string(),
+    }
+}
+
 /// A capsule launched by name: the artifact it resolved to and that artifact's package bytes.
 #[derive(Clone)]
 pub struct InstalledCapsule {
@@ -591,6 +612,19 @@ mod tests {
             Err(RuntimeError::SkillSourceNotStandard { message, hint }) => (message, hint),
             other => panic!("expected SkillSourceNotStandard, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn capsule_manifest_label_names_a_project_path_or_a_package_path() {
+        let label = super::capsule_manifest_label;
+        assert_eq!(label(None, Path::new("/p/./murmur.yaml")), "/p/murmur.yaml");
+        assert_eq!(
+            label(
+                Some(("ana/helper", "1.2.3")),
+                Path::new("/ignored/murmur.yaml")
+            ),
+            "ana/helper@1.2.3!/murmur.yaml"
+        );
     }
 
     #[test]

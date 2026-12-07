@@ -2481,23 +2481,24 @@ served level.
 
 Under `inference.transport: http`, each [`capabilities.shell.allow`](manifest.md#shell-allow) entry
 is offered to the model as a tool under its own name, and the driver sends that name to the provider
-as an API tool name. Anthropic and OpenAI accept only names matching `^[a-zA-Z0-9_-]{1,128}$`:
+as an API tool name. Anthropic accepts only names matching `^[a-zA-Z0-9_-]{1,128}$`, and OpenAI
+accepts the same characters:
 
 ```text
 error[E-CAP-023]: /home/ana/build-agent/murmur.yaml: capabilities.shell.allow[25] 'ld.bfd', capabilities.shell.allow[26] 'ld.lld' cannot be sent as a tool name under inference.transport: http; a provider accepts only tool names matching ^[a-zA-Z0-9_-]{1,128}$, so the first model call would be refused
-  hint: remove these entries from capabilities.shell.allow, or run the capsule under inference.transport: process, which sends no tool names. murmur does not rename shell tools: under http each entry is the tool name the model is offered — see https://docs.murmur.nexus/reference/diagnostics/#e-cap-023
+  hint: remove these entries from capabilities.shell.allow, or run the capsule under inference.transport: process, where these names are not checked. murmur does not rename shell tools: under http each entry is the tool name the model is offered — see https://docs.murmur.nexus/reference/diagnostics/#e-cap-023
 ```
 
 **Fires when:** the capsule's `inference.transport` is `http` and a `shell.allow` entry is empty,
 longer than 128 bytes, or holds any byte other than an ASCII letter, an ASCII digit, `_` or `-`:
 `ld.bfd`, `ld.lld` and `g++` among them. The error names the manifest, then every such entry once,
 in declaration order, with its index. A capsule installed by name is named as
-`<scope>/<name>@<version>!/murmur.yaml`. A `transport: process` capsule and a script capsule send
-no tool names and are not checked.
+`<scope>/<name>@<version>!/murmur.yaml`. A `transport: process` capsule, whose harness talks to the
+provider itself, and a script capsule are not checked.
 
 | Surface | Outcome |
 |---|---|
-| `mur run`, `mur new`, `mur eval`, and every capsule `mur-roost` launches | Refused at staging, before any artifact is resolved or pulled, before a session directory is created and before any request reaches the provider |
+| `mur run`, `mur new`, `mur eval`, and every capsule `mur-roost` launches | Refused at staging, before any of the capsule's artifacts is resolved or pulled, before a session directory is created and before any request reaches the provider |
 | `mur run --explain-scope` | Refused, by the same code |
 | [`mur doctor`](cli.md#mur-doctor) | `error[E-CAP-023]`, followed by `` `mur run` will refuse this capsule ``; the rest of the checklist still runs, and `mur doctor` exits `1` |
 

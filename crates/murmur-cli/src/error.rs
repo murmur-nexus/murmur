@@ -732,8 +732,8 @@ impl From<RuntimeError> for CliError {
                 error.to_string(),
                 format!(
                     "remove these entries from capabilities.shell.allow, or run the capsule under \
-                     inference.transport: process, which sends no tool names. murmur does not \
-                     rename shell tools: under http each entry is the tool name the model is \
+                     inference.transport: process, where these names are not checked. murmur does \
+                     not rename shell tools: under http each entry is the tool name the model is \
                      offered — see {}",
                     murmur_artifact::diagnostic_link("E-CAP-023")
                 ),

@@ -2928,9 +2928,17 @@ pub fn stage_session(
     // terms, ahead of every resolve and pull: the manifest yields, the backstop does not.
     check_env_allow_reaches_guests(&request.capability_policy)?;
     // A `shell.allow` name the http driver would send as a tool name the provider refuses fails
-    // the first model call; refused here instead, on the same terms and at the same seam.
+    // the first model call, so it is refused ahead of every resolve too.
     crate::tool_names::check_provider_tool_names(
-        &staged_manifest_label(&request),
+        &crate::manifest_files::capsule_manifest_label(
+            request
+                .capsule_artifact
+                .as_ref()
+                .map(|capsule| (capsule.artifact.as_str(), capsule.version.as_str())),
+            &request
+                .manifest_dir
+                .join(murmur_artifact::MANIFEST_FILENAME),
+        ),
         request
             .inference
             .as_ref()
@@ -14104,27 +14112,6 @@ pub fn stripped_env_allow_entries(policy: &CapabilityPolicy) -> Vec<StrippedEnvA
     entries
 }
 
-/// How a staging refusal names the capsule's manifest: `<manifest_dir>/murmur.yaml` for a project
-/// capsule, with any `.` component dropped (`mur run`'s default `./murmur.yaml` leaves one in
-/// `manifest_dir`), and `<scope>/<name>@<version>!/murmur.yaml` for one launched by name, the form
-/// [`crate::manifest_files`] gives every path inside a package.
-fn staged_manifest_label(request: &StageRequest) -> String {
-    match &request.capsule_artifact {
-        Some(capsule) => format!(
-            "{}!/{}",
-            capsule.label(),
-            murmur_artifact::MANIFEST_FILENAME
-        ),
-        None => request
-            .manifest_dir
-            .join(murmur_artifact::MANIFEST_FILENAME)
-            .components()
-            .collect::<PathBuf>()
-            .display()
-            .to_string(),
-    }
-}
-
 /// Refuses a capsule whose `capabilities.env.allow` names a variable the credential backstop
 /// strips, naming every such entry at once.
 ///
@@ -18134,33 +18121,6 @@ mod tests {
             .contains("capabilities.shell.allow[1] 'ld.bfd'"));
         assert!(!project.path().join("workdir").exists());
         assert_eq!(fs::read_dir(empty_store.path()).unwrap().count(), 0);
-    }
-
-    /// A capsule launched by name labels its manifest by the package path, as every other path
-    /// read out of the package is shown.
-    #[test]
-    fn stage_session_labels_an_installed_capsule_manifest_by_its_package_path() {
-        let project = tempfile::tempdir().unwrap();
-        let mut request = tool_name_stage_request(project.path(), &[]);
-        assert_eq!(
-            super::staged_manifest_label(&request),
-            project.path().join("murmur.yaml").display().to_string()
-        );
-        request.manifest_dir = project.path().join(".");
-        assert_eq!(
-            super::staged_manifest_label(&request),
-            project.path().join("murmur.yaml").display().to_string(),
-            "a `.` component is dropped"
-        );
-        request.capsule_artifact = Some(crate::manifest_files::InstalledCapsule {
-            artifact: "ana/helper".to_string(),
-            version: "1.2.3".to_string(),
-            package: bytes::Bytes::new(),
-        });
-        assert_eq!(
-            super::staged_manifest_label(&request),
-            "ana/helper@1.2.3!/murmur.yaml"
-        );
     }
 
     /// A reserved name is refused on the bare part, whatever the scope.
