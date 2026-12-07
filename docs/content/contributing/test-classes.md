@@ -19,9 +19,9 @@ could have run.
 
 | Class | Tests | `unit` | `integration` | `e2e` |
 |---|---:|---:|---:|---:|
-| `capsule` | 3,426 | 3,012 | 73 | 341 |
-| `isolation` | 3,515 | 1,606 | 80 | 1,829 |
-| `host` | 23 | 5 | 0 | 18 |
+| `capsule` | 3,814 | 3,402 | 73 | 339 |
+| `isolation` | 3,969 | 1,870 | 80 | 2,019 |
+| `host` | 31 | 5 | 0 | 26 |
 
 These are the counts of `.config/test-classes.tsv`; `python3 -I scripts/test-classes.py list --json`
 prints them for the list as it stands.
@@ -63,9 +63,10 @@ cargo nextest run --profile class-capsule -p mur-roost       # -p and -E narrow 
 cargo nextest run --profile class-host --workspace --features beta-all -E 'binary_id(murmur-cli::unconfined)'
 ```
 
-Each profile inherits `ci`: two retries, the five-minute slow-timeout, and a JUnit report that keeps
-passing tests' output. The report is written to `target/nextest/class-<class>/junit.xml`, beside
-`ci`'s. A filterset on the command line is intersected with the profile's `default-filter`;
+Each profile inherits `ci`: eight test threads whatever the host's core count (`--test-threads <n>`
+overrides it), two retries, the five-minute slow-timeout, and a JUnit report that keeps passing
+tests' output. The report is written to `target/nextest/class-<class>/junit.xml`, beside `ci`'s. A
+filterset on the command line is intersected with the profile's `default-filter`;
 `--ignore-default-filter` drops it.
 
 Run `isolation` and `host` in a delegated cgroup scope, as CI does:

@@ -617,8 +617,8 @@ fn a_work_folder_past_its_ceiling_ends_the_session_under_workdir() {
         "{error}"
     );
     assert!(error.contains("work folder, $HOME and $TMPDIR"), "{error}");
-    // The guard's 10 s poll can come round mid-write and end the session there: the file then
-    // holds more than the ceiling and at most what the command writes.
+    // The guard's poll can come round mid-write and end the session there: the file then holds
+    // more than the ceiling and at most what the command writes.
     let size = fs::metadata(workdir.path().join("big.bin")).unwrap().len();
     assert!(size > 1024 * 1024 && size <= 2 * 1024 * 1024, "{size}");
     let log = fs::read_to_string(run.records_dir.join("logs/bootstrap.log")).unwrap();
