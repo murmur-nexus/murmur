@@ -2482,15 +2482,15 @@ served level.
 Under `inference.transport: http`, each [`capabilities.shell.allow`](manifest.md#shell-allow) entry
 is offered to the model as a tool under its own name, and the driver sends that name to the provider
 as an API tool name. Anthropic accepts only names matching `^[a-zA-Z0-9_-]{1,128}$`, and OpenAI
-accepts the same characters. The check covers the names the tool array carries:
+accepts the same characters:
 
 ```text
 error[E-CAP-023]: /home/ana/build-agent/murmur.yaml: capabilities.shell.allow[25] 'ld.bfd', capabilities.shell.allow[26] 'ld.lld' cannot be sent as a tool name under inference.transport: http; a provider accepts only tool names matching ^[a-zA-Z0-9_-]{1,128}$, so the first model call would be refused
-  hint: remove these entries from capabilities.shell.allow, set code_mode.tools_visible: false so the model is offered only the code mode tool and these names are never sent, or run the capsule under inference.transport: process, where these names are not checked. murmur does not rename shell tools — see https://docs.murmur.nexus/reference/diagnostics/#e-cap-023
+  hint: remove these entries from capabilities.shell.allow, declare a code mode tool (code_mode.repl) with code_mode.tools_visible: false so the model is offered only that tool and these names are never sent, or run the capsule under inference.transport: process, where these names are not checked. murmur does not rename shell tools — see https://docs.murmur.nexus/reference/diagnostics/#e-cap-023
 ```
 
-**Fires when:** the capsule's `inference.transport` is `http`, the tool array carries every
-`shell.allow` entry, and an entry is empty, longer than 128 bytes, or holds any byte other than an
+**Fires when:** the capsule's `inference.transport` is `http`, `code_mode.tools_visible` is not
+`false`, and a `shell.allow` entry is empty, longer than 128 bytes, or holds any byte other than an
 ASCII letter, an ASCII digit, `_` or `-`: `ld.bfd`, `ld.lld` and `g++` among them. The error names
 the manifest, then every such entry once, in declaration order, with its index. A capsule installed
 by name is named as `<scope>/<name>@<version>!/murmur.yaml`.
@@ -2515,9 +2515,10 @@ HTTP 400, which the session reports as [`E-RUN-040`](#e-run-040) after it has st
 **What to do:** murmur does not rename shell tools. Pick one:
 
 - Remove the entries from `capabilities.shell.allow`.
-- Set `code_mode.tools_visible: false`: the model is offered only the code mode tool, and the
-  entries stay allowed without being sent. A toolchain that runs `ld.bfd` or `g++` underneath
-  needs those entries under Landlock, so this is how such a capsule runs under `http`.
+- Declare a [code mode](manifest.md#code-mode) tool in `code_mode.repl` and set
+  `code_mode.tools_visible: false`. The model is offered only that tool, and the entries stay
+  allowed without being sent: its programs can still run them. Use this for a toolchain that runs
+  `ld.bfd` or `g++` underneath and so needs those entries under Landlock.
 - Run the capsule under `inference.transport: process`.
 
 ## Conversation record errors

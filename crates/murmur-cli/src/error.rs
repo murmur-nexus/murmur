@@ -731,9 +731,9 @@ impl From<RuntimeError> for CliError {
                 E_CAP_023,
                 error.to_string(),
                 format!(
-                    "remove these entries from capabilities.shell.allow, set \
-                     code_mode.tools_visible: false so the model is offered only the code mode \
-                     tool and these names are never sent, or run the capsule under \
+                    "remove these entries from capabilities.shell.allow, declare a code mode tool \
+                     (code_mode.repl) with code_mode.tools_visible: false so the model is offered \
+                     only that tool and these names are never sent, or run the capsule under \
                      inference.transport: process, where these names are not checked. murmur does \
                      not rename shell tools — see {}",
                     murmur_artifact::diagnostic_link("E-CAP-023")
@@ -1857,6 +1857,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no hint: {rendered}"));
         for part in [
             "remove these entries from capabilities.shell.allow",
+            "code_mode.repl",
             "code_mode.tools_visible: false",
             "inference.transport: process",
             "murmur does not rename shell tools",
