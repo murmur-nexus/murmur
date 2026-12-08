@@ -318,20 +318,6 @@ fn watched_enforcement(
     stall_secs: u64,
     stop_secs: Option<u64>,
 ) -> (ShellEnforcement, std::path::PathBuf) {
-    enforcement_watching(StallWatchConfig::new(stall_secs, stop_secs))
-}
-
-/// As [`watched_enforcement`], with the watch thread held back for `delay` before each `stopped`
-/// line it writes.
-fn watched_enforcement_with_stop_write_delay(
-    stall_secs: u64,
-    stop_secs: Option<u64>,
-    delay: Duration,
-) -> (ShellEnforcement, std::path::PathBuf) {
-    enforcement_watching(StallWatchConfig::new(stall_secs, stop_secs).with_stop_write_delay(delay))
-}
-
-fn enforcement_watching(config: StallWatchConfig) -> (ShellEnforcement, std::path::PathBuf) {
     let enforcement = ShellEnforcement::environment_only().with_test_session_dirs();
     let records = enforcement
         .records_root()
@@ -347,8 +333,9 @@ fn enforcement_watching(config: StallWatchConfig) -> (ShellEnforcement, std::pat
         ))
         .expect("the test records directory takes a trace");
     let trace = records.path().join(crate::trace::TRACE_FILE_NAME);
-    let enforcement =
-        enforcement.with_stall_watch(Some(config.with_trace(Some(Arc::new(appender)))));
+    let enforcement = enforcement.with_stall_watch(Some(
+        StallWatchConfig::new(stall_secs, stop_secs).with_trace(Some(Arc::new(appender))),
+    ));
     (enforcement, trace)
 }
 
@@ -470,11 +457,14 @@ fn a_command_that_prints_is_not_marked_stalled() {
 #[test]
 fn a_command_starting_processes_is_not_marked_stalled() {
     let workdir = tempfile::tempdir().unwrap();
-    let (enforcement, trace) = watched_enforcement(2, None);
+    let (enforcement, trace) = watched_enforcement(4, None);
+    // A `/proc` scan is not atomic: it can miss a child that ends while it runs, and children
+    // that live about as long as the time between two samples can be missed by every one. These
+    // live far longer than a scan, and together longer than `stall_secs`.
     let result = run_bash(
         workdir.path(),
         &enforcement,
-        "for i in $(seq 1 12); do sleep 0.5; done",
+        "for i in $(seq 1 4); do sleep 1.7; done",
     );
     assert_eq!(result.exit_code, 0);
     assert_eq!(result.stdout, "");
@@ -629,16 +619,23 @@ fn a_demoted_command_stalled_past_the_stop_is_stopped_as_stalled() {
     assert_eq!(lines[1]["command"], script);
 }
 
-// The watch thread is held back 1.5 s between its kill and its `stopped` line, longer than the
-// waiter needs to reap the killed command, so each of these sees the line only if the caller
-// waits for it.
+// Each of these holds the watch thread back between its kill and its `stopped` line for longer
+// than the waiter needs to reap the killed command, so the line is seen only if the caller waits
+// for it.
+
+fn delay_stop_write() -> impl Drop {
+    crate::race::arm_delay(
+        crate::race::point::STALL_STOP_WRITE,
+        Duration::from_millis(1500),
+    )
+}
 
 #[test]
 fn a_stopped_line_is_in_the_trace_when_the_stopped_command_returns() {
     let workdir = tempfile::tempdir().unwrap();
     let _sleep = KillPidFileOnDrop(workdir.path().join("sleep.pid"));
-    let (enforcement, trace) =
-        watched_enforcement_with_stop_write_delay(1, Some(3), Duration::from_millis(1500));
+    let _delay = delay_stop_write();
+    let (enforcement, trace) = watched_enforcement(1, Some(3));
     let started = Instant::now();
     let result = run_bash(
         workdir.path(),
@@ -660,8 +657,8 @@ fn a_stopped_line_is_in_the_trace_when_the_stopped_command_returns() {
 #[test]
 fn a_foreground_stop_run_writes_its_stopped_line_before_returning() {
     let workdir = tempfile::tempdir().unwrap();
-    let (enforcement, trace) =
-        watched_enforcement_with_stop_write_delay(1, Some(2), Duration::from_millis(1500));
+    let _delay = delay_stop_write();
+    let (enforcement, trace) = watched_enforcement(1, Some(2));
     let run = crate::shell::run_shell_until_stopped(
         "bash",
         &["-c", "sleep 30; true"],
@@ -685,8 +682,8 @@ fn a_foreground_stop_run_writes_its_stopped_line_before_returning() {
 fn a_demoted_stop_writes_its_stopped_line_before_the_completion() {
     let workdir = tempfile::tempdir().unwrap();
     let _sleep = KillPidFileOnDrop(workdir.path().join("sleep.pid"));
-    let (enforcement, trace) =
-        watched_enforcement_with_stop_write_delay(1, Some(3), Duration::from_millis(1500));
+    let _delay = delay_stop_write();
+    let (enforcement, trace) = watched_enforcement(1, Some(3));
     let (registry, mut receiver) = DetachedRegistry::new();
     let _kill = KillRunningOnDrop(Arc::clone(&registry));
     // `set -m` puts the background `sleep` in a process group of its own.

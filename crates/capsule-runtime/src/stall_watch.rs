@@ -79,9 +79,6 @@ pub(crate) struct StallWatchConfig {
     trace: Option<Arc<crate::trace::ResourceTraceAppender>>,
     /// Where the task in scope at a command's spawn is read from.
     session_status: Option<Arc<crate::session_status::SessionStatus>>,
-    /// How long the watch thread sleeps between a stop's kill and its `stopped` line.
-    #[cfg(test)]
-    stop_write_delay: Option<Duration>,
 }
 
 impl std::fmt::Debug for StallWatchConfig {
@@ -101,8 +98,6 @@ impl StallWatchConfig {
             stop_secs,
             trace: None,
             session_status: None,
-            #[cfg(test)]
-            stop_write_delay: None,
         }
     }
 
@@ -127,13 +122,6 @@ impl StallWatchConfig {
         session_status: Arc<crate::session_status::SessionStatus>,
     ) -> Self {
         self.session_status = Some(session_status);
-        self
-    }
-
-    /// Holds the watch thread back for `delay` just before it writes a `stopped` line.
-    #[cfg(test)]
-    pub(crate) fn with_stop_write_delay(mut self, delay: Duration) -> Self {
-        self.stop_write_delay = Some(delay);
         self
     }
 
@@ -840,10 +828,7 @@ pub(crate) mod linux {
             {
                 self.proc.kill_verified(process);
             }
-            #[cfg(test)]
-            if let Some(delay) = self.config.stop_write_delay {
-                std::thread::sleep(delay);
-            }
+            crate::race::window_blocking(crate::race::point::STALL_STOP_WRITE);
             self.write(&line);
         }
 
