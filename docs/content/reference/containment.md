@@ -1958,9 +1958,9 @@ the `wasm-guest` route is refused at that route's preflight when `mur` lacks the
 is stamped `PARTIAL RUN` and is not citable. `--list-cases` prints the registry with each case's
 expectation per route, and `--help` lists the remaining options.
 
-The `contained` job in `.github/workflows/ci.yml` runs it at `scoped` and at `sealed` on every pull
-request, after asserting that its runner reaches both classes, and uploads each record as the
-`escape-conformance-records` artifact. A non-zero exit fails the job.
+The `escape-conformance` job in `.github/workflows/ci.yml` runs it at `scoped` and at `sealed` on
+every pull request, after asserting that its runner reaches both classes, and uploads each record
+as the `escape-conformance-records` artifact. A non-zero exit fails the job.
 
 Each case runs through one or more routes, and each route gets its own verdict and its own row in
 the record:

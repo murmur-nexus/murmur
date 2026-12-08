@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # prepare-contained-runner.sh: turn a GitHub-hosted ubuntu-24.04 runner into a host that installs
-# the `scoped` and `sealed` containment classes, for ci.yml's `contained` job.
+# the `scoped` and `sealed` containment classes, for ci.yml's `suite` and `escape-conformance` jobs.
 #
 # Both classes need Landlock, a delegated cgroup v2 scope, and an unprivileged user namespace
 # (scoped for its network namespace, sealed for its mount namespace too). A stock runner has

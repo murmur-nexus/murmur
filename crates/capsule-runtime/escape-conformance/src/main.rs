@@ -1,5 +1,5 @@
-//! `escape-conformance` — the one-command containment gate, run by hand and by CI's `contained`
-//! job.
+//! `escape-conformance` — the one-command containment gate, run by hand and by CI's
+//! `escape-conformance` job.
 //!
 //! Exit codes are part of the interface and are deliberately distinct, because "the suite refused
 //! to run" and "a boundary was crossed" are different facts and a wrapper script must be able to
@@ -42,7 +42,7 @@ const EXIT_KNOWN_GAP_DRIFT: u8 = 5;
 
 const USAGE: &str = concat!(
     "\
-escape-conformance — containment release gate, run by hand and in CI's contained job
+escape-conformance — containment release gate, run by hand and in CI
 
 USAGE:
     escape-conformance --class <advisory|scoped|sealed> [options]

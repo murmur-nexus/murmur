@@ -60,9 +60,10 @@ path = "junit.xml"
 store-success-output = true
 
 [profile.ci-default-build]
-# CI's featureless `murmur-cli` step, which runs after the full run. Inheriting `ci` keeps its
-# retries and timeouts; its own name keeps its JUnit report under target/nextest/ci-default-build/,
-# so the full run's target/nextest/ci/junit.xml, which the job uploads and counts skips in, survives.
+# CI's `escape-conformance` job runs its test steps under this profile, the featureless
+# `murmur-cli` one among them. Inheriting `ci` keeps its retries and timeouts; its own name keeps
+# their JUnit report under target/nextest/ci-default-build/, so a full run's
+# target/nextest/ci/junit.xml in the same checkout survives.
 inherits = "ci"
 
 [profile.isolation]
@@ -87,9 +88,9 @@ store-success-output = true
 # Every test is in exactly one class, by where it can run (docs/content/contributing/test-classes.md):
 #
 #   class-capsule    a true result as a command inside a contained Murmur capsule
-#   class-isolation  needs kernel isolation an unprivileged user gets on a host prepared like CI's
-#                    `contained` job: namespaces, Landlock, seccomp, a delegated cgroup, a real
-#                    contained `mur run`
+#   class-isolation  needs kernel isolation an unprivileged user gets on a host prepared like the
+#                    runners of CI's `suite` jobs: namespaces, Landlock, seccomp, a delegated
+#                    cgroup, a real contained `mur run`
 #   class-host       needs the host itself: root, a sysctl or AppArmor change, a browser, egress,
 #                    the real home
 #

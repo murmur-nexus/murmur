@@ -162,11 +162,13 @@ adding it to both matrices.
 
 ---
 
-## The `contained` job's scripts
+## The prepared-host scripts
 
-`ci.yml`'s `contained` job runs the workspace suite on a runner it has first made into a host
-that installs the `scoped` and `sealed` containment classes, and fails if it has not. These four
-scripts are its steps, in the order the job runs them. Each prints what it found at every step,
+`ci.yml`'s `suite` and `escape-conformance` jobs each first make their runner a host that
+installs the `scoped` and `sealed` containment classes. Each `suite` job then runs a third of the
+workspace suite and fails on a test that could not isolate a capsule; `escape-conformance` proves
+both classes are installed, then runs the escape-conformance gate. These four scripts are the
+jobs' steps, in the order they run them. Each prints what it found at every step,
 so a failed run is still evidence. Each writes to `$GITHUB_STEP_SUMMARY` only when that variable
 is set, and prints `::error::` annotations only when `GITHUB_ACTIONS=true`.
 
@@ -178,7 +180,8 @@ is set, and prints `::error::` annotations only when `GITHUB_ACTIONS=true`.
 .github/scripts/prepare-contained-runner.sh
 ```
 
-**Used by:** `ci.yml`'s `contained` job, step "Prepare the host for scoped and sealed".
+**Used by:** `ci.yml`'s `suite` and `escape-conformance` jobs, step "Prepare the host for scoped
+and sealed".
 
 Run from a checkout, as a user with passwordless sudo. It changes host-wide settings, so it is
 meant for a disposable runner. In order:
@@ -232,8 +235,8 @@ systemd-run --user --scope --quiet --collect -p Delegate=yes -- \
   python3 -I .github/scripts/assert-containment-tier.py --class scoped|sealed [--mur target/debug/mur]
 ```
 
-**Used by:** `ci.yml`'s `contained` job, steps "Tier assertion: scoped" and "Tier assertion:
-sealed", before any test is built.
+**Used by:** `ci.yml`'s `escape-conformance` job, steps "Tier assertion: scoped" and "Tier
+assertion: sealed", before the escape-conformance gate is built.
 
 Writes a probe capsule to a temporary directory, declaring the class and `shell.allow: [bash]`,
 so it needs a cgroup scope and a network namespace like any subprocess-capable capsule. It
@@ -286,7 +289,7 @@ A failed block reads `FAILED` in its heading and ends with one `- reason:` line 
 python3 -I .github/scripts/fail-on-host-skips.py target/nextest/ci/junit.xml
 ```
 
-**Used by:** `ci.yml`'s `contained` job, step "Fail on any test skipped for the host", under
+**Used by:** `ci.yml`'s `suite` jobs, step "Fail on any test skipped for the host", under
 `if: always()`.
 
 A test that cannot isolate a capsule prints `[SKIP-HOST] <test>: <reason>` and returns, which
