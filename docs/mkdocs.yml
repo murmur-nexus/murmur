@@ -93,6 +93,10 @@ hooks:
   # generated from crates/capsule-runtime/wit/levels.txt and the v* release
   # tags. Runs before agent_export.py so the agent mirrors get the tables too.
   - hooks/wit_levels.py
+  # Replaces the marker on contributing/test-classes.md with the class × kind
+  # counts of .config/test-classes.tsv, the table `scripts/test-classes.py list
+  # --counts` prints. Runs before agent_export.py so the agent mirrors get it too.
+  - hooks/test_classes.py
   # Dumps fully-resolved page markdown to .agent-export/pages.json for the
   # leadtype agent-artifact build (scripts/agent-artifacts.mjs). Build-only;
   # does not alter rendered output.
