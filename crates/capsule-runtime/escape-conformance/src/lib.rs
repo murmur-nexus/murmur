@@ -41,12 +41,12 @@
 //!
 //! # In CI
 //!
-//! The `contained` job in `.github/workflows/ci.yml` runs the gate at `scoped` and at `sealed` on
-//! every pull request, on a runner it has first made able to install both, and uploads each dated
-//! record. That runner is a VM, so its records are stamped not citable: they gate the change, and
-//! `W-SEC-005` evidence still comes from a bare-host run. The tests in this library are pure and
-//! touch neither the host nor `mur`; they run with `cargo test --workspace` and keep the generated
-//! manifest, the committed driver and the probe's output in step with the runtime.
+//! The `escape-conformance` job in `.github/workflows/ci.yml` runs the gate at `scoped` and at
+//! `sealed` on every pull request, on a runner it has first made able to install both, and uploads
+//! each dated record. That runner is a VM, so its records are stamped not citable: they gate the
+//! change, and `W-SEC-005` evidence still comes from a bare-host run. The tests in this library are
+//! pure and touch neither the host nor `mur`; they run with `cargo test --workspace` and keep the
+//! generated manifest, the committed driver and the probe's output in step with the runtime.
 
 pub mod cases;
 pub mod driver_artifact;

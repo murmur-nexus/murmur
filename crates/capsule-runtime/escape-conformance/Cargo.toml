@@ -5,9 +5,9 @@
 # A member of the root workspace, so its contract tests — the generated manifest against the
 # parser `mur run` uses, and the committed driver against this runtime's process interface — run
 # with `cargo test --workspace`. The gate itself is the `escape-conformance` binary, which
-# `cargo test` never runs: the `contained` job in `.github/workflows/ci.yml` builds it and runs it
-# at `scoped` and `sealed` on a runner it has made able to install both, and a person runs it on a
-# bare host for a citable record.
+# `cargo test` never runs: the `escape-conformance` job in `.github/workflows/ci.yml` builds it and
+# runs it at `scoped` and `sealed` on a runner it has made able to install both, and a person runs
+# it on a bare host for a citable record.
 [package]
 name = "escape-conformance"
 version = "0.0.0"

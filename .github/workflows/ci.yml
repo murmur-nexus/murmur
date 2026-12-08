@@ -52,8 +52,8 @@ jobs:
         slice: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
-      # Each crate with a `tests/` directory is a separate link unit that statically links wasmtime,
-      # so adding one is not free even when its tests are fast. Phase timings for this job are in
+      # Each integration-test binary is a separate link unit that statically links wasmtime, so
+      # adding one is not free even when its tests are fast. Phase timings for this job are in
       # the step timings: "Build the test binaries" is compile and link, "Run this slice of the
       # workspace test suite in a delegated scope" is the run.
       - name: CI-only build settings
@@ -271,8 +271,8 @@ jobs:
           --record-dir escape-conformance-records
           --work-root "$RUNNER_TEMP/escape-conformance-work-sealed"
       - name: Test the build releases ship
-        # Release builds pass no features, and every other test run in this workflow passes
-        # `beta-all`, so this is the only step that runs tests of the featureless `murmur-cli`. It
+        # Release builds pass no features, and every other `murmur-cli` test run in this workflow
+        # passes `beta-all`, so this is the only step that runs tests of the featureless build. It
         # runs `new_roster`, whose `the_default_build_has_only_the_roster_form` is compiled only
         # without `beta-mur-new`.
         if: ${{ !cancelled() }}

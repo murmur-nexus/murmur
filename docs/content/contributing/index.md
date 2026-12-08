@@ -155,8 +155,8 @@ for where tests go and how much coverage is expected. No test reads a `murmur-ar
 checkout. A contract that repository owns belongs in a test there, where the change that breaks it
 is the change that reddens it.
 
-CI runs the full workspace suite, including both beta CLI surfaces, once on every push and pull
-request, split across three `suite` jobs that run in parallel. CI's test jobs:
+CI runs the full workspace suite, with every beta feature on, once on every pull request and every
+push to `main`, split across three `suite` jobs that run in parallel:
 
 | Job | What it runs | It fails when |
 |---|---|---|

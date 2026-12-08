@@ -157,7 +157,7 @@ def cargo_config(triple: str) -> list[str]:
     """The instrumented build's settings, passed to every cargo invocation so they all agree.
 
     The rustflags are scoped to the host target, so nothing built for wasm32 is instrumented.
-    Dependencies are optimized as in CI's cargo-test job (.github/cargo-test-ci.toml): Cranelift
+    Dependencies are optimized as in CI's suite jobs (.github/cargo-test-ci.toml): Cranelift
     compiling capsules at test time is otherwise CPU bound. Workspace crates stay at opt-level 0.
     """
     return [
