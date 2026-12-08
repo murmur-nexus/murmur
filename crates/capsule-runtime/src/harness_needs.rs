@@ -707,8 +707,10 @@ mod tests {
         }
     }
 
-    /// A scratch home outside `/tmp`, which a granted path may not be under: the workspace's
-    /// `target/`, with murmur's own home and a work folder inside it as a session has them.
+    /// A scratch home, with murmur's own home and a work folder inside it as a session has them.
+    /// The runtime refuses a granted path under `/tmp`, so the home lives in a temporary folder
+    /// made by [`scratch_root`]: in the workspace's `target/` when that lies outside `/tmp`,
+    /// otherwise in `$HOME`.
     struct Host {
         _root: tempfile::TempDir,
         home: PathBuf,
@@ -716,11 +718,47 @@ mod tests {
         workdir: PathBuf,
     }
 
+    /// A temporary folder in the first of the workspace's `target/` and `$HOME` that is a
+    /// directory, whose canonical path is not under `/tmp` or [`crate::temp_dir::canonical_tmp`],
+    /// and that takes a new folder. Panics with one line naming each candidate and why it does
+    /// not qualify when none does, as in a checkout under `/tmp` run with `HOME` under `/tmp`.
+    fn scratch_root() -> tempfile::TempDir {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the crate sits two levels below the workspace root");
+        let tmp = [PathBuf::from("/tmp"), crate::temp_dir::canonical_tmp()];
+        let mut candidates = vec![workspace.join("target")];
+        candidates.extend(std::env::var_os("HOME").map(PathBuf::from));
+        let mut rejected = Vec::new();
+        for candidate in &candidates {
+            let reason = match std::fs::canonicalize(candidate) {
+                Err(_) => "does not exist".to_string(),
+                Ok(path) if !path.is_dir() => "is not a directory".to_string(),
+                Ok(path) if tmp.iter().any(|tmp| path.starts_with(tmp)) => {
+                    "lies under /tmp".to_string()
+                }
+                Ok(path) => match tempfile::tempdir_in(&path) {
+                    Ok(root) => return root,
+                    Err(err) => format!("cannot be written ({err})"),
+                },
+            };
+            rejected.push(format!("{} {reason}", candidate.display()));
+        }
+        if std::env::var_os("HOME").is_none() {
+            rejected.push("HOME is not set".to_string());
+        }
+        panic!(
+            "the harness_needs tests need a writable scratch folder outside /tmp, because the \
+             runtime refuses host paths under /tmp, and no candidate qualifies ({}), so clone \
+             the checkout outside /tmp or set HOME to a writable folder outside it",
+            rejected.join("; ").replace('\n', " ")
+        );
+    }
+
     impl Host {
         fn new() -> Self {
-            let root =
-                tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-                    .unwrap();
+            let root = scratch_root();
             let home = std::fs::canonicalize(root.path()).unwrap().join("home");
             let murmur_home = home.join(".murmur");
             let workdir = home.join("project");
