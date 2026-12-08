@@ -26,27 +26,36 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --all-targets
 
-  cargo-test:
-    name: cargo-test
-    # Pinned rather than ubuntu-latest, as `contained` is: this job runs the same host preparation
-    # and the same pinned Playwright, whose chromium-headless-shell does not install on every
-    # newer image, so an image change should be a deliberate edit here.
+  suite:
+    name: suite (${{ matrix.slice }}/3)
+    # Pinned rather than ubuntu-latest: the host preparation below depends on this image's kernel,
+    # AppArmor and systemd, and the pinned Playwright's chromium-headless-shell does not install on
+    # every newer image, so an image change should be a deliberate edit here.
     runs-on: ubuntu-24.04
-    # The ceiling covers the whole job -- compile, link and run -- and is here so a hung test
-    # fails the job rather than burning the runner's own limit.
+    # The workspace suite, run once and split in three by nextest's `slice` partition, one slice
+    # per runner. Each runner is first made into a host that installs `scoped` and `sealed`, and a
+    # slice fails on any `[SKIP-HOST]` line. The required `cargo-test` job passes only when all
+    # three slices pass.
     #
-    # Sized for a run that misses the cache: rebuilding every dependency at opt-level 2 takes 10-13
-    # minutes and the suite another 8-10, which overruns 20. The ceiling must clear that case, not
-    # only the warm one (~16 minutes): the cache is saved only when the job succeeds, so a ceiling
-    # that cancels the cold run on main leaves every later run cold too. A single hung test is cut
-    # off sooner, by the slow-timeout in .config/nextest.toml's `ci` profile.
+    # The ceiling covers the whole job -- compile, link and run -- and is here so a hung test fails
+    # the job rather than burning the runner's own limit. Sized for a run that misses the cache:
+    # rebuilding every dependency at opt-level 2 takes 10-13 minutes, then the test build and a
+    # third of the suite. The ceiling must clear that case, not only the warm one: the cache is
+    # saved only when slice 1 succeeds, so a ceiling that cancels the cold run on main leaves every
+    # later run cold too. A single hung test is cut off sooner, by the slow-timeout in
+    # .config/nextest.toml's `ci` profile.
     timeout-minutes: 35
+    strategy:
+      # A failing slice does not cancel the others, so every slice writes its report.
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       # Each crate with a `tests/` directory is a separate link unit that statically links wasmtime,
       # so adding one is not free even when its tests are fast. Phase timings for this job are in
-      # the step timings: "Build the test binaries" is compile and link, "Run the workspace test
-      # suite" is the run.
+      # the step timings: "Build the test binaries" is compile and link, "Run this slice of the
+      # workspace test suite in a delegated scope" is the run.
       - name: CI-only build settings
         # Before rust-cache and before anything builds, so every cargo invocation in the job reads
         # them. What they are and why: .github/cargo-test-ci.toml.
@@ -56,6 +65,8 @@ jobs:
           # Dependencies built under other profile settings are no use to this job: restored, they
           # would all be rebuilt on every run and the cache never refreshed.
           key: profile-${{ hashFiles('.github/cargo-test-ci.toml') }}
+          # The three slices build the same thing, so one of them saves it.
+          save-if: ${{ matrix.slice == 1 }}
       - name: Install libseccomp
         # Bounded separately from the job: a runner whose Azure mirror is unreachable leaves
         # `apt-get update` failing over for tens of minutes, which reads as a cancelled job with
@@ -69,121 +80,95 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.146
+      - name: Prepare the host for scoped and sealed
+        # A capsule with a WASM tool, driver or hook runs its guests in worker processes spawned
+        # under its containment class, so, like a shell capsule, it needs the session's network
+        # namespace (E-CAP-005) and a delegated cgroup scope (E-RUN-012). A stock runner gives
+        # neither, which would refuse nearly every agent capsule the suite launches. What the
+        # script does, step by step: .github/scripts/README.md.
+        timeout-minutes: 10
+        run: .github/scripts/prepare-contained-runner.sh
+      - name: Build mur
+        # The tests run target/debug/mur, so it must carry every beta feature: without them its
+        # beta subcommands, such as `destroy`, are unrecognized. No CARGO_TARGET_DIR: the dev
+        # AppArmor profile attaches to target/debug/mur, and a binary elsewhere gets no grant.
+        run: cargo build -p murmur-cli --bin mur --features beta-all
+      - name: Open user namespaces to the test binaries
+        # The dev AppArmor profile names only target/{debug,release}/mur. Test binaries create
+        # namespaces themselves: capsule-runtime's lib tests, and the skip_without_host_support and
+        # tiers probes in murmur-cli's test processes. Under the restriction they would print
+        # `[SKIP-HOST]`, so the restriction is lifted host-wide for the suite.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build the test binaries
         # `beta-all` turns on every beta feature, which pulls in `topology_cmd`, `deploy_cmd` and the
         # `mur new <task>` tests, gated on their features and contributing zero tests without them.
         # The run below passes the same packages and features, so nextest's own build finds
         # everything fresh; a `Compiling` line in its output means the two have drifted apart.
         # `--timings` records each crate's build time.
-        run: |
-          cargo test --workspace --no-run --timings --features beta-all
+        run: cargo test --workspace --no-run --timings --features beta-all
       - name: Check every test has a class
         # Every test is in one class -- capsule, isolation or host -- by the class profiles'
         # `default-filter` in .config/nextest.toml (docs/content/contributing/test-classes.md).
-        # This lists the tests of the build above, and of the featureless `new_roster` the
-        # "Test the build releases ship" step builds anyway, and fails on a test no class selects
-        # or two select. Drift from the checked-in .config/test-classes.tsv is reported in the step
-        # summary, not failed: the class rules are the gate, the list is regenerated from them.
+        # This lists the tests of the build above, and of the featureless `new_roster` that
+        # escape-conformance's "Test the build releases ship" step runs, and fails on a test no
+        # class selects or two select. Drift from the checked-in .config/test-classes.tsv is
+        # reported in the step summary, not failed: the class rules are the gate, the list is
+        # regenerated from them. It lists the whole build, not this slice, so slice 1 alone runs it.
+        if: matrix.slice == 1
         run: python3 -I scripts/test-classes.py check
-      - name: Give capsules a network namespace and a cgroup scope
-        # A capsule with a WASM tool, driver or hook runs its guests in worker processes spawned
-        # under its containment class, so, like a shell capsule, it needs the session's network
-        # namespace (E-CAP-005) and a delegated cgroup scope (E-RUN-012). A stock runner gives
-        # neither, which would refuse nearly every agent capsule the suite launches. The same
-        # host preparation as `contained`, with the restriction lifted host-wide because test
-        # processes create namespaces themselves; unlike `contained`, a [SKIP-HOST] line here is
-        # reported, not failed.
-        timeout-minutes: 10
-        run: |
-          .github/scripts/prepare-contained-runner.sh
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Install the headless Chrome the browser tests run
-        # As in `contained`: on a host that can contain a capsule, browser_in_capsule runs, and it
-        # looks in Playwright's cache before PATH. Without this it finds the image's full
-        # Chromium, which aborts in a capsule: its process singleton binds an AF_UNIX socket file,
-        # and the runtime withholds that from every capsule command. chrome-headless-shell has no
-        # singleton. 1.58.2 installs build 1208.
+        # On a host that can contain a capsule, browser_in_capsule runs, and it looks in
+        # Playwright's cache before PATH. Without this it finds the image's full Chromium, which
+        # aborts in a capsule: its process singleton binds an AF_UNIX socket file, and the runtime
+        # withholds that from every capsule command. chrome-headless-shell has no singleton.
+        # 1.58.2 installs build 1208.
         timeout-minutes: 5
         run: npx --yes playwright@1.58.2 install chromium-headless-shell
-      - name: Build mur
-        # The tests run target/debug/mur, so it must carry every beta feature, as in `contained`:
-        # without them its beta subcommands, such as `destroy`, are unrecognized.
-        run: cargo build -p murmur-cli --bin mur --features beta-all
-      - name: Run the workspace test suite
+      - name: Run this slice of the workspace test suite in a delegated scope
         # nextest runs the tests of every binary in parallel, each in its own process, rather
-        # than one binary after another. The `ci` profile in .config/nextest.toml retries a
-        # failure twice and reports a test that then passes as FLAKY, terminates a test still
-        # running after five minutes, does not stop at the first failure, and writes the JUnit
-        # report the next steps read. The workspace has no doctests, which nextest does not run.
-        # Inside a delegated scope, so the capsules the tests launch can create their own.
+        # than one binary after another. `--partition slice:K/3` deals the tests of the whole run
+        # out to the three slices in turn, so the slices together run the suite once. The `ci`
+        # profile in .config/nextest.toml retries a failure twice and reports a test that then
+        # passes as FLAKY, terminates a test still running after five minutes, does not stop at
+        # the first failure, and writes the JUnit report the next steps read. The workspace has no
+        # doctests, which nextest does not run. Inside a scope whose cgroup the tests' capsule
+        # launches can write; the scope inherits this step's environment. TasksMax=infinity lifts
+        # the user manager's default task limit from the scope; the limits the tests set are on
+        # the cgroups they create.
         run: >-
           systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
           cargo nextest run --profile ci --workspace --features beta-all
-      - name: Test the build releases ship
-        # Release builds pass no features, and every step above passes `beta-all`, so this is the
-        # only step that compiles the featureless `murmur-cli`. It runs `new_roster`, whose
-        # `the_default_build_has_only_the_roster_form` is compiled only without `beta-mur-new`. Its
-        # profile is `ci`'s under another name, so its JUnit report does not replace the full run's.
-        run: >-
-          systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
-          cargo nextest run --profile ci-default-build -p murmur-cli --test new_roster
+          --partition slice:${{ matrix.slice }}/3
+      - name: Fail on any test skipped for the host
+        # On this host a `[SKIP-HOST]` line is a failure. A missing report is a failure too, not
+        # zero skips. Runs even when the suite failed, so a red slice still lists them. The step
+        # summary also counts `[SKIP]` lines, for a local fixture or checkout the runner lacks.
+        if: always()
+        run: python3 -I .github/scripts/fail-on-host-skips.py target/nextest/ci/junit.xml
       - name: Upload the test report and build timings
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cargo-test-report
+          name: suite-${{ matrix.slice }}-test-report
           path: |
             target/nextest/ci/junit.xml
             target/cargo-timings/cargo-timing.html
           if-no-files-found: warn
-      - name: Report the tests this runner could not run
-        if: always()
-        # Runs even when the suite failed, so a red job still says how much of the suite was
-        # skipped rather than executed.
-        run: |
-          report=target/nextest/ci/junit.xml
-          if [ ! -f "$report" ]; then
-            echo "No test report was written." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          # The JUnit report keeps each test's output, passing or not. The count is of matches,
-          # not of lines. `[SKIP-HOST]` never matches the `[SKIP]` pattern -- the `]` is literal --
-          # so the two counts stay disjoint.
-          host_skips=$(grep -o '\[SKIP-HOST\]' "$report" | wc -l)
-          other_skips=$(grep -o '\[SKIP\]' "$report" | wc -l)
-          {
-            echo "## Tests this runner did not execute"
-            echo
-            echo "| Skipped for | Tests |"
-            echo "| --- | ---: |"
-            echo "| Host cannot isolate a capsule (\`[SKIP-HOST]\`) | $host_skips |"
-            echo "| A local fixture or checkout this runner does not have (\`[SKIP]\`) | $other_skips |"
-            echo
-            echo "This job prepares its runner for a network namespace and a delegated cgroup scope, as"
-            echo "\`contained\` does, so a host skip here is a host preparation that fell short. The"
-            echo "\`contained\` job runs the same suite and fails on any \`[SKIP-HOST]\` line."
-          } >> "$GITHUB_STEP_SUMMARY"
 
-  contained:
-    name: contained
+  escape-conformance:
+    name: escape-conformance
     # Pinned rather than ubuntu-latest: the host preparation below depends on this image's kernel,
     # AppArmor and systemd, and an image change should be a deliberate edit here.
     runs-on: ubuntu-24.04
-    # cargo-test's 35 minutes plus the host preparation and tier assertions, and the tests that
-    # skip on cargo-test's host and run here, `sealed` variants included, plus the two
-    # escape-conformance runs. A cold cache is the case to clear: this job has its own cache, saved
-    # only when the job succeeds.
-    timeout-minutes: 100
-    # cargo-test runs the suite on a stock runner, where every test that needs to isolate a capsule
-    # prints `[SKIP-HOST]` and returns. This job first makes the runner a host that installs
-    # `scoped` and `sealed`, proves it did before building or running any test, then runs the same
-    # suite and fails on any `[SKIP-HOST]` line. Both classes need the same host, and the suite
-    # already runs each test at every class the host reaches (`common::tiers`), so the two tiers
-    # are two assertion steps here rather than a matrix that would run the suite twice.
+    # Makes the runner a host that installs `scoped` and `sealed` and proves it did, then runs the
+    # escape probe, the escape-conformance gate at both classes, and the tests of the featureless
+    # build releases ship. It runs beside the `suite` slices and is not a required check. A cold
+    # cache is the case to clear: this job has its own cache, saved only when the job succeeds.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: CI-only build settings
-        # The same settings as cargo-test, before rust-cache and before anything builds. What they
+        # The same settings as `suite`, before rust-cache and before anything builds. What they
         # are and why: .github/cargo-test-ci.toml.
         run: cat .github/cargo-test-ci.toml >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - uses: Swatinem/rust-cache@v2
@@ -191,7 +176,7 @@ jobs:
           # The cache's default key includes the job id, so this job's cache is its own.
           key: profile-${{ hashFiles('.github/cargo-test-ci.toml') }}
       - name: Install libseccomp
-        # Bounded separately from the job, as in cargo-test: an unreachable mirror otherwise reads
+        # Bounded separately from the job, as in `suite`: an unreachable mirror otherwise reads
         # as a cancelled job with no failing step.
         timeout-minutes: 5
         run: |
@@ -211,7 +196,8 @@ jobs:
         run: .github/scripts/prepare-contained-runner.sh
       - name: Build mur
         # At target/debug/mur, the path the dev AppArmor profile attaches to. No CARGO_TARGET_DIR:
-        # a binary outside the checkout's target/ gets no grant.
+        # a binary outside the checkout's target/ gets no grant. The features the suite's mur
+        # carries, without the test-only `escape-probe` the gate's build adds below.
         run: cargo build -p murmur-cli --bin mur --features beta-all
       - name: "Tier assertion: scoped"
         # Inside the delegated scope a capsule launch gets. Passes only when --explain-scope
@@ -227,59 +213,27 @@ jobs:
           systemd-run --user --scope --quiet --collect -p Delegate=yes --
           python3 -I .github/scripts/assert-containment-tier.py --class sealed --mur target/debug/mur
       - name: Open user namespaces to the test binaries
-        # The dev AppArmor profile names only target/{debug,release}/mur. Test binaries create
-        # namespaces themselves: capsule-runtime's lib tests, and the skip_without_host_support and
-        # tiers probes in murmur-cli's test processes. Under the restriction they would print
-        # `[SKIP-HOST]`, so the restriction is lifted host-wide for the suite. The tier assertions
-        # above ran under the grant the host preparation chose, which is the dev profile unless it
-        # fell back to this same sysctl.
+        # The dev AppArmor profile names only target/{debug,release}/mur. The escape probe and the
+        # featureless run are test binaries, which create namespaces themselves (the
+        # skip_without_host_support and tiers probes); under the restriction they would print
+        # `[SKIP-HOST]`, so the restriction is lifted host-wide. The tier assertions above ran
+        # under the grant the host preparation chose, which is the dev profile unless it fell back
+        # to this same sysctl.
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           {
             echo "### User namespaces for the test binaries"
             echo
-            echo "- \`kernel.apparmor_restrict_unprivileged_userns=0\` for the suite: the dev profile"
+            echo "- \`kernel.apparmor_restrict_unprivileged_userns=0\` for the test binaries: the dev profile"
             echo "  names only \`target/{debug,release}/mur\`, and test processes create namespaces themselves."
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Build the test binaries
-        # The same packages and features as cargo-test's build and the run below.
-        run: |
-          cargo test --workspace --no-run --timings --features beta-all
-      - name: Install the headless Chrome the browser tests run
-        # browser_in_capsule looks in Playwright's cache before PATH. Without this it finds the
-        # image's full Chromium, which aborts in a capsule: its process singleton binds an
-        # AF_UNIX socket file, and the runtime withholds that from every capsule command.
-        # chrome-headless-shell has no singleton. 1.58.2 installs build 1208.
-        timeout-minutes: 5
-        run: npx --yes playwright@1.58.2 install chromium-headless-shell
-      - name: Run the workspace test suite in a delegated scope
-        # cargo-test's run, inside a scope whose cgroup the tests' capsule launches can write. The
-        # scope inherits this step's environment. TasksMax=infinity lifts the user manager's
-        # default task limit from the scope; the limits the tests set are on the cgroups they create.
-        run: >-
-          systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
-          cargo nextest run --profile ci --workspace --features beta-all
-      - name: Fail on any test skipped for the host
-        # On this host a `[SKIP-HOST]` line is a failure. A missing report is a failure too, not
-        # zero skips. Runs even when the suite failed, so a red job still lists them.
-        if: always()
-        run: python3 -I .github/scripts/fail-on-host-skips.py target/nextest/ci/junit.xml
-      - name: Upload the test report and build timings
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: contained-test-report
-          path: |
-            target/nextest/ci/junit.xml
-            target/cargo-timings/cargo-timing.html
-          if-no-files-found: warn
       - name: Build escape-conformance
         # The containment gate and its probe-driver harness, and target/debug/mur rebuilt with the
         # test-only `escape-probe` feature, which the gate's wasm-guest route needs: a guest
         # worker that runs the case its probe guest names. A debug build only; a release profile
-        # refuses the feature. After the suite and run whatever its result, so a red gate never
-        # hides the suite's own report, or the other way round.
+        # refuses the feature. Runs whatever the tier assertions' result, as do the steps after it,
+        # so one red step never hides another's result.
         if: ${{ !cancelled() }}
         run: |
           cargo build -p escape-conformance --bins
@@ -316,6 +270,15 @@ jobs:
           target/debug/escape-conformance --class sealed --mur target/debug/mur
           --record-dir escape-conformance-records
           --work-root "$RUNNER_TEMP/escape-conformance-work-sealed"
+      - name: Test the build releases ship
+        # Release builds pass no features, and every other test run in this workflow passes
+        # `beta-all`, so this is the only step that runs tests of the featureless `murmur-cli`. It
+        # runs `new_roster`, whose `the_default_build_has_only_the_roster_form` is compiled only
+        # without `beta-mur-new`.
+        if: ${{ !cancelled() }}
+        run: >-
+          systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
+          cargo nextest run --profile ci-default-build -p murmur-cli --test new_roster
       - name: Upload the escape-conformance records
         # The dated record of each run, and per case the manifest, mur's output and the driver's
         # summary, so a failed case can be read without re-running it.
@@ -329,6 +292,18 @@ jobs:
             ${{ runner.temp }}/escape-conformance-work-*/*/*.txt
             ${{ runner.temp }}/escape-conformance-work-*/*/wd/__ec.probe
           if-no-files-found: warn
+
+  cargo-test:
+    name: cargo-test
+    # The ruleset on main requires a check named cargo-test. It passes only when every `suite`
+    # slice passed: `always()` runs it, and fails it, when a slice failed or was cancelled.
+    if: always()
+    needs: [suite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every suite slice passed
+        run: test "${{ needs.suite.result }}" = success
 
   escape-probe-absent:
     name: escape-probe-absent

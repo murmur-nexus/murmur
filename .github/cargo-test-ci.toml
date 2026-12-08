@@ -1,10 +1,10 @@
-# Cargo settings for the `cargo-test` job in ci.yml, and only that job. The job appends this file
-# to `$CARGO_HOME/config.toml` before anything builds, so every cargo invocation in it -- the
-# build, nextest's own `cargo test --no-run`, anything added later -- reads the same profile. An
-# override passed to one invocation and not another makes the second rebuild every crate it
-# touches, silently. Cargo.toml's profiles are untouched, so local builds stay as they are.
+# Cargo settings for the `suite` and `escape-conformance` jobs in ci.yml, and only those. Each job
+# appends this file to `$CARGO_HOME/config.toml` before anything builds, so every cargo invocation
+# in it -- the build, nextest's own `cargo test --no-run`, anything added later -- reads the same
+# profile. An override passed to one invocation and not another makes the second rebuild every
+# crate it touches, silently. Cargo.toml's profiles are untouched, so local builds stay as they are.
 #
-# The job's rust-cache key hashes this file: a cache of dependencies built under other settings
+# Each job's rust-cache key hashes this file: a cache of dependencies built under other settings
 # would be restored and then rebuilt in full on every run.
 
 # Capsule launches compile WASM components with Cranelift at test time, and an unoptimized

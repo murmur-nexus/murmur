@@ -31,12 +31,12 @@ with the access it was denied."""
 
 [classes.isolation]
 needs = """\
-Kernel isolation an unprivileged user gets on a host prepared like CI's `contained` job: user, \
-mount, network or pid namespaces, a Landlock or seccomp assertion, a delegated cgroup scope, or \
-a real contained `mur run` launch. Nothing else from the host."""
+Kernel isolation an unprivileged user gets on a host prepared like the runners of CI's `suite` \
+jobs: user, mount, network or pid namespaces, a Landlock or seccomp assertion, a delegated cgroup \
+scope, or a real contained `mur run` launch. Nothing else from the host."""
 checked_by = """\
 Run on the prepared host inside `systemd-run --user --scope -p Delegate=yes -p TasksMax=infinity`, \
-as CI's `contained` job runs the suite, failing on any host-skip line."""
+as CI's `suite` jobs run the suite, failing on any host-skip line."""
 
 [classes.host]
 needs = """\

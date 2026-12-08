@@ -9,7 +9,7 @@ with plain nextest, and read the whole classification from one checked-in list.
 | Class | A test belongs here when | How the class is checked |
 |---|---|---|
 | `capsule` | It passes as a command inside a contained Murmur capsule given only what a capsule manifest can grant: the reference manifest `.config/capsule-class.yaml` | [`mur __capsule-class-check`](#check-the-capsule-class) runs it under that capsule's limits and reports `PASS` |
-| `isolation` | It needs kernel isolation an unprivileged user gets on a host prepared like CI's `contained` job: user, mount, network or pid namespaces, a Landlock or seccomp assertion, a delegated cgroup scope, or a real contained `mur run` launch | It runs on the prepared host, in a delegated scope |
+| `isolation` | It needs kernel isolation an unprivileged user gets on a host prepared like the runners of CI's `suite` jobs: user, mount, network or pid namespaces, a Landlock or seccomp assertion, a delegated cgroup scope, or a real contained `mur run` launch | It runs on the prepared host, in a delegated scope |
 | `host` | It needs what a prepared host does not hand an unprivileged test process: root or `sudo`, a sysctl or AppArmor change, a program installed outside the repo and the Rust toolchain (a browser, `node`), internet egress or a provider key, the operator's real home, or a property of one machine | It runs on the host |
 
 A test that could sit in two classes goes in the higher one (`capsule` → `isolation` → `host`).
@@ -232,7 +232,7 @@ its tests run; declare it in a merged binary's tests/<binary>/main.rs as
 `#[path = "../zz_new.rs"] mod zz_new;`, or give it a [[test]] target in crates/murmur-cli/Cargo.toml
 ```
 
-Once it is built, `check` (which runs in CI's `cargo-test` job) fails on a test that no class
+Once it is built, `check` (which runs in CI's `suite (1/3)` job) fails on a test that no class
 selects, or that two classes select:
 
 ```text

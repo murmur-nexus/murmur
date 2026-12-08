@@ -155,30 +155,26 @@ for where tests go and how much coverage is expected. No test reads a `murmur-ar
 checkout. A contract that repository owns belongs in a test there, where the change that breaks it
 is the change that reddens it.
 
-CI runs the full workspace suite, including both beta CLI surfaces, on every push and pull
-request, in two jobs:
+CI runs the full workspace suite, including both beta CLI surfaces, once on every push and pull
+request, split across three `suite` jobs that run in parallel. CI's test jobs:
 
-| Job | Runner | A test that needs to isolate a capsule | What a green run shows |
-|---|---|---|---|
-| `cargo-test` | a stock GitHub runner, which refuses an unprivileged user namespace and gives no delegated cgroup v2 scope | prints a `[SKIP-HOST]` line and passes; the step summary counts these | fast feedback on everything the stock runner can execute |
-| `contained` | the same runner, first made into a host that installs `scoped` and `sealed` | runs; any `[SKIP-HOST]` line fails the job | Landlock, the user, mount and network namespaces, and the cgroup scope work, on every pull request |
+| Job | What it runs | It fails when |
+|---|---|---|
+| `suite (1/3)`, `suite (2/3)`, `suite (3/3)` | One third of the suite each, selected by nextest's `--partition slice:<K>/3`, inside a delegated scope. `suite (1/3)` also checks that [every test has a class](test-classes.md) | a test fails, or prints a `[SKIP-HOST]` line |
+| `cargo-test` | Nothing of its own: it is the check `main` requires before a merge | any `suite` job failed or was cancelled |
+| `escape-conformance` | The tier assertions for `scoped` and `sealed`, the escape probe, the [escape-conformance gate](../reference/containment.md#the-escape-conformance-harness) at both classes, and `new_roster` on the featureless build releases ship | the runner does not reach a class, the gate exits non-zero, or a test fails |
 
-Before `contained` builds any test, it grants user namespaces to the checkout's `mur`, delegates
-cgroup controllers to a lingering systemd user manager, and asserts each class with
-`mur run --explain-scope --json` and `mur doctor --json`. A class the runner does not reach fails
-the job at that step. It then runs the suite inside a delegated scope. The
-[scripts it runs](https://github.com/murmur-nexus/murmur/blob/main/.github/scripts/README.md)
+Each `suite` job and `escape-conformance` first makes its runner a host that installs `scoped`
+and `sealed`: it grants user namespaces to the checkout's `mur` and delegates cgroup controllers
+to a lingering systemd user manager. `escape-conformance` then asserts each class with
+`mur run --explain-scope --json` and `mur doctor --json`; a class the runner does not reach fails
+the job at that step. The [scripts they run](https://github.com/murmur-nexus/murmur/blob/main/.github/scripts/README.md)
 print what they found at every step.
 
-`contained` is regression evidence. What it does not prove:
-
-- A GitHub runner is a virtual machine, so its records are not release evidence. Release evidence
-  comes from a bare host, following the
-  [resource-limits manual verification](https://github.com/murmur-nexus/murmur/blob/main/docs/content/reference/resource-limits-manual-verification.md)
-  procedure.
-- The escape suite, `escape-conformance`, does not run in `contained`.
-- WASM guests, drivers, hooks and the process harness run on routes no containment class
-  confines, so `contained` says nothing about them.
+These jobs are regression evidence. A GitHub runner is a virtual machine, so their records are not
+release evidence. Release evidence comes from a bare host, following the
+[resource-limits manual verification](https://github.com/murmur-nexus/murmur/blob/main/docs/content/reference/resource-limits-manual-verification.md)
+procedure.
 
 A Transit board can prove the same isolation tests through a card, outside any capsule: see
 [Isolation tests on a board](isolation-tests.md).
