@@ -5112,9 +5112,10 @@ that. It fires from two places, on stderr:
 **Why it matters:** any account on the host can read the provider key, deploy key or record the
 path holds.
 
-**What the runtime does about it:** nothing is refused and no mode is changed. murmur sets these
-modes on every write, so a wide path was loosened by hand, restored from a backup, or written by
-another tool.
+**What the runtime does about it:** nothing is refused and no mode is changed. A wide path was
+loosened by hand, restored from a backup, or written by another tool. Inside a
+[state store](workdir.md#state-store), it can also be a file or folder that was moved in from
+outside the store, or one an earlier version of `mur` let a component create under the umask.
 
 **What to do:** run the `chmod` the warning names. Running `mur config set -g` again also rewrites
 `config.yaml` at `0600`.

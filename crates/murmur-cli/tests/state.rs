@@ -143,26 +143,16 @@ fn run_and_read(home: &TempDir, manifest: &Path) -> String {
     capsule_result(&String::from_utf8(stdout).unwrap())
 }
 
-/// `mur run --verbose` of `manifest` with the process umask set to `umask`; returns its stdout.
-fn run_with_umask(home: &TempDir, manifest: &Path, umask: libc::mode_t) -> String {
-    use std::os::unix::process::CommandExt;
-
-    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"));
-    cmd.env("HOME", home.path()).args([
-        "run",
-        "--manifest",
-        manifest.to_str().unwrap(),
-        "--verbose",
-    ]);
-    // SAFETY: the closure runs in the forked child before exec and calls only `umask`, which is
-    // async-signal-safe and cannot fail.
-    unsafe {
-        cmd.pre_exec(move || {
-            libc::umask(umask);
-            Ok(())
-        });
-    }
-    let stdout = Command::from_std(cmd)
+/// `mur run --verbose` of `manifest` under `umask`; returns its stdout. A shell sets the umask
+/// and `exec`s `mur`, so this process's own umask is never touched.
+fn run_with_umask(home: &TempDir, manifest: &Path, umask: u32) -> String {
+    let stdout = Command::new("sh")
+        .args(["-c", r#"umask "$0" && exec "$@""#])
+        .arg(format!("{umask:04o}"))
+        .arg(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["run", "--verbose", "--manifest"])
+        .arg(manifest)
+        .env("HOME", home.path())
         .assert()
         .success()
         .get_output()
@@ -182,14 +172,15 @@ fn explain_scope(home: &TempDir, manifest: &Path, json: bool) -> Command {
     cmd
 }
 
-/// The whole point of the capability: three launches, three different work folders, one store.
+/// Three launches, three different work folders, one store.
 ///
 /// No run passes `--workdir`, so each gets a fresh `<manifest_dir>/workdir/<session_id>` and no
 /// two share a directory at all. A count that grows can only have come from state that outlived
 /// the earlier sessions.
 ///
-/// Each launch runs under its own umask. Whatever it is, the file and folder the guest creates in
-/// its store are owner-only, and what it writes in its work folder keeps the umask's mode.
+/// Each launch runs under its own umask. Whatever it is, the file and folder the tool creates in
+/// its store are owner-only, and what the tool and the capsule create in the work folder keeps the
+/// umask's mode.
 #[test]
 fn a_granted_tool_reads_back_what_an_earlier_session_wrote() {
     use std::os::unix::fs::PermissionsExt;
@@ -209,7 +200,7 @@ fn a_granted_tool_reads_back_what_an_earlier_session_wrote() {
             & 0o777
     };
     let store = store_dir(&home, CAPSULE_NAME);
-    for (umask, count) in [(0o002, 1), (0o022, 2), (0o077, 3)] {
+    for (umask, count) in [(0o002_u32, 1), (0o022, 2), (0o077, 3)] {
         let workdir = capsule_workdir(&run_with_umask(&home, &manifest, umask));
         let result = workdir.join("out/result.txt");
         assert_eq!(fs::read_to_string(&result).unwrap(), count.to_string());
@@ -220,6 +211,11 @@ fn a_granted_tool_reads_back_what_an_earlier_session_wrote() {
             (store.join("reports"), 0o700),
             (store.join(format!("reports/{count}.json")), 0o600),
             (result, 0o666 & !umask),
+            (workdir.join("reports"), 0o777 & !umask),
+            (
+                workdir.join(format!("reports/{count}.json")),
+                0o666 & !umask,
+            ),
         ] {
             let mode = mode_of(&path);
             assert_eq!(

@@ -28,8 +28,8 @@
 //! # Newly created
 //!
 //! `open-at` with `exclusive` always creates. Without it, the call is first made with `exclusive`
-//! added: success means this call created the file; any failure (the file exists, or anything
-//! else) falls back to the guest's own call, whose result is returned untouched.
+//! added: success means this call created the file; `exist` falls back to the guest's own call,
+//! whose result is returned untouched; any other error is the call's.
 //!
 //! An entry renamed or hard-linked into a store keeps the mode it was created with, as does a file
 //! created through a symbolic link that `open-at` follows.
@@ -52,11 +52,11 @@ use wasmtime_wasi::WasiView;
 use crate::murmur_home::{MURMUR_HOME_DIR_MODE, PRIVATE_FILE_MODE};
 #[cfg(doc)]
 use crate::state_store::STATE_PREOPEN_NAME;
-use crate::workdir_fs::fd_identity;
+use crate::workdir_fs::{fd_identity, mode_of};
 
 /// The `wasi:filesystem` interface `wasmtime_wasi::p2::add_to_linker_async` defines. A guest
 /// importing any `0.2.x` resolves to it by semver, so the redefinitions reach every such guest.
-pub(crate) const FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.12";
+const FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.12";
 
 /// Flags for each step of the walk up: a handle that names the directory and reads nothing, so
 /// Landlock does not mediate it.
@@ -152,7 +152,7 @@ async fn open_at(
     oflags: OpenFlags,
     flags: DescriptorFlags,
 ) -> FsResult<Resource<Descriptor>> {
-    if !oflags.contains(OpenFlags::CREATE) || !creates_under_store(view, &fd, &path) {
+    if !oflags.contains(OpenFlags::CREATE) || store_holder(view, &fd, &path).is_none() {
         return HostDescriptor::open_at(view, fd, path_flags, path, oflags, flags).await;
     }
     if oflags.contains(OpenFlags::EXCLUSIVE) {
@@ -163,7 +163,11 @@ async fn open_at(
     let exclusive = oflags | OpenFlags::EXCLUSIVE;
     match HostDescriptor::open_at(view, parent, path_flags, path.clone(), exclusive, flags).await {
         Ok(created) => narrow_created_file(view, created),
-        Err(_) => HostDescriptor::open_at(view, fd, path_flags, path, oflags, flags).await,
+        Err(err) if matches!(err.downcast_ref(), Some(ErrorCode::Exist)) => {
+            HostDescriptor::open_at(view, fd, path_flags, path, oflags, flags).await
+        }
+        // Retrying without `exclusive` here could create the file at the umask's mode.
+        Err(err) => Err(err),
     }
 }
 
@@ -174,11 +178,11 @@ fn narrow_created_file(
     view: &mut WasiFilesystemCtxView<'_>,
     created: Resource<Descriptor>,
 ) -> FsResult<Resource<Descriptor>> {
-    let file = match view.table.get(&created)? {
-        Descriptor::File(file) => file.file.clone(),
-        Descriptor::Dir(dir) => dir.dir.clone(),
+    // An exclusive create only ever yields a file.
+    let Descriptor::File(file) = view.table.get(&created)? else {
+        return Ok(created);
     };
-    match rustix::fs::fchmod(&*file, Mode::from_raw_mode(PRIVATE_FILE_MODE)) {
+    match rustix::fs::fchmod(&*file.file, mode_of(PRIVATE_FILE_MODE)) {
         Ok(()) => Ok(created),
         Err(errno) => {
             view.table.delete(created)?;
@@ -199,18 +203,8 @@ async fn create_directory_at(
     let name = trim_trailing(&path).rsplit('/').next().unwrap_or_default();
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     rustix::fs::openat(&holder, name, flags, Mode::empty())
-        .and_then(|created| rustix::fs::fchmod(&created, Mode::from_raw_mode(MURMUR_HOME_DIR_MODE)))
+        .and_then(|created| rustix::fs::fchmod(&created, mode_of(MURMUR_HOME_DIR_MODE)))
         .map_err(|errno| ErrorCode::from(&std::io::Error::from(errno)).into())
-}
-
-/// Whether an entry created at `path` beneath the directory descriptor `fd` lands under a
-/// registered store.
-fn creates_under_store(
-    view: &mut WasiFilesystemCtxView<'_>,
-    fd: &Resource<Descriptor>,
-    path: &str,
-) -> bool {
-    store_holder(view, fd, path).is_some()
 }
 
 /// The directory that will hold an entry created at `path` beneath the directory descriptor

@@ -3,8 +3,9 @@
 // returns is what makes durability observable from outside the guest — a fresh session workdir
 // on every launch means the count can only grow if the store itself survived.
 //
-// Each invocation also files `state/reports/<count>.json`, creating `state/reports/` when it is
-// missing, so a store holds a folder and files the guest created, the way `tool-report`'s does.
+// Each invocation also files `reports/<count>.json` twice, in the store and in the work folder,
+// creating each `reports/` when it is missing. The same guest creating the same entries in both
+// places shows what differs between them.
 //
 // Failures are reported rather than trapped, so the default-deny case (no `capabilities.state`,
 // so no `state` preopen) is a readable outcome instead of an indistinguishable crash.
@@ -17,7 +18,7 @@ wit_bindgen::generate!({
 use std::io::Write;
 
 const NOTES: &str = "state/notes.jsonl";
-const REPORTS: &str = "state/reports";
+const REPORTS: [&str; 2] = ["state/reports", "reports"];
 
 struct StateWriter;
 
@@ -55,18 +56,20 @@ fn append_and_count(note: &str) -> Result<usize, String> {
     Ok(contents.lines().filter(|line| !line.is_empty()).count())
 }
 
-/// Write `state/reports/<lines>.json`, creating `state/reports/` first when it is missing.
+/// Write `<lines>.json` into each of [`REPORTS`], creating the folder first when it is missing.
 fn file_report(lines: usize) -> Result<usize, String> {
-    match std::fs::create_dir(REPORTS) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(err.to_string()),
+    for reports in REPORTS {
+        match std::fs::create_dir(reports) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        std::fs::write(
+            format!("{reports}/{lines}.json"),
+            format!("{{\"lines\":{lines}}}\n"),
+        )
+        .map_err(|err| err.to_string())?;
     }
-    std::fs::write(
-        format!("{REPORTS}/{lines}.json"),
-        format!("{{\"lines\":{lines}}}\n"),
-    )
-    .map_err(|err| err.to_string())?;
     Ok(lines)
 }
 
