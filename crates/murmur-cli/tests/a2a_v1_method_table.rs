@@ -7,8 +7,7 @@
 //! Every exchange goes through the common door helpers, so each is also checked against the A2A
 //! v1.0 proto by the wire recorder.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

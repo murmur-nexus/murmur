@@ -4,8 +4,7 @@
 //! provider, because the properties are what the provider was sent after a capped turn and what
 //! the trace, the conversation record and `out/result.txt` say afterwards.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

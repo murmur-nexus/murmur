@@ -8,8 +8,7 @@
 //! root are minted per test by `common::attestation`. The `mur` binary, the stores and the lock are
 //! real.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

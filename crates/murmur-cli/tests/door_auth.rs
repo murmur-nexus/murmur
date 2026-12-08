@@ -2,8 +2,7 @@
 //! and refusals, the public and extended cards, the tokens `mur token` prints, and what never sees a
 //! token. And the door of a capsule that declares nothing, which is unchanged.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

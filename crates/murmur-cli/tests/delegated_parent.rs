@@ -12,7 +12,7 @@
 //! can hand a new launch the pid of one it killed. A host where the construction cannot be built
 //! prints `[SKIP-HOST]` and the case returns.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::fs;

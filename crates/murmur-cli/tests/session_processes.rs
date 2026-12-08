@@ -6,8 +6,7 @@
 //! again under `containment: sealed` where the host reaches it. Scratch directories live under
 //! `CARGO_TARGET_TMPDIR`, never `/tmp`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

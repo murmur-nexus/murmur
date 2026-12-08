@@ -9,8 +9,7 @@
 //! harness calling through the real tool bridge. Every number the tool returns is compared with
 //! the trace the same session wrote, because agreeing with the trace is the property.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

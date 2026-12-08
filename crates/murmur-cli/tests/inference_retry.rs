@@ -7,8 +7,7 @@
 //! each request's body and arrival, and answers each with a status, headers and body of its
 //! choosing, or by closing the connection without a word.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

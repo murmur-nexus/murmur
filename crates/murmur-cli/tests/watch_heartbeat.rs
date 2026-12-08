@@ -4,8 +4,7 @@
 //! SSE clients elsewhere in the tree (and `mur watch` itself) discard comment lines by design,
 //! so they cannot see what these tests measure.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 

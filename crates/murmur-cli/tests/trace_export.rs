@@ -6,8 +6,7 @@
 //! The model is scripted against the anthropic driver fixture. What runs is real: the `mur`
 //! binary, its staging, and the host keys it creates under scratch `HOME`s.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeMap,

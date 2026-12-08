@@ -31,11 +31,22 @@ prints them for the list as it stands.
 | Kind | Tests |
 |---|---|
 | `unit` | lib, bin and proc-macro test targets |
-| `e2e` | integration-test binaries that run the shipped `mur` or `mur-roost`: the `[kinds] e2e` filterset in `.config/test-classes.toml` |
-| `integration` | every other integration-test binary |
+| `e2e` | integration-test files that run the shipped `mur` or `mur-roost`: the `[kinds] e2e` filterset in `.config/test-classes.toml` |
+| `integration` | every other integration-test file |
 
 `murmur-cli` has no lib target, so its integration tests reach its code only through `mur`; all
-but four of its test binaries are `e2e`.
+but four of its test files are `e2e`.
+
+## Test ids
+
+A row's `binary_id` is the test binary nextest names, `<crate>::<binary>`. Most `murmur-cli` files
+and every `mur-roost` file are modules of a merged binary (`cli_a_l`, `cli_m_z`, `in_process_a_l`,
+`in_process_m_z`, `roost`; see [Integration-test binaries](index.md#integration-test-binaries)),
+so their tests are `<file>::<test>` in that binary. Each merged `murmur-cli` binary also lists
+its own copy of the `tests/common` unit tests, as `common::…`, in `isolation`. A rule selects a
+merged file with `(binary_id(<crate>::<binary>) & test(/^<file>::/))`, several files of one binary
+as `test(/^(<file>|<file>)::/)`, and one test as `test(=<file>::<test>)`. A file with a binary of
+its own is `binary_id(<crate>::<file>)` and its tests keep their bare names.
 
 ## Where the classification lives
 
@@ -60,7 +71,7 @@ Ignored tests are listed too, with `ignored` set to `true`.
 ```bash
 cargo nextest run --profile class-capsule --workspace --features beta-all
 cargo nextest run --profile class-capsule -p mur-roost       # -p and -E narrow the class
-cargo nextest run --profile class-host --workspace --features beta-all -E 'binary_id(murmur-cli::unconfined)'
+cargo nextest run --profile class-host --workspace --features beta-all -E 'kind(test) & test(/^unconfined::/)'
 ```
 
 Each profile inherits `ci`: eight test threads whatever the host's core count (`--test-threads <n>`
@@ -207,27 +218,43 @@ the list is [regenerated](#regenerate-the-list):
 |---|---|
 | a program on `PATH` | add it to the reference's `shell.allow`, with a comment naming the test |
 | `/etc/resolv.conf`, for a name such as `localhost` | connect to an address literal such as `127.0.0.1` |
-| anything else no manifest key grants | in `.config/nextest.toml`, add a `binary_id(…) & test(=<name>)` term to the `not (…)` group that ends `class-capsule`'s filter and to the last group of `class-isolation`; a small binary moves whole |
+| anything else no manifest key grants | in `.config/nextest.toml`, add a `binary_id(…) & test(=<name>)` term (`test(=<file>::<name>)` in a merged binary) to the `not (…)` group that ends `class-capsule`'s filter and to the last group of `class-isolation`; a small test file moves whole |
 
-## Classify a new test binary
+## Classify a new test file
 
-`check` runs in CI's `cargo-test` job and fails on a test that no class selects, or that two
-classes select:
+A new file under `crates/murmur-cli/tests/` or `crates/mur-roost/tests/` is built only once a test
+binary declares it (see [Integration-test binaries](index.md#integration-test-binaries)); until
+then `check` fails on it:
 
 ```text
-unclassified: mur-roost::zz_new probe (config beta-all) is in no class; add a term selecting
-binary_id(mur-roost::zz_new) to one class profile's default-filter in .config/nextest.toml, …
+orphan: crates/murmur-cli/tests/zz_new.rs is compiled by no test binary of murmur-cli, so none of
+its tests run; declare it in a merged binary's tests/<binary>/main.rs as
+`#[path = "../zz_new.rs"] mod zz_new;`, or give it a [[test]] target in crates/murmur-cli/Cargo.toml
 ```
 
-1. Run `python3 -I scripts/test-classes.py scan` and read the binary's line: the markers found in
-   its source and in the `tests/common` helpers it calls, and the class they suggest.
-2. Add `| binary_id(<crate>::<binary>)` to the `default-filter` of the class it needs. Split a
-   large binary that mixes classes with `test(=<name>)` or `test(/<regex>/)` terms, one term in
-   each class; otherwise put the whole binary in the higher class.
-3. A new `murmur-cli` binary that does not run `mur`, or a `mur-roost` binary that runs
-   `mur-roost`, also needs an edit to `[kinds] e2e` in `.config/test-classes.toml`.
-4. For `capsule`, list the binary with `cargo nextest list --message-format json -E 'binary_id(<crate>::<binary>)'`
-   and run [`mur __capsule-class-check`](#check-the-capsule-class) on the list: it must print `PASS`.
+Once it is built, `check` (which runs in CI's `cargo-test` job) fails on a test that no class
+selects, or that two classes select:
+
+```text
+unclassified: mur-roost::roost zz_new::probe (config beta-all) is in no class; add a term selecting
+(binary_id(mur-roost::roost) & test(/^zz_new::/)) to one class profile's default-filter in
+.config/nextest.toml, …
+```
+
+1. Run `python3 -I scripts/test-classes.py scan` and read the file's line: the markers found in
+   its source and in the `tests/common` helpers it calls, and the class they suggest. A merged
+   file's line names its binary and then the file; `scan --json` gives it as `binary_id` and
+   `module`.
+2. Add the file to the `default-filter` of the class it needs: in a merged binary, to the
+   alternation of that binary's `(binary_id(<crate>::<binary>) & test(/^(…)::/))` term in that
+   class, or a new such term; for a binary of its own, `| binary_id(<crate>::<file>)`. Split a
+   large file that mixes classes with `test(=<file>::<name>)` or `test(/<regex>/)` terms, one term
+   in each class; otherwise put the whole file in the higher class.
+3. A new `murmur-cli` file that does not run `mur`, or a `mur-roost` file that runs `mur-roost`,
+   also needs an edit to `[kinds] e2e` in `.config/test-classes.toml`.
+4. For `capsule`, list the file's tests with `cargo nextest list --message-format json -E 'kind(test) & test(/^<file>::/)'`
+   (`-E 'binary_id(<crate>::<file>)'` for a binary of its own) and run
+   [`mur __capsule-class-check`](#check-the-capsule-class) on the list: it must print `PASS`.
 5. Regenerate the list and commit it with the rule.
 
 ## Regenerate the list
@@ -310,7 +337,7 @@ end tests pin down; no CI job reads it.
 | The instrumented `mur` is patched | the profile runtime sets `__LLVM_PROFILE_RT_INIT_ONCE` in every instrumented process, and `mur`'s guest workers refuse to start with any variable set, so every capsule launch would fail. `e2e-coverage.py` replaces that one `setenv` call with a no-op in the instrumented `mur` and `mur-roost`, and records it in `profile_runtime_patch` |
 | Profiles from children that clear their environment or run confined | `mur`'s guest workers and capsule commands can lose `LLVM_PROFILE_FILE`, or may not write where it points; their lines count as uncovered. The script deletes the stray `default*.profraw` files such children leave and records how many in `stray_profiles` |
 | Instrumentation-only failures | an instrumented build is slower, and a test with a tight deadline can fail under it; `failed_under_instrumentation` lists each with `passes_uninstrumented` |
-| `race-windows` tests | the 4 tests compiled only with the `race-windows` feature, which `scripts/test.sh` turns on and CI does not, are outside the list. Their binaries' rules classify them (`isolation`) when they are built |
+| `race-windows` tests | the 4 tests compiled only with the `race-windows` feature, which `scripts/test.sh` turns on and CI does not, are outside the list. Their files' rules classify them (`isolation`) when they are built |
 | Five `host` tests need a host without a sealed root | the `capsule-runtime` `sandbox::linux_integration_tests::kernel_full_*` tests in `class-host` need Landlock with no sealed root. A host that can build a sealed root, as one prepared like CI's does, makes them print a host-skip line, so `audit --class host` fails there |
 | Classes are checked by running them | a `capsule` test that passes under the reference capsule without proving anything there would be missed; `mur __capsule-class-check` catches failures, and `audit` catches host-skip lines in a nextest run's report |
 
@@ -318,7 +345,7 @@ The `race-windows` tests:
 
 | Binary | Test |
 |---|---|
-| `murmur-cli::keep_working` | `a_task_that_finishes_inside_the_deadlines_termination_still_ends_deadline_reached` |
-| `murmur-cli::formation_lifeline` | `a_task_cancelled_inside_the_formations_termination_still_ends_formation_ended` |
+| `murmur-cli::in_process_a_l` | `keep_working::a_task_that_finishes_inside_the_deadlines_termination_still_ends_deadline_reached` |
+| `murmur-cli::in_process_a_l` | `formation_lifeline::a_task_cancelled_inside_the_formations_termination_still_ends_formation_ended` |
 | `murmur-cli::workdir_breach_window` | `a_breach_the_poll_never_saw_still_ends_the_session_with_the_ceiling_error` |
 | `murmur-cli::workdir_breach_window` | `a_session_under_its_ceiling_still_ends_ok_with_the_poll_held` |

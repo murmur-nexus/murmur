@@ -6,8 +6,7 @@
 //! Driven through the real `mur` binary and the openai driver fixture against a scripted provider,
 //! so every assertion about a cap or an effort is about a request body that crossed a socket.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::PathBuf, time::Duration};
 

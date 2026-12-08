@@ -69,10 +69,14 @@ class Workspace:
         shutil.copy(FIXTURES / "nextest.toml", self.dir / "nextest.toml")
         shutil.copy(FIXTURES / "test-classes.toml", self.dir / "test-classes.toml")
         self.list = self.dir / "test-classes.tsv"
+        # A source tree with no crates, so `check` looks for orphan test files here and not in
+        # the real workspace.
+        (self.dir / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
         for name, value in (
             ("NEXTEST_CONFIG", self.dir / "nextest.toml"),
             ("RULES", self.dir / "test-classes.toml"),
             ("LIST", self.list),
+            ("WORKSPACE", self.dir),
         ):
             patcher = mock.patch.object(tool, name, value)
             patcher.start()
@@ -411,6 +415,114 @@ class ExitCodes(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("outside-class", out)
         self.assertTrue(listed)
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+class SourceTree:
+    """A scratch workspace of two crates: `merged` with `autotests = false`, one merged binary
+    `both` of `alpha.rs` and `beta.rs` and one kept file `solo.rs`; `plain` with Cargo's
+    automatic targets."""
+
+    def __init__(self, testcase: unittest.TestCase):
+        self.root = Path(tempfile.mkdtemp(prefix="test-classes-tree-"))
+        testcase.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        write(self.root / "Cargo.toml", '[workspace]\nmembers = ["crates/merged", "crates/plain"]\n')
+        write(
+            self.root / "crates/merged/Cargo.toml",
+            '[package]\nname = "merged"\nautotests = false\n\n'
+            '[[test]]\nname = "both"\npath = "tests/both/main.rs"\n\n'
+            '[[test]]\nname = "solo"\npath = "tests/solo.rs"\n',
+        )
+        tests = self.root / "crates/merged/tests"
+        write(tests / "common/mod.rs", 'pub fn run() { let _ = env!("CARGO_BIN_EXE_mur"); }\n')
+        write(
+            tests / "both/main.rs",
+            '//! Two files.\n\n#[path = "../common/mod.rs"]\nmod common;\n\n'
+            '#[path = "../alpha.rs"]\nmod alpha;\n#[path = "../beta.rs"]\nmod beta;\n',
+        )
+        write(tests / "alpha.rs", "use crate::common;\n\n#[test]\nfn a() {\n    common::run();\n}\n")
+        write(tests / "beta.rs", "#[test]\nfn b() {}\n")
+        write(tests / "solo.rs", "#[test]\nfn s() {}\n")
+        write(self.root / "crates/plain/Cargo.toml", '[package]\nname = "plain"\n')
+        write(self.root / "crates/plain/tests/own.rs", "#[test]\nfn o() {}\n")
+        patcher = mock.patch.object(tool, "WORKSPACE", self.root)
+        patcher.start()
+        testcase.addCleanup(patcher.stop)
+
+
+class Orphans(unittest.TestCase):
+    def setUp(self):
+        self.tree = SourceTree(self)
+
+    def test_every_file_a_target_or_a_merged_binary_compiles_is_no_orphan(self):
+        self.assertEqual(tool.orphan_findings(), [])
+
+    def test_a_file_no_target_compiles_is_an_orphan_naming_both_remedies(self):
+        write(self.tree.root / "crates/merged/tests/stray.rs", "#[test]\nfn z() {}\n")
+        findings = tool.orphan_findings()
+        self.assertEqual(len(findings), 1, findings)
+        self.assertTrue(findings[0].startswith("orphan: crates/merged/tests/stray.rs "), findings[0])
+        self.assertIn('`#[path = "../stray.rs"] mod stray;`', findings[0])
+        self.assertIn("[[test]] target in crates/merged/Cargo.toml", findings[0])
+
+    def test_without_autotests_false_every_file_is_its_own_target(self):
+        write(self.tree.root / "crates/plain/tests/another.rs", "#[test]\nfn p() {}\n")
+        self.assertEqual(tool.orphan_findings(), [])
+
+    def test_check_fails_on_an_orphan_and_names_it(self):
+        ws = Workspace(self)
+        with mock.patch.object(tool, "WORKSPACE", self.tree.root), ws.listings(results()):
+            self.assertEqual(run_main(["generate"])[0], 0)
+            write(self.tree.root / "crates/merged/tests/stray.rs", "#[test]\nfn z() {}\n")
+            code, out, err = run_main(["check"])
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("orphan: crates/merged/tests/stray.rs", out)
+        self.assertIn("CHECK FAILED", out)
+
+
+class Selector(unittest.TestCase):
+    def setUp(self):
+        SourceTree(self)
+
+    def test_a_merged_members_test_is_selected_by_its_module_in_the_binary(self):
+        self.assertEqual(tool.selector("merged::both", "alpha::a"), "(binary_id(merged::both) & test(/^alpha::/))")
+
+    def test_a_binary_of_one_file_is_selected_whole(self):
+        self.assertEqual(tool.selector("merged::solo", "s"), "binary_id(merged::solo)")
+        self.assertEqual(tool.selector("plain::own", "o"), "binary_id(plain::own)")
+
+
+class Scan(unittest.TestCase):
+    def setUp(self):
+        self.tree = SourceTree(self)
+
+    def test_a_merged_member_is_reported_under_its_binary_with_its_module(self):
+        entries = {
+            (e["binary_id"], e.get("module")): e for e in tool.scan() if not e["binary_id"].endswith("(unit)")
+        }
+        self.assertEqual(
+            sorted(entries),
+            [("merged::both", "alpha"), ("merged::both", "beta"), ("merged::solo", None), ("plain::own", None)],
+        )
+        alpha = entries[("merged::both", "alpha")]
+        self.assertEqual(alpha["source"], "crates/merged/tests/alpha.rs")
+        # `use crate::common;` reaches the helpers as `mod common;` did.
+        self.assertTrue(alpha["runs_mur"])
+        self.assertEqual(alpha["mur_helpers_called"], ["run"])
+        self.assertFalse(entries[("merged::both", "beta")]["runs_mur"])
+
+    def test_scan_json_carries_the_module_key_only_for_merged_members(self):
+        code, out, err = run_main(["scan", "--json"])
+        self.assertEqual(code, 0, err)
+        binaries = json.loads(out)["binaries"]
+        alpha = next(e for e in binaries if e.get("module") == "alpha")
+        self.assertEqual(alpha["binary_id"], "merged::both")
+        solo = next(e for e in binaries if e["binary_id"] == "merged::solo")
+        self.assertNotIn("module", solo)
 
 
 class FilterAndList(unittest.TestCase):

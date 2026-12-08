@@ -9,7 +9,7 @@
 //! paths. Every test
 //! that launches a contained harness skips on a host with no network namespace.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::io::Read;

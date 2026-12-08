@@ -6,8 +6,7 @@
 //! fabricated cases write the running records, links and earlier runs' leftovers no launch of
 //! this runtime leaves behind.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

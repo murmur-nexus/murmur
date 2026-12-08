@@ -7,8 +7,7 @@
 //!
 //! Driven through the real `mur` binary against loopback upstreams the test owns.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

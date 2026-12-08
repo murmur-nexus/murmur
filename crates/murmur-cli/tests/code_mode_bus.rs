@@ -7,8 +7,7 @@
 //! one crate: `bus-repl`, a code mode tool whose input names a bus operation to perform, and
 //! `bus-echo`, an ordinary tool that sleeps and echoes a tag.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

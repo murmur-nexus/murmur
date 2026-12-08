@@ -5,8 +5,7 @@
 //! saw on the wire into the Task's final text. A person can read `out/result.txt` and confirm
 //! incremental-vs-full behavior directly, without reading the host source.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

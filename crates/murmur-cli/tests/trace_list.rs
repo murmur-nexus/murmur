@@ -5,8 +5,7 @@
 //! rather than against a second derivation of the records layout. The fabricated cases write the
 //! session directories and running records no real launch leaves behind.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

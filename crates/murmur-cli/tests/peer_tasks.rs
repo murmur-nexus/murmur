@@ -4,8 +4,7 @@
 //!
 //! Every door here is a real launched capsule; nothing about the door is mocked.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

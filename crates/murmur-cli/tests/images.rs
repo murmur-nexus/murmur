@@ -7,8 +7,7 @@
 //! each image's decoded bytes. What runs is real: the staged session, the WASM `image-tool`, the
 //! conversation record, the trace, the door and its stream.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

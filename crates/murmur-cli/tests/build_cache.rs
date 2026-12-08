@@ -9,8 +9,7 @@
 //! `$HOME` and runs `cargo --offline`, so nothing is fetched and no host Cargo configuration but
 //! the ones every build reads is read.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

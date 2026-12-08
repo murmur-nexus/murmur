@@ -3,8 +3,7 @@
 //! Every case runs the capsule as its own `mur run` process under a scratch `HOME`, which is where
 //! `mur token` finds the running record it reads.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

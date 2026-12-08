@@ -8,8 +8,7 @@
 //! Driven through the real `mur` binary against a scripted provider, with `counter-tool`: a fixture
 //! that keeps a counter in its instance's memory.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

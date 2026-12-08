@@ -13,8 +13,7 @@
 //! Every capsule runs `queue` + `sleep` so it outlives its tasks and can be driven a turn at a
 //! time.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use common::{tool_result_text, tool_use_response};
 

@@ -7,8 +7,7 @@
 //! Each test runs `mur run` as its own process against a provider that holds the first model
 //! request until the test releases it, so the task is observably running.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     io::{BufRead, BufReader},

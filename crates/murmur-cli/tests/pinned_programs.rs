@@ -9,8 +9,7 @@
 //! scratch directory under `CARGO_TARGET_TMPDIR` (never `/tmp`, which the `scoped` tier replaces
 //! with a private one, hiding a store kept there).
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

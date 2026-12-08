@@ -6,8 +6,7 @@
 //! the reopen's ordinal under the stream extension. `SendStreamingMessage` carries only its own
 //! task and closes on its terminal status.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

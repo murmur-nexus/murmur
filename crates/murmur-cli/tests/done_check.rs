@@ -6,8 +6,7 @@
 //! `out/result.txt` say afterwards. The cancel case launches in-process, as `keep_working.rs`
 //! does, so it can reach the capsule's door.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,
@@ -15,7 +14,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::TcpStream,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -727,19 +726,6 @@ fn timeout_secs_kills_a_hung_check() {
 
 // ── A person's cancel ─────────────────────────────────────────────────────────
 
-/// A scratch `$HOME` for the in-process launch, set once for this whole binary: `set_var` is
-/// process-global. Every `mur run` case passes its own `HOME`, so none reads this one.
-fn scratch_home() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("a scratch home");
-        let path = dir.path().to_path_buf();
-        std::mem::forget(dir);
-        std::env::set_var("HOME", &path);
-        path
-    })
-}
-
 fn stage_agent(
     home: &TempDir,
     manifest_path: &Path,
@@ -881,7 +867,7 @@ fn a_cancel_during_the_check_cancels_the_task() {
     if common::skip_without_host_support("a_cancel_during_the_check_cancels_the_task") {
         return;
     }
-    scratch_home();
+    common::process_home();
     let server = common::ScriptedServer::start(vec![end_turn("an answer")]);
     let home = TempDir::new().unwrap();
     let artifacts = TempDir::new().unwrap();

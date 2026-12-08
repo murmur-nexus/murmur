@@ -31,14 +31,16 @@ Every PR that changes behavior must include tests. Refactors, docs, and CI-only 
 
 ```bash
 cargo test --workspace --lib --bins     # unit tests across all crates
-cargo test -p murmur-cli --test build   # one integration suite (see crates/murmur-cli/tests/)
+cargo test -p murmur-cli --features beta-all --test cli_a_l build::   # one test file (see below)
 cargo test --workspace --no-fail-fast   # the full suite
 ```
 
-Run the full suite with `--no-fail-fast`. Plain `cargo test` stops at the first test binary that fails and never runs the binaries after it, and its output reports the failure without saying what it skipped — `murmur-cli` alone has over a hundred integration-test binaries.
+Run the full suite with `--no-fail-fast`. Plain `cargo test` stops at the first test binary that fails and never runs the binaries after it, and its output reports the failure without saying what it skipped — the workspace builds dozens of test binaries.
 
 - A run that ends with `error: N targets failed:` (`error: 1 target failed:` for one) ran every binary, and the list under it is the whole set of failures.
 - A run that ends with `error: test failed, to rerun pass …` and no `targets failed` list stopped at that binary and has not run the suite.
+
+Most test files are modules of a merged binary (`cli_a_l`, `cli_m_z`, `in_process_a_l`, `in_process_m_z` for `murmur-cli`, `roost` for `mur-roost`), so a file's tests are named `<file>::<test>`. Run one file with `cargo nextest run -p murmur-cli --features beta-all -E 'kind(test) & test(/^<file>::/)'`, or with `-E 'binary_id(murmur-cli::<file>)'` for a file with a binary of its own; a new file must be declared in the binary it belongs in. `docs/content/contributing/index.md` (Integration-test binaries) says which binary that is and gives the `cargo test` forms.
 
 To count how many binaries a stopped run never reached, compare the `Executable` lines of a `--no-run` build with the `Running` lines of the stopped run, using the same package selection. Cargo prints its `Running` lines to standard error, so save a run with `2>&1`, for example `cargo test --workspace 2>&1 | tee stopped-run.log`:
 

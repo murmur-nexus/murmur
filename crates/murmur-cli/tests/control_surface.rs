@@ -5,8 +5,7 @@
 //! written to `$HOME/.murmur/running/` and `mur control` finds it only through the running record
 //! there. Every assertion is about bytes that crossed a socket or a file a process wrote.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

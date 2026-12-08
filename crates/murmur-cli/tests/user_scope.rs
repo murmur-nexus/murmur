@@ -10,7 +10,7 @@
 //! returns. Only this test's own pids and units are looked at: other sessions on the host run `mur`
 //! too.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::fs;

@@ -22,7 +22,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::TempDir;
 
-mod common;
+use crate::common;
 
 /// A script capsule: no `inference:` block, so `mur run` looks for a root `*.wasm`. The bytes are
 /// a bare module header — enough to be discovered and read, and deliberately not a valid

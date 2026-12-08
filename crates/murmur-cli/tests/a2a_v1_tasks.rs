@@ -6,8 +6,7 @@
 //! Every exchange but the one a client abandons goes through the recorded `common::door_capsule`
 //! helpers, so each one is also checked against the A2A v1.0 proto.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

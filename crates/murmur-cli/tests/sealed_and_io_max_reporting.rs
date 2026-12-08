@@ -10,8 +10,7 @@
 //! Linux box, so a test that hardcodes either answer passes on CI and fails on the machine the
 //! feature was built for.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -6,8 +6,7 @@
 //! so the files exist before staging reads them. The CLI tests spawn `mur run` for what lives in
 //! `run_run`: manifest refusal and `--system-prompt`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

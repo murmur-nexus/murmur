@@ -6,8 +6,7 @@
 //! The tool is the `image-tool` WASM fixture published as `murmur-tool-editor` with a schema that
 //! mirrors the editor's, so nothing here depends on a `murmur-artifacts` checkout.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

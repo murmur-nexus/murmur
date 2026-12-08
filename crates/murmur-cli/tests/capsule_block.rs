@@ -1,8 +1,7 @@
 //! `context.capsule_block.omit`: what the driver is sent, what `session_start` records, what
 //! `mur trace show` prints, and the `E-RUN-067` refusals at staging.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

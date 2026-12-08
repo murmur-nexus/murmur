@@ -7,8 +7,7 @@
 //! the session's records directory under `~/.murmur/records`, outside the project, where no
 //! export rooted in the project can reach.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,

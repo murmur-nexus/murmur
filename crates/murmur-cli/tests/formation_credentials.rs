@@ -5,8 +5,7 @@
 //! `FormationAuthority` built for it over one roster — `planner` may call `coder`, and `coder`
 //! may call `reviewer` — exactly as `mur run` builds it from the bundle on its channel.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{sync::Arc, time::Duration};
 

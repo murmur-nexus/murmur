@@ -6,8 +6,7 @@
 //! assertion reads what the guest could reach. Every scratch directory is created under
 //! `CARGO_TARGET_TMPDIR`, never under `/tmp`, which a host path may not lie under.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

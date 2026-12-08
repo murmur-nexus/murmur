@@ -8,8 +8,7 @@
 //! `--explain-scope` returns ahead of every side effect, so most of these need only a
 //! `murmur.yaml` and no installed artifact at all. The ones that need one say so.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, io::Write, path::Path};
 

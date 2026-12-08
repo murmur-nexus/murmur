@@ -5,8 +5,7 @@
 //! census runs in `main` before the listener exists and nothing short of the binary exercises that
 //! ordering.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 #[path = "../../capsule-runtime/src/pinned_port.rs"]
 mod pinned_port;
 

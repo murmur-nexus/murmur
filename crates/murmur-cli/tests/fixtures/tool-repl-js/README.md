@@ -55,7 +55,7 @@ After a WIT bump of an interface the component imports (`rebuild-components.sh -
    new `tools/tool-repl-js/README.md` for changed globals or result shapes, and change the
    programs in `code_mode_e2e.rs` and in `docs/content/how-to/use-code-mode.md` together: the test
    holds every JavaScript block on that page to one of its programs.
-6. Run `cargo nextest run -p murmur-cli --features beta-all --test code_mode_e2e` and copy the
+6. Run `cargo nextest run -p murmur-cli --features beta-all -E 'kind(test) & test(/^code_mode_e2e::/)'` and copy the
    `mur trace show` lines it reports for the batch call into the how-to's trace block if they
    changed.
 7. `git worktree remove <dir>`.

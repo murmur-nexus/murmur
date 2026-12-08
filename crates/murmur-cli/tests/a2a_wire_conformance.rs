@@ -7,8 +7,7 @@
 //! `docs/content`: a retired 0.3 or murmur name must sit beside its replacement, and every
 //! JSON-RPC request example must pass the same request check the recorder applies.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     panic::{self, AssertUnwindSafe},

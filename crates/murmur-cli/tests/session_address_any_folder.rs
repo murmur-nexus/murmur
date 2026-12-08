@@ -3,8 +3,7 @@
 //! workdir root's sessions only. Each test runs `mur` under its own scratch `HOME`, so the records
 //! root it searches holds exactly the sessions the test wrote.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::Path, path::PathBuf};
 

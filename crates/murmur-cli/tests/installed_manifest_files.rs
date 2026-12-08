@@ -1,8 +1,7 @@
 //! An installed capsule reads the files its manifest names by relative path from its own package,
 //! never from the workdir, the current directory or the store root.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

@@ -3,8 +3,7 @@
 //! Every numbered frame a capsule session writes takes the next id of one sequence, whatever
 //! task it belongs to, so `Last-Event-ID` resumes exactly after the frame it names.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

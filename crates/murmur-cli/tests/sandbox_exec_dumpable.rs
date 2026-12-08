@@ -14,8 +14,7 @@
 //! macOS resolves to `EnforcementTier::EnvironmentOnly` with no seccomp-notify supervisor at all.
 #![cfg(target_os = "linux")]
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};

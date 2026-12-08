@@ -5,8 +5,7 @@
 //! never makes an HTTP call. A person can read the resulting `trace.jsonl` and see the
 //! runtime's own estimate and the provider's reported counts side by side on one line.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

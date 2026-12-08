@@ -1,8 +1,7 @@
 //! `mur eval run --variant/--repeat` with a case's `start` and `check`, and `mur eval diff --run`,
 //! driven through the real `mur` against scripted providers.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeSet,

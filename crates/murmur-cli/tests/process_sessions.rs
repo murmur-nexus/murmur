@@ -10,8 +10,7 @@
 
 #![cfg(unix)]
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,
@@ -384,7 +383,7 @@ impl Drop for LiveCapsule {
     }
 }
 
-/// The grace an interrupted harness gets in this binary. Every profile a test cancels honours its
+/// The grace an interrupted harness gets in this file. Every profile a test cancels honours its
 /// interrupt well inside it; the ceiling is here so a profile that stopped honouring it fails
 /// quickly rather than holding the suite for the real grace.
 const GRACE_MS: &str = "4000";

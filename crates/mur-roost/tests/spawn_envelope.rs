@@ -10,8 +10,7 @@
 //! What binds a caller to a session, and an approval to an artifact, is asserted in
 //! `spawn_binding.rs`. Here the question is only what the referee compares.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use common::Daemon;
 

@@ -5,8 +5,7 @@
 //! Driven through the real `mur` binary against a loopback upstream the test controls: it records
 //! each request's `x-api-key`, can hold a reply until released, and picks each reply's status.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,

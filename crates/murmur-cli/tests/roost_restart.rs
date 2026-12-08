@@ -5,8 +5,7 @@
 //! [`mur_roost::route`] with the census taken from that home, which is what `main` installs before
 //! it binds.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashMap,

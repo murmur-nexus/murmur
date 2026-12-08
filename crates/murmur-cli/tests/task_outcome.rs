@@ -10,8 +10,7 @@
 //! gave, matched on the `task_start` that names it, so a run the launch makes after that task
 //! cannot satisfy or break an assertion.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::HashSet,
@@ -19,7 +18,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
-    sync::{mpsc, OnceLock},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -445,20 +444,6 @@ fn s13_a_failed_task_is_not_replaced_by_a_later_clean_run() {
 
 // ── In-process: the launch result and the A2A door ────────────────────────────
 
-/// A scratch `$HOME` for this whole test binary, so an in-process launch resolves its
-/// conversation record there rather than in the developer's home. Set once: `set_var` is
-/// process-global.
-fn scratch_home() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("a scratch home");
-        let path = dir.path().to_path_buf();
-        std::mem::forget(dir);
-        std::env::set_var("HOME", &path);
-        path
-    })
-}
-
 /// A capsule reaching `endpoint` through the driver, staged in-process under `lifecycle`.
 fn stage(
     endpoint: &str,
@@ -466,7 +451,7 @@ fn stage(
     inference_extra: &str,
     lifecycle: LifecycleConfig,
 ) -> (TempDir, capsule_runtime::StagedSession) {
-    scratch_home();
+    common::process_home();
     let home = home_with_driver();
     let project = tempfile::tempdir().unwrap().keep();
     let manifest_path = project.join("murmur.yaml");

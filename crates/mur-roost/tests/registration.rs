@@ -5,8 +5,7 @@
 //! said about itself — a registrant that could state its grants would be a registrant that could
 //! declare its own ceiling.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use capsule_runtime::SpawnEnvelope;
 use common::{Daemon, IDENTITY_REFUSAL};

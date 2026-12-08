@@ -6,8 +6,7 @@
 // only under the feature, and every invocation runs against a `HOME` whose config opts in.
 #![cfg(feature = "beta-mur-topology")]
 
-#[path = "../../capsule-runtime/src/pinned_port.rs"]
-mod pinned_port;
+use crate::common::pinned_port;
 
 use std::{
     fs,

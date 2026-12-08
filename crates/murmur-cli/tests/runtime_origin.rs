@@ -6,8 +6,7 @@
 //! every declared artifact as the operator's, and the lock entry is then rewritten to
 //! `origin: runtime`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

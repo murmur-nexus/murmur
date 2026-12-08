@@ -5,8 +5,7 @@
 //! model read. The fence is a marker and nothing else: no case below expects a task, a tool call
 //! or a turn to be refused, delayed or reordered for being fenced.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

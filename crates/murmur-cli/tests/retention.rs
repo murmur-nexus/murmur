@@ -7,8 +7,7 @@
 //! session fixtures are hand-built `ses_<32 hex>` directories, which is what makes "the decision
 //! came from the id, not from a `stat`" observable at all.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

@@ -8,8 +8,7 @@
 //! Linux host running these tests has (`libm.so.6`, `cat`'s own folder) and one it may lack
 //! (`system: fonts`), so a test asserts the host-dependent need as granted or missing.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{fs, path::Path};
 

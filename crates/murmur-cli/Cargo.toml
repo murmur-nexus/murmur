@@ -6,6 +6,9 @@ license.workspace = true
 description = "The Murmur command-line tool for packaging, running, and publishing AI-agent capsules."
 repository.workspace = true
 readme.workspace = true
+# Integration tests are the `[[test]]` targets below; a file in `tests/` none of them names is
+# not built, and `scripts/test-classes.py check` fails on it.
+autotests = false
 
 [[bin]]
 name = "mur"
@@ -92,6 +95,109 @@ escape-probe = ["capsule-runtime/escape-probe"]
 # Test-only: named race windows a run can hold open through `MURMUR_RACE_WINDOWS` (see
 # `capsule-runtime/src/race.rs`). A release profile refuses to compile it.
 race-windows = ["capsule-runtime/race-windows"]
+
+# Merged integration-test binaries: each `tests/<binary>/main.rs` declares its member files and
+# states which files belong where.
+[[test]]
+name = "cli_a_l"
+path = "tests/cli_a_l/main.rs"
+
+[[test]]
+name = "cli_m_z"
+path = "tests/cli_m_z/main.rs"
+
+[[test]]
+name = "in_process_a_l"
+path = "tests/in_process_a_l/main.rs"
+
+[[test]]
+name = "in_process_m_z"
+path = "tests/in_process_m_z/main.rs"
+
+# Test files with a binary of their own, because a test in them could not share a process with
+# the merged files' tests.
+
+# Diffs every file its sessions add under the process's `$HOME`, where other files' in-process
+# sessions write too.
+[[test]]
+name = "agent_pull"
+path = "tests/agent_pull.rs"
+
+# Re-runs its own binary by test name and names that binary in `BINARY_ID`.
+[[test]]
+name = "capsule_class_check"
+path = "tests/capsule_class_check.rs"
+
+# Asserts on the cgroup `mur` starts in, which a host-support check of a test sharing the process
+# moves out from under it: the check moves the test process, and so every later child, into a
+# delegated scope of its own.
+[[test]]
+name = "delegated_scope"
+path = "tests/delegated_scope.rs"
+
+# Sets `HOME`, `MUR_BINARY_ENV`, the delegation timeout, a provider key and `MURMUR_ROOST_URL`.
+[[test]]
+name = "delegation"
+path = "tests/delegation.rs"
+
+# CI also builds it alone with `escape-probe` and runs it with `--test guest_workers`.
+[[test]]
+name = "guest_workers"
+path = "tests/guest_workers.rs"
+
+# Asserts on deltas of `HostProbe::probes_taken()`, which every in-process staging bumps.
+[[test]]
+name = "host_probe_staging"
+path = "tests/host_probe_staging.rs"
+
+# CI also builds it alone without features and runs it with `--test new_roster`.
+[[test]]
+name = "new_roster"
+path = "tests/new_roster.rs"
+
+# Sets `MURMUR_DEBUG_INTERRUPT_GRACE_MS` and resets the `SIGINT` disposition, which every child
+# process inherits.
+[[test]]
+name = "process_cancel"
+path = "tests/process_cancel.rs"
+
+# Asserts that nothing exists under `$HOME/.murmur/conversations`, where other files' in-process
+# sessions keep their conversation records.
+[[test]]
+name = "process_images"
+path = "tests/process_images.rs"
+
+# Sets `HOME` and the retry count once and the provider base URL per test.
+[[test]]
+name = "process_subscription_e2e"
+path = "tests/process_subscription_e2e.rs"
+
+# Sets `HOME` to a home of its own and the provider key variable.
+[[test]]
+name = "running_address"
+path = "tests/running_address.rs"
+
+# Sets `RUNTIME_DIR_ENV` for the rest of the process.
+[[test]]
+name = "runtime_dir"
+path = "tests/runtime_dir.rs"
+
+# Asserts on `capsule_runtime::token_table::counter_probe()`, process-wide state that any session
+# of the process that counts tokens advances.
+[[test]]
+name = "spend_ceiling"
+path = "tests/spend_ceiling.rs"
+
+# Deletes `$HOME/.murmur/host_facts` and counts its entries, where every in-process staging of a
+# capsule with `shell.allow` writes.
+[[test]]
+name = "trace"
+path = "tests/trace.rs"
+
+# Sets `MURMUR_RACE_WINDOWS`, which every `mur` it starts inherits.
+[[test]]
+name = "workdir_breach_window"
+path = "tests/workdir_breach_window.rs"
 
 # `build.rs` reads the commit out of a source package's `.cargo_vcs_info.json`.
 [build-dependencies]

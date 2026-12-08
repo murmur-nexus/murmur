@@ -9,8 +9,7 @@
 //! --map-root-user`, where its effective uid is genuinely 0, and skip on a host that cannot build
 //! that namespace.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::fs;
 use std::io::Read;

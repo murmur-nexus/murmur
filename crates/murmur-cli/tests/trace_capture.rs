@@ -6,8 +6,7 @@
 //! against the session's `trace.jsonl` and confirm that the hashes the trace recorded name the
 //! bytes the driver was handed, without either side trusting the other's serializer.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeSet,

@@ -8,11 +8,10 @@
 #
 # Left out of the list: the 4 tests compiled only with `race-windows`, a feature scripts/test.sh
 # turns on and CI does not. Building them rebuilds capsule-runtime and everything above it. Their
-# binaries' rules (class-isolation) still classify them when they are built:
-#   murmur-cli::keep_working
-#     a_task_that_finishes_inside_the_deadlines_termination_still_ends_deadline_reached
-#   murmur-cli::formation_lifeline
-#     a_task_cancelled_inside_the_formations_termination_still_ends_formation_ended
+# files' rules (class-isolation) still classify them when they are built:
+#   murmur-cli::in_process_a_l
+#     keep_working::a_task_that_finishes_inside_the_deadlines_termination_still_ends_deadline_reached
+#     formation_lifeline::a_task_cancelled_inside_the_formations_termination_still_ends_formation_ended
 #   murmur-cli::workdir_breach_window (the whole binary; it lists no test without the feature)
 #     a_breach_the_poll_never_saw_still_ends_the_session_with_the_ceiling_error
 #     a_session_under_its_ceiling_still_ends_ok_with_the_poll_held
@@ -51,19 +50,17 @@ checked_by = "Run on the host, in the same delegated scope as `isolation`."
 # `unit` is every lib, bin and proc-macro test target, and `integration` every integration-test
 # binary this filterset does not select. `e2e` is an integration-test binary that runs the shipped
 # `mur` or `mur-roost`. murmur-cli has no lib target, so its integration tests reach its code only
-# through `mur`: every murmur-cli test binary is `e2e` except the four below, which run a script or
-# stage a session in process. `test-classes.py scan` reports `runs_mur` per binary.
+# through `mur`: every murmur-cli test file is `e2e` except the four below, which run a script or
+# stage a session in process. A merged binary's file is its `<file>::` tests, as in
+# .config/nextest.toml. `test-classes.py scan` reports `runs_mur` per test file.
 e2e = """
 kind(test) & (
   (package(murmur-cli)
-    - binary_id(murmur-cli::dev_version_script)
+    - (binary_id(murmur-cli::cli_a_l) & test(/^(dev_version_script|install_script)::/))
     - binary_id(murmur-cli::host_probe_staging)
-    - binary_id(murmur-cli::install_script)
-    - binary_id(murmur-cli::shell_desc_driver))
-  | binary_id(mur-roost::delegation_bounds)
-  | binary_id(mur-roost::machine_ceiling)
-  | binary_id(mur-roost::restart_census)
-  | binary_id(mur-roost::version_output)
+    - (binary_id(murmur-cli::in_process_m_z) & test(/^shell_desc_driver::/)))
+  | (binary_id(mur-roost::roost)
+      & test(/^(delegation_bounds|machine_ceiling|restart_census|version_output)::/))
 )
 """
 

@@ -5,8 +5,7 @@
 //! streams reading identically — an in-process assertion about one message builder cannot tell you
 //! whether `mur run` and `mur doctor` actually print the same bytes.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

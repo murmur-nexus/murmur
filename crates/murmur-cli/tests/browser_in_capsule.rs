@@ -6,8 +6,7 @@
 //! `PATH`. A host with none skips with a `[SKIP-HOST]` line. Scratch directories live under
 //! `CARGO_TARGET_TMPDIR`, never `/tmp`.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,

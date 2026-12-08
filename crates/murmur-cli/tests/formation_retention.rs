@@ -8,7 +8,7 @@
 //! Fabricated formation directories are minted two days ago and carry a peer session, so the only
 //! thing deciding whether one goes is the rule under test.
 
-mod common;
+use crate::common;
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};

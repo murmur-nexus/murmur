@@ -6,8 +6,7 @@
 //! about a `WasiCtx` cannot tell you what a guest's `std::fs::write("state/notes.jsonl", ..)`
 //! actually resolves against, and that resolution is the mechanism.
 
-#[path = "common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::{
     fs,
