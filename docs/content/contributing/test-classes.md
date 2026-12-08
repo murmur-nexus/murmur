@@ -17,14 +17,11 @@ An isolation test on a host that cannot isolate prints `[SKIP-HOST]` and passes,
 `capsule` by mistake is a false green; one placed too high only costs a capsule stage a test it
 could have run.
 
-| Class | Tests | `unit` | `integration` | `e2e` |
-|---|---:|---:|---:|---:|
-| `capsule` | 3,814 | 3,402 | 73 | 339 |
-| `isolation` | 3,969 | 1,870 | 80 | 2,019 |
-| `host` | 31 | 5 | 0 | 26 |
+<!-- test-classes:counts -->
 
-These are the counts of `.config/test-classes.tsv`; `python3 -I scripts/test-classes.py list --json`
-prints them for the list as it stands.
+The table is generated from `.config/test-classes.tsv` when the site is built, so it counts the
+list as committed. `python3 -I scripts/test-classes.py list --counts` prints the same table from
+the same file; with `--live` it counts what nextest lists now instead.
 
 ## Kinds
 
@@ -34,8 +31,9 @@ prints them for the list as it stands.
 | `e2e` | integration-test files that run the shipped `mur` or `mur-roost`: the `[kinds] e2e` filterset in `.config/test-classes.toml` |
 | `integration` | every other integration-test file |
 
-`murmur-cli` has no lib target, so its integration tests reach its code only through `mur`; all
-but four of its test files are `e2e`.
+`murmur-cli` has no lib target, so its integration tests reach its code only through `mur`. Every
+one of its test files is `e2e` except the few the `[kinds] e2e` filterset in
+`.config/test-classes.toml` subtracts, which run a script or stage a session in process.
 
 ## Test ids
 
@@ -266,8 +264,9 @@ python3 -I scripts/test-classes.py check --strict  # exits 0 when the list match
 
 `generate` refuses to write while any test is unclassified or in two classes. `check` reports rows
 added, removed or reclassified since the list was written; CI does not fail on that drift, and
-`--strict` does. `list [--class C] [--kind K] [--json]` reads the checked-in list, and `--live`
-recomputes it from nextest.
+`--strict` does. `list [--class C] [--kind K] [--json] [--counts]` reads the checked-in list, and
+`--live` recomputes it from nextest. The [counts table](#classes) on this page follows the list, so
+nothing on the page needs editing after `generate`.
 
 `generate`, `check` and `list --live` build the featureless `new_roster` binary, which replaces
 `target/debug/mur` with a build that has no beta features. Do not run them beside a test run that
@@ -338,7 +337,7 @@ end tests pin down; no CI job reads it.
 | Profiles from children that clear their environment or run confined | `mur`'s guest workers and capsule commands can lose `LLVM_PROFILE_FILE`, or may not write where it points; their lines count as uncovered. The script deletes the stray `default*.profraw` files such children leave and records how many in `stray_profiles` |
 | Instrumentation-only failures | an instrumented build is slower, and a test with a tight deadline can fail under it; `failed_under_instrumentation` lists each with `passes_uninstrumented` |
 | `race-windows` tests | the 4 tests compiled only with the `race-windows` feature, which `scripts/test.sh` turns on and CI does not, are outside the list. Their files' rules classify them (`isolation`) when they are built |
-| Five `host` tests need a host without a sealed root | the `capsule-runtime` `sandbox::linux_integration_tests::kernel_full_*` tests in `class-host` need Landlock with no sealed root. A host that can build a sealed root, as one prepared like CI's does, makes them print a host-skip line, so `audit --class host` fails there |
+| `host` tests that need a host without a sealed root | the `capsule-runtime` `sandbox::linux_integration_tests::kernel_full_*` tests in `class-host` need Landlock with no sealed root. A host that can build a sealed root, as one prepared like CI's does, makes them print a host-skip line, so `audit --class host` fails there |
 | Classes are checked by running them | a `capsule` test that passes under the reference capsule without proving anything there would be missed; `mur __capsule-class-check` catches failures, and `audit` catches host-skip lines in a nextest run's report |
 
 The `race-windows` tests:
