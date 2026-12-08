@@ -29,8 +29,6 @@ def _repo_root(config) -> Path:
 def _load_tool(root: Path):
     path = root / SCRIPT
     spec = importlib.util.spec_from_file_location("test_classes_tool", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"test_classes hook: cannot load {path}")
     tool = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(tool)

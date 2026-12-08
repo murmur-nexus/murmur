@@ -560,19 +560,22 @@ class FilterAndList(unittest.TestCase):
         moved = "murmur-cli::deploy_precompile"
         with self.ws.listings(results(isolation=ISOLATION_BINARIES - {moved}, host={moved}, e2e=E2E_BINARIES - {moved})):
             self.assertEqual(run_main(["generate"])[0], 0)
+        # A thousand more rows, sorting last, so some cells need a thousands separator.
+        with self.ws.list.open("a", encoding="utf-8") as listed:
+            listed.writelines(f"zz::many\tt{n:04}\tcapsule\tunit\tbeta-all\tfalse\n" for n in range(1000))
         rows = list(tool.read_tsv(self.ws.list).values())
         code, out, _ = run_main(["list", "--counts"])
         self.assertEqual(code, 0)
         table = [[cell.strip() for cell in line.strip("|").split("|")] for line in out.splitlines()]
         self.assertEqual(table[0], ["Class", "Tests", *(f"`{kind}`" for kind in tool.KINDS)])
-        body = {line[0]: [int(cell.replace(",", "")) for cell in line[1:]] for line in table[2:]}
+        body = {line[0]: line[1:] for line in table[2:]}
         expected = {
             f"`{cls}`": [sum(r["class"] == cls for r in rows)]
             + [sum(r["class"] == cls and r["kind"] == kind for r in rows) for kind in tool.KINDS]
             for cls in tool.CLASSES
         }
         expected["all"] = [len(rows)] + [sum(r["kind"] == kind for r in rows) for kind in tool.KINDS]
-        self.assertEqual(body, expected)
+        self.assertEqual(body, {name: [f"{n:,}" for n in cells] for name, cells in expected.items()})
         self.assertEqual(run_main(["list", "--counts", "--json"])[0], 2)
 
     def test_list_live_recomputes_and_fails_on_a_finding(self):

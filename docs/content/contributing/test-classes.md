@@ -264,7 +264,7 @@ python3 -I scripts/test-classes.py check --strict  # exits 0 when the list match
 
 `generate` refuses to write while any test is unclassified or in two classes. `check` reports rows
 added, removed or reclassified since the list was written; CI does not fail on that drift, and
-`--strict` does. `list [--class C] [--kind K] [--json] [--counts]` reads the checked-in list, and
+`--strict` does. `list [--class C] [--kind K] [--json | --counts]` reads the checked-in list, and
 `--live` recomputes it from nextest. The [counts table](#classes) on this page follows the list, so
 nothing on the page needs editing after `generate`.
 
