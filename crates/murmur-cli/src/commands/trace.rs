@@ -786,6 +786,10 @@ struct StalledProcessEntry {
     state: String,
     #[serde(default)]
     wait: Option<String>,
+    /// Present only on the runtime's relay into the session's PID namespace, whose wait is not
+    /// read.
+    #[serde(default)]
+    note: Option<String>,
 }
 
 impl ShellStalledEvent {
@@ -809,13 +813,17 @@ impl ShellStalledEvent {
     }
 
     /// `<name> <state> <wait>` per process, `wait unavailable` for a waiting process whose wait
-    /// channel the host did not expose, nothing after the state for a running one.
+    /// channel the host did not expose, nothing after the state for a running one, and `mur`'s
+    /// own process, wait not shown, for the runtime's relay, which carries a `note`.
     fn process_parts(&self) -> Vec<String> {
         let mut parts: Vec<String> = self
             .processes
             .iter()
             .map(|process| {
                 let wait = match (&process.wait, process.state.as_str()) {
+                    _ if process.note.is_some() => {
+                        ", mur's own process, wait not shown".to_string()
+                    }
                     (Some(wait), _) => format!(" {wait}"),
                     (None, "running" | "zombie" | "dead") => String::new(),
                     (None, _) => " wait unavailable".to_string(),
@@ -8324,13 +8332,14 @@ mod tests {
         );
     }
 
-    const STALLED_NOTED: &str = r#"{"event_type":"shell_stalled","event_id":"evt_7","parent_id":"evt_1","session_id":"s","timestamp":7,"action":"noted","task_id":"tsk_1","binary":"/usr/bin/bash","command":"sleep 6","pid":4100,"age_ms":2400,"quiet_ms":2000,"cpu_ms":0,"output_bytes":0,"stall_secs":2,"processes":[{"pid":4100,"ppid":4000,"name":"bash","state":"sleeping","wait":"do_wait"},{"pid":4101,"ppid":4100,"name":"sleep","state":"sleeping","wait":null},{"pid":4102,"ppid":4100,"name":"spin","state":"running","wait":null}],"wait_unavailable":"the host did not expose /proc/<pid>/wchan to mur for pid 4101, so what those processes wait on is not known"}"#;
+    const STALLED_NOTED: &str = r#"{"event_type":"shell_stalled","event_id":"evt_7","parent_id":"evt_1","session_id":"s","timestamp":7,"action":"noted","task_id":"tsk_1","binary":"/usr/bin/bash","command":"sleep 6","pid":4099,"age_ms":2400,"quiet_ms":2000,"cpu_ms":0,"output_bytes":0,"stall_secs":2,"processes":[{"pid":4099,"ppid":4000,"name":"tokio-rt-worker","state":"sleeping","wait":null,"note":"Murmur's own process, which runs the command inside the session's PID namespace; its wait is not shown"},{"pid":4100,"ppid":4099,"name":"bash","state":"sleeping","wait":"do_wait"},{"pid":4101,"ppid":4100,"name":"sleep","state":"sleeping","wait":null},{"pid":4102,"ppid":4100,"name":"spin","state":"running","wait":null}],"wait_unavailable":"the host did not expose /proc/<pid>/wchan to mur for pid 4101, so what those processes wait on is not known"}"#;
 
     #[test]
     fn shell_stalled_steps_row_names_the_action_age_cpu_and_each_process() {
         assert_eq!(
             row(STALLED_NOTED),
-            "shell_stalled noted  /usr/bin/bash  pid 4100  age 2.4s  quiet 2.0s  cpu 0ms  output 0 B  \
+            "shell_stalled noted  /usr/bin/bash  pid 4099  age 2.4s  quiet 2.0s  cpu 0ms  output 0 B  \
+             tokio-rt-worker (4099) sleeping, mur's own process, wait not shown, \
              bash (4100) sleeping do_wait, sleep (4101) sleeping wait unavailable, spin (4102) running"
         );
         let resumed = r#"{"event_type":"shell_stalled","event_id":"evt_8","parent_id":"evt_1","session_id":"s","timestamp":8,"action":"resumed","task_id":null,"work_id":"wrk_0a1b2c3d4e5f6a7b","binary":"/usr/bin/bash","command":"sleep 6","pid":4100,"age_ms":4100,"quiet_ms":3600,"cpu_ms":10,"output_bytes":5,"stall_secs":2}"#;
@@ -8349,7 +8358,8 @@ mod tests {
         assert_eq!(
             event.show_rows(),
             [
-                "noted  /usr/bin/bash  pid 4100  age 2.4s  quiet 2.0s  cpu 0ms  output 0 B",
+                "noted  /usr/bin/bash  pid 4099  age 2.4s  quiet 2.0s  cpu 0ms  output 0 B",
+                "  tokio-rt-worker (4099) sleeping, mur's own process, wait not shown",
                 "  bash (4100) sleeping do_wait",
                 "  sleep (4101) sleeping wait unavailable",
                 "  spin (4102) running",
@@ -8364,7 +8374,7 @@ mod tests {
             TraceEvent::ShellStalled(event) => event,
             other => panic!("parsed as {other:?}"),
         };
-        assert_eq!(event.show_rows()[4], "  9 more");
+        assert_eq!(event.show_rows()[5], "  9 more");
     }
 
     #[test]
@@ -8379,7 +8389,11 @@ mod tests {
         .unwrap();
         let (metrics, _) = load_metrics(&session_dir.path().join("trace.jsonl")).unwrap();
         assert_eq!(metrics.stalled_rows.len(), 1);
-        assert_eq!(metrics.stalled_rows[0][1], "  bash (4100) sleeping do_wait");
+        assert_eq!(
+            metrics.stalled_rows[0][1],
+            "  tokio-rt-worker (4099) sleeping, mur's own process, wait not shown"
+        );
+        assert_eq!(metrics.stalled_rows[0][2], "  bash (4100) sleeping do_wait");
         assert_eq!(metrics.stalled_stops, 1);
     }
 

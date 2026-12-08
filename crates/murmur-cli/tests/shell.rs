@@ -2026,8 +2026,15 @@ fn a_stalled_shell_command_is_named_in_the_trace() {
     if common::skip_without_host_support("a_stalled_shell_command_is_named_in_the_trace") {
         return;
     }
+    // Non-dumpable, as the `mur` binary makes itself, this process forks a relay whose wait
+    // channel reads `0`, as under a real `mur run`. The flag is process-wide, so it is set only
+    // where this test has a process of its own.
+    if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test") {
+        capsule_runtime::security::harden_process_dumpable().expect("PR_SET_DUMPABLE 0");
+    }
+    // `; true` keeps `bash` from exec'ing `sleep`, so the command has two processes.
     let (_server, home, records_dir, events) =
-        run_one_bash_call("sleep 6", "lifecycle:\n  shell_stall_secs: 2\n");
+        run_one_bash_call("sleep 6; true", "lifecycle:\n  shell_stall_secs: 2\n");
 
     let session_start = events_of_type(&events, "session_start");
     let task_start = events_of_type(&events, "task_start");
@@ -2044,11 +2051,39 @@ fn a_stalled_shell_command_is_named_in_the_trace() {
     assert_eq!(line["parent_id"], session_start[0]["event_id"], "{line}");
     assert_eq!(line["task_id"], task_start[0]["task_id"], "{line}");
     assert_eq!(line["command"], shell[0]["command"], "{line}");
-    assert_eq!(line["command"], "sleep 6");
+    assert_eq!(line["command"], "sleep 6; true");
     assert_eq!(line["binary"], shell[0]["binary"], "{line}");
     assert!(line["quiet_ms"].as_u64().unwrap() >= 2000, "{line}");
     assert_eq!(line["stall_secs"], 2);
-    assert!(!line["processes"].as_array().unwrap().is_empty(), "{line}");
+    let processes = line["processes"].as_array().unwrap();
+    // The leader is the runtime's relay into the session's PID namespace, a fork of `mur` that
+    // keeps the spawning thread's name, and is listed as such, never as a hidden wait.
+    let relay = &processes[0];
+    assert_eq!(relay["pid"], line["pid"], "{line}");
+    assert_ne!(
+        relay["name"], "bash",
+        "the command runs under a relay: {line}"
+    );
+    assert!(
+        relay["note"].as_str().is_some_and(|note| !note.is_empty()),
+        "{line}"
+    );
+    assert!(relay["wait"].is_null(), "{line}");
+    if let Some(unavailable) = line["wait_unavailable"].as_str() {
+        let named: Vec<u64> = unavailable
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|pid| pid.parse().ok())
+            .collect();
+        assert!(!named.contains(&relay["pid"].as_u64().unwrap()), "{line}");
+    }
+    for name in ["bash", "sleep"] {
+        let process = processes
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from {line}"));
+        assert!(process.get("note").is_none(), "{line}");
+        assert!(process["wait"].is_string(), "{line}");
+    }
     assert!(
         stalled.iter().all(|line| line["action"] != "stopped"),
         "{stalled:#?}"
@@ -2061,6 +2096,12 @@ fn a_stalled_shell_command_is_named_in_the_trace() {
     assert!(show.contains("── Stalled commands"), "{show}");
     assert!(show.contains("noted  "), "{show}");
     assert!(show.contains(" sleep ("), "{show}");
+    let relay_row = format!("({}) ", relay["pid"]);
+    let relay_row = show
+        .lines()
+        .find(|row| row.contains(&relay_row))
+        .unwrap_or_else(|| panic!("no row for the relay in {show}"));
+    assert!(!relay_row.contains("wait unavailable"), "{show}");
 }
 
 /// A command still stalled at `lifecycle.shell_stall_stop_secs` is killed: its `shell` line and
