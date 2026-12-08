@@ -444,8 +444,7 @@ impl ProcessDriver {
         crate::guest_worker::check_store_placement(crate::guest_worker::StoreSite::ProcessDriver)?;
 
         let mut linker: Linker<ProcessDriverStoreState> = Linker::new(engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)
-            .map_err(|e| load_error(e.to_string()))?;
+        crate::state_fs::add_wasi_to_linker(&mut linker).map_err(|e| load_error(e.to_string()))?;
 
         let state = ProcessDriverStoreState {
             // The builder's defaults are the grant: no environment, arguments, preopens or

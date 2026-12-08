@@ -37,6 +37,9 @@ http-body-util = "0.1"
 # A member request's response body is passed through unchanged while its end is recorded.
 http-body = "1"
 libc = "0.2"
+# Sandboxed `open_dir` beneath a guest's directory descriptor for `state_fs`. Already compiled
+# into `mur` through `wasmtime-wasi`, at the version it pins.
+cap-primitives = "4.0.3"
 # The split regexes of the shared token table's counter, the version tiktoken-rs compiles them with.
 fancy-regex = "0.12"
 murmur-artifact.workspace = true

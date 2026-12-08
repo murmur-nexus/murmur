@@ -116,18 +116,22 @@ fn fixture_component(name: &str) -> PathBuf {
 /// What the capsule wrote into its work folder — the tool's reported line count, or the
 /// failure it reported instead of trapping.
 fn capsule_result(stdout: &str) -> String {
+    fs::read_to_string(capsule_workdir(stdout).join("out/result.txt")).unwrap()
+}
+
+/// The work folder `mur run --verbose` reported in `stdout`.
+fn capsule_workdir(stdout: &str) -> PathBuf {
     let marker = "workdir: ";
     let start = stdout
         .find(marker)
         .unwrap_or_else(|| panic!("missing '{marker}' in stdout: {stdout}"));
-    let workdir = PathBuf::from(
+    PathBuf::from(
         stdout[start + marker.len()..]
             .lines()
             .next()
             .unwrap_or_default()
             .trim(),
-    );
-    fs::read_to_string(workdir.join("out/result.txt")).unwrap()
+    )
 }
 
 fn run_and_read(home: &TempDir, manifest: &Path) -> String {
@@ -137,6 +141,24 @@ fn run_and_read(home: &TempDir, manifest: &Path) -> String {
         .stdout
         .clone();
     capsule_result(&String::from_utf8(stdout).unwrap())
+}
+
+/// `mur run --verbose` of `manifest` under `umask`; returns its stdout. A shell sets the umask
+/// and `exec`s `mur`, so this process's own umask is never touched.
+fn run_with_umask(home: &TempDir, manifest: &Path, umask: u32) -> String {
+    let stdout = Command::new("sh")
+        .args(["-c", r#"umask "$0" && exec "$@""#])
+        .arg(format!("{umask:04o}"))
+        .arg(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["run", "--verbose", "--manifest"])
+        .arg(manifest)
+        .env("HOME", home.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(stdout).unwrap()
 }
 
 fn explain_scope(home: &TempDir, manifest: &Path, json: bool) -> Command {
@@ -150,11 +172,15 @@ fn explain_scope(home: &TempDir, manifest: &Path, json: bool) -> Command {
     cmd
 }
 
-/// The whole point of the capability: two launches, two different work folders, one store.
+/// Three launches, three different work folders, one store.
 ///
-/// Neither run passes `--workdir`, so each gets a fresh `<manifest_dir>/workdir/<session_id>` and
-/// the two share no directory at all. A count that reaches `2` can only have come from state that
-/// outlived the first session.
+/// No run passes `--workdir`, so each gets a fresh `<manifest_dir>/workdir/<session_id>` and no
+/// two share a directory at all. A count that grows can only have come from state that outlived
+/// the earlier sessions.
+///
+/// Each launch runs under its own umask. Whatever it is, the file and folder the tool creates in
+/// its store are owner-only, and what the tool and the capsule create in the work folder keeps the
+/// umask's mode.
 #[test]
 fn a_granted_tool_reads_back_what_an_earlier_session_wrote() {
     use std::os::unix::fs::PermissionsExt;
@@ -166,19 +192,45 @@ fn a_granted_tool_reads_back_what_an_earlier_session_wrote() {
     let manifest = state_project(project.path(), CAPSULE_NAME, Some(" {}"));
     install_state_tool(fixture.path(), project.path());
 
-    assert_eq!(run_and_read(&home, &manifest), "1");
-    assert_eq!(notes_lines(&home, CAPSULE_NAME), 1);
+    let mode_of = |path: &Path| {
+        fs::metadata(path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    let store = store_dir(&home, CAPSULE_NAME);
+    for (umask, count) in [(0o002_u32, 1), (0o022, 2), (0o077, 3)] {
+        let workdir = capsule_workdir(&run_with_umask(&home, &manifest, umask));
+        let result = workdir.join("out/result.txt");
+        assert_eq!(fs::read_to_string(&result).unwrap(), count.to_string());
+        assert_eq!(notes_lines(&home, CAPSULE_NAME), count);
 
-    assert_eq!(run_and_read(&home, &manifest), "2");
-    assert_eq!(notes_lines(&home, CAPSULE_NAME), 2);
+        for (path, expected) in [
+            (store.join("notes.jsonl"), 0o600),
+            (store.join("reports"), 0o700),
+            (store.join(format!("reports/{count}.json")), 0o600),
+            (result, 0o666 & !umask),
+            (workdir.join("reports"), 0o777 & !umask),
+            (
+                workdir.join(format!("reports/{count}.json")),
+                0o666 & !umask,
+            ),
+        ] {
+            let mode = mode_of(&path);
+            assert_eq!(
+                mode,
+                expected,
+                "umask {umask:04o}: {} must be {expected:04o}, got {mode:04o}",
+                path.display()
+            );
+        }
+    }
 
     // A store holds one capsule's private working set, so both directories it needs are
     // owner-only — the root as well as the store, since a readable root leaks store names.
-    for dir in [
-        home.path().join(".murmur/state"),
-        store_dir(&home, CAPSULE_NAME),
-    ] {
-        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    for dir in [home.path().join(".murmur/state"), store] {
+        let mode = mode_of(&dir);
         assert_eq!(
             mode,
             0o700,

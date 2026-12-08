@@ -1112,7 +1112,7 @@ fn hook_linker(
     imports: HookImports,
 ) -> Result<Linker<HookStoreState>, String> {
     let mut linker: Linker<HookStoreState> = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| e.to_string())?;
+    crate::state_fs::add_wasi_to_linker(&mut linker).map_err(|e| e.to_string())?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_sync(&mut linker).map_err(|e| e.to_string())?;
     match imports {
         HookImports::Local {

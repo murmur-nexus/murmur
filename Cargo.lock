@@ -240,6 +240,7 @@ dependencies = [
  "aho-corasick",
  "base64 0.22.1",
  "bytes",
+ "cap-primitives",
  "chrono",
  "fancy-regex",
  "futures-util",
