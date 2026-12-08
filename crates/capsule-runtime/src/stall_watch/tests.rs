@@ -233,7 +233,7 @@ fn a_hidden_wait_channel_is_reported_unavailable() {
     ]);
     let proc = linux::ProcRoot::at(root.path());
     let sampled = proc.sample(100, None).unwrap();
-    let (listed, omitted, unavailable) = proc.describe(100, &sampled.processes);
+    let (listed, omitted, unavailable) = proc.describe(100, false, &sampled.processes);
     assert_eq!(omitted, 0);
     let wait_of = |pid: u32| listed.iter().find(|p| p.pid == pid).unwrap().wait.clone();
     assert_eq!(wait_of(100).as_deref(), Some("do_wait"));
@@ -254,6 +254,36 @@ fn a_hidden_wait_channel_is_reported_unavailable() {
         "a running process waits on nothing: {unavailable}"
     );
     assert!(unavailable.contains("reading it failed"), "{unavailable}");
+    assert!(listed.iter().all(|p| p.note.is_none()), "{listed:?}");
+
+    // A relay leader whose wait channel reads `0`, as under the non-dumpable `mur` binary: it
+    // carries the note, its wait is not read, and only the command's hidden waits are named.
+    let root = constructed_proc(&[
+        (
+            100,
+            stat_line(100, "tokio-rt-worker", 'S', 1, 100, 0, 10),
+            Some("0"),
+        ),
+        (101, stat_line(101, "zero", 'S', 100, 100, 0, 11), Some("0")),
+        (102, stat_line(102, "missing", 'D', 100, 100, 0, 12), None),
+        (
+            103,
+            stat_line(103, "bash", 'S', 100, 100, 0, 13),
+            Some("do_wait"),
+        ),
+    ]);
+    let proc = linux::ProcRoot::at(root.path());
+    let sampled = proc.sample(100, None).unwrap();
+    let (listed, _, unavailable) = proc.describe(100, true, &sampled.processes);
+    assert_eq!(listed[0].pid, 100);
+    assert_eq!(listed[0].note, Some(RELAY_NOTE));
+    assert_eq!(listed[0].wait, None);
+    assert!(listed[1..].iter().all(|p| p.note.is_none()), "{listed:?}");
+    assert_eq!(listed[3].wait.as_deref(), Some("do_wait"));
+    let unavailable = unavailable.expect("the command's two wait channels were hidden");
+    assert!(unavailable.contains("pid 101, 102,"), "{unavailable}");
+    assert!(!unavailable.contains("100"), "{unavailable}");
+    assert!(unavailable.contains("reading it failed"), "{unavailable}");
 }
 
 #[cfg(target_os = "linux")]
@@ -262,7 +292,7 @@ fn a_running_process_alone_causes_no_unavailable_wait() {
     let root = constructed_proc(&[(100, stat_line(100, "spin", 'R', 1, 100, 0, 10), Some("0"))]);
     let proc = linux::ProcRoot::at(root.path());
     let sampled = proc.sample(100, None).unwrap();
-    let (listed, _, unavailable) = proc.describe(100, &sampled.processes);
+    let (listed, _, unavailable) = proc.describe(100, false, &sampled.processes);
     assert_eq!(listed[0].wait, None);
     assert_eq!(unavailable, None);
 }
@@ -285,7 +315,7 @@ fn a_stalled_line_lists_the_leader_first_and_caps_the_processes() {
     let root = constructed_proc(&entries);
     let proc = linux::ProcRoot::at(root.path());
     let sampled = proc.sample(5000, None).unwrap();
-    let (listed, omitted, _) = proc.describe(5000, &sampled.processes);
+    let (listed, omitted, _) = proc.describe(5000, false, &sampled.processes);
     assert_eq!(listed.len(), MAX_REPORTED_PROCESSES);
     assert_eq!(omitted, 41 - 32);
     assert_eq!(listed[0].pid, 5000);
@@ -411,6 +441,8 @@ fn a_quiet_command_is_noted_as_stalled_with_its_processes() {
 
     let processes = line["processes"].as_array().unwrap();
     assert_eq!(processes[0]["pid"], line["pid"], "the leader comes first");
+    // On this tier the leader is `bash` itself, not a relay.
+    assert!(processes.iter().all(|p| p.get("note").is_none()), "{line}");
     for name in ["bash", "sleep"] {
         let found = processes
             .iter()

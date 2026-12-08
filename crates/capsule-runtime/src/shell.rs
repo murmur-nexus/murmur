@@ -681,6 +681,7 @@ fn spawn_and_wait(
                 output_bytes: std::sync::Arc::clone(&output_bytes),
                 binary: resolved_binary.clone(),
                 command,
+                leader_is_relay: spawns_under_relay(enforcement.tier),
             },
         )
     });
@@ -940,6 +941,20 @@ fn kill_stalled(
     crate::formation_launch::signal_group(i64::from(pgid), libc::SIGKILL);
     watch.stall_kill_sent();
     Ok(child.wait().map_err(|error| error.to_string())?)
+}
+
+/// Whether the pid `spawn_contained` returns is the runtime's relay into the session's PID
+/// namespace rather than the command. Mirrors `sandbox::prepare_enforcement`, which installs no
+/// kernel enforcement on `EnvironmentOnly` and `Unconfined`, and on every other tier joins the
+/// session's namespaces in `pre_exec`, where `enter_session_pid_namespace` leaves the spawned
+/// process as the relay and runs the command in its fork.
+fn spawns_under_relay(tier: crate::sandbox::EnforcementTier) -> bool {
+    cfg!(target_os = "linux")
+        && !matches!(
+            tier,
+            crate::sandbox::EnforcementTier::EnvironmentOnly
+                | crate::sandbox::EnforcementTier::Unconfined
+        )
 }
 
 /// The command text a stall watch names for a command with no model-written text: the `-c` body

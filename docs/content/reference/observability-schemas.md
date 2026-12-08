@@ -644,7 +644,7 @@ written before the stopped command's own `shell` or `shell_completed` line.
 | `work_id` | string | The command's `shell_detached` `work_id`, once it moved to the background. Omitted for a command still in the foreground |
 | `binary` | string | As on `shell` |
 | `command` | string | As on `shell`. For a shell tool call, the same text its `shell` or `shell_detached` line carries |
-| `pid` | u32 | The process `mur` started for the command, which leads its process group. Where commands run in the session's own PID namespace, this is the runtime's relay into it, named after the `mur` thread that started it (such as `tokio-rt-worker`) and waiting in `do_wait`; the command is its child |
+| `pid` | u32 | The process `mur` started for the command, which leads its process group. Where commands run in the session's own PID namespace, this is the runtime's relay into it, named after the `mur` thread that started it (such as `tokio-rt-worker`) and listed with a `note`; the command is its child |
 | `age_ms` | u64 | Time since the command started |
 | `quiet_ms` | u64 | How long the command has made no progress. On `resumed`, how long the stall lasted |
 | `cpu_ms` | u64 | CPU time the command's processes used during that stretch |
@@ -653,7 +653,7 @@ written before the stopped command's own `shell` or `shell_completed` line.
 | `stop_secs` | u64 | `lifecycle.shell_stall_stop_secs`. Omitted when it is not set |
 | `processes` | array of object | On `noted` and `stopped`; omitted on `resumed`. The command's processes, the one `mur` started first and the rest by pid, at most 32. Keys below |
 | `processes_omitted` | u32 | How many processes the 32-process limit left out. Omitted when none were |
-| `wait_unavailable` | string | Present when a process that is not running had no readable wait channel: its `/proc/<pid>/wchan` read `0`, was empty or could not be read. Names the pids, says the host did not expose the file to `mur`, and gives the read error when there was one |
+| `wait_unavailable` | string | Present when a process of the command that is not running had no readable wait channel: its `/proc/<pid>/wchan` read `0`, was empty or could not be read. Names the pids, says the host did not expose the file to `mur`, and gives the read error when there was one. Never names the runtime's relay |
 
 Each `processes` object:
 
@@ -663,7 +663,8 @@ Each `processes` object:
 | `ppid` | u32 | |
 | `name` | string | The process name from `/proc/<pid>/stat` |
 | `state` | string | `"running"`, `"sleeping"`, `"disk_wait"`, `"stopped"`, `"tracing_stop"`, `"zombie"`, `"idle"` or `"dead"`; any other state is the kernel's own letter |
-| `wait` | string \| null | The kernel function the process waits in, from `/proc/<pid>/wchan`, such as `do_wait`, `pipe_read` or `hrtimer_nanosleep`. `null` for a running, zombie or dead process, and when the host did not expose it |
+| `wait` | string \| null | The kernel function the process waits in, from `/proc/<pid>/wchan`, such as `do_wait`, `pipe_read` or `hrtimer_nanosleep`. `null` for a running, zombie or dead process, for the runtime's relay, and when the host did not expose it |
+| `note` | string | Present only on the runtime's relay into the session's PID namespace. Says it is Murmur's own process and its wait is not shown |
 
 The command's processes are the one `mur` started, every process in its process group, and every
 process descended from it; a test runner that puts each test in a process group of its own is

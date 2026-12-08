@@ -152,6 +152,9 @@ pub(crate) struct WatchedCommand {
     pub(crate) binary: String,
     /// As on the `shell` line.
     pub(crate) command: String,
+    /// The leader is the runtime's relay into the session's PID namespace, not a process of the
+    /// command: a fork of `mur` that never execs and only waits for the command it forked.
+    pub(crate) leader_is_relay: bool,
 }
 
 /// Where a stop the watch decided on stands.
@@ -341,6 +344,8 @@ pub(crate) struct ShellStalledLine {
     pub(crate) processes: Option<Vec<StalledProcess>>,
     #[serde(skip_serializing_if = "is_zero")]
     pub(crate) processes_omitted: u32,
+    /// Names the listed processes of the command whose wait channel should have been readable
+    /// and was not. Never names the runtime's relay, whose wait is not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wait_unavailable: Option<String>,
 }
@@ -358,9 +363,18 @@ pub(crate) struct StalledProcess {
     /// [`state_name`] of the kernel's state letter.
     pub(crate) state: String,
     /// The `/proc/<pid>/wchan` symbol of a process that is not running; `None` for a running
-    /// process, and when the host did not expose it.
+    /// process, for the runtime's relay, and when the host did not expose it.
     pub(crate) wait: Option<String>,
+    /// [`RELAY_NOTE`] on the runtime's relay; absent on every process of the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<&'static str>,
 }
+
+/// The `note` of the runtime's relay on a `shell_stalled` line. Its wait is not read: the relay
+/// only waits for the command, and under the `mur` binary it inherits `mur`'s non-dumpable flag,
+/// so the kernel shows other processes `0` for its wait channel.
+pub(crate) const RELAY_NOTE: &str = "Murmur's own process, which runs the command inside the \
+                                     session's PID namespace; its wait is not shown";
 
 /// The word a `shell_stalled` line uses for a `/proc/<pid>/stat` state letter, or the letter
 /// itself for one it has no word for.
@@ -493,6 +507,7 @@ pub(crate) mod linux {
     use super::{
         interval_progressed, state_name, ticks_to_ms, ProcStat, Sample, Shared, ShellStalledLine,
         StallWatchConfig, StalledProcess, StopState, WatchedCommand, MAX_REPORTED_PROCESSES,
+        RELAY_NOTE,
     };
 
     /// Where `/proc` is read from: the host's, or a constructed tree in a test.
@@ -582,9 +597,13 @@ pub(crate) mod linux {
         /// [`MAX_REPORTED_PROCESSES`], each non-running process with its wait channel. Returns the
         /// list, how many the cap left out, and the `wait_unavailable` text when a wait channel
         /// that should have been there was not.
+        ///
+        /// With `leader_is_relay` the leader is listed with [`RELAY_NOTE`] and no wait: its wait
+        /// channel is not read, so it is never named in `wait_unavailable`.
         pub(crate) fn describe(
             &self,
             leader: i32,
+            leader_is_relay: bool,
             processes: &[ProcStat],
         ) -> (Vec<StalledProcess>, u32, Option<String>) {
             let mut ordered: Vec<&ProcStat> = processes.iter().collect();
@@ -596,8 +615,9 @@ pub(crate) mod linux {
                 .into_iter()
                 .take(MAX_REPORTED_PROCESSES)
                 .map(|process| {
+                    let is_relay = leader_is_relay && process.pid == leader;
                     // A running process waits on nothing; a zombie or dead one has no wait left.
-                    let wait = if matches!(process.state, 'R' | 'Z' | 'X') {
+                    let wait = if is_relay || matches!(process.state, 'R' | 'Z' | 'X') {
                         None
                     } else {
                         match self.wchan(process.pid) {
@@ -617,6 +637,7 @@ pub(crate) mod linux {
                         name: process.name.clone(),
                         state: state_name(process.state),
                         wait,
+                        note: is_relay.then_some(RELAY_NOTE),
                     }
                 })
                 .collect();
@@ -842,8 +863,11 @@ pub(crate) mod linux {
             let millis = |duration: Duration| duration.as_millis().try_into().unwrap_or(u64::MAX);
             let (processes, processes_omitted, wait_unavailable) = match sample {
                 Some(sample) => {
-                    let (listed, omitted, unavailable) =
-                        self.proc.describe(self.command.pid, &sample.processes);
+                    let (listed, omitted, unavailable) = self.proc.describe(
+                        self.command.pid,
+                        self.command.leader_is_relay,
+                        &sample.processes,
+                    );
                     (Some(listed), omitted, unavailable)
                 }
                 None => (None, 0, None),
