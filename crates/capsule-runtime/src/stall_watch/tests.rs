@@ -457,11 +457,14 @@ fn a_command_that_prints_is_not_marked_stalled() {
 #[test]
 fn a_command_starting_processes_is_not_marked_stalled() {
     let workdir = tempfile::tempdir().unwrap();
-    let (enforcement, trace) = watched_enforcement(2, None);
+    let (enforcement, trace) = watched_enforcement(4, None);
+    // A `/proc` scan is not atomic: it can miss a child that ends while it runs, and children
+    // that live about as long as the time between two samples can be missed by every one. These
+    // live far longer than a scan, and together longer than `stall_secs`.
     let result = run_bash(
         workdir.path(),
         &enforcement,
-        "for i in $(seq 1 12); do sleep 0.5; done",
+        "for i in $(seq 1 4); do sleep 1.7; done",
     );
     assert_eq!(result.exit_code, 0);
     assert_eq!(result.stdout, "");
@@ -614,6 +617,120 @@ fn a_demoted_command_stalled_past_the_stop_is_stopped_as_stalled() {
     assert_eq!(actions(&lines), ["noted", "stopped"], "{lines:#?}");
     assert_eq!(lines[1]["work_id"], info.work_id.as_str());
     assert_eq!(lines[1]["command"], script);
+}
+
+// Each of these holds the watch thread back between its kill and its `stopped` line for longer
+// than the waiter needs to reap the killed command, so the line is seen only if the caller waits
+// for it.
+
+fn delay_stop_write() -> impl Drop {
+    crate::race::arm_delay(
+        crate::race::point::STALL_STOP_WRITE,
+        Duration::from_millis(1500),
+    )
+}
+
+#[test]
+fn a_stopped_line_is_in_the_trace_when_the_stopped_command_returns() {
+    let workdir = tempfile::tempdir().unwrap();
+    let _sleep = KillPidFileOnDrop(workdir.path().join("sleep.pid"));
+    let _delay = delay_stop_write();
+    let (enforcement, trace) = watched_enforcement(1, Some(3));
+    let started = Instant::now();
+    let result = run_bash(
+        workdir.path(),
+        &enforcement,
+        "sleep 30 & echo $! > sleep.pid; wait",
+    );
+    let elapsed = started.elapsed();
+    let lines = stalled_lines(&trace);
+    assert_eq!(result.stopped, Some(ForegroundStopReason::Stalled));
+    assert_eq!(result.exit_code, 137);
+    assert_eq!(actions(&lines), ["noted", "stopped"], "{lines:#?}");
+    // The stop at 3 s plus the held-back write.
+    assert!(elapsed >= Duration::from_millis(4500), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    let sleep = read_pid(&workdir.path().join("sleep.pid"));
+    assert!(process_dead_within(sleep, Duration::from_secs(5)));
+}
+
+#[test]
+fn a_foreground_stop_run_writes_its_stopped_line_before_returning() {
+    let workdir = tempfile::tempdir().unwrap();
+    let _delay = delay_stop_write();
+    let (enforcement, trace) = watched_enforcement(1, Some(2));
+    let run = crate::shell::run_shell_until_stopped(
+        "bash",
+        &["-c", "sleep 30; true"],
+        &[],
+        &crate::workdir_fs::WorkdirRoot::open(workdir.path()).unwrap(),
+        &bash_policy(),
+        &enforcement,
+        crate::shell::ForegroundStop {
+            canceled: crate::cancel::CancelSignal::new(),
+            timeout: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
+    let lines = stalled_lines(&trace);
+    assert_eq!(run.stopped, Some(ForegroundStopReason::Stalled));
+    assert_eq!(run.result.exit_code, 137);
+    assert_eq!(actions(&lines), ["noted", "stopped"], "{lines:#?}");
+}
+
+#[test]
+fn a_demoted_stop_writes_its_stopped_line_before_the_completion() {
+    let workdir = tempfile::tempdir().unwrap();
+    let _sleep = KillPidFileOnDrop(workdir.path().join("sleep.pid"));
+    let _delay = delay_stop_write();
+    let (enforcement, trace) = watched_enforcement(1, Some(3));
+    let (registry, mut receiver) = DetachedRegistry::new();
+    let _kill = KillRunningOnDrop(Arc::clone(&registry));
+    // `set -m` puts the background `sleep` in a process group of its own.
+    let script = "set -m; sleep 30 & echo $! > sleep.pid; wait";
+    let outcome = run_shell(
+        "bash",
+        &["-c", script],
+        &[],
+        &crate::workdir_fs::WorkdirRoot::open(workdir.path()).unwrap(),
+        &bash_policy(),
+        &enforcement,
+        Some(DetachPolicy {
+            grace: Some(Duration::from_secs(1)),
+            call_limit: None,
+            tool_offered: true,
+            delivered: true,
+            registry: Arc::clone(&registry),
+            command: script.to_string(),
+            context_id: "ctx_stall_watch_tests".to_string(),
+            provenance: None,
+            abandoned: None,
+            canceled: None,
+        }),
+    )
+    .unwrap();
+    let ShellOutcome::Detached(info) = outcome else {
+        panic!("the command outran its grace and was demoted");
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (completion, lines) = loop {
+        match receiver.try_recv() {
+            Ok(crate::detached::DetachedReport::Completed(completion)) => {
+                break (completion, stalled_lines(&trace));
+            }
+            Ok(other) => panic!("unexpected report {other:?}"),
+            Err(_) => {
+                assert!(Instant::now() < deadline, "no completion");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    assert_eq!(actions(&lines), ["noted", "stopped"], "{lines:#?}");
+    assert_eq!(lines[1]["work_id"], info.work_id.as_str());
+    assert_eq!(completion.work_id, info.work_id);
+    assert_eq!(completion.stalled_after_secs, Some(3));
+    assert_eq!(completion.exit_code, 137);
 }
 
 #[test]

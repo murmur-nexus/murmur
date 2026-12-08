@@ -140,7 +140,7 @@ order:
 | `input_budget_basis` | string | Which limit sets `input_budget`: `"max_input_tokens"` (the ceiling, at most the window less the cap; a tie goes here) \| `"context_window_less_output_cap"` \| `"none"` (no window) |
 
 Each `effective_grants.preopens` element's `extra_roots`{ #preopens } lists the host folders that
-entry's guest is handed under `murmur-host` ([extra roots](containment.md#wasm-extra-roots)), in
+entry's component is handed under `murmur-host` ([extra roots](containment.md#wasm-extra-roots)), in
 the order they are opened. It is always present: `[]` for an entry holding none, which is every
 entry but a `runtime: tool` with no `scope` in a session that is unconfined or has
 [`host_paths`](config.md#host-paths). Each element, every key always present:
@@ -634,7 +634,8 @@ has gone that long with no output, under 1 % of a CPU and no process started or 
 makes progress again after that, and when
 [`lifecycle.shell_stall_stop_secs`](manifest.md#lifecycle-shell-stall-secs) stops it. A command
 gets at most one `noted` line per stall, followed by one `resumed`, one `stopped`, or nothing if it
-exits first; a command that stalls again after resuming is noted again.
+exits first; a command that stalls again after resuming is noted again. A `stopped` line is
+written before the stopped command's own `shell` or `shell_completed` line.
 
 | Field | Type | Notes |
 |---|---|---|

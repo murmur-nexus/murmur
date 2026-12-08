@@ -21,11 +21,15 @@
 //! runners put each test in a process group of its own, which is why the descendant walk is
 //! needed; a process that leaves both the group and the tree (a double fork) is not followed.
 //!
-//! The thread ends once whoever observes the leader's exit says so ([`StallWatch::leader_exited`])
-//! and never scans after that. The leader is only ever signalled by its waiter, which holds it
+//! The thread ends once whoever observes the leader's exit drops the [`StallWatch`] handle, and
+//! never scans after that. The leader is only ever signalled by its waiter, which holds it
 //! unreaped, or through [`crate::detached::DetachedRegistry`] under its lock; a descendant is
 //! signalled through a pidfd opened for it after its start time is checked against the sample,
 //! so a reused pid is never signalled.
+//!
+//! A `stopped` line is in the trace before the [`StallWatch`] handle's drop returns, so it comes
+//! before the stopped command's own `shell` or `shell_completed` line. The drop waits for the
+//! thread only when the thread had decided on a stop while the leader was still running.
 //!
 //! `/proc` exists only on Linux. Elsewhere [`StallWatch::start`] starts nothing and the settings
 //! have no effect, which the launch reports once ([`PLATFORM_WARNING`]).
@@ -164,6 +168,9 @@ enum StopState {
 #[derive(Default)]
 struct WatchState {
     leader_exited: bool,
+    /// The watch decided to stop the command while its leader was running. Set and read under
+    /// the same lock as `leader_exited`, so a drop that sees it unset knows no stop can follow.
+    stopping: bool,
     /// The command's work id and registry once it was moved to the background.
     demoted: Option<(String, Arc<crate::detached::DetachedRegistry>)>,
     stop: Option<StopState>,
@@ -192,9 +199,13 @@ impl Shared {
 /// The handle to one command's watch, held by whoever waits for the command: the foreground
 /// waiter, then the demotion thread if the command is moved to the background.
 ///
-/// Dropping it ends the watch, as [`Self::leader_exited`] does.
+/// Dropping it, once the command's leader has exited, ends the watch. When the watch had decided
+/// on a stop, the drop also joins its thread, so the `stopped` line is written before the drop
+/// returns; otherwise the drop does not wait.
 pub(crate) struct StallWatch {
     shared: Arc<Shared>,
+    /// The watch thread, joined by the drop when a stop was decided.
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(test)]
@@ -230,13 +241,16 @@ impl StallWatch {
             task_id,
             proc: linux::ProcRoot::host(),
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("mur-stall-watch".to_string())
             .spawn(move || watcher.run())
             .ok()?;
         #[cfg(test)]
         WATCHES_STARTED.with(|count| count.set(count.get() + 1));
-        Some(Self { shared })
+        Some(Self {
+            shared,
+            thread: Some(thread),
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -280,17 +294,25 @@ impl StallWatch {
             self.shared.set_stop(outcome);
         }
     }
-
-    /// The command's leader has exited. The watch scans nothing from here on and ends.
-    pub(crate) fn leader_exited(&self) {
-        self.shared.lock().leader_exited = true;
-        self.shared.changed.notify_all();
-    }
 }
 
 impl Drop for StallWatch {
+    /// Marks the leader exited, so the watch scans nothing from here on and ends, and when it had
+    /// decided on a stop, waits for its thread. By then the thread has at most its pidfd kills and
+    /// the `stopped` line left: its wait for the kill ends on `leader_exited` too.
     fn drop(&mut self) {
-        self.leader_exited();
+        let stopping = {
+            let mut state = self.shared.lock();
+            state.leader_exited = true;
+            state.stopping
+        };
+        self.shared.changed.notify_all();
+        if stopping {
+            if let Some(thread) = self.thread.take() {
+                // A panic on the watch thread loses its line and nothing else.
+                let _ = thread.join();
+            }
+        }
     }
 }
 
@@ -749,12 +771,17 @@ pub(crate) mod linux {
         /// Kills the command for staying stalled past the stop setting and writes `line` once the
         /// kill was sent. The leader's group is signalled by whoever holds the leader unreaped;
         /// every other process of the last sample outside that group through a verified pidfd.
+        ///
+        /// Marks the stop as decided in the same locked section that finds the leader running, so
+        /// the [`super::StallWatch`] drop either sees the mark and waits for `line`, or marked the
+        /// leader exited first and this returns without a stop.
         fn stop(&self, sample: &Sample, mut line: ShellStalledLine) {
             let demoted = {
                 let mut state = self.shared.lock();
                 if state.leader_exited {
                     return;
                 }
+                state.stopping = true;
                 match &state.demoted {
                     Some((work_id, registry)) => Some((work_id.clone(), Arc::clone(registry))),
                     None => {
@@ -801,6 +828,7 @@ pub(crate) mod linux {
             {
                 self.proc.kill_verified(process);
             }
+            crate::race::window_blocking(crate::race::point::STALL_STOP_WRITE);
             self.write(&line);
         }
 

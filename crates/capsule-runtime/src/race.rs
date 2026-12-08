@@ -40,6 +40,9 @@ pub(crate) mod point {
     /// In a session process's output pump, after it read its last chunk and before it marks the
     /// stream ended: the exit must not be reported ahead of the output.
     pub(crate) const PUMP_BEFORE_END: &str = "pump.before_end";
+    /// In a stall watch's thread, after a stop's kill and before its `stopped` line: the stopped
+    /// command's caller must not get its result ahead of the line.
+    pub(crate) const STALL_STOP_WRITE: &str = "stall.stop_write";
 }
 
 #[cfg(not(any(test, feature = "race-windows")))]
@@ -308,4 +311,5 @@ const KNOWN_POINTS: &[&str] = &[
     point::WORKDIR_POLL,
     point::PUMP_BEFORE_END,
     point::TERMINATION_AFTER_CANCEL,
+    point::STALL_STOP_WRITE,
 ];
