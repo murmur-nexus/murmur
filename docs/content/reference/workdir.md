@@ -452,7 +452,9 @@ std::fs::write("out/result.txt", summary)?;       // the work folder
 ```
 
 `~/.murmur`, `~/.murmur/state/` and each store directory under it are created mode `0700`, and the
-mode is reasserted on every launch. See [`~/.murmur` modes](config.md#murmur-home-permissions).
+mode is reasserted on every launch. A file the component creates in the store is mode `0600` and a
+folder `0700`, whatever the umask; a file or folder already there keeps its mode. See
+[`~/.murmur` modes](config.md#murmur-home-permissions).
 
 ### What distinguishes it
 
