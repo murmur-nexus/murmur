@@ -109,8 +109,8 @@ jobs:
       - name: Check every test has a class
         # Every test is in one class -- capsule, isolation or host -- by the class profiles'
         # `default-filter` in .config/nextest.toml (docs/content/contributing/test-classes.md).
-        # This lists the tests of the build above, and of the featureless `new_roster` that
-        # escape-conformance's "Test the build releases ship" step runs, and fails on a test no
+        # This lists the tests of the build above, and of the featureless `new_roster` that the
+        # "Test the build releases ship" step below runs, and fails on a test no
         # class selects or two select. Drift from the checked-in .config/test-classes.tsv is
         # reported in the step summary, not failed: the class rules are the gate, the list is
         # regenerated from them. It lists the whole build, not this slice, so slice 1 alone runs it.
@@ -139,6 +139,17 @@ jobs:
           systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
           cargo nextest run --profile ci --workspace --features beta-all
           --partition slice:${{ matrix.slice }}/3
+      - name: Test the build releases ship
+        # Release builds pass no features, and every other `murmur-cli` test run in this workflow
+        # passes `beta-all`, so this is the only step that runs tests of the featureless build. It
+        # runs `new_roster`, whose `the_default_build_has_only_the_roster_form` is compiled only
+        # without `beta-mur-new`. Slice 1 runs it, so a failure fails the required cargo-test
+        # check. Its profile is `ci`'s under another name, so its JUnit report does not replace the
+        # slice's.
+        if: matrix.slice == 1
+        run: >-
+          systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
+          cargo nextest run --profile ci-default-build -p murmur-cli --test new_roster
       - name: Fail on any test skipped for the host
         # On this host a `[SKIP-HOST]` line is a failure. A missing report is a failure too, not
         # zero skips. Runs even when the suite failed, so a red slice still lists them. The step
@@ -270,15 +281,6 @@ jobs:
           target/debug/escape-conformance --class sealed --mur target/debug/mur
           --record-dir escape-conformance-records
           --work-root "$RUNNER_TEMP/escape-conformance-work-sealed"
-      - name: Test the build releases ship
-        # Release builds pass no features, and every other `murmur-cli` test run in this workflow
-        # passes `beta-all`, so this is the only step that runs tests of the featureless build. It
-        # runs `new_roster`, whose `the_default_build_has_only_the_roster_form` is compiled only
-        # without `beta-mur-new`.
-        if: ${{ !cancelled() }}
-        run: >-
-          systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
-          cargo nextest run --profile ci-default-build -p murmur-cli --test new_roster
       - name: Upload the escape-conformance records
         # The dated record of each run, and per case the manifest, mur's output and the driver's
         # summary, so a failed case can be read without re-running it.

@@ -160,9 +160,9 @@ push to `main`, split across three `suite` jobs that run in parallel:
 
 | Job | What it runs | It fails when |
 |---|---|---|
-| `suite (1/3)`, `suite (2/3)`, `suite (3/3)` | One third of the suite each, selected by nextest's `--partition slice:<K>/3`, inside a delegated scope. `suite (1/3)` also checks that [every test has a class](test-classes.md) | a test fails, or prints a `[SKIP-HOST]` line |
+| `suite (1/3)`, `suite (2/3)`, `suite (3/3)` | One third of the suite each, selected by nextest's `--partition slice:<K>/3`, inside a delegated scope. `suite (1/3)` also checks that [every test has a class](test-classes.md) and runs `new_roster` on the featureless build releases ship | a test fails, or prints a `[SKIP-HOST]` line |
 | `cargo-test` | Nothing of its own: it is the check `main` requires before a merge | any `suite` job failed or was cancelled |
-| `escape-conformance` | The tier assertions for `scoped` and `sealed`, the escape probe, the [escape-conformance gate](../reference/containment.md#the-escape-conformance-harness) at both classes, and `new_roster` on the featureless build releases ship | the runner does not reach a class, the gate exits non-zero, or a test fails |
+| `escape-conformance` | The tier assertions for `scoped` and `sealed`, the escape probe, and the [escape-conformance gate](../reference/containment.md#the-escape-conformance-harness) at both classes | the runner does not reach a class, the probe or the gate fails |
 
 Each `suite` job and `escape-conformance` first makes its runner a host that installs `scoped`
 and `sealed`: it grants user namespaces to the checkout's `mur` and delegates cgroup controllers
