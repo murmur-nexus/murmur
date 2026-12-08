@@ -152,6 +152,7 @@ pub mod spawn_envelope;
 pub(crate) mod spend;
 pub mod staged_runtime;
 pub(crate) mod stall_watch;
+pub(crate) mod state_fs;
 pub mod state_store;
 pub(crate) mod stream_events;
 pub(crate) mod streaming;

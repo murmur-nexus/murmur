@@ -195,7 +195,7 @@ chmod 600 ~/.murmur/config.yaml
 |---|---|---|---|
 | `~/.murmur/` | `0700` | Everything below | Held by every writer below before it creates anything |
 | `config.yaml` | `0600` | Provider credentials, registry tokens | `mur config set -g`, `mur beta`, `mur new` |
-| `state/`, `state/<store>/` | `0700` | Capsule state stores. Files inside are written by the capsule with no mode set | `mur run` at staging |
+| `state/`, `state/<store>/` | `0700`; inside, `0700` folders and `0600` files | Capsule state stores. The modes inside apply to what a WASM component creates there, whatever the umask. A file or folder already there, or moved in from outside the store, keeps its mode | `mur run` at staging; the component, for what it creates inside |
 | `spend/`, `spend/<YYYY-MM-DD>.jsonl` | `0700`, `0600` | The machine spend ledger | `mur run` with [`spend.machine_tokens_per_day`](#spend) in effect |
 | `conversations/` and each directory below, `conversation.jsonl` | `0700`, `0600` | Conversation records | `mur run`, on the first recorded message; `mur conversation` rewrites |
 | `running/`, `running/<session_id>.json` | `0700`, `0600` | Running-capsule records | `mur run` when a session opens its door |

@@ -452,7 +452,9 @@ std::fs::write("out/result.txt", summary)?;       // the work folder
 ```
 
 `~/.murmur`, `~/.murmur/state/` and each store directory under it are created mode `0700`, and the
-mode is reasserted on every launch. See [`~/.murmur` modes](config.md#murmur-home-permissions).
+mode is reasserted on every launch. A file the component creates in the store is mode `0600` and a
+folder `0700`, whatever the umask. A file or folder already there, or moved in from outside the
+store, keeps its mode. See [`~/.murmur` modes](config.md#murmur-home-permissions).
 
 ### What distinguishes it
 
@@ -461,11 +463,9 @@ defaulting to the capsule name — never from the workdir, the session id or the
 launch that gets a fresh `<manifest-dir>/workdir/<session-id>` reads back exactly what the previous
 launch wrote.
 
-**It sits outside every work folder, and only the artifact that declared it can reach it.** A
-subtree of the work folder would be readable by anything that can reach the work folder — `murmur/tool-read` and
-`shell` included — and `capabilities.filesystem.scope` cannot help, because it is a single path
-prefix: protecting one subtree would mean narrowing every other artifact. The capsule's own code
-declares no artifact grant and reaches no store.
+**It sits outside every work folder, and only the artifact that declared it can reach it.** No
+work-folder grant, `capabilities.filesystem.scope` included, takes in the store. The capsule's own
+code declares no artifact grant and reaches no store.
 
 **Each capsule gets its own store.** Two capsules launched in the same directory get two stores and
 cannot see each other's, with or without a declaration on either side. Sharing between capsules

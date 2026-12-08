@@ -6524,7 +6524,7 @@ fn launch(
         ))?;
 
     let mut linker = Linker::new(&staged.engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+    crate::state_fs::add_wasi_to_linker(&mut linker)
         .map_err(|err| RuntimeError::Runtime(err.to_string()))?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_sync(&mut linker)
         .map_err(|err| RuntimeError::Runtime(err.to_string()))?;
@@ -7165,7 +7165,7 @@ async fn run_capsule_root(
 ) -> Result<(), RuntimeError> {
     crate::guest_worker::check_store_placement(crate::guest_worker::StoreSite::Capsule)?;
     let mut linker: Linker<ScriptGuestState> = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+    crate::state_fs::add_wasi_to_linker(&mut linker)
         .map_err(|err| RuntimeError::Runtime(err.to_string()))?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_sync(&mut linker)
         .map_err(|err| RuntimeError::Runtime(err.to_string()))?;
@@ -8780,6 +8780,9 @@ fn plan_wasi_ctx(
 /// The WASI context `plan` describes, with the process's own stdio. Reads nothing of the
 /// process's environment, so a guest worker with an empty one builds the same context the
 /// supervisor planned.
+///
+/// Each store preopen is registered with [`crate::state_fs::register_store`], so the entries a
+/// guest creates in it are owner-only in whichever process runs the guest.
 pub(crate) fn apply_wasi_plan(plan: &WasiPlan) -> Result<WasiCtx, RuntimeError> {
     let mut builder = WasiCtxBuilder::new();
     builder.inherit_stdio();
@@ -8795,6 +8798,10 @@ pub(crate) fn apply_wasi_plan(plan: &WasiPlan) -> Result<WasiCtx, RuntimeError> 
         builder
             .preopened_dir(&preopen.host_path, &preopen.guest_path, perms)
             .map_err(|err| RuntimeError::wasi(preopen.host_path.clone(), err.to_string()))?;
+        if preopen.guest_path == crate::state_store::STATE_PREOPEN_NAME {
+            crate::state_fs::register_store(&preopen.host_path)
+                .map_err(|err| RuntimeError::wasi(preopen.host_path.clone(), err.to_string()))?;
+        }
     }
     Ok(builder.build())
 }
@@ -11151,7 +11158,7 @@ fn tool_linker(
     bus: bool,
 ) -> Result<Linker<ToolStoreState>, String> {
     let mut linker = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+    crate::state_fs::add_wasi_to_linker(&mut linker)
         .map_err(|err| format!("failed to add WASI linker for tool '{name}': {err}"))?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_sync(&mut linker)
         .map_err(|err| format!("failed to add HTTP linker for tool '{name}': {err}"))?;

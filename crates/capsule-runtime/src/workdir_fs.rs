@@ -286,7 +286,8 @@ fn open_by_path(path: &Path) -> Result<OwnedFd, WorkdirError> {
     })
 }
 
-fn mode_of(mode: u32) -> Mode {
+/// `mode` as `rustix` takes it: `RawMode` is narrower than `u32` on Darwin.
+pub(crate) fn mode_of(mode: u32) -> Mode {
     Mode::from_raw_mode(mode as RawMode)
 }
 
