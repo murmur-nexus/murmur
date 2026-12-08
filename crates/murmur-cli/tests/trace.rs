@@ -1,4 +1,5 @@
-use crate::common;
+#[path = "common/mod.rs"]
+mod common;
 
 use std::{
     fs,

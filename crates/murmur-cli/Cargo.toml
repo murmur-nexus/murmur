@@ -188,6 +188,12 @@ path = "tests/runtime_dir.rs"
 name = "spend_ceiling"
 path = "tests/spend_ceiling.rs"
 
+# Deletes `$HOME/.murmur/host_facts` and counts its entries, where every in-process staging of a
+# capsule with `shell.allow` writes.
+[[test]]
+name = "trace"
+path = "tests/trace.rs"
+
 # Sets `MURMUR_RACE_WINDOWS`, which every `mur` it starts inherits.
 [[test]]
 name = "workdir_breach_window"

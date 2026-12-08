@@ -484,6 +484,18 @@ class Orphans(unittest.TestCase):
         self.assertIn("CHECK FAILED", out)
 
 
+class Selector(unittest.TestCase):
+    def setUp(self):
+        SourceTree(self)
+
+    def test_a_merged_members_test_is_selected_by_its_module_in_the_binary(self):
+        self.assertEqual(tool.selector("merged::both", "alpha::a"), "(binary_id(merged::both) & test(/^alpha::/))")
+
+    def test_a_binary_of_one_file_is_selected_whole(self):
+        self.assertEqual(tool.selector("merged::solo", "s"), "binary_id(merged::solo)")
+        self.assertEqual(tool.selector("plain::own", "o"), "binary_id(plain::own)")
+
+
 class Scan(unittest.TestCase):
     def setUp(self):
         self.tree = SourceTree(self)

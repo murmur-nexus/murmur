@@ -237,7 +237,8 @@ selects, or that two classes select:
 
 ```text
 unclassified: mur-roost::roost zz_new::probe (config beta-all) is in no class; add a term selecting
-binary_id(mur-roost::roost) to one class profile's default-filter in .config/nextest.toml, …
+(binary_id(mur-roost::roost) & test(/^zz_new::/)) to one class profile's default-filter in
+.config/nextest.toml, …
 ```
 
 1. Run `python3 -I scripts/test-classes.py scan` and read the file's line: the markers found in

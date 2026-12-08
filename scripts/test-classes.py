@@ -286,7 +286,7 @@ def classify(rules: dict, results: dict[str, dict]) -> tuple[dict, list[str]]:
         if not row["classes"]:
             findings.append(
                 f"unclassified: {key[0]} {key[1]} (config {row['config']}) is in no class; add a term "
-                f"selecting binary_id({key[0]}) to one class profile's default-filter in "
+                f"selecting {selector(*key)} to one class profile's default-filter in "
                 f".config/nextest.toml, then run `{GENERATE_COMMAND}` ({DOCS_PAGE})"
             )
         elif len(row["classes"]) > 1:
@@ -718,6 +718,19 @@ def test_files(package: str, directory: Path) -> list[dict]:
         else:
             files.append({"binary_id": f"{package}::{name}", "path": root})
     return files
+
+
+def selector(binary_id: str, test: str) -> str:
+    """The filterset that selects the test file of `test`: in a merged binary the file's module
+    alone, since a term naming the binary selects every other member's tests too."""
+    package = binary_id.partition("::")[0]
+    directory = crate_dirs().get(package)
+    module = test.partition("::")[0]
+    if directory and any(
+        entry["binary_id"] == binary_id and "module" in entry for entry in test_files(package, directory)
+    ):
+        return f"(binary_id({binary_id}) & test(/^{module}::/))"
+    return f"binary_id({binary_id})"
 
 
 def orphan_findings() -> list[str]:

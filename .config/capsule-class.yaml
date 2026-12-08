@@ -48,10 +48,10 @@ capabilities:
       # murmur-cli's build_commit tests, dev_version_script and version_cmd make or read a
       # repository with `git`.
       - git
-      # murmur-cli::closed_output's head_takes_* tests pipe `mur` into `head` under `bash`, and
+      # murmur-cli's closed_output::head_takes_* tests pipe `mur` into `head` under `bash`, and
       # scripts/install.sh and scripts/check-dev-version.sh read a first line with it.
       - head
-      # murmur-cli::closed_output's head_takes_* tests and capsule-runtime child_launch's lifeline
+      # murmur-cli's closed_output::head_takes_* tests and capsule-runtime child_launch's lifeline
       # tests run `bash -c`.
       - bash
       # murmur-cli's build_commit tests unpack a `git archive` with `tar`.
@@ -59,10 +59,10 @@ capabilities:
       # capsule-runtime token_table's simultaneous_launches_write_the_table_once prints the table's
       # folder with `ls -la` and the table's hash with `sha256sum` as evidence.
       - ls
-      # murmur-cli::install_script runs scripts/install.sh, which names the platform with `uname`
+      # murmur-cli's install_script tests run scripts/install.sh, which names the platform with `uname`
       # and `id`, makes and fills the install folder with `mkdir`, `mktemp`, `cp`, `mv`, `chmod`
       # and `rm`, reads the checksum file with `awk` and checks it with `sha256sum`.
-      # scripts/check-dev-version.sh (murmur-cli::dev_version_script) also reads with `awk`.
+      # scripts/check-dev-version.sh (murmur-cli's dev_version_script tests) also reads with `awk`.
       - uname
       - id
       - dirname

@@ -174,7 +174,7 @@ default-filter = """
     | binary_id(murmur-cli::delegation)
     | binary_id(murmur-cli::guest_workers)
     | (binary_id(murmur-cli::in_process_a_l) & test(/^(common|a2a|a2a_v1_door|a2a_v1_method_table|a2a_v1_stream|a2a_v1_tasks|a2a_wire_conformance|bootstrap|build_skill|cancel|capsule_block|compaction|completion_lane|continuation|declared_needs|deny|doctor_cmd|done_check|door_auth|door_discovery|door_token|driver_switch|event_id_cursor|formation_calls|formation_channel|formation_credentials|formation_launch|formation_lifeline|formation_retention|graduation|identity|images|input_required|instruction_files|json_launch|keep_working|launch_task|lifecycle)::/))
-    | (binary_id(murmur-cli::in_process_m_z) & test(/^(common|murmur_md|peer_handoff|peer_tasks|process_a2a_parity|process_gate|protected_paths|provider_tool|ps_stop|recipe|record_seal|records_dir|reopen_stream|required_fields|resource_plane|run|seed_context|session_network_namespace|session_status|session_temp_folder|shell|shell_desc_driver|skill_local_source|spawner_lifeline|spawner_lifeline_kill|streaming|structured_schema|system_prompt|task_outcome|trace|trace_capture|untrusted_fence|usage_reporting|watch_heartbeat|workdir_cap_scenario6|workdir_writes)::/))
+    | (binary_id(murmur-cli::in_process_m_z) & test(/^(common|murmur_md|peer_handoff|peer_tasks|process_a2a_parity|process_gate|protected_paths|provider_tool|ps_stop|recipe|record_seal|records_dir|reopen_stream|required_fields|resource_plane|run|seed_context|session_network_namespace|session_status|session_temp_folder|shell|shell_desc_driver|skill_local_source|spawner_lifeline|spawner_lifeline_kill|streaming|structured_schema|system_prompt|task_outcome|trace_capture|untrusted_fence|usage_reporting|watch_heartbeat|workdir_cap_scenario6|workdir_writes)::/))
     | binary_id(murmur-cli::new_roster)
     | binary_id(murmur-cli::process_cancel)
     | binary_id(murmur-cli::process_images)
@@ -182,6 +182,7 @@ default-filter = """
     | binary_id(murmur-cli::running_address)
     | binary_id(murmur-cli::runtime_dir)
     | binary_id(murmur-cli::spend_ceiling)
+    | binary_id(murmur-cli::trace)
     | binary_id(murmur-cli::workdir_breach_window)
   )
 | (

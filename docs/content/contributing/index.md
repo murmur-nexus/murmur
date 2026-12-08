@@ -84,8 +84,8 @@ cargo test --workspace --no-fail-fast   # the full suite
 
 Run the full suite with `--no-fail-fast`. Plain `cargo test` stops at the first test binary that
 fails and never runs the binaries after it, and its output reports the failure without saying what
-it skipped — `murmur-cli`, `mur-roost` and `capsule-runtime` build 25 integration-test binaries
-between them. The last lines of a run tell the two apart:
+it skipped — the workspace builds dozens of test binaries. The last lines of a run tell the two
+apart:
 
 | The run ends with | Meaning |
 |---|---|
@@ -107,7 +107,7 @@ The difference is the number of binaries the stopped run did not reach.
 ### Integration-test binaries
 
 Most files under `crates/murmur-cli/tests/` and every file under `crates/mur-roost/tests/` are
-modules of a merged test binary rather than binaries of their own. Both crates set
+modules of a merged test binary. Both crates set
 `autotests = false`, so a file is built only when a binary declares it; `python3 -I
 scripts/test-classes.py check`, which CI runs, fails on a file no binary builds.
 
@@ -116,7 +116,17 @@ scripts/test-classes.py check`, which CI runs, fails on a file no binary builds.
 | `cli_a_l`, `cli_m_z` | `murmur-cli` files, `a`–`l` and `m`–`z`, whose tests run `mur` and other programs as child processes only |
 | `in_process_a_l`, `in_process_m_z` | `murmur-cli` files, `a`–`l` and `m`–`z`, with a test that stages or launches a session in the test process, under the one scratch `$HOME` that `tests/common` sets for the process |
 | `roost` | every `mur-roost` file |
-| a binary named after its file | the `murmur-cli` files that change other process-wide state, assert on a process-wide counter, on the cgroup `mur` starts in or on what exists under `$HOME`, re-run their own binary, or that CI builds again under other features; each has a `[[test]]` target in `crates/murmur-cli/Cargo.toml` with its reason. Every `capsule-runtime` file |
+| a binary named after its file | each `murmur-cli` file that cannot share a merged binary, and every `capsule-runtime` file |
+
+A `murmur-cli` file has a binary of its own, as a `[[test]]` target in
+`crates/murmur-cli/Cargo.toml` with its reason, when:
+
+- its tests change process-wide state other than `$HOME`;
+- they assert on a process-wide counter, on the cgroup `mur` starts in, or on what exists under
+  `$HOME`;
+- they delete something under `$HOME`;
+- they re-run their own binary; or
+- CI builds the file again under other features.
 
 Under `cargo test` the tests of one binary are threads of one process, which is why the files are
 grouped by the process state their tests touch. Each `tests/<binary>/main.rs` states which files
@@ -131,7 +141,8 @@ Run one test file:
 |---|---|---|
 | a member of a merged binary | `cargo nextest run -p murmur-cli --features beta-all -E 'kind(test) & test(/^<file>::/)'` | `cargo test -p murmur-cli --features beta-all --test <binary> <file>::` |
 | a `mur-roost` file | `cargo nextest run -p mur-roost -E 'kind(test) & test(/^<file>::/)'` | `cargo test -p mur-roost --test roost <file>::` |
-| a binary of its own | `cargo nextest run -p murmur-cli --features beta-all -E 'binary_id(murmur-cli::<file>)'` | `cargo test -p murmur-cli --features beta-all --test <file>` |
+| a `murmur-cli` binary of its own | `cargo nextest run -p murmur-cli --features beta-all -E 'binary_id(murmur-cli::<file>)'` | `cargo test -p murmur-cli --features beta-all --test <file>` |
+| a `capsule-runtime` file | `cargo nextest run -p capsule-runtime -E 'binary_id(capsule-runtime::<file>)'` | `cargo test -p capsule-runtime --test <file>` |
 
 `kind(test)` keeps the filter off `mur`'s own unit tests, whose module paths can share a file's
 name. `<file>::` is a substring filter to `cargo test`, so it can also match a test in another file

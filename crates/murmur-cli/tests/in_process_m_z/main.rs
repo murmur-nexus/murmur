@@ -3,13 +3,14 @@
 //! process at one scratch home (`common::process_home()`), and every file here stages under that
 //! home. No file here changes other process-wide state in a process it shares with other tests.
 //! Under `cargo test` the tests of every file below are threads of one process and share that
-//! home, so a test finds its own sessions under its own work folder, never by listing `$HOME`.
+//! home, so a test picks out what is its own there by a name only it uses, and neither deletes nor
+//! counts anything other files' sessions write.
 //!
 //! Files are split across `in_process_a_l` and `in_process_m_z` by first letter. A file whose
 //! tests only run child processes belongs in `cli_a_l` or `cli_m_z`; one that sets any other
 //! environment variable or a signal disposition, asserts on a process-wide counter, or asserts on
-//! what exists under `$HOME` keeps its own `[[test]]` target in `Cargo.toml`, with its reason
-//! there. Add a file by declaring it below as
+//! or deletes what other files write under `$HOME` keeps its own `[[test]]` target in
+//! `Cargo.toml`, with its reason there. Add a file by declaring it below as
 //! `#[path = "../<file>.rs"] mod <file>;`, in sorted order: `autotests = false` builds no file
 //! that is not declared, and `scripts/test-classes.py check` fails on one. Its tests are then
 //! `<file>::<test>`, and `tests/common` is `crate::common`.
@@ -73,8 +74,6 @@ mod structured_schema;
 mod system_prompt;
 #[path = "../task_outcome.rs"]
 mod task_outcome;
-#[path = "../trace.rs"]
-mod trace;
 #[path = "../trace_capture.rs"]
 mod trace_capture;
 #[path = "../untrusted_fence.rs"]

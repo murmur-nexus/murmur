@@ -35,7 +35,7 @@ cargo test -p murmur-cli --features beta-all --test cli_a_l build::   # one test
 cargo test --workspace --no-fail-fast   # the full suite
 ```
 
-Run the full suite with `--no-fail-fast`. Plain `cargo test` stops at the first test binary that fails and never runs the binaries after it, and its output reports the failure without saying what it skipped — `murmur-cli`, `mur-roost` and `capsule-runtime` build 25 integration-test binaries between them.
+Run the full suite with `--no-fail-fast`. Plain `cargo test` stops at the first test binary that fails and never runs the binaries after it, and its output reports the failure without saying what it skipped — the workspace builds dozens of test binaries.
 
 - A run that ends with `error: N targets failed:` (`error: 1 target failed:` for one) ran every binary, and the list under it is the whole set of failures.
 - A run that ends with `error: test failed, to rerun pass …` and no `targets failed` list stopped at that binary and has not run the suite.
