@@ -3431,7 +3431,7 @@ What is written:
 
 | Event | Trace line |
 |---|---|
-| No progress for `shell_stall_secs` | `shell_stalled` with `action: "noted"`, each process with its state and the kernel function it waits in, read from `/proc/<pid>/wchan` |
+| No progress for `shell_stall_secs` | `shell_stalled` with `action: "noted"`, each process with its state and the kernel function it waits in, read from `/proc/<pid>/wchan`. The process `mur` uses to run the command in the session's own PID namespace is [marked as Murmur's own](observability-schemas.md#shell-stalled) and has no wait function |
 | Progress after a noted stall | `shell_stalled` with `action: "resumed"`. A later stall is noted again |
 | No progress for `shell_stall_stop_secs` | `SIGKILL` to the command's process group and to each of its processes outside it, then `shell_stalled` with `action: "stopped"` |
 

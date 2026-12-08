@@ -2026,9 +2026,12 @@ fn a_stalled_shell_command_is_named_in_the_trace() {
     if common::skip_without_host_support("a_stalled_shell_command_is_named_in_the_trace") {
         return;
     }
-    // nextest runs each test in its own process. Non-dumpable, as the `mur` binary makes itself,
-    // the relay forked from it hides its wait channel, as it does under a real `mur run`.
-    capsule_runtime::security::harden_process_dumpable().expect("PR_SET_DUMPABLE 0");
+    // Non-dumpable, as the `mur` binary makes itself, this process forks a relay whose wait
+    // channel reads `0`, as under a real `mur run`. The flag is process-wide, so it is set only
+    // where this test has a process of its own.
+    if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test") {
+        capsule_runtime::security::harden_process_dumpable().expect("PR_SET_DUMPABLE 0");
+    }
     // `; true` keeps `bash` from exec'ing `sleep`, so the command has two processes.
     let (_server, home, records_dir, events) =
         run_one_bash_call("sleep 6; true", "lifecycle:\n  shell_stall_secs: 2\n");
