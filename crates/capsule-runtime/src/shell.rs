@@ -831,7 +831,8 @@ fn spawn_and_wait(
             }
         }
     };
-    // The leader is reaped: the watch scans nothing from here on.
+    // The leader is reaped: the watch scans nothing from here on. A stop it decided on has its
+    // `stopped` line written before the drop returns, so ahead of this call's `shell` line.
     drop(stall_watch);
     let (stdout_bytes, stderr_bytes, held) = finish_output(readers, drain_deadline);
     let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -1339,6 +1340,8 @@ fn demote(
     std::thread::spawn(move || {
         let observed = wait_for_exit_unreaped(pgid);
         // Before the reap: the watch never scans a pid that could already name another process.
+        // Before `leader_exited` too: a stop the watch decided on still finds the entry running,
+        // and its `stopped` line is written before the completion is reported.
         drop(stall_watch);
         policy.registry.leader_exited(&work_id);
         let waited = child.wait();
