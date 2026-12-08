@@ -5,12 +5,16 @@ on:
     paths:
       - 'docs/**'
       - '.github/workflows/docs.yml'
+      - '.config/test-classes.tsv'
+      - 'scripts/test-classes.py'
   push:
     branches:
       - main
     paths:
       - 'docs/**'
       - '.github/workflows/docs.yml'
+      - '.config/test-classes.tsv'
+      - 'scripts/test-classes.py'
   workflow_dispatch:
 
 # Never let two deploys race the same bucket prefix.

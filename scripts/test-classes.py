@@ -17,7 +17,7 @@ and the nextest configurations the list covers are in .config/test-classes.toml.
 
     python3 -I scripts/test-classes.py generate
     python3 -I scripts/test-classes.py check [--strict]
-    python3 -I scripts/test-classes.py list [--class C] [--kind K] [--json] [--live]
+    python3 -I scripts/test-classes.py list [--class C] [--kind K] [--json | --counts] [--live]
     python3 -I scripts/test-classes.py filter <class>
     python3 -I scripts/test-classes.py audit <junit.xml> --class C
     python3 -I scripts/test-classes.py scan [--json]
@@ -408,6 +408,22 @@ def counts_lines(summary: dict) -> list[str]:
     ]
 
 
+def counts_table(summary: dict) -> str:
+    """The class × kind Markdown table of `list --counts`, which the docs build puts on
+    docs/content/contributing/test-classes.md: one row per class, then an `all` row of column
+    totals. No trailing newline."""
+    lines = [
+        "| Class | Tests | " + " | ".join(f"`{kind}`" for kind in KINDS) + " |",
+        "|---|---:|" + "---:|" * len(KINDS),
+    ]
+    for cls in CLASSES:
+        cells = [summary["class"][cls]] + [summary["class_kind"][f"{cls}/{kind}"] for kind in KINDS]
+        lines.append(f"| `{cls}` | " + " | ".join(f"{n:,}" for n in cells) + " |")
+    totals = [summary["total"]] + [summary["kind"][kind] for kind in KINDS]
+    lines.append("| all | " + " | ".join(f"{n:,}" for n in totals) + " |")
+    return "\n".join(lines)
+
+
 # --- subcommands -----------------------------------------------------------------------------
 
 
@@ -485,6 +501,9 @@ def command_list(args) -> int:
         for key in sorted(rows)
         if (not args.cls or rows[key]["class"] == args.cls) and (not args.kind or rows[key]["kind"] == args.kind)
     ]
+    if args.counts:
+        print(counts_table(counts(selected)))
+        return 0
     if args.json:
         tests = [{column: row[column] for column in COLUMNS} for row in selected]
         print(json.dumps({"format": LIST_FORMAT, "tests": tests, "counts": counts(selected)}, indent=1))
@@ -848,7 +867,13 @@ def parser() -> argparse.ArgumentParser:
     listing = sub.add_parser("list", help="print the list, or part of it")
     listing.add_argument("--class", dest="cls", help="only this class")
     listing.add_argument("--kind", help="only this kind")
-    listing.add_argument("--json", action="store_true", help=f"print {LIST_FORMAT} JSON")
+    output = listing.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help=f"print {LIST_FORMAT} JSON")
+    output.add_argument(
+        "--counts",
+        action="store_true",
+        help="print the class × kind counts as the Markdown table the docs page carries",
+    )
     listing.add_argument("--live", action="store_true", help="recompute from nextest instead of reading the list")
     filt = sub.add_parser("filter", help="print a class's filterset, for nextest -E")
     filt.add_argument("cls", metavar="class")
