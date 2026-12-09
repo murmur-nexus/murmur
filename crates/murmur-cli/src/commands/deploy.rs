@@ -23,7 +23,7 @@ use crate::{
     source::Sources,
 };
 
-use super::deploy_state::{append_deployment, DeploymentRecord};
+use super::deploy_state::{append_deployment, deployments_on_host, DeploymentRecord};
 use super::precompile::PrecompileReport;
 
 // ─── error codes ─────────────────────────────────────────────────────────────
@@ -44,6 +44,9 @@ const E_DEPLOY_009: &str = "E-DEPLOY-009";
 const E_DEPLOY_010: &str = "E-DEPLOY-010";
 /// The deploy was given `--port`, but the target's `mur` does not accept `mur run --port`.
 const E_DEPLOY_011: &str = "E-DEPLOY-011";
+/// `deployments.json` already holds a deployment on `--host`, and the deploy was not given
+/// `--replace`; nothing was sent to the host.
+const E_DEPLOY_012: &str = "E-DEPLOY-012";
 
 // ─── reaching the target ─────────────────────────────────────────────────────
 
@@ -154,9 +157,24 @@ pub(crate) enum DeployCommand {
         /// progress.
         #[arg(long)]
         json: bool,
+
+        /// Tear down this machine's deployments on --host first, as `mur destroy` does (with this
+        /// deploy's --ssh-user and --ssh-key). Without it, a deploy to a host that already has one
+        /// is refused (E-DEPLOY-012).
+        #[arg(long)]
+        replace: bool,
     },
-    /// List all deployed capsules
-    Ls,
+    /// List every deployment and whether its capsule answers now
+    ///
+    /// Each door is probed from this machine, all at once, each probe bounded by 3 s: `running`
+    /// (its door answered with an HTTP status line, any status), `not answering` (the host refused
+    /// the connection or sent nothing), or `unknown (unreachable)` (no connection within the
+    /// bound). Nothing is written to deployments.json
+    Ls {
+        /// Probe nothing; print each deployment's stored status, marked `(last known)`
+        #[arg(long)]
+        no_check: bool,
+    },
 }
 
 // ─── artifact staging for deploy ─────────────────────────────────────────────
@@ -560,7 +578,7 @@ fn ssh_exec(
 
 /// Runs `command` on the target like [`ssh_exec`], but hands back its exit status, stdout and
 /// stderr whatever the status. Fails only when `ssh` itself cannot be started.
-fn ssh_exec_output(
+pub(crate) fn ssh_exec_output(
     ip: &str,
     key_path: Option<&str>,
     user: &str,
@@ -670,7 +688,7 @@ fn read_privilege_probe(stdout: &str) -> Privilege {
 
 /// How a command that needs root runs on the target, given the login's [`Privilege`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Elevation {
+pub(crate) enum Elevation {
     /// The login user is root: commands run as given.
     None,
     /// Through `sudo -n -H -- sh -c '<command>'`: `-n` never prompts, `-H` gives the command
@@ -680,7 +698,7 @@ enum Elevation {
 
 impl Elevation {
     /// `command` as it runs with this elevation.
-    fn apply(self, command: &str) -> String {
+    pub(crate) fn apply(self, command: &str) -> String {
         match self {
             Elevation::None => command.to_string(),
             Elevation::Sudo => format!("sudo -n -H -- sh -c {}", shell_quote(command)),
@@ -697,7 +715,7 @@ impl Elevation {
 }
 
 /// `text` as one single-quoted POSIX shell word: each `'` becomes `'\''`.
-fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -1603,7 +1621,7 @@ impl ExposureStep {
 }
 
 /// The match and target of the DNAT rule that forwards TCP `port` to `127.0.0.1:<port>`.
-fn dnat_rule(port: u16) -> String {
+pub(crate) fn dnat_rule(port: u16) -> String {
     format!("-p tcp --dport {port} -j DNAT --to-destination 127.0.0.1:{port}")
 }
 
@@ -1831,6 +1849,7 @@ pub(crate) fn run_deploy(
     no_precompile: bool,
     port_arg: Option<u16>,
     json: bool,
+    replace: bool,
 ) -> Result<(), CliError> {
     let deploy_start = Instant::now();
 
@@ -1867,6 +1886,16 @@ pub(crate) fn run_deploy(
 
     let ssh_key = ssh_key_arg.and_then(|p| p.to_str()).map(|s| s.to_string());
     let key_ref = ssh_key.as_deref();
+
+    // ── 0.05. One deployment per host ─────────────────────────────────────────
+    // Matched on the literal --host, before anything is sent to it.
+    let on_host = deployments_on_host(host)?;
+    if !on_host.is_empty() && !replace {
+        return Err(CliError::new(
+            E_DEPLOY_012,
+            host_taken_message(host, &on_host),
+        ));
+    }
 
     // ── 0.1. Env vars — explicit flags, --env-file, or auto-detect .env ───────
     // Priority: --env flags > --env-file > .env next to manifest (auto)
@@ -2215,6 +2244,21 @@ pub(crate) fn run_deploy(
         );
         path
     };
+
+    // ── 2.9. --replace: tear down what this machine deployed on the host ──────
+    // After every local step that can fail, so a deploy that would fail anyway leaves the old
+    // deployment running; before the first upload, so a failed teardown uploads nothing.
+    if !on_host.is_empty() {
+        multi.suspend(|| {
+            super::destroy::replace_deployments(&on_host, ssh_user, key_ref, |line| {
+                if json {
+                    capsule_runtime::report_eprintln!("{line}");
+                } else {
+                    capsule_runtime::report_println!("{line}");
+                }
+            })
+        })?;
+    }
 
     // ── 3. Wait for SSH ───────────────────────────────────────────────────────
     activate_step(&ssh_pb, &spinner_style, "SSH  connecting...");
@@ -2802,6 +2846,12 @@ pub(crate) fn run_deploy(
         started_at: Utc::now().to_rfc3339(),
         status: "running".to_string(),
         ssh_user: ssh_user.to_string(),
+        ssh_key: ssh_key_arg.map(|key| {
+            std::path::absolute(key)
+                .unwrap_or_else(|_| key.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        }),
     };
     append_deployment(record)?;
     // Recorded: the capsule stays up now, whatever happens to this process.
@@ -2842,6 +2892,21 @@ pub(crate) fn run_deploy(
         capsule_runtime::report_println!("{hint}");
     }
     Ok(())
+}
+
+/// The `E-DEPLOY-012` message for a deploy to `host`, which `existing` deployments already use.
+fn host_taken_message(host: &str, existing: &[DeploymentRecord]) -> String {
+    let mut message = format!("{host} already runs a deployment from this machine:");
+    for record in existing {
+        message.push_str(&format!("\n    {}  {}", record.deployment_id, record.url));
+    }
+    let first = &existing[0].deployment_id;
+    message.push_str(&format!(
+        "\n  remove it first with `mur destroy {first}`, or deploy with \
+         `mur deploy run --replace` to tear it down and deploy in its place\n  nothing was sent \
+         to {host}"
+    ));
+    message
 }
 
 /// Where a deploy put the capsule: what every output mode prints, and, in this field order, the

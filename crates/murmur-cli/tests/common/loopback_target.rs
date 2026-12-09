@@ -10,10 +10,18 @@
 //!   left alone), and runs the result with `sh -c` in an environment of its own, as a real `ssh`
 //!   would: `HOME` is `T/root` for the `root` login and `T/home/<user>` (created) for any other,
 //!   `USER`, `LOGNAME` and `MUR_LOOPBACK_LOGIN` name the login, and `PATH` starts with
-//!   `T/login-bin` (the `id` and `sudo` stand-ins) and `T/noop-bin` (no-op `sysctl`, `iptables` and
-//!   `ufw`, so the host's firewall is never touched; each appends its name to `T/noop.log`, one
-//!   line per run, and [`LoopbackTarget::fail_on_target`] makes one fail). Nothing else of the
+//!   `T/login-bin` (the `id` and `sudo` stand-ins) and `T/noop-bin` (stand-ins for `sysctl`,
+//!   `iptables` and `ufw`, so the host's firewall is never touched; each appends its name to
+//!   `T/noop.log`, one line per run, and [`LoopbackTarget::fail_on_target`] makes one fail).
+//!   `sysctl` does nothing. `iptables` keeps the rules it is given: `-t <table> -A|-C|-D <chain>
+//!   <rule…>` appends, checks or deletes (one copy) the line `<table> <chain> <rule…>` in
+//!   `T/iptables.rules`, `-C`/`-D` of a missing rule printing iptables' `Bad rule` and exiting 1;
+//!   anything else exits 0. `ufw` keeps `T/ufw.rules`: `allow <rule>` adds a line, `delete allow
+//!   <rule>` removes it or prints `Could not delete non-existent rule`, exiting 0 either way.
+//!   [`LoopbackTarget::fail_verb_on_target`] makes one verb of either fail. Nothing else of the
 //!   deploying process's environment reaches the target.
+//! - [`LoopbackTarget::refuse_ssh`] makes the `ssh` shim exit 255 with `ssh: connect to host
+//!   127.0.0.1 port 22: Connection refused`, logging and running nothing.
 //! - `id -u` answers `0` for the `root` login, which the test process is not; anything else goes
 //!   to the real `id`.
 //! - `sudo` is the [`Sudo`] variant the target was made with: passwordless (logs its arguments to
@@ -70,6 +78,10 @@ fi
 
 const SSH: &str = r#"#!/bin/sh
 T=@T@
+if [ -f "$T/ssh-refuses" ]; then
+  echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2
+  exit 255
+fi
 while [ $# -gt 0 ]; do
   case "$1" in
     -o|-i|-p|-l|-F) shift 2 ;;
@@ -142,6 +154,61 @@ const NOOP: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\nexit 0\n";
 
 /// [`NOOP`] that fails: logs, prints `@LINE@` to stderr and exits 1.
 const FAILING: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\necho @LINE@ >&2\nexit 1\n";
+
+/// The stateful `iptables` stand-in. A verb with a file `T/fail/iptables.<verb>` prints that file
+/// to stderr and exits 1.
+const IPTABLES: &str = r#"#!/bin/sh
+T=@T@
+echo iptables >> "$T/noop.log"
+rules="$T/iptables.rules"
+touch "$rules"
+table=filter
+if [ "$1" = -t ]; then table=$2; shift 2; fi
+verb=$1
+[ $# -gt 0 ] && shift
+if [ -f "$T/fail/iptables.$verb" ]; then cat "$T/fail/iptables.$verb" >&2; exit 1; fi
+line="$table $*"
+case "$verb" in
+  -A) printf '%s\n' "$line" >> "$rules" ;;
+  -C|-D)
+    if ! grep -qxF -- "$line" "$rules"; then
+      echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
+      exit 1
+    fi
+    if [ "$verb" = -D ]; then
+      awk -v l="$line" 'done || $0 != l { print; next } { done = 1 }' "$rules" > "$rules.new"
+      mv "$rules.new" "$rules"
+    fi ;;
+esac
+exit 0
+"#;
+
+/// The stateful `ufw` stand-in. A verb (`allow`, `delete`) with a file `T/fail/ufw.<verb>` prints
+/// that file to stderr and exits 1.
+const UFW: &str = r#"#!/bin/sh
+T=@T@
+echo ufw >> "$T/noop.log"
+rules="$T/ufw.rules"
+touch "$rules"
+verb=$1
+[ $# -gt 0 ] && shift
+if [ -f "$T/fail/ufw.$verb" ]; then cat "$T/fail/ufw.$verb" >&2; exit 1; fi
+case "$verb" in
+  allow)
+    if grep -qxF -- "$*" "$rules"; then echo "Skipping adding existing rule"
+    else printf '%s\n' "$*" >> "$rules"; echo "Rule added"; fi ;;
+  delete)
+    [ "$1" = allow ] && shift
+    if grep -qxF -- "$*" "$rules"; then
+      grep -vxF -- "$*" "$rules" > "$rules.new"
+      mv "$rules.new" "$rules"
+      echo "Rule deleted"
+    else
+      echo "Could not delete non-existent rule"
+    fi ;;
+esac
+exit 0
+"#;
 
 const ID: &str = r#"#!/bin/sh
 if [ "$MUR_LOOPBACK_LOGIN" = root ] && [ "$#" = 1 ] && [ "$1" = -u ]; then
@@ -347,13 +414,63 @@ impl LoopbackTarget {
         }
         write_executable(&t.join("shim/scp"), &SCP.replace("@T@", &quoted));
         write_executable(&t.join("list-compiled"), LIST_COMPILED);
-        for tool in ["sysctl", "iptables", "ufw"] {
-            write_executable(
-                &t.join("noop-bin").join(tool),
-                &NOOP.replace("@NAME@", tool).replace("@T@", &quoted),
-            );
-        }
+        write_executable(
+            &t.join("noop-bin/sysctl"),
+            &NOOP.replace("@NAME@", "sysctl").replace("@T@", &quoted),
+        );
+        write_executable(
+            &t.join("noop-bin/iptables"),
+            &IPTABLES.replace("@T@", &quoted),
+        );
+        write_executable(&t.join("noop-bin/ufw"), &UFW.replace("@T@", &quoted));
         Self { dir }
+    }
+
+    /// Makes `verb` of the target's `program` (`iptables` `-A`/`-C`/`-D`, `ufw` `allow`/`delete`)
+    /// print `stderr_line` and exit 1, leaving its rules as they are; its other verbs still work.
+    pub fn fail_verb_on_target(&self, program: &str, verb: &str, stderr_line: &str) {
+        let dir = self.path().join("fail");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{program}.{verb}")),
+            format!("{stderr_line}\n"),
+        )
+        .unwrap();
+    }
+
+    /// Undoes [`Self::fail_verb_on_target`] for `verb` of `program`.
+    pub fn heal_verb_on_target(&self, program: &str, verb: &str) {
+        let _ = fs::remove_file(self.path().join("fail").join(format!("{program}.{verb}")));
+    }
+
+    /// Runs the target's `program` stand-in (`sysctl`, `iptables` or `ufw`) with `args` directly,
+    /// not through `ssh`, so seeding its rules logs no command.
+    pub fn firewall(&self, program: &str, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(self.path().join("noop-bin").join(program))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// The rules the `iptables` stand-in holds, one `<table> <chain> <rule…>` line each, in order.
+    pub fn iptables_rules(&self) -> Vec<String> {
+        lines_of(&self.path().join("iptables.rules"))
+    }
+
+    /// The rules the `ufw` stand-in holds, one `<rule>` (such as `9000/tcp`) each, in order.
+    pub fn ufw_rules(&self) -> Vec<String> {
+        lines_of(&self.path().join("ufw.rules"))
+    }
+
+    /// Makes every later `ssh` to the target fail as a refused connection does: exit 255 with
+    /// `ssh: connect to host 127.0.0.1 port 22: Connection refused`, logging and running nothing.
+    pub fn refuse_ssh(&self) {
+        fs::write(self.path().join("ssh-refuses"), "").unwrap();
+    }
+
+    /// Undoes [`Self::refuse_ssh`].
+    pub fn allow_ssh(&self) {
+        let _ = fs::remove_file(self.path().join("ssh-refuses"));
     }
 
     /// Makes the target's `program` (`sysctl`, `iptables` or `ufw`) print `stderr_line` to stderr
@@ -596,6 +713,16 @@ impl Drop for LoopbackTarget {
         }
         self.kill_all();
     }
+}
+
+/// The non-empty lines of `path`; none when it does not exist.
+fn lines_of(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// The records of a log the stand-ins write: one per line, each a list of NUL-terminated fields.

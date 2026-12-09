@@ -296,7 +296,7 @@ When you no longer need a deployment, remove it from the tracking list:
 mur destroy dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
 ```
 
-This removes the entry from `~/.murmur/deployments.json`. It does not stop or delete the VM — shut down the VM from your cloud provider's dashboard separately.
+This stops the capsule's service on the VM, removes its port forwarding, `ufw` rule and files, then removes the entry from `~/.murmur/deployments.json`. It does not delete the VM — shut down the VM from your cloud provider's dashboard separately.
 
 ---
 
@@ -400,5 +400,5 @@ CARGO_PROFILE_DEV_DEBUG=0 cargo build --release \
 | Timeout | 30s SSH wait + 120s capsule startup wait |
 | State file | `~/.murmur/deployments.json` — appended on deploy, entry removed on `mur destroy` |
 | Health check | `GET {url}/.well-known/agent-card.json` returns 200 when the capsule is alive |
-| Tear down | `mur destroy <deployment_id>` removes the tracking entry; delete the VM from your provider dashboard |
-| List | `mur deploy ls` — reads `~/.murmur/deployments.json` |
+| Tear down | `mur destroy <deployment_id>` stops the capsule's service, removes its port forwarding, `ufw` rule and files on the VM, then the tracking entry; it never deletes the VM, so delete that from your provider dashboard |
+| List | `mur deploy ls` — every entry in `~/.murmur/deployments.json`, with whether its capsule answers now (`running`, `not answering`, `unknown (unreachable)`) |

@@ -149,6 +149,8 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
     deployer.serve_one_task(&url, 0);
 
     // ── the same port again: the capsule cannot bind it ──────────────────────
+    // The first capsule stays up, so its record is forgotten: this machine would refuse the host.
+    deployer.forget_records();
     let output = deployer
         .deploy_command(
             &target.path_env(),
@@ -162,13 +164,16 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
     assert!(stderr.contains("E-DEPLOY-007"), "{stderr}");
     assert!(stderr.contains("E-RUN-010"), "{stderr}");
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
-    assert_eq!(record_ids(&deployer), ids);
+    assert!(
+        record_ids(&deployer).is_empty(),
+        "the failed deploy was recorded"
+    );
     deployer.serve_one_task(&url, 1);
 
     // ── --json, no --port: one JSON line ─────────────────────────────────────
     let deployed = deployer.deploy(&target, &real_mur(), &["--json"], None);
     let ids = record_ids(&deployer);
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), 1);
     let lines: Vec<&str> = deployed.stdout.lines().collect();
     assert_eq!(lines.len(), 1, "{}", deployed.stdout);
     let line = lines[0];
@@ -182,7 +187,7 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
     assert!(positions.windows(2).all(|w| w[0] < w[1]), "{line}");
     let object: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!(object.as_object().unwrap().len(), 4, "{line}");
-    assert_eq!(object["deployment_id"], ids[1].as_str());
+    assert_eq!(object["deployment_id"], ids[0].as_str());
     assert_eq!(object["host"], "127.0.0.1");
     let json_port = object["port"].as_u64().expect("port is a number");
     // The first capsule still holds `port`: this deploy's own capsule bound another, and the
@@ -200,6 +205,7 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
         target.stop_capsules();
         return;
     };
+    deployer.forget_records();
     let process = deployer.deploy_process(&target.path_env(), &real_mur(), &[]);
     let command_line = std::iter::once(process.get_program())
         .chain(process.get_args())
@@ -228,7 +234,7 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
         capsule_stderr(&target)
     );
     let ids = record_ids(&deployer);
-    assert_eq!(ids.len(), 3);
+    assert_eq!(ids.len(), 1);
     let url = deployer.last_url();
     let box_port = url.rsplit(':').next().unwrap();
     let row = |label: &str, value: &str| {
@@ -242,7 +248,7 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
     };
     assert!(row("url", &url), "{shown}");
     assert!(row("port", box_port), "{shown}");
-    assert!(row("deployment", &ids[2]), "{shown}");
+    assert!(row("deployment", &ids[0]), "{shown}");
     assert!(shown.contains('┌'), "{shown}");
 
     target.stop_capsules();

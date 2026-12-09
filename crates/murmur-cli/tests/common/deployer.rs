@@ -196,6 +196,17 @@ impl Deployer {
             .unwrap_or_default()
     }
 
+    /// Empties `deployments.json`, as if every earlier deploy had been made from another machine.
+    /// Every loopback target is `--host 127.0.0.1`, and deploy refuses a host this machine already
+    /// has a deployment on (`E-DEPLOY-012`), so a test that deploys again, to a fresh target or
+    /// beside a capsule it left running, forgets the earlier records first.
+    pub fn forget_records(&self) {
+        let path = self.home.path().join(".murmur/deployments.json");
+        if path.exists() {
+            fs::write(path, "[]").unwrap();
+        }
+    }
+
     /// The URL `deployments.json` records for the latest deploy.
     pub fn last_url(&self) -> String {
         self.records().last().expect("a deployment record")["url"]
