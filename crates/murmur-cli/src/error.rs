@@ -1233,8 +1233,11 @@ impl From<RuntimeError> for CliError {
                 E_RUN_066,
                 message,
                 format!(
-                    "mur starts its guest workers by re-running its own binary; check that the \
-                     binary is intact and not replaced by another version mid-launch ({})",
+                    "the reason in the message is what went wrong. A worker that names variables in \
+                     its environment was given them by something that ran before mur's own code, \
+                     such as a library the binary links; report it with those names. mur starts \
+                     its guest workers by re-running its own binary, so a binary replaced by \
+                     another version mid-launch is another cause ({})",
                     murmur_artifact::diagnostic_link(E_RUN_066)
                 ),
             ),

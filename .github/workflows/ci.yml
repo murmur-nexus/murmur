@@ -528,6 +528,15 @@ jobs:
         if: matrix.target == 'aarch64-apple-darwin'
         # Quoted: a plain scalar ending in `:` reads as a mapping key.
         run: 'cargo test -p capsule-runtime --lib -- running:: workdir_fs::'
+      - name: Guest-worker tests on a Darwin kernel
+        # A guest worker refuses an environment it did not expect, and CoreFoundation sets
+        # variables in every macOS process before `main` runs; only a Darwin kernel shows what a
+        # worker actually finds there. The integration tests are named with `--exact`: the rest
+        # of that file reads /proc and cgroups and runs on Linux only.
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          cargo test -p capsule-runtime --lib -- guest_worker::
+          cargo test -p murmur-cli --features beta-all --test guest_workers -- --exact a_worker_with_an_environment_refuses_to_start a_task_runs_through_the_driver_and_tools_workers
 
   release-targets-in-ci:
     name: release-targets-in-ci

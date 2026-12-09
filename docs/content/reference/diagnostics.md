@@ -639,19 +639,24 @@ artifact that crashed the worker. Run the capsule again.
 ### E-RUN-066 — a guest worker could not be started { #e-run-066 }
 
 `mur` starts each [guest worker](../concepts/guest-workers.md) by running its own binary again.
-The worker did not start, or its first answer named a protocol version this `mur` does not speak.
-The launch is refused before the session directory is created.
+The worker did not start, refused to start, or its first answer named a protocol version this
+`mur` does not speak. The launch is refused before the session directory is created.
 
 ```text
-error[E-RUN-066]: the driver guest worker could not be started: it speaks guest-worker protocol 2 (mur 0.12.0), not 1
+error[E-RUN-066]: the driver guest worker could not be started: it refused to start: its environment holds variables mur did not set: LC_ALL
 ```
 
 The message names the worker kind and the reason, and the limit reached in the
 [guest-worker cgroup](resource-limits.md#cgroup-placement) with the same suffix as
-[`E-RUN-065`](#e-run-065) when the kernel counted one.
+[`E-RUN-065`](#e-run-065) when the kernel counted one. A worker that refuses its environment
+names the variables it found, never their values, at most eight and then how many more.
 
-**What to do:** check that the `mur` binary is intact and was not replaced by another version
-while the launch started. Reinstall `mur` if it was.
+**What to do:** act on the reason the message gives.
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `its environment holds variables mur did not set: …` | `mur` starts each worker with an empty environment. Something in the worker's process set the named variables before `mur`'s own code ran, such as a library the binary links. | Report it with the named variables. |
+| Any other reason, such as `it speaks guest-worker protocol …` | The worker could not be run, or answered as another version of `mur`: the `mur` binary was damaged, or replaced by another version while the launch started. | Check that the `mur` binary is intact, reinstall it if it is not, and launch again. |
 
 ### E-RUN-067 — a trust notice the capsule still needs { #e-run-067 }
 

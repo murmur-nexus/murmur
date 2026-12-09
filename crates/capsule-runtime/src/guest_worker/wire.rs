@@ -159,6 +159,9 @@ pub(crate) enum FromWorker {
     /// Call `call`'s `run` is starting under a deadline of `deadline`; no reply. Starts the
     /// call's `murmur:process` deadline clock, as the in-process store does at the same point.
     RunStarted { call: u64, deadline: Duration },
+    /// Sent instead of [`FromWorker::Hello`] by a worker that refuses to start, just before it
+    /// exits; `reason` says why, for `E-RUN-066`. Never sent after `Hello`.
+    Refused { reason: String },
 }
 
 /// A worker's answer to a request.

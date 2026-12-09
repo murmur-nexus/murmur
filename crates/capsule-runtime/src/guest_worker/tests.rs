@@ -857,8 +857,8 @@ fn no_credential() {
     }
 }
 
-/// A launcher naming a missing program, and a worker answering with the wrong protocol version,
-/// each refuse with `E-RUN-066` naming the kind and the reason.
+/// A launcher naming a missing program, a worker answering with the wrong protocol version, and
+/// a worker refusing its environment each refuse with `E-RUN-066` naming the kind and the reason.
 #[test]
 fn refuses() {
     let workers = GuestWorkers::new(Launcher::Process {
@@ -897,6 +897,71 @@ fn refuses() {
             && text.contains(&format!("protocol {}", PROTOCOL_VERSION + 98)),
         "{text}"
     );
+
+    const REFUSAL: &str =
+        "it refused to start: its environment holds variables mur did not set: FOO";
+    fn refusing(_kind: WorkerKind, mut stream: UnixStream) {
+        let _ = write_frame(
+            &mut stream,
+            &FromWorker::Refused {
+                reason: REFUSAL.into(),
+            },
+        );
+    }
+    let workers = GuestWorkers::new(Launcher::ThreadServing(refusing));
+    workers.start(WorkerKind::Driver);
+    let error = workers
+        .ready()
+        .expect_err("a refusing worker does not start");
+    assert!(
+        matches!(error, RuntimeError::GuestWorkerStart(_)),
+        "{error:?}"
+    );
+    // The worker's reason is the whole reason, not a report of an unexpected first frame.
+    assert_eq!(
+        error.to_string(),
+        format!("the driver guest worker could not be started: {REFUSAL}")
+    );
+}
+
+/// On macOS the names CoreFoundation sets before `main` (prefix `__CF_`) are not refused; on
+/// every other platform each name is. The result is sorted and deduplicated.
+#[test]
+fn unexpected_variables_drop_only_the_macos_platform_prefix() {
+    let names = |list: &[&str]| -> Vec<std::ffi::OsString> {
+        list.iter().map(std::ffi::OsString::from).collect()
+    };
+    let cases: &[(&[&str], bool, &[&str])] = &[
+        (&["__CF_USER_TEXT_ENCODING", "__CF_ANY_OTHER"], true, &[]),
+        (
+            &[
+                "FOO",
+                "__CFX",
+                "__CF_USER_TEXT_ENCODING",
+                "CF_USER_TEXT_ENCODING",
+                "__CF_ANY_OTHER",
+            ],
+            true,
+            &["CF_USER_TEXT_ENCODING", "FOO", "__CFX"],
+        ),
+        (
+            &["__CF_USER_TEXT_ENCODING", "FOO", "__CF_ANY_OTHER"],
+            false,
+            &["FOO", "__CF_ANY_OTHER", "__CF_USER_TEXT_ENCODING"],
+        ),
+        (&["FOO", "BAZ", "FOO"], false, &["BAZ", "FOO"]),
+        (&[], false, &[]),
+    ];
+    for (input, macos, expected) in cases {
+        assert_eq!(
+            unexpected_variables(names(input), *macos),
+            expected
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+            "{input:?}, macos = {macos}"
+        );
+    }
 }
 
 /// Each store creation site refuses under supervisor placement and is allowed in a worker or a

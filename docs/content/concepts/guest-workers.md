@@ -42,8 +42,15 @@ stays outside both. A worker dies with `mur`.
 ## What never enters a worker
 
 A worker is started with an empty environment and nothing on its command line but its kind. It
-refuses to start if its environment is not empty. It is not dumpable, so no other process can
-read its memory or its `/proc` environment.
+refuses to start if its environment holds a variable `mur` did not set, and names the variable,
+never its value, in [`E-RUN-066`](../reference/diagnostics.md#e-run-066):
+
+| Platform | Variables a worker accepts |
+|---|---|
+| Linux | None |
+| macOS | Names starting with `__CF_`, which CoreFoundation sets in every process and which carry only the user's text encoding |
+
+It is not dumpable, so no other process can read its memory or its `/proc` environment.
 
 `mur` keeps everything WASM code must never hold:
 
