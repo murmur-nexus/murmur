@@ -332,8 +332,10 @@ fn a_target_without_systemd_is_refused_before_anything_is_uploaded() {
     );
     let commands = target.commands();
     assert!(
-        commands.iter().all(|command| command == "true"),
-        "the target ran more than the SSH check before the probe: {commands:#?}"
+        commands
+            .iter()
+            .all(|command| command == "echo mur-ssh-ok" || command.contains("sudo -n true")),
+        "the target ran more than the SSH and privilege checks before the probe: {commands:#?}"
     );
     assert!(deployer.records().is_empty());
 }

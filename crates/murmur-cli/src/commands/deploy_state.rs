@@ -22,6 +22,14 @@ pub(crate) struct DeploymentRecord {
     pub manifest_path: String,
     pub started_at: String,
     pub status: String,
+    /// The SSH login user the deploy reached the host as: `root`, or a user with passwordless
+    /// `sudo`. A record written before deploy took other users reads as `root`.
+    #[serde(default = "default_ssh_user")]
+    pub ssh_user: String,
+}
+
+fn default_ssh_user() -> String {
+    "root".to_string()
 }
 
 fn murmur_home() -> Result<PathBuf, CliError> {
@@ -175,6 +183,7 @@ mod tests {
             manifest_path: "/tmp/murmur.yaml".to_string(),
             started_at: "2026-06-03T00:00:00Z".to_string(),
             status: "running".to_string(),
+            ssh_user: "root".to_string(),
         }
     }
 

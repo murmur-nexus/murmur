@@ -148,6 +148,7 @@ impl Deployer {
         );
         Deployed {
             url: self.last_url(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr,
             wall,
         }
@@ -155,13 +156,26 @@ impl Deployer {
 
     /// The `mur deploy run` of [`Self::deploy`], with `path_env` as its `PATH`.
     pub fn deploy_command(&self, path_env: &str, mur_binary: &Path, extra: &[&str]) -> Command {
-        let mut command = Command::cargo_bin("mur").unwrap();
+        let mut command = Command::from_std(self.deploy_process(path_env, mur_binary, extra));
+        command.timeout(Duration::from_secs(600));
+        command
+    }
+
+    /// [`Self::deploy_command`] as a process to spawn, with no timeout.
+    pub fn deploy_process(
+        &self,
+        path_env: &str,
+        mur_binary: &Path,
+        extra: &[&str],
+    ) -> std::process::Command {
+        // `CARGO_BIN_EXE_mur` read at run time, as `Command::cargo_bin` does, so the deploying
+        // `mur` can be swapped for another build without rebuilding the test.
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"));
         command
             .env("HOME", self.home.path())
             .env("PATH", path_env)
             .env_remove(CEILING_ENV)
             .current_dir(self.project.path())
-            .timeout(Duration::from_secs(600))
             .args(["deploy", "run", "--host", "127.0.0.1", "--mur-binary"])
             .arg(mur_binary)
             .args([
@@ -197,8 +211,14 @@ impl Deployer {
     /// Posts one task to the capsule at `url` and waits for the upstream request it causes, the
     /// first after `seen` earlier ones. Returns when it arrived.
     pub fn serve_one_task(&self, url: &str, seen: usize) -> u128 {
+        self.serve_one_task_with_token(url, seen, None)
+    }
+
+    /// [`Self::serve_one_task`], presenting `token` as a bearer token when there is one.
+    pub fn serve_one_task_with_token(&self, url: &str, seen: usize, token: Option<&str>) -> u128 {
         let address = url.trim_start_matches("http://").to_string();
-        std::thread::spawn(move || post_task(&address));
+        let token = token.map(str::to_string);
+        std::thread::spawn(move || post_task_with_token(&address, token.as_deref()));
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             if let Some(&arrived) = self.arrivals().get(seen) {
@@ -220,6 +240,7 @@ impl Deployer {
 
 pub struct Deployed {
     pub url: String,
+    pub stdout: String,
     pub stderr: String,
     pub wall: Duration,
 }
@@ -253,6 +274,11 @@ pub fn capsule_stderr(target: &LoopbackTarget) -> String {
 /// One JSON-RPC `SendMessage` to the capsule's door. The reply is not needed: the upstream
 /// request the task causes is what the tests wait on.
 pub fn post_task(address: &str) {
+    post_task_with_token(address, None);
+}
+
+/// [`post_task`], presenting `token` as a bearer token when there is one.
+pub fn post_task_with_token(address: &str, token: Option<&str>) {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -267,10 +293,13 @@ pub fn post_task(address: &str) {
     let Ok(mut stream) = TcpStream::connect(address) else {
         return;
     };
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     let _ = write!(
         stream,
         "POST / HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\nA2A-Version: 1.0\r\n\
-         Content-Length: {}\r\n\r\n{body}",
+         {authorization}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
