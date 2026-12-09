@@ -30,6 +30,28 @@ use super::precompile::PrecompileReport;
 const E_DEPLOY_003: &str = "E-DEPLOY-003";
 const E_DEPLOY_004: &str = "E-DEPLOY-004";
 const E_DEPLOY_006: &str = "E-DEPLOY-006";
+/// The capsule was not up after its start: it exited before its startup line, exited during the
+/// settle time, or its door did not answer on the target.
+const E_DEPLOY_007: &str = "E-DEPLOY-007";
+/// The target has no systemd system manager to run the capsule as a service.
+const E_DEPLOY_008: &str = "E-DEPLOY-008";
+
+// ─── the capsule's service on the target ─────────────────────────────────────
+
+/// How long deploy waits for the first line of `capsule.stdout` after the unit started, stopping
+/// earlier when the unit is no longer active.
+const START_LINE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the unit must stay active after the startup line before deploy probes its door.
+const SETTLE: Duration = Duration::from_secs(5);
+/// The bound on the door probe, run on the target against `127.0.0.1:<port>`.
+const DOOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many of `capsule.stderr`'s last lines a failed deploy quotes.
+const STDERR_TAIL_LINES: usize = 20;
+/// How many characters of each quoted stderr line a failed deploy keeps.
+const STDERR_LINE_CHARS: usize = 300;
+/// The capsule's stdout and stderr, in the deploy directory on the target.
+const CAPSULE_STDOUT: &str = "capsule.stdout";
+const CAPSULE_STDERR: &str = "capsule.stderr";
 
 /// The target stored no compiled form for some or all of the uploaded artifacts; those compile on
 /// the capsule's first launch.
@@ -401,14 +423,6 @@ fn scp_upload(
         ));
     }
     Ok(())
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..max]
-    }
 }
 
 // ─── artifact helpers ─────────────────────────────────────────────────────────
@@ -852,7 +866,7 @@ fn remote_env_prefix(remote_deploy_dir: &str) -> String {
 }
 
 /// Build the command that compiles `remote_zip_paths` on the target with the target's own `mur`,
-/// under the `--workdir` [`build_start_script`] gives `mur run`, and prints one JSON report line.
+/// under the `--workdir` [`build_start_command`] gives `mur run`, and prints one JSON report line.
 fn build_precompile_command(remote_deploy_dir: &str, remote_zip_paths: &[String]) -> String {
     format!(
         "{}/usr/local/bin/mur precompile --json --workdir {remote_deploy_dir} {}",
@@ -937,19 +951,80 @@ fn read_contained_launch_probe(stdout: &str) -> bool {
         .is_some_and(|line| line.trim() == "accepted")
 }
 
-/// Build the shell script that starts the capsule on the remote host.
+/// The systemd system service the capsule of `deployment_id` runs as on the target:
+/// `mur-<deployment id>.service`. Derived from the id alone, so `mur destroy` finds it from the
+/// record. It never starts with `murmur-`, which the runtime reads as a cgroup another launch
+/// created and will not adopt.
+pub(crate) fn deploy_unit_name(deployment_id: &str) -> String {
+    format!("mur-{deployment_id}.service")
+}
+
+/// The directory on the target a deployment's manifest, files, `.env` and capsule output live in:
+/// `/root/mur-<short id>`, the short id being the first six hex characters after `dep_`.
+pub(crate) fn remote_deploy_dir(deployment_id: &str) -> String {
+    let hex = deployment_id.strip_prefix("dep_").unwrap_or(deployment_id);
+    let short_id: String = hex.chars().take(6).collect();
+    format!("/root/mur-{short_id}")
+}
+
+/// The command that asks the target whether it runs a systemd system manager that can start the
+/// capsule as a service: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its
+/// `PATH`. Prints `systemd` or `none`, and always exits 0.
+fn build_systemd_probe() -> String {
+    "[ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1 \
+     && command -v systemctl >/dev/null 2>&1 && echo systemd || echo none"
+        .to_string()
+}
+
+/// Whether the last non-empty line of [`build_systemd_probe`]'s stdout says the target runs
+/// systemd.
+fn read_systemd_probe(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim() == "systemd")
+}
+
+/// The command that starts the capsule on the target as the transient system service `unit`
+/// ([`deploy_unit_name`]), and returns once `mur` has been executed in it.
 ///
-/// The flags here must stay a subset of what `mur run` actually accepts — an
-/// unknown flag makes the remote `mur run` exit on argument parsing, which
-/// deploy only discovers as a 120s `tail -f` timeout. Artifacts are pre-staged
-/// by the upload step before this runs, so no fetch flag belongs here.
+/// It asks the system manager (never `--user`, never `--scope`), so the capsule belongs to no login
+/// session and outlives every SSH connection. `Delegate=yes` hands the unit's cgroup to `mur`,
+/// which adopts it as its delegated scope; `LimitNOFILE=65536` is the open-file floor `mur doctor`
+/// checks. stdout and stderr go to [`CAPSULE_STDOUT`] and [`CAPSULE_STDERR`] in the deploy
+/// directory. `/bin/sh` sources the deploy's `.env` with the same [`remote_env_prefix`] the compile
+/// used, so both share one `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES`, then `exec`s `mur`, which
+/// is the unit's only process and its main PID.
+///
+/// The `mur run` flags must stay a subset of what `mur run` accepts: an unknown flag makes the
+/// remote `mur run` exit on argument parsing, which deploy reports as `E-DEPLOY-007`. Artifacts
+/// are pre-staged by the upload step, so no fetch flag belongs here.
 ///
 /// `accepts_contained_launch` is [`read_contained_launch_probe`]'s answer for the target's `mur`.
-/// When it is `true` the script passes
-/// [`capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG`], so a deployed capsule is contained
-/// whatever the target's global config says. A `mur` that does not know the flag has no
-/// unconfined stance, so it runs contained without it.
-fn build_start_script(
+/// When it is `true` the command passes [`capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG`],
+/// so a deployed capsule is contained whatever the target's global config says. A `mur` that does
+/// not know the flag has no unconfined stance, so it runs contained without it.
+///
+/// `systemd-run` expands `$` in a service's command line, so nothing here may contain one.
+fn build_start_command(
+    remote_deploy_dir: &str,
+    remote_manifest: &str,
+    unit: &str,
+    accepts_contained_launch: bool,
+) -> String {
+    format!(
+        "systemd-run --unit={unit} --collect --quiet -p Type=exec -p Delegate=yes \
+         -p LimitNOFILE=65536 -p StandardOutput=file:{remote_deploy_dir}/{CAPSULE_STDOUT} \
+         -p StandardError=file:{remote_deploy_dir}/{CAPSULE_STDERR} \
+         --working-directory={remote_deploy_dir} --setenv=HOME=/root \
+         -- /bin/sh -c '{}'",
+        build_exec_start(remote_deploy_dir, remote_manifest, accepts_contained_launch)
+    )
+}
+
+/// The script the unit's `/bin/sh` runs: the `.env` prefix, then `exec mur run …`.
+fn build_exec_start(
     remote_deploy_dir: &str,
     remote_manifest: &str,
     accepts_contained_launch: bool,
@@ -960,14 +1035,180 @@ fn build_start_script(
         String::new()
     };
     format!(
-        "{}> /tmp/mur-start.json; \
-         nohup {REMOTE_MUR} run --manifest {remote_manifest} \
-         --workdir {remote_deploy_dir} \
-         --json{contained} \
-         >/tmp/mur-start.json 2>/tmp/mur-start.err </dev/null & \
-         timeout 120 tail -f /tmp/mur-start.json | head -n 1",
+        "{}exec {REMOTE_MUR} run --manifest {remote_manifest} --workdir {remote_deploy_dir} \
+         --json{contained}",
         remote_env_prefix(remote_deploy_dir),
     )
+}
+
+/// The command that waits, up to [`START_LINE_TIMEOUT`], for the first complete line of the
+/// capsule's stdout, polling, and stops waiting as soon as `unit` is no longer active. Prints
+/// `line <the line>` when there is one (also when the unit ended right after printing it),
+/// `exited` when the unit ended without one, `timeout` when the bound passed with the unit still
+/// running.
+fn build_startup_wait(remote_deploy_dir: &str, unit: &str) -> String {
+    format!(
+        "f={remote_deploy_dir}/{CAPSULE_STDOUT}; end=$(( $(date +%s) + {} )); \
+         first() {{ [ \"$(wc -l 2>/dev/null < \"$f\" || echo 0)\" -ge 1 ] && head -n 1 \"$f\"; }}; \
+         while :; do \
+         l=$(first) && {{ printf 'line %s\\n' \"$l\"; exit 0; }}; \
+         systemctl is-active --quiet {unit} || {{ l=$(first) && printf 'line %s\\n' \"$l\" || echo exited; exit 0; }}; \
+         [ $(date +%s) -ge $end ] && {{ echo timeout; exit 0; }}; \
+         sleep 0.2; done",
+        START_LINE_TIMEOUT.as_secs()
+    )
+}
+
+/// What [`build_startup_wait`] printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupWait {
+    /// The capsule's first stdout line.
+    Line(String),
+    /// The unit ended before the capsule printed a line.
+    Exited,
+    /// The bound passed with the unit running and no line.
+    Timeout,
+}
+
+/// [`StartupWait`] from [`build_startup_wait`]'s stdout; anything else (an empty answer from a
+/// dropped connection, a motd) reads as [`StartupWait::Exited`] unless a `line `/`timeout` line is
+/// found, the last one counting.
+fn read_startup_wait(stdout: &str) -> StartupWait {
+    for line in stdout.lines().rev() {
+        if let Some(first) = line.strip_prefix("line ") {
+            return StartupWait::Line(first.trim().to_string());
+        }
+        match line.trim() {
+            "timeout" => return StartupWait::Timeout,
+            "exited" => return StartupWait::Exited,
+            _ => {}
+        }
+    }
+    StartupWait::Exited
+}
+
+/// The command that watches `unit` for [`SETTLE`], ending early when it goes inactive.
+/// Prints `active` when it stayed active throughout, `exited` otherwise.
+fn build_settle_check(unit: &str) -> String {
+    format!(
+        "end=$(( $(date +%s) + {} )); \
+         while [ $(date +%s) -lt $end ]; do \
+         systemctl is-active --quiet {unit} || {{ echo exited; exit 0; }}; sleep 0.2; done; \
+         systemctl is-active --quiet {unit} && echo active || echo exited",
+        SETTLE.as_secs()
+    )
+}
+
+/// Whether the last non-empty line of [`build_settle_check`]'s stdout says the unit stayed active.
+fn read_settle_check(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim() == "active")
+}
+
+/// The command that probes the capsule's door on the target at `127.0.0.1:<port>`, bounded by
+/// [`DOOR_PROBE_TIMEOUT`]: one HTTP/1.0 request for the agent card, printing the first bytes of the
+/// answer. Any status line answers, so an authenticated door's `401` passes.
+fn build_door_probe(port: &str) -> String {
+    format!(
+        "timeout {} bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port} && \
+         printf \"GET /.well-known/agent-card.json HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\" >&3 && \
+         head -c 5 <&3' 2>/dev/null; true",
+        DOOR_PROBE_TIMEOUT.as_secs()
+    )
+}
+
+/// Whether [`build_door_probe`]'s stdout is the start of an HTTP status line.
+fn read_door_probe(stdout: &str) -> bool {
+    stdout.trim_start().starts_with("HTTP/")
+}
+
+/// The command that prints the last [`STDERR_TAIL_LINES`] lines of the capsule's stderr.
+fn build_stderr_tail(remote_deploy_dir: &str) -> String {
+    format!("tail -n {STDERR_TAIL_LINES} {remote_deploy_dir}/{CAPSULE_STDERR} 2>/dev/null; true")
+}
+
+/// The last [`STDERR_TAIL_LINES`] lines of `stderr`, each cut at a character boundary to
+/// [`STDERR_LINE_CHARS`] characters, with trailing blank lines dropped.
+fn stderr_tail(stderr: &str) -> Vec<String> {
+    let lines: Vec<&str> = stderr.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..]
+        .iter()
+        .map(|line| line.chars().take(STDERR_LINE_CHARS).collect())
+        .collect()
+}
+
+/// Why the capsule is not up, as `E-DEPLOY-007` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotUp {
+    /// The unit ended before the capsule printed its startup line.
+    ExitedBeforeStartupLine,
+    /// The unit ended within [`SETTLE`] after the startup line.
+    ExitedWhileSettling,
+    /// The unit is running, but nothing answered on its door's port.
+    DoorDidNotAnswer,
+}
+
+/// The message of a deploy that stopped `unit` because the capsule is not up: `what` happened,
+/// then the capsule's own last stderr lines, the command that reads the whole file, and that
+/// nothing was recorded.
+fn not_up_message(
+    what: &str,
+    unit: &str,
+    stderr_lines: &[String],
+    remote_deploy_dir: &str,
+    ssh_user: &str,
+    host: &str,
+) -> String {
+    let mut message = format!(
+        "{what}; the unit {unit} was stopped and no deployment was recorded\n  capsule stderr \
+         (last {} line{} of {remote_deploy_dir}/{CAPSULE_STDERR}):",
+        stderr_lines.len(),
+        if stderr_lines.len() == 1 { "" } else { "s" }
+    );
+    if stderr_lines.is_empty() {
+        message.push_str("\n    (empty)");
+    }
+    for line in stderr_lines {
+        message.push_str("\n    ");
+        message.push_str(line);
+    }
+    message.push_str(&format!(
+        "\n  read the whole file: ssh {ssh_user}@{host} cat {remote_deploy_dir}/{CAPSULE_STDERR}"
+    ));
+    message
+}
+
+/// Stops the capsule's unit on the target when dropped, unless disarmed: every failure after the
+/// start, however it returns, leaves no capsule running unrecorded.
+struct UnitGuard<'a> {
+    host: &'a str,
+    key: Option<&'a str>,
+    user: &'a str,
+    unit: String,
+    armed: bool,
+}
+
+impl UnitGuard<'_> {
+    /// Stops the unit now, once; a later drop does nothing.
+    fn stop(&mut self) {
+        if std::mem::take(&mut self.armed) {
+            let _ = ssh_exec_output(
+                self.host,
+                self.key,
+                self.user,
+                &format!("systemctl stop {}", self.unit),
+            );
+        }
+    }
+}
+
+impl Drop for UnitGuard<'_> {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Where the deploy installs `mur` on the target.
@@ -1049,8 +1290,6 @@ pub(crate) fn run_deploy(
     // This names a *deployment* (a VM and its keys), not a capsule session; one deployment
     // outlives the sessions that run on it, which is why it gets an id of its own.
     let deployment_id = format!("dep_{}", Uuid::now_v7().simple());
-    // Short 6-char hex ID for the remote deploy directory (skip the 4-char prefix).
-    let short_id: String = deployment_id[4..].chars().take(6).collect();
 
     // ── 0.3. Home dir + staging dir ───────────────────────────────────────────
     let home_os = std::env::var_os("HOME")
@@ -1390,6 +1629,20 @@ pub(crate) fn run_deploy(
     );
     multi.remove(&ssh_pb); // collapse SSH once ready — next step appears in its place
 
+    // ── 3.1. The target must run systemd ──────────────────────────────────────
+    // The capsule runs as a system service; a target without a system manager is refused before
+    // anything is uploaded. An ssh failure here stops the deploy too (`E-DEPLOY-003`).
+    if !read_systemd_probe(&ssh_exec(host, key_ref, ssh_user, &build_systemd_probe())?) {
+        return Err(CliError::new(
+            E_DEPLOY_008,
+            format!(
+                "{host} has no systemd system manager (no /run/systemd/system, or no systemd-run \
+                 or systemctl on its PATH); mur deploy runs the capsule as a systemd service, so \
+                 nothing was uploaded"
+            ),
+        ));
+    }
+
     // ── 4. Upload mur binary ──────────────────────────────────────────────────
     // Upload to /tmp first; then move into /usr/local/bin.
     // Direct scp to /usr/local/bin/mur fails on some VPS with "dest open: Failure"
@@ -1462,7 +1715,7 @@ pub(crate) fn run_deploy(
     }
 
     // ── 5. Upload capsule manifest and workdir ────────────────────────────────
-    let remote_deploy_dir = format!("/root/mur-{short_id}");
+    let remote_deploy_dir = remote_deploy_dir(&deployment_id);
     ssh_exec(
         host,
         key_ref,
@@ -1793,63 +2046,143 @@ pub(crate) fn run_deploy(
         ssh_user,
         &build_contained_launch_probe(REMOTE_MUR),
     )?);
-    let start_script = build_start_script(
+    let unit = deploy_unit_name(&deployment_id);
+    let start_command = build_start_command(
         &remote_deploy_dir,
         &remote_manifest,
+        &unit,
         accepts_contained_launch,
     );
-    let raw_output = ssh_exec(host, key_ref, ssh_user, &start_script)?;
-    let json_line = raw_output.trim().to_string();
+    // Armed before the start: from here on, any failure stops the unit.
+    let mut unit_guard = UnitGuard {
+        host,
+        key: key_ref,
+        user: ssh_user,
+        unit: unit.clone(),
+        armed: true,
+    };
+    ssh_exec(host, key_ref, ssh_user, &start_command)?;
 
-    if json_line.is_empty() {
-        let stderr = ssh_exec(
+    let not_up = |guard: &mut UnitGuard<'_>, code: &'static str, what: String| -> CliError {
+        guard.stop();
+        let tail = ssh_exec_output(
             host,
             key_ref,
             ssh_user,
-            "cat /tmp/mur-start.err 2>/dev/null || true",
+            &build_stderr_tail(&remote_deploy_dir),
         )
+        .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or_default();
-        let still_running = ssh_exec(
+        abandon_step(
+            &start_pb,
+            &done_style,
+            format!("{} → capsule  not up", style("✗").red().bold()),
+        );
+        CliError::new(
+            code,
+            not_up_message(&what, &unit, &tail, &remote_deploy_dir, ssh_user, host),
+        )
+    };
+
+    activate_step(
+        &start_pb,
+        &spinner_style,
+        "→ waiting for the capsule's startup line...",
+    );
+    let startup = read_startup_wait(
+        &ssh_exec_output(
             host,
             key_ref,
             ssh_user,
-            "pgrep -x mur >/dev/null 2>&1 && echo yes || echo no",
+            &build_startup_wait(&remote_deploy_dir, &unit),
         )
-        .unwrap_or_default();
-        let still_running = still_running.trim() == "yes";
-        return Err(CliError::new(
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default(),
+    );
+    let json_line = match startup {
+        StartupWait::Line(line) => line,
+        StartupWait::Exited => {
+            return Err(not_up(
+                &mut unit_guard,
+                E_DEPLOY_007,
+                describe_not_up(NotUp::ExitedBeforeStartupLine, ""),
+            ))
+        }
+        StartupWait::Timeout => {
+            return Err(not_up(
+                &mut unit_guard,
+                E_DEPLOY_004,
+                format!(
+                    "the capsule is still running but printed no startup line within {} s",
+                    START_LINE_TIMEOUT.as_secs()
+                ),
+            ))
+        }
+    };
+
+    // ── 9. Parse JSON ─────────────────────────────────────────────────────────
+    let start_info: serde_json::Value = match serde_json::from_str(&json_line) {
+        Ok(value) => value,
+        Err(e) => {
+            return Err(not_up(
+                &mut unit_guard,
+                E_DEPLOY_004,
+                format!("could not parse capsule startup JSON '{json_line}': {e}"),
+            ))
+        }
+    };
+    let Some(url_field) = start_info["url"].as_str() else {
+        return Err(not_up(
+            &mut unit_guard,
             E_DEPLOY_004,
-            format!(
-                "capsule did not emit startup JSON within 120s{}\n  mur stderr: {}",
-                if still_running {
-                    " (mur process is still running — VM may be slow to compile on first start)"
-                } else {
-                    " (mur process has exited)"
-                },
-                if stderr.trim().is_empty() {
-                    "(empty)"
-                } else {
-                    truncate(stderr.trim(), 500)
-                }
-            ),
+            "startup JSON missing 'url' field".to_string(),
+        ));
+    };
+    let Some(port) = url_field
+        .rsplit(':')
+        .next()
+        .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string)
+    else {
+        return Err(not_up(
+            &mut unit_guard,
+            E_DEPLOY_004,
+            format!("unexpected url shape '{url_field}'"),
+        ));
+    };
+
+    // ── 9.1. The capsule stays up and its door answers ────────────────────────
+    activate_step(
+        &start_pb,
+        &spinner_style,
+        format!("→ capsule settling  {} s...", SETTLE.as_secs()),
+    );
+    let settled = ssh_exec_output(host, key_ref, ssh_user, &build_settle_check(&unit))
+        .map(|output| read_settle_check(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or(false);
+    if !settled {
+        return Err(not_up(
+            &mut unit_guard,
+            E_DEPLOY_007,
+            describe_not_up(NotUp::ExitedWhileSettling, &port),
+        ));
+    }
+    activate_step(
+        &start_pb,
+        &spinner_style,
+        format!("→ probing the door  port {port}..."),
+    );
+    let answered = ssh_exec_output(host, key_ref, ssh_user, &build_door_probe(&port))
+        .map(|output| read_door_probe(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or(false);
+    if !answered {
+        return Err(not_up(
+            &mut unit_guard,
+            E_DEPLOY_007,
+            describe_not_up(NotUp::DoorDidNotAnswer, &port),
         ));
     }
 
-    // ── 9. Parse JSON and construct public URL ────────────────────────────────
-    let start_info: serde_json::Value = serde_json::from_str(&json_line).map_err(|e| {
-        CliError::new(
-            E_DEPLOY_004,
-            format!("could not parse capsule startup JSON '{json_line}': {e}"),
-        )
-    })?;
-
-    let url_field = start_info["url"]
-        .as_str()
-        .ok_or_else(|| CliError::new(E_DEPLOY_004, "startup JSON missing 'url' field"))?;
-
-    let port = url_field.rsplit(':').next().ok_or_else(|| {
-        CliError::new(E_DEPLOY_004, format!("unexpected url shape '{url_field}'"))
-    })?;
     // Make the capsule reachable from outside the VM.
     // mur run binds to 127.0.0.1 (loopback); iptables DNAT redirects external traffic
     // to that loopback address. route_localnet is required for DNAT to loopback to work.
@@ -1896,6 +2229,8 @@ pub(crate) fn run_deploy(
         status: "running".to_string(),
     };
     append_deployment(record)?;
+    // Recorded: the capsule stays up now, whatever happens to this process.
+    unit_guard.armed = false;
 
     // ── 11. Success summary box ────────────────────────────────────────────────
     let elapsed = deploy_start.elapsed().as_secs();
@@ -1933,6 +2268,24 @@ pub(crate) fn run_deploy(
     multi.println(format!("  └{h_bar}┘\n"))?;
     drop(multi); // ensure all bars finalize before returning
     Ok(())
+}
+
+/// What `E-DEPLOY-007` says happened, for the capsule whose door is on `port`.
+fn describe_not_up(not_up: NotUp, port: &str) -> String {
+    match not_up {
+        NotUp::ExitedBeforeStartupLine => {
+            "the capsule exited before printing its startup line".to_string()
+        }
+        NotUp::ExitedWhileSettling => format!(
+            "the capsule printed its startup line, then exited within the {} s settle time",
+            SETTLE.as_secs()
+        ),
+        NotUp::DoorDidNotAnswer => format!(
+            "the capsule is running, but its door did not answer on 127.0.0.1:{port} on the \
+             target within {} s",
+            DOOR_PROBE_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 /// One line `mur deploy` prints about the door it published.
@@ -2001,11 +2354,22 @@ mod tests {
         }
     }
 
-    // ─── build_start_script ───────────────────────────────────────────────────
+    // ─── build_start_command ──────────────────────────────────────────────────
+
+    const UNIT: &str = "mur-dep_0193ab.service";
+
+    fn start(contained: bool) -> String {
+        build_start_command(
+            "/root/mur-abc123",
+            "/root/mur-abc123/murmur.yaml",
+            UNIT,
+            contained,
+        )
+    }
 
     #[test]
     fn start_script_passes_no_auto_pull_flag() {
-        let script = build_start_script("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", true);
+        let script = start(true);
         assert!(
             !script.contains("--auto-pull"),
             "`mur run` has no --auto-pull flag; sending it makes the remote process \
@@ -2015,7 +2379,7 @@ mod tests {
 
     #[test]
     fn start_script_uses_only_flags_mur_run_accepts() {
-        let script = build_start_script("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", true);
+        let script = start(true);
         assert!(
             script.contains("mur run --manifest /root/mur-abc123/murmur.yaml"),
             "{script}"
@@ -2026,26 +2390,106 @@ mod tests {
         assert!(!script.contains("--unconfined"), "{script}");
     }
 
+    /// The capsule starts as a transient system service of its own, never as a child of the
+    /// deploy's SSH session, never through a user manager and never as a scope.
     #[test]
     fn the_start_script_is_pinned_byte_for_byte() {
+        let head = "systemd-run --unit=mur-dep_0193ab.service --collect --quiet -p Type=exec \
+                    -p Delegate=yes -p LimitNOFILE=65536 \
+                    -p StandardOutput=file:/root/mur-abc123/capsule.stdout \
+                    -p StandardError=file:/root/mur-abc123/capsule.stderr \
+                    --working-directory=/root/mur-abc123 --setenv=HOME=/root -- /bin/sh -c \
+                    '[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; \
+                    exec /usr/local/bin/mur run --manifest /root/mur-abc123/murmur.yaml \
+                    --workdir /root/mur-abc123 --json";
+        assert_eq!(start(true), format!("{head} --contained-launch'"));
+        assert_eq!(start(false), format!("{head}'"));
+        for script in [start(true), start(false)] {
+            for word in ["--user", "--scope", "nohup", "$"] {
+                assert!(!script.contains(word), "{word} in {script}");
+            }
+        }
+        let unit = deploy_unit_name("dep_0193ab");
+        assert_eq!(unit, "mur-dep_0193ab.service");
+        assert!(!unit.starts_with("murmur-"), "{unit}");
         assert_eq!(
-            build_start_script("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", true),
-            "[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; \
-             > /tmp/mur-start.json; \
-             nohup /usr/local/bin/mur run --manifest /root/mur-abc123/murmur.yaml \
-             --workdir /root/mur-abc123 --json --contained-launch \
-             >/tmp/mur-start.json 2>/tmp/mur-start.err </dev/null & \
-             timeout 120 tail -f /tmp/mur-start.json | head -n 1"
+            remote_deploy_dir("dep_abc1234567890abcdef1234567890ab"),
+            "/root/mur-abc123"
+        );
+    }
+
+    /// The checks deploy runs on the target around the start, and how it reads each answer.
+    #[test]
+    fn the_target_checks_are_pinned_and_read_from_their_last_line() {
+        assert_eq!(
+            build_systemd_probe(),
+            "[ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1 \
+             && command -v systemctl >/dev/null 2>&1 && echo systemd || echo none"
+        );
+        assert!(read_systemd_probe("motd\nsystemd\n"));
+        assert!(!read_systemd_probe("none\n"));
+        assert!(!read_systemd_probe(""));
+
+        assert_eq!(
+            build_startup_wait("/root/mur-abc123", UNIT),
+            "f=/root/mur-abc123/capsule.stdout; end=$(( $(date +%s) + 120 )); \
+             first() { [ \"$(wc -l 2>/dev/null < \"$f\" || echo 0)\" -ge 1 ] && head -n 1 \"$f\"; }; \
+             while :; do \
+             l=$(first) && { printf 'line %s\\n' \"$l\"; exit 0; }; \
+             systemctl is-active --quiet mur-dep_0193ab.service || { l=$(first) && printf 'line %s\\n' \"$l\" || echo exited; exit 0; }; \
+             [ $(date +%s) -ge $end ] && { echo timeout; exit 0; }; \
+             sleep 0.2; done"
         );
         assert_eq!(
-            build_start_script("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", false),
-            "[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; \
-             > /tmp/mur-start.json; \
-             nohup /usr/local/bin/mur run --manifest /root/mur-abc123/murmur.yaml \
-             --workdir /root/mur-abc123 --json \
-             >/tmp/mur-start.json 2>/tmp/mur-start.err </dev/null & \
-             timeout 120 tail -f /tmp/mur-start.json | head -n 1"
+            read_startup_wait("line {\"url\":\"http://127.0.0.1:4100\"}\n"),
+            StartupWait::Line("{\"url\":\"http://127.0.0.1:4100\"}".to_string())
         );
+        assert_eq!(read_startup_wait("exited\n"), StartupWait::Exited);
+        assert_eq!(read_startup_wait("timeout\n"), StartupWait::Timeout);
+        assert_eq!(read_startup_wait(""), StartupWait::Exited);
+
+        assert_eq!(
+            build_settle_check(UNIT),
+            "end=$(( $(date +%s) + 5 )); \
+             while [ $(date +%s) -lt $end ]; do \
+             systemctl is-active --quiet mur-dep_0193ab.service || { echo exited; exit 0; }; \
+             sleep 0.2; done; \
+             systemctl is-active --quiet mur-dep_0193ab.service && echo active || echo exited"
+        );
+        assert!(read_settle_check("active\n"));
+        assert!(!read_settle_check("exited\n"));
+        assert!(!read_settle_check(""));
+
+        assert_eq!(
+            build_door_probe("4100"),
+            "timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4100 && \
+             printf \"GET /.well-known/agent-card.json HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\" >&3 && \
+             head -c 5 <&3' 2>/dev/null; true"
+        );
+        assert!(read_door_probe("HTTP/"));
+        assert!(!read_door_probe(""));
+
+        assert_eq!(
+            build_stderr_tail("/root/mur-abc123"),
+            "tail -n 20 /root/mur-abc123/capsule.stderr 2>/dev/null; true"
+        );
+    }
+
+    #[test]
+    fn the_stderr_tail_keeps_the_last_lines_cut_at_a_character_boundary() {
+        let many: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let long = "é".repeat(500);
+        for (stderr, expected) in [
+            (
+                many.as_str(),
+                (11..=30).map(|n| format!("line {n}")).collect::<Vec<_>>(),
+            ),
+            ("one\n\n\n", vec!["one".to_string()]),
+            ("", Vec::new()),
+            (long.as_str(), vec!["é".repeat(STDERR_LINE_CHARS)]),
+        ] {
+            assert_eq!(stderr_tail(stderr), expected, "{stderr:?}");
+        }
     }
 
     #[test]
@@ -2102,13 +2546,13 @@ mod tests {
             let probe = sh(&build_contained_launch_probe(&mur));
             let accepted = read_contained_launch_probe(&String::from_utf8_lossy(&probe.stdout));
             assert_eq!(accepted, expect_accepted, "{mur}");
-            let script = build_start_script("/srv/dep", "/srv/dep/murmur.yaml", accepted);
+            let script = build_start_command("/srv/dep", "/srv/dep/murmur.yaml", UNIT, accepted);
             assert_eq!(script.contains("--contained-launch"), accepted, "{script}");
             let run = script
-                .split_once("nohup ")
-                .and_then(|(_, rest)| rest.split_once(" >/tmp/mur-start.json"))
-                .map(|(run, _)| run.replacen(REMOTE_MUR, &mur, 1))
-                .expect("the start script runs mur under nohup");
+                .split_once(" -- /bin/sh -c '")
+                .and_then(|(_, rest)| rest.strip_suffix('\''))
+                .map(|run| run.replacen(REMOTE_MUR, &mur, 1))
+                .expect("the unit's ExecStart runs mur under /bin/sh -c");
             let started = sh(&run);
             assert!(
                 started.status.success(),
@@ -2127,7 +2571,7 @@ mod tests {
             prefix,
             "[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; "
         );
-        let start = build_start_script("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", true);
+        let start = build_exec_start("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", true);
         let compile = build_precompile_command(
             "/root/mur-abc123",
             &["/root/.murmur/artifacts/local/a/0.1.0/a-0.1.0.mur.zip".to_string()],
@@ -2166,7 +2610,7 @@ mod tests {
              /root/.murmur/artifacts/local/a/0.1.0/a-0.1.0.mur.zip \
              /root/.murmur/artifacts/murmur/b/1.2.3/b-1.2.3.mur.zip"
         );
-        let start = build_start_script("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", true);
+        let start = start(true);
         assert!(start.contains(" --workdir /root/mur-abc123 "), "{start}");
     }
 
@@ -2738,14 +3182,7 @@ mod tests {
     fn short_id_is_six_hex_chars_after_the_four_char_prefix() {
         // deployment_id format: "dep_" + 32 hex chars (UUID v7 simple)
         let deployment_id = "dep_018f4b2c1234567890abcdef12345678";
-        // skip the 4-char prefix, take first 6 hex chars
-        let short_id: String = deployment_id[4..].chars().take(6).collect();
-        assert_eq!(short_id, "018f4b");
-        assert_eq!(short_id.len(), 6);
-        assert!(short_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() && (c.is_ascii_lowercase() || c.is_ascii_digit())));
-        let remote_dir = format!("/root/mur-{short_id}");
+        let remote_dir = remote_deploy_dir(deployment_id);
         assert_eq!(remote_dir, "/root/mur-018f4b");
         assert!(
             !remote_dir.contains("deploy"),
@@ -3145,7 +3582,12 @@ mod tests {
 
     #[test]
     fn the_start_script_never_asks_for_the_tokens() {
-        let script = build_start_script("/opt/murmur/dep_x", "/opt/murmur/dep_x/murmur.yaml", true);
+        let script = build_start_command(
+            "/opt/murmur/dep_x",
+            "/opt/murmur/dep_x/murmur.yaml",
+            UNIT,
+            true,
+        );
         assert!(script.contains(" --json "), "{script}");
         assert!(
             !script.contains(capsule_runtime::READINESS_TOKENS_FLAG),

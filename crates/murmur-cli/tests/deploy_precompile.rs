@@ -3,259 +3,27 @@
 //! launch loads compiled forms.
 //!
 //! Every deploy here goes to a [`LoopbackTarget`]: the real `mur deploy run` and the real target
-//! `mur`, with `ssh` and `scp` shimmed onto a temp dir. The capsule is an agent capsule whose
-//! anthropic driver reaches an in-test upstream, with one WASM tool and one skill.
+//! `mur`, with `ssh` and `scp` shimmed onto a temp dir and the capsule's service run by this user's
+//! systemd user manager. The capsule is the [`Deployer`]'s agent capsule.
 #![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 
 use std::{
     fs,
-    io::Write,
-    net::TcpStream,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use assert_cmd::Command;
 use common::{
-    loopback_target::{now_ns, LoopbackTarget},
-    recording_upstream::{RecordingUpstream, Reply},
+    deployer::{real_mur, Deployed, Deployer, CEILING_ENV, DRIVER, SKILL, TOOL, VERSION},
+    loopback_target::{skip_without_user_manager, LoopbackTarget},
 };
 use tempfile::TempDir;
 
-// Installed from their `.mur.zip` files, so filed in the `local` scope.
-const DRIVER: &str = "local/murmur-driver-anthropic";
-const TOOL: &str = "local/echo-tool";
-const SKILL: &str = "local/echo-skill";
-const VERSION: &str = "0.1.0";
-const KEY: &str = "sk-loopback-deploy";
-const CEILING_ENV: &str = "MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES";
 const RAISED_CEILING: &str = "600000000";
-
-const END_TURN: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
-
-// ─── the deploying machine ───────────────────────────────────────────────────
-
-/// The deploying machine: a `HOME` with `mur-deploy` enabled and the capsule's three artifacts in
-/// its global store, installed without precompiling, and the capsule's project directory.
-struct Deployer {
-    home: TempDir,
-    project: TempDir,
-    manifest: PathBuf,
-    upstream: RecordingUpstream,
-    /// When each upstream request arrived, on the shims' clock.
-    arrivals: Arc<Mutex<Vec<u128>>>,
-}
-
-impl Deployer {
-    fn new() -> Self {
-        let home = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        let artifacts = TempDir::new().unwrap();
-        fs::create_dir_all(home.path().join(".murmur")).unwrap();
-        fs::write(
-            home.path().join(".murmur/config.yaml"),
-            "beta:\n  enabled:\n    - mur-deploy\n",
-        )
-        .unwrap();
-
-        let zips = [
-            common::create_driver_artifact(
-                artifacts.path(),
-                DRIVER,
-                VERSION,
-                &common::fixture_path("drivers/anthropic/driver/murmur-driver-anthropic.wasm"),
-            ),
-            common::create_tool_artifact(
-                artifacts.path(),
-                TOOL,
-                VERSION,
-                &common::fixture_path("run/components/echo-tool.wasm"),
-            ),
-            common::create_skill_artifact(artifacts.path(), SKILL, VERSION, "# echo\n"),
-        ];
-        for zip in &zips {
-            Command::cargo_bin("mur")
-                .unwrap()
-                .env("HOME", home.path())
-                .env_remove(CEILING_ENV)
-                .args(["install", "-g", "--no-precompile", zip.to_str().unwrap()])
-                .assert()
-                .success();
-        }
-        assert!(!home.path().join(".murmur/compiled").exists());
-
-        let arrivals = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&arrivals);
-        let upstream = RecordingUpstream::with_handler(move |_, _| {
-            recorded.lock().unwrap().push(now_ns());
-            Reply::json(END_TURN)
-        });
-
-        let manifest = project.path().join("murmur.yaml");
-        fs::write(
-            &manifest,
-            format!(
-                "name: deployed-capsule\nversion: 0.1.0\nartifacts:\n  - name: {DRIVER}\n    \
-                 version: {VERSION}\n    runtime: driver\n    gateway:\n      \
-                 endpoint: {}\n      api_key: ${{GATEWAY_TEST_KEY}}\n  - name: {TOOL}\n    \
-                 version: {VERSION}\n    runtime: tool\n  - name: {SKILL}\n    \
-                 version: {VERSION}\n    runtime: skill\ninference:\n  transport: http\n  \
-                 model: test-model\n  driver:\n    artifact: {DRIVER}\n",
-                upstream.endpoint
-            ),
-        )
-        .unwrap();
-
-        Self {
-            home,
-            project,
-            manifest,
-            upstream,
-            arrivals,
-        }
-    }
-
-    /// `mur deploy run` onto `target` with `mur_binary` as the target's `mur`, `extra` after the
-    /// fixed arguments, and `ceiling` as this machine's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES`.
-    fn deploy(
-        &self,
-        target: &LoopbackTarget,
-        mur_binary: &Path,
-        extra: &[&str],
-        ceiling: Option<&str>,
-    ) -> Deployed {
-        let mut command = self.deploy_command(&target.path_env(), mur_binary, extra);
-        if let Some(ceiling) = ceiling {
-            command.env(CEILING_ENV, ceiling);
-        }
-        let started = Instant::now();
-        let output = command.output().unwrap();
-        let wall = started.elapsed();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(
-            output.status.success(),
-            "deploy failed ({}):\n{stderr}\ncapsule stderr:\n{}",
-            output.status,
-            fs::read_to_string(target.path().join("tmp/mur-start.err")).unwrap_or_default()
-        );
-        Deployed {
-            url: self.last_url(),
-            stderr,
-            wall,
-        }
-    }
-
-    /// The `mur deploy run` of [`Self::deploy`], with `path_env` as its `PATH`.
-    fn deploy_command(&self, path_env: &str, mur_binary: &Path, extra: &[&str]) -> Command {
-        let mut command = Command::cargo_bin("mur").unwrap();
-        command
-            .env("HOME", self.home.path())
-            .env("PATH", path_env)
-            .env_remove(CEILING_ENV)
-            .current_dir(self.project.path())
-            .timeout(Duration::from_secs(600))
-            .args(["deploy", "run", "--host", "127.0.0.1", "--mur-binary"])
-            .arg(mur_binary)
-            .args([
-                "--manifest",
-                self.manifest.to_str().unwrap(),
-                "--env",
-                &format!("GATEWAY_TEST_KEY={KEY}"),
-            ])
-            .args(extra);
-        command
-    }
-
-    /// The URL `deployments.json` records for the latest deploy.
-    fn last_url(&self) -> String {
-        let records: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(self.home.path().join(".murmur/deployments.json")).unwrap(),
-        )
-        .unwrap();
-        records.as_array().unwrap().last().unwrap()["url"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    }
-
-    fn arrivals(&self) -> Vec<u128> {
-        self.arrivals.lock().unwrap().clone()
-    }
-
-    /// Posts one task to the capsule at `url` and waits for the upstream request it causes, the
-    /// first after `seen` earlier ones. Returns when it arrived.
-    fn serve_one_task(&self, url: &str, seen: usize) -> u128 {
-        let address = url.trim_start_matches("http://").to_string();
-        std::thread::spawn(move || post_task(&address));
-        let deadline = Instant::now() + Duration::from_secs(300);
-        loop {
-            if let Some(&arrived) = self.arrivals().get(seen) {
-                assert_eq!(
-                    self.upstream.requests()[seen].header_values("x-api-key"),
-                    [KEY],
-                    "the capsule sent the key its `.env` gave it"
-                );
-                return arrived;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the upstream saw no request for the posted task"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-struct Deployed {
-    url: String,
-    stderr: String,
-    wall: Duration,
-}
-
-impl Deployed {
-    fn warnings(&self, code: &str) -> Vec<&str> {
-        let needle = format!("warning[{code}]");
-        self.stderr
-            .lines()
-            .filter(|line| line.contains(&needle))
-            .collect()
-    }
-}
-
-/// One JSON-RPC `SendMessage` to the capsule's door. The reply is not needed: the upstream
-/// request the task causes is what the tests wait on.
-fn post_task(address: &str) {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "SendMessage",
-        "params": {"configuration": {"returnImmediately": true}, "message": {
-            "messageId": "msg-1",
-            "role": "ROLE_USER",
-            "parts": [{"text": "Say hello.", "mediaType": "text/plain"}]
-        }}
-    })
-    .to_string();
-    let Ok(mut stream) = TcpStream::connect(address) else {
-        return;
-    };
-    let _ = write!(
-        stream,
-        "POST / HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\nA2A-Version: 1.0\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
-    let _ = std::io::Read::read_to_end(&mut stream, &mut Vec::new());
-}
-
-fn real_mur() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_mur"))
-}
 
 // ─── the target ──────────────────────────────────────────────────────────────
 
@@ -333,24 +101,28 @@ fn assert_forms_of_tool_and_driver(target: &LoopbackTarget, listing: &str) {
     assert!(!listing.contains(&skill), "{listing}");
 }
 
-/// `commands` with the deploy's `/root/mur-<6 hex>` and the capsule port of `url` replaced by
-/// placeholders, and the step-6 artifact `mkdir`s, which run in parallel and so arrive in any
-/// order, sorted.
+/// `commands` with the deploy's `/root/mur-<6 hex>`, its unit's `mur-dep_<32 hex>` and the capsule
+/// port of `url` replaced by placeholders, and the step-6 artifact `mkdir`s, which run in parallel
+/// and so arrive in any order, sorted.
 fn normalised(commands: &[String], url: &str) -> Vec<String> {
     let port = url.rsplit(':').next().unwrap();
+    let placeholder = |text: &str, marker: &str, len: usize| {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(marker) {
+            let (head, tail) = rest.split_at(at + marker.len());
+            out.push_str(head);
+            out.push_str("<id>");
+            rest = &tail[tail.len().min(len)..];
+        }
+        out.push_str(rest);
+        out
+    };
     let mut commands: Vec<String> = commands
         .iter()
         .map(|command| {
-            let mut out = String::new();
-            let mut rest = command.as_str();
-            while let Some(at) = rest.find("/root/mur-") {
-                let (head, tail) = rest.split_at(at + "/root/mur-".len());
-                out.push_str(head);
-                out.push_str("<id>");
-                rest = &tail[tail.len().min(6)..];
-            }
-            out.push_str(rest);
-            out.replace(port, "<port>")
+            let out = placeholder(command, "/root/mur-", 6);
+            placeholder(&out, "mur-dep_", 32).replace(port, "<port>")
         })
         .collect();
     let mut start = 0;
@@ -388,7 +160,7 @@ fn is_env_write(command: &str) -> bool {
     command.starts_with("printf '%s' ") && command.contains("/.env && chmod 600 ")
 }
 
-/// The start script's `mur run`. `mur run --contained-launch --help`, the probe sent before it,
+/// The start command's `mur run`. `mur run --contained-launch --help`, the probe sent before it,
 /// is not one.
 fn is_start(command: &str) -> bool {
     command.contains("/usr/local/bin/mur run --manifest ")
@@ -428,6 +200,11 @@ fn a_deploy_compiles_on_the_target_and_the_first_launch_loads_the_forms() {
     ) {
         return;
     }
+    if skip_without_user_manager(
+        "a_deploy_compiles_on_the_target_and_the_first_launch_loads_the_forms",
+    ) {
+        return;
+    }
     let deployer = Deployer::new();
     let target = LoopbackTarget::new();
     let deployed = deployer.deploy(&target, &real_mur(), &[], None);
@@ -439,7 +216,7 @@ fn a_deploy_compiles_on_the_target_and_the_first_launch_loads_the_forms() {
     assert!(precompile < start);
     assert!(position(&commands, "probe", is_contained_launch_probe) < start);
     assert!(
-        commands[start].contains(" --json --contained-launch "),
+        commands[start].contains(" --json --contained-launch'"),
         "a target mur that knows the flag is started contained: {}",
         commands[start]
     );
@@ -476,6 +253,9 @@ fn no_precompile_sends_every_command_but_the_compile() {
     if capsule_runtime::skip_without_egress_namespace(
         "no_precompile_sends_every_command_but_the_compile",
     ) {
+        return;
+    }
+    if skip_without_user_manager("no_precompile_sends_every_command_but_the_compile") {
         return;
     }
     let deployer = Deployer::new();
@@ -545,6 +325,9 @@ fn a_ceiling_set_only_for_the_target_warns_and_the_launch_is_warm() {
     ) {
         return;
     }
+    if skip_without_user_manager("a_ceiling_set_only_for_the_target_warns_and_the_launch_is_warm") {
+        return;
+    }
     let deployer = Deployer::new();
     let target = LoopbackTarget::new();
     let (deployed, listing) = deploy_under_ceilings(&deployer, &target, None, Some(RAISED_CEILING));
@@ -577,6 +360,10 @@ fn a_ceiling_set_only_on_this_machine_warns_and_the_launch_is_warm() {
     ) {
         return;
     }
+    if skip_without_user_manager("a_ceiling_set_only_on_this_machine_warns_and_the_launch_is_warm")
+    {
+        return;
+    }
     let deployer = Deployer::new();
     let target = LoopbackTarget::new();
     let (deployed, _) = deploy_under_ceilings(&deployer, &target, Some(RAISED_CEILING), None);
@@ -599,6 +386,9 @@ fn an_aligned_ceiling_warns_nothing_and_the_launch_is_warm() {
     ) {
         return;
     }
+    if skip_without_user_manager("an_aligned_ceiling_warns_nothing_and_the_launch_is_warm") {
+        return;
+    }
     let deployer = Deployer::new();
     let target = LoopbackTarget::new();
     let (deployed, _) = deploy_under_ceilings(
@@ -619,6 +409,11 @@ fn an_aligned_ceiling_warns_nothing_and_the_launch_is_warm() {
 #[test]
 fn a_target_mur_without_precompile_warns_and_the_capsule_still_serves() {
     if capsule_runtime::skip_without_egress_namespace(
+        "a_target_mur_without_precompile_warns_and_the_capsule_still_serves",
+    ) {
+        return;
+    }
+    if skip_without_user_manager(
         "a_target_mur_without_precompile_warns_and_the_capsule_still_serves",
     ) {
         return;
@@ -664,6 +459,9 @@ fn a_target_mur_without_contained_launch_still_starts_the_capsule() {
     if capsule_runtime::skip_without_egress_namespace(
         "a_target_mur_without_contained_launch_still_starts_the_capsule",
     ) {
+        return;
+    }
+    if skip_without_user_manager("a_target_mur_without_contained_launch_still_starts_the_capsule") {
         return;
     }
     let deployer = Deployer::new();
@@ -771,8 +569,23 @@ fn measure(deployer: &Deployer, mur: &Path, no_precompile: bool) -> Sample {
         .into_iter()
         .find(|command| is_start(command))
         .unwrap();
+    // The unit writes its stdout without truncating it: the warm start's line must be the first.
+    let stdout = target
+        .root()
+        .join(remote_deploy_dir(&target.commands()).trim_start_matches("/root/"))
+        .join("capsule.stdout");
+    fs::remove_file(&stdout).unwrap();
     let output = target.ssh(&start);
-    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(output.status.success(), "{output:?}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let line = loop {
+        let text = fs::read_to_string(&stdout).unwrap_or_default();
+        if let Some((line, _)) = text.split_once('\n') {
+            break line.to_string();
+        }
+        assert!(Instant::now() < deadline, "the warm start printed no line");
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let ready: serde_json::Value =
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("warm start printed {line:?}: {e}"));
     let port = ready["url"].as_str().unwrap().rsplit(':').next().unwrap();
@@ -828,6 +641,9 @@ fn host_line(path: &str, key: &str) -> String {
 #[ignore = "measurement, run by hand with --ignored --nocapture"]
 fn measured_first_launch_after_a_deploy() {
     if capsule_runtime::skip_without_egress_namespace("measured_first_launch_after_a_deploy") {
+        return;
+    }
+    if skip_without_user_manager("measured_first_launch_after_a_deploy") {
         return;
     }
     const TARGETS_PER_ARM: usize = 5;

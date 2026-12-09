@@ -65,6 +65,8 @@ mod delegated_parent;
 mod deploy_cmd;
 #[path = "../deploy_precompile.rs"]
 mod deploy_precompile;
+#[path = "../deploy_service.rs"]
+mod deploy_service;
 #[path = "../dev_version_script.rs"]
 mod dev_version_script;
 #[path = "../doctor_interface_versions.rs"]

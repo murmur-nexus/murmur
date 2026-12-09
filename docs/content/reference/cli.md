@@ -3424,28 +3424,37 @@ for humans and its layout is not a stable interface.
 1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls)
 2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`
 3. Wait up to 30s for SSH to become available on the VM
-4. Upload the `mur` binary via `scp` to `/usr/local/bin/mur`
-5. Upload the manifest, the files it references and the optional workdir to `/root/mur-<id>/`
-6. Upload every artifact into the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. A declared `local/` artifact missing from the local stores is refused without asking a source
-7. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any
-8. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
-9. Run `mur run --manifest <path> --workdir /root/mur-<id> --json` on the VM with the same `.env` exported; wait up to 120s for the JSON line
-10. Parse `localhost:PORT` from the JSON output; open the port and construct the public URL
-11. Say who may call the published door:
+4. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
+5. Upload the `mur` binary via `scp` to `/usr/local/bin/mur`
+6. Upload the manifest, the files it references and the optional workdir to `/root/mur-<id>/`, `<id>` being the first six hex characters of the deployment ID
+7. Upload every artifact into the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. A declared `local/` artifact missing from the local stores is refused without asking a source
+8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any
+9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
+10. Start the capsule as the transient systemd system service `mur-<deployment ID>.service`, described in [The capsule's service](#deploy-service)
+11. Wait for the capsule to come up, within these bounds; a capsule that does not is stopped, see [The capsule's service](#deploy-service):
+
+    | Check | Bound |
+    |---|---|
+    | The first line of `/root/mur-<id>/capsule.stdout`, the `--json` startup line; the wait ends early when the unit stops | 120 s |
+    | The unit stays active after that line | 5 s |
+    | The door answers an HTTP request on `127.0.0.1:<port>` on the VM; any status line counts | 5 s |
+
+12. Parse the port from the startup line; open it (`iptables` DNAT to loopback, `ufw allow`) and construct the public URL
+13. Say who may call the published door:
 
     | Manifest | Output |
     |---|---|
     | No [`network.authentication`](manifest.md#field-network-authentication) | [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr, naming the public URL |
     | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token <session_id>` on stdout. No token leaves the VM |
 
-12. Persist to `~/.murmur/deployments.json`; print the summary box
+14. Persist to `~/.murmur/deployments.json` with status `running`; print the summary box
 
-Artifacts are pre-staged in step 6, so the remote `mur run` finds them installed and starts without fetching anything. Step 8 compiles them with the VM's own `mur`, so the capsule's first launch loads compiled forms instead of compiling; see [Precompile on the target](#deploy-precompile).
+Artifacts are pre-staged in step 7, so the remote `mur run` finds them installed and starts without fetching anything. Step 9 compiles them with the VM's own `mur`, so the capsule's first launch loads compiled forms instead of compiling; see [Precompile on the target](#deploy-precompile).
 
 | Measured: release `mur`, a driver and a WASM tool, 8 logical CPUs | Median of 5 deploys |
 |---|---|
-| Time step 8 adds | 0.52 s |
-| First launch to first inference request, with step 8 | 0.20 s |
+| Time step 9 adds | 0.52 s |
+| First launch to first inference request, with step 9 | 0.20 s |
 | First launch to first inference request, `--no-precompile` | 0.63 s |
 | Later launches, either way | 0.20 s |
 
@@ -3453,11 +3462,36 @@ The compile moves out of the capsule's start rather than adding to it, so a depl
 
 The flow depends on `mur run --json` — see [`mur run`](#mur-run) for the `--json` output shape.
 
+### The capsule's service { #deploy-service }
+
+The capsule runs as a transient service of the VM's systemd system manager, so it belongs to no login session and keeps running after every SSH connection to the VM ends:
+
+| Property | Value |
+|---|---|
+| Unit | `mur-<deployment ID>.service`, started with `systemd-run --collect` |
+| `Type` | `exec`; `mur` is the unit's only process and its main PID |
+| `Delegate` | `yes`: `mur` adopts the unit's cgroup as its [delegated scope](resource-limits.md#delegated-scope) and builds the capsule's cgroups below it |
+| `LimitNOFILE` | `65536` |
+| Working directory, `HOME` | `/root/mur-<id>`, `/root` |
+| stdout, stderr | `/root/mur-<id>/capsule.stdout`, `/root/mur-<id>/capsule.stderr` |
+| Command | `/bin/sh -c '<.env export> exec /usr/local/bin/mur run --manifest <path> --workdir /root/mur-<id> --json [--contained-launch]'` |
+
+`systemctl status mur-<deployment ID>.service` on the VM shows the capsule's processes; `systemctl stop` ends every one of them.
+
+A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to the last 20 lines of `capsule.stderr`, names the `ssh … cat` command that reads the whole file, adds no port forwarding and writes no record:
+
+| What happened | Code |
+|---|---|
+| The capsule exited before printing its startup line | `E-DEPLOY-007` |
+| The capsule exited within the 5 s settle time | `E-DEPLOY-007` |
+| The capsule runs, but its door did not answer within 5 s | `E-DEPLOY-007` |
+| The capsule runs, but printed no startup line within 120 s, or an unusable one | `E-DEPLOY-004` |
+
 ### Precompile on the target { #deploy-precompile }
 
-Steps 8 and 9 start from the same `.env`, so the compile and the capsule share one `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` value, the VM's: set it with `--env`, or it is the default. This machine's value does not reach the VM. When the two differ, deploy prints [`W-DEPLOY-002`](diagnostics.md#w-deploy-002); the capsule still starts warm.
+Steps 9 and 10 start from the same `.env`, so the compile and the capsule share one `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` value, the VM's: set it with `--env`, or it is the default. This machine's value does not reach the VM. When the two differ, deploy prints [`W-DEPLOY-002`](diagnostics.md#w-deploy-002); the capsule still starts warm.
 
-Step 8 never fails a deploy:
+Step 9 never fails a deploy:
 
 | What happened on the VM | Deploy prints | The capsule |
 |---|---|---|
@@ -3483,8 +3517,10 @@ mur deploy run \
 | `E-IO-001` | `--manifest`, `--workdir`, or `--mur-binary` path not found |
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` |
 | `E-DEPLOY-003` | SSH connection or remote command failed |
-| `E-DEPLOY-004` | Capsule did not emit usable startup JSON within 120s |
+| `E-DEPLOY-004` | The capsule printed no usable startup line within 120 s; its unit was stopped |
 | `E-DEPLOY-006` | The pinned `mur` release could not be fetched from GitHub |
+| `E-DEPLOY-007` | The capsule was not up after its start: it exited before its startup line, exited during the 5 s settle time, or its door did not answer; its unit was stopped |
+| `E-DEPLOY-008` | The VM has no systemd system manager; nothing was uploaded |
 
 **Warnings** (the deploy continues and exits `0`):
 

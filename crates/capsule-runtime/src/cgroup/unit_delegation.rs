@@ -22,6 +22,11 @@
 //! persistent user scope): `GetUnit(<name>)` and the same three properties, with no cgroup to
 //! match.
 //!
+//! [`ask_system_manager`] puts Q4 to Q6 to the systemd **system** manager over the system bus,
+//! about a `mur` whose own cgroup is a system unit ([`system_unit_candidate`]), such as the
+//! transient service `mur deploy run` starts it in. There Q1 is whether a system bus socket exists
+//! and Q3 is whether `org.freedesktop.systemd1` on the system bus belongs to uid 0.
+//!
 //! [`confirms`] and [`confirms_unit`] judge an answer without a bus. Any error, timeout, missing
 //! property or property of an unexpected type fails its question: nothing here confirms by
 //! default. No unit is created, started, stopped or changed.
@@ -35,6 +40,43 @@ pub(super) const DELEGATION_QUERY_DEADLINE: Duration = Duration::from_secs(2);
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+
+/// Which systemd manager a question is put to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Manager {
+    /// This uid's user manager, on the session bus; `org.freedesktop.systemd1` there belongs to
+    /// the euid.
+    User,
+    /// The system manager, on the system bus; `org.freedesktop.systemd1` there belongs to uid 0.
+    System,
+}
+
+impl Manager {
+    /// `user manager` or `system manager`, as the texts name it.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::User => "user manager",
+            Self::System => "system manager",
+        }
+    }
+
+    /// `session bus` or `system bus`.
+    fn bus(self) -> &'static str {
+        match self {
+            Self::User => "session bus",
+            Self::System => "system bus",
+        }
+    }
+
+    /// The uid `org.freedesktop.systemd1` must belong to on this manager's bus, for a process of
+    /// `euid`.
+    fn owner(self, euid: u32) -> u32 {
+        match self {
+            Self::User => euid,
+            Self::System => 0,
+        }
+    }
+}
 
 /// One thing to ask the user manager about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +166,26 @@ pub(super) fn unit_interface(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `relative` (a `/proc/self/cgroup` path) is a cgroup the systemd system manager may be
+/// asked about as `mur`'s own unit: it lies outside `/user.slice/`, and its last component is a
+/// `.service` or `.scope` whose name does not start with `murmur-` (S2: those are cgroups another
+/// launch created). A login session's scope and anything below a user manager are under
+/// `/user.slice/`, so they are never candidates.
+pub(super) fn system_unit_candidate(relative: &str) -> bool {
+    system_unit_shaped(relative) && !last_component(relative).starts_with("murmur-")
+}
+
+/// [`system_unit_candidate`] without its `murmur-` exclusion: outside `/user.slice/`, ending in a
+/// `.service` or `.scope`.
+pub(super) fn system_unit_shaped(relative: &str) -> bool {
+    let trimmed = relative.trim_end_matches('/');
+    let name = last_component(trimmed);
+    !trimmed.is_empty()
+        && trimmed != "/user.slice"
+        && !trimmed.starts_with("/user.slice/")
+        && (name.ends_with(".service") || name.ends_with(".scope"))
+}
+
 /// The last component of `relative`, the name of the unit that would own it.
 pub(super) fn last_component(relative: &str) -> &str {
     relative
@@ -133,9 +195,9 @@ pub(super) fn last_component(relative: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// The Q2 failure text for an error the connection or a call returned.
-fn could_not_ask(error: impl std::fmt::Display) -> String {
-    format!("could not ask the systemd user manager: {error}")
+/// The Q2 failure text for an error the connection or a call to `manager` returned.
+fn could_not_ask(manager: Manager, error: impl std::fmt::Display) -> String {
+    format!("could not ask the systemd {}: {error}", manager.name())
 }
 
 /// Asks the systemd user manager on the session bus about each of `asks`, one answer per ask in
@@ -148,51 +210,69 @@ fn could_not_ask(error: impl std::fmt::Display) -> String {
 /// every answer is [`UnitAnswer::NoAnswer`]. Q3 is asked once, before any unit query. Read-only:
 /// `GetConnectionUnixUser`, `GetUnit` and `Properties.Get` only.
 pub(super) fn ask_user_manager(asks: &[Ask<'_>], euid: u32, session_bus: bool) -> Vec<UnitAnswer> {
-    ask_user_manager_at(asks, euid, session_bus, None)
+    ask_manager_at(Manager::User, asks, euid, session_bus, None)
 }
 
-/// [`ask_user_manager`], connecting to `address` instead of the session bus when one is given.
-fn ask_user_manager_at(
+/// Asks the systemd system manager on the system bus about each of `asks`, one answer per ask in
+/// order, exactly as [`ask_user_manager`] asks the user manager: one connection, the same deadline,
+/// the same read-only calls. `system_bus` is whether a system bus socket was found; without one
+/// every answer is [`UnitAnswer::NoBus`]. Q3 asks whether `org.freedesktop.systemd1` on the system
+/// bus belongs to uid 0; any other owner is [`UnitAnswer::NotThisUsersManager`].
+pub(super) fn ask_system_manager(asks: &[Ask<'_>], system_bus: bool) -> Vec<UnitAnswer> {
+    ask_manager_at(Manager::System, asks, 0, system_bus, None)
+}
+
+/// [`ask_user_manager`] or [`ask_system_manager`] by `manager`, connecting to `address` instead of
+/// that manager's bus when one is given.
+fn ask_manager_at(
+    manager: Manager,
     asks: &[Ask<'_>],
     euid: u32,
-    session_bus: bool,
+    reachable: bool,
     address: Option<String>,
 ) -> Vec<UnitAnswer> {
     if asks.is_empty() {
         return Vec::new();
     }
-    if !session_bus {
+    if !reachable {
         return vec![UnitAnswer::NoBus; asks.len()];
     }
     let names: Vec<String> = asks.iter().map(|ask| ask.unit_name().to_string()).collect();
     let deadline = std::time::Instant::now() + DELEGATION_QUERY_DEADLINE;
-    match super::on_bus_thread(deadline, move || query(&names, euid, address)) {
+    match super::on_bus_thread(deadline, move || query(manager, &names, euid, address)) {
         Ok(answers) => answers,
         Err(super::BusWait::Unanswered) => vec![
             UnitAnswer::NoAnswer(format!(
-                "the systemd user manager did not answer within {}",
+                "the systemd {} did not answer within {}",
+                manager.name(),
                 super::display_bound(DELEGATION_QUERY_DEADLINE)
             ));
             asks.len()
         ],
         Err(super::BusWait::NotSpawned(reason)) => {
-            vec![UnitAnswer::NoAnswer(could_not_ask(reason)); asks.len()]
+            vec![UnitAnswer::NoAnswer(could_not_ask(manager, reason)); asks.len()]
         }
     }
 }
 
-/// [`ask_user_manager`]'s connection and calls, on the D-Bus thread, for the unit `names` the asks
+/// [`ask_manager_at`]'s connection and calls, on the D-Bus thread, for the unit `names` the asks
 /// resolve to.
-fn query(names: &[String], euid: u32, address: Option<String>) -> Vec<UnitAnswer> {
+fn query(
+    manager: Manager,
+    names: &[String],
+    euid: u32,
+    address: Option<String>,
+) -> Vec<UnitAnswer> {
     zbus::block_on(async {
         let every = |answer: UnitAnswer| vec![answer; names.len()];
-        let builder = match address {
-            Some(address) => zbus::connection::Builder::address(address.as_str()),
-            None => zbus::connection::Builder::session(),
+        let builder = match (address, manager) {
+            (Some(address), _) => zbus::connection::Builder::address(address.as_str()),
+            (None, Manager::User) => zbus::connection::Builder::session(),
+            (None, Manager::System) => zbus::connection::Builder::system(),
         };
         let connection = match builder.build().await {
             Ok(connection) => connection,
-            Err(error) => return every(UnitAnswer::NoAnswer(could_not_ask(error))),
+            Err(error) => return every(UnitAnswer::NoAnswer(could_not_ask(manager, error))),
         };
         let owner = connection
             .call_method(
@@ -205,20 +285,20 @@ fn query(names: &[String], euid: u32, address: Option<String>) -> Vec<UnitAnswer
             .await
             .and_then(|reply| reply.body().deserialize::<u32>());
         match owner {
-            Ok(owner) if owner == euid => {}
+            Ok(owner) if owner == manager.owner(euid) => {}
             Ok(owner) => return every(UnitAnswer::NotThisUsersManager(Some(owner))),
-            Err(error) => return every(UnitAnswer::NoAnswer(could_not_ask(error))),
+            Err(error) => return every(UnitAnswer::NoAnswer(could_not_ask(manager, error))),
         }
         let mut answers = Vec::with_capacity(names.len());
         for name in names {
-            answers.push(unit_answer(&connection, name).await);
+            answers.push(unit_answer(manager, &connection, name).await);
         }
         answers
     })
 }
 
 /// Q4–Q6's calls for one unit name: `GetUnit`, then the unit's properties.
-async fn unit_answer(connection: &zbus::Connection, name: &str) -> UnitAnswer {
+async fn unit_answer(manager: Manager, connection: &zbus::Connection, name: &str) -> UnitAnswer {
     let Some(interface) = unit_interface(name) else {
         return UnitAnswer::NoUnit;
     };
@@ -238,7 +318,7 @@ async fn unit_answer(connection: &zbus::Connection, name: &str) -> UnitAnswer {
         {
             return UnitAnswer::NoUnit;
         }
-        Err(error) => return UnitAnswer::NoAnswer(could_not_ask(error)),
+        Err(error) => return UnitAnswer::NoAnswer(could_not_ask(manager, error)),
     };
     let control_group = property(connection, &path, interface, "ControlGroup")
         .await
@@ -308,24 +388,48 @@ pub(super) fn confirms_with_question(
     euid: u32,
     wanted: &[&str],
 ) -> Result<String, (Question, String)> {
+    confirms_by(Manager::User, answer, relative, euid, wanted)
+}
+
+/// [`confirms_with_question`] for an answer of `manager`. For [`Manager::System`] the texts name
+/// the system manager and the system bus, and Q3's uid is 0:
+///
+/// | # | Text |
+/// |---|---|
+/// | Q1 | `no system bus to ask the systemd system manager` |
+/// | Q3 | `org.freedesktop.systemd1 on the system bus is not owned by uid 0` |
+/// | Q4 | `no unit of the systemd system manager owns <relative>` |
+///
+/// Q5 and Q6 read as they do for the user manager.
+pub(super) fn confirms_by(
+    manager: Manager,
+    answer: &UnitAnswer,
+    relative: &str,
+    euid: u32,
+    wanted: &[&str],
+) -> Result<String, (Question, String)> {
     let no_unit = || {
         Err((
             Question::NoUnit,
-            format!("no unit of the systemd user manager owns {relative}"),
+            format!("no unit of the systemd {} owns {relative}", manager.name()),
         ))
     };
     let unit = match answer {
         UnitAnswer::NoBus => {
             return Err((
                 Question::NoBus,
-                "no session bus to ask the systemd user manager".to_string(),
+                format!("no {} to ask the systemd {}", manager.bus(), manager.name()),
             ))
         }
         UnitAnswer::NoAnswer(text) => return Err((Question::NoAnswer, text.clone())),
         UnitAnswer::NotThisUsersManager(_) => {
             return Err((
                 Question::NotThisUsersManager,
-                format!("org.freedesktop.systemd1 on the session bus is not owned by uid {euid}"),
+                format!(
+                    "org.freedesktop.systemd1 on the {} is not owned by uid {}",
+                    manager.bus(),
+                    manager.owner(euid)
+                ),
             ))
         }
         UnitAnswer::NoUnit => return no_unit(),
@@ -470,7 +574,10 @@ mod tests {
                 "the systemd user manager did not answer within 2 s".to_string(),
             ),
             (
-                UnitAnswer::NoAnswer(could_not_ask("Connection refused (os error 111)")),
+                UnitAnswer::NoAnswer(could_not_ask(
+                    Manager::User,
+                    "Connection refused (os error 111)",
+                )),
                 Question::NoAnswer,
                 "could not ask the systemd user manager: Connection refused (os error 111)"
                     .to_string(),
@@ -645,7 +752,8 @@ mod tests {
         });
         let address = format!("unix:path={}", socket.display());
         let started = std::time::Instant::now();
-        let answers = ask_user_manager_at(
+        let answers = ask_manager_at(
+            Manager::User,
             &[Ask::Cgroup(SCOPE), Ask::Unit("capsules.service")],
             UID,
             true,
@@ -736,6 +844,76 @@ mod tests {
             "{answers:?}"
         );
         assert_eq!(answers[2], UnitAnswer::NoUnit);
+    }
+
+    /// The real system manager, when there is one, confirms this user's own user manager,
+    /// `user@<uid>.service`, a system unit with `Delegate=yes`, from its cgroup; and owns no
+    /// cgroup no unit has.
+    #[test]
+    fn the_real_system_manager_confirms_a_delegated_system_unit() {
+        const NAME: &str = "the_real_system_manager_confirms_a_delegated_system_unit";
+        let euid = crate::murmur_home::current_euid();
+        if zbus::block_on(zbus::Connection::system()).is_err() {
+            crate::runtime_err!("[SKIP-HOST] {NAME}: no system bus");
+            return;
+        }
+        let relative = format!("/user.slice/user-{euid}.slice/user@{euid}.service");
+        let mount = std::fs::read_to_string("/proc/mounts")
+            .map(|contents| super::super::parse_cgroup2_mount(&contents))
+            .unwrap_or_else(|_| super::super::DEFAULT_CGROUP2_MOUNT.to_string());
+        if !std::path::Path::new(&mount)
+            .join(relative.trim_start_matches('/'))
+            .is_dir()
+        {
+            crate::runtime_err!("[SKIP-HOST] {NAME}: no {relative} on this host");
+            return;
+        }
+        let unowned = "/system.slice/mur-no-such-unit.service";
+        let answers = ask_system_manager(&[Ask::Cgroup(&relative), Ask::Cgroup(unowned)], true);
+        assert_eq!(answers.len(), 2);
+        let UnitAnswer::Unit(unit) = &answers[0] else {
+            panic!("the system manager has no unit for {relative}: {answers:?}");
+        };
+        assert_eq!(unit.name, format!("user@{euid}.service"));
+        assert_eq!(unit.control_group.as_deref(), Some(relative.as_str()));
+        if unit.delegate != Some(true) {
+            crate::runtime_err!("[SKIP-HOST] {NAME}: user@{euid}.service has no Delegate=yes");
+            return;
+        }
+        let delegated: Vec<&str> = unit
+            .delegate_controllers
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            confirms_by(Manager::System, &answers[0], &relative, euid, &delegated),
+            Ok(unit.name.clone()),
+            "{answers:?}"
+        );
+        assert_eq!(answers[1], UnitAnswer::NoUnit);
+    }
+
+    #[test]
+    fn only_system_services_and_scopes_outside_user_slice_are_system_unit_candidates() {
+        for (relative, candidate) in [
+            ("/system.slice/mur-dep_x.service", true),
+            ("/system.slice/docker-abc.scope", true),
+            ("/system.slice/capsules.slice/run-u7.service", true),
+            ("/system.slice/murmur-12-0.scope", false),
+            ("/system.slice/mur-dep_x.service/murmur-supervisor", false),
+            ("/system.slice", false),
+            ("/user.slice/user-0.slice/session-3.scope", false),
+            ("/user.slice/user-0.slice/user@0.service", false),
+            (
+                "/user.slice/user-0.slice/user@0.service/app.slice/mur-dep_x.service",
+                false,
+            ),
+            ("/", false),
+            ("", false),
+        ] {
+            assert_eq!(system_unit_candidate(relative), candidate, "{relative}");
+        }
     }
 
     const UNIT: &str = "capsules.service";

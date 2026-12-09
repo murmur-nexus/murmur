@@ -218,8 +218,11 @@ or has any `runtime: tool`, `runtime: driver` or `runtime: hook` artifact or a n
 `capabilities.install.tool`, each of which runs in a [guest worker](../concepts/guest-workers.md)
 process. On launch, `mur` first checks whether it already sits in a
 [delegated parent](#delegated-parent) cgroup its own uid owns, or directly in a
-[delegated user scope](#delegated-scope) the systemd user manager confirms, and takes it when
-every check passes, without asking systemd for a scope. Otherwise, when
+[delegated user scope](#delegated-scope) the systemd user manager confirms, or in a delegated
+[system unit](#delegated-system-unit) the systemd system manager confirms, and takes it when
+every check passes, without asking systemd for a scope. A `mur` whose cgroup is a system unit stays
+in it: it is never attached to a persistent user scope and never asks the user manager for a scope
+of its own, and uses the cgroup it is in. Otherwise, when
 [`cgroup.user_scope`](config.md#cgroup) names a [persistent user scope](#persistent-user-scope)
 that passes its checks, the user manager attaches `mur` to it. Otherwise it asks the systemd user session for a fresh delegated
 scope of its own — the same mechanism rootless Podman and Docker use — so it works from an
@@ -359,6 +362,7 @@ delegates, so no launch asks the user manager for a scope of its own:
 | Shape | Started with | Where `mur` sits | What is adopted |
 |---|---|---|---|
 | One launch | `systemd-run --user --scope -p Delegate=yes mur run …` | directly in `…/run-<id>.scope` | `mur`'s own cgroup: `mur` moves into `<scope>/murmur-supervisor` and builds the session's cgroups beside it, as in a scope it asked for |
+| One launch as a system service | `systemd-run -p Delegate=yes … mur run …`, as [`mur deploy run`](cli.md#deploy-service) starts a capsule | directly in `/system.slice/<name>.service` | `mur`'s own cgroup, as for one launch, once the systemd system manager confirms it ([Delegated system unit](#delegated-system-unit)) |
 | Many launches | `systemd-run --user --scope -p Delegate=yes bash delegated-launch.sh <launcher>` | in a leaf the launcher moved into, `…/run-<id>.scope/launcher` | the scope as a [delegated parent](#delegated-parent): each launch creates `<scope>/murmur-<pid>-p` |
 
 A scope that holds the launcher cannot hand controllers to cgroups below it, so a burst of
@@ -372,11 +376,11 @@ below passes, in this order; the first that fails is the reason:
 
 | # | Check | Decline reason |
 |---|---|---|
-| S1 | `mur`'s cgroup lies strictly below `user@<uid>.service` | `mur's cgroup is not in this user's systemd user manager` |
+| S1 | `mur`'s cgroup lies strictly below `user@<uid>.service`, or is a system unit: outside `/user.slice/`, ending in a `.service` or `.scope` | `mur's cgroup is not in this user's systemd user manager` |
 | S2 | Its name does not start with `murmur-` | `mur's cgroup is one mur created for another launch` |
 | S3 | Its directory is owned by `mur`'s effective uid | `mur's cgroup is not owned by this uid` |
 | S4 | Its `cgroup.controllers` lists `memory`, `pids` and `cpu`, and `io` when the capsule declares `cgroup_io_bytes_per_sec` | `mur's cgroup does not list <missing>` |
-| S6 | The systemd user manager confirms it | `the systemd user manager does not confirm mur's cgroup: <question>` |
+| S6 | The systemd user manager confirms it; for a system unit, the systemd system manager | `the systemd user manager does not confirm mur's cgroup: <question>`; `system manager` for a system unit |
 | S5 | Its `cgroup.procs` lists no process but `mur` and its guest workers | `mur's cgroup holds processes other than this launch, so it cannot hand controllers to cgroups below it` |
 
 S6 comes before S5, so a terminal's or login's scope, which holds other processes and answers
@@ -407,19 +411,41 @@ without any connection. A confirmed parent must still pass checks 7 and 8, and a
 cgroup S4 and S5, which read the controllers the kernel actually provides. No setting forces or
 disables adoption.
 
+##### Delegated system unit { #delegated-system-unit }
+
+When `mur`'s own cgroup is a system unit (S1's second case) whose name does not start with
+`murmur-`, `mur` asks Q4 to Q6 of the systemd **system** manager instead, over the system bus
+(`$DBUS_SYSTEM_BUS_ADDRESS`, else `/run/dbus/system_bus_socket`), with one more connection bounded
+at 2 s. No other cgroup asks the system manager anything.
+
+| # | Question | Failed question text |
+|---|---|---|
+| Q1 | Is there a system bus? | `no system bus to ask the systemd system manager` |
+| Q2 | Does it answer? | `the systemd system manager did not answer within 2 s`, or `could not ask the systemd system manager: <error>` |
+| Q3 | Is `org.freedesktop.systemd1` on that bus owned by uid 0? | `org.freedesktop.systemd1 on the system bus is not owned by uid 0` |
+| Q4 to Q6 | As for the user manager | `no unit of the systemd system manager owns <relative path>`, then Q5 and Q6's texts |
+
+This is how a root `mur` adopts the service [`mur deploy run`](cli.md#deploy-service) starts it in:
+root owns every cgroup, so no owner shows a delegation boundary, and the system manager's answer
+does. `mur doctor` names the route on its `delegated scope:` line,
+`(the systemd system manager confirms <unit> has Delegate=yes)`. A system unit the system manager
+does not confirm is declined, and `mur` builds under the cgroup it is in or refuses with `E-RUN-012`;
+it never leaves the unit.
+
 ##### When nothing is adopted { #delegated-scope-hint }
 
 The decline reason is the parent's, followed by
 `; mur's own cgroup was not adopted either: <S reason>` when the own cgroup got past S1 and S2. A
-system unit, a cgroup namespace and a nested launch keep the parent's reason alone. The launch
-then asks the user manager for a scope of its own, as in [Platform behavior](#platform-behavior).
+cgroup namespace and a nested launch keep the parent's reason alone. The launch then asks the user
+manager for a scope of its own, as in [Platform behavior](#platform-behavior), unless `mur`'s
+cgroup is a system unit.
 
 `mur doctor`'s `delegated scope:` line and an `E-RUN-012` decline end with
 `; start mur with systemd-run --user --scope -p Delegate=yes <mur command> to have its scope adopted`
 when every one of these holds:
 
 1. Nothing was adopted.
-2. The own cgroup declined at S1, or at Q4 or Q5 of S6.
+2. The own cgroup declined at S1, or at Q4 or Q5 of S6, and is not a system unit.
 3. A session bus is reachable.
 4. The user manager's cgroup lists `memory`, `pids` and `cpu`, and `io` when the capsule declares
    `cgroup_io_bytes_per_sec`.
