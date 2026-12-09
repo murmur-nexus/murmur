@@ -97,6 +97,7 @@ loses its key.
 | `control show --json` | 1 | [`mur control`](#mur-control) |
 | `conversation ls --json` | 1 | [`mur conversation ls`](#mur-conversation-ls) |
 | `conversation show --json` | 1 | [`mur conversation show`](#mur-conversation-show) |
+| `deploy run --json` | 1 | [`mur deploy run`](#mur-deploy-run-output), in a build with `mur deploy` |
 | `doctor --json` | 1 | [`mur doctor --json`](#mur-doctor-json) |
 | `eval diff --run --json` | 1 | [`mur eval diff --run`](#mur-eval-diff-run) |
 | `eval show --json` | 1 | [`mur eval show`](#mur-eval-show) |
@@ -2284,6 +2285,7 @@ mur run --roster [<path>] [--task <path-or-text>] [--json]
 | <span id="run-forget-session">`--forget-session`</span> | off | Drop the harness session `--context` names, then run this launch's first task as a new conversation under the same context id. The answer to [`E-RUN-036`](diagnostics.md#e-run-036), where the harness no longer holds the conversation a context names and every later task in it fails the same way. The entry is deleted from the [harness session map](workdir.md#harness-session-map) and the run's trace records a `harness_session_forgotten` event naming the context, the id that was dropped and `requested_by: "cli"`; asked for a context with no entry, it drops nothing and records nothing. Applies to the launch's first task and to no later one. Requires `--context`, and cannot be combined with `--resume`, which asks for the opposite. Only [`transport: process`](manifest.md#transport-process) has a harness session, so every other transport refuses the launch with [`E-RUN-039`](diagnostics.md#e-run-039) |
 | `--workdir` | `<manifest-dir>/workdir/<session-id>` | The capsule's [work folder](workdir.md#work-folder). The runtime creates nothing in it, and the session's records are kept under `~/.murmur/records/<this directory>/`. See [Session directories](workdir.md) |
 | `--bind` | `127.0.0.1` | Address the capsule's HTTP server binds. Use `0.0.0.0` to accept connections from other machines. An address off loopback on a capsule declaring no [`network.authentication`](manifest.md#field-network-authentication) prints [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr |
+| `--port` | the manifest's [`network.internal_port`](manifest.md#field-network), else one the OS assigns | Port the door binds on, 1–65535, overriding `network.internal_port`. A port already bound fails the launch with `E-RUN-010`. Refused with `--roster` |
 | `--json` | off | Emit launch info as a single JSON line instead of human-readable output. Takes precedence over `--verbose` |
 | `--verbose`, `-v` | off | Add `workdir:`, `records:`, `manifest:`, `driver:` and `skills:` to the startup lines, and `formation:` for a [formation member](#mur-run-formation) |
 | `--lifecycle-task-acceptance` | — | Override `lifecycle.task_acceptance` (`none`\|`single`\|`queue`) |
@@ -3380,7 +3382,7 @@ Upload the `mur` binary and capsule files to an existing VM via SSH, start the c
 mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
                [--manifest <path>] [--workdir <path>] [--mur-binary <path>]
                [--env KEY=VALUE] [--env-file <path>] [--deploy-platform <platform>]
-               [--no-precompile]
+               [--no-precompile] [--port <n>] [--json]
 ```
 
 | Flag | Default | Description |
@@ -3395,29 +3397,64 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--env-file` | — | Path to a `.env` file of `KEY=VALUE` lines, `#` comments ignored. Takes precedence over the `.env` beside the manifest, which is loaded when neither `--env` nor `--env-file` is given |
 | `--deploy-platform` | `linux-x86_64` | Platform of the VM; picks the `mur` binary uploaded to it |
 | `--no-precompile` | off | Skip compiling the uploaded WASM artifacts on the target; they compile on the capsule's first launch instead |
+| `--port` | the manifest's [`network.internal_port`](manifest.md#field-network), else one the OS assigns | Port the capsule is published on, 1–65535, passed to the target's `mur run` as `--port`. Set it to open the cloud firewall before deploying. The port is printed either way |
+| `--json` | off | Print one JSON object on stdout and draw no progress |
 
-**Output — a summary box on stderr.** `mur deploy run` emits no JSON; progress and the final box
-both go to stderr. Standard output carries one `door:` line alone, when the capsule declares
-`network.authentication`.
+**Output.** On success, standard output says where the capsule is, in one of three forms. On
+failure it carries nothing; the `error[…]` line goes to stderr. Warnings, `W-SEC-032` among them,
+always go to stderr.
+{: #mur-deploy-run-output }
+
+| Standard output | Form | `door:` line |
+|---|---|---|
+| `--json` | One line, a JSON object; no progress is drawn | stderr |
+| Not a terminal: a pipe, a file, CI | Three plain lines: `url:`, `port:`, `deployment:` | stdout, after the three lines |
+| A terminal | The summary box, after the progress steps | stdout, after the box |
+
+The `--json` object, keys in this order:
+
+| Key | Type | Value |
+|---|---|---|
+| `deployment_id` | string | The full deployment ID, `dep_` + UUID v7, as `~/.murmur/deployments.json` stores it |
+| `host` | string | `--host` as given |
+| `port` | number | The published port |
+| `url` | string | The public A2A endpoint, `http://<host>:<port>` |
+
+```json
+{"deployment_id":"dep_01954a3b7c2d7e8f9a0b1c2d3e4f5a6b","host":"1.2.3.4","port":9000,"url":"http://1.2.3.4:9000"}
+```
+
+The plain lines:
 
 ```
-  ┌────────────────────────────────┐
-  │  ∞  my-agent                   │
-  │                                │
-  │  url   http://1.2.3.4:9000     │
-  │  dep   dep_01954a3b            │
-  │  time  42s                     │
-  └────────────────────────────────┘
+url:        http://1.2.3.4:9000
+port:       9000
+deployment: dep_01954a3b7c2d7e8f9a0b1c2d3e4f5a6b
+```
+
+The box:
+
+```
+  ┌──────────────────────────────────────────────────────┐
+  │  ∞  my-agent                                         │
+  │                                                      │
+  │  url         http://1.2.3.4:9000                     │
+  │  port        9000                                    │
+  │  deployment  dep_01954a3b7c2d7e8f9a0b1c2d3e4f5a6b    │
+  │  time        42s                                     │
+  └──────────────────────────────────────────────────────┘
 ```
 
 | Row | Description |
 |---|---|
-| `url` | Public A2A endpoint — `http://<VM_PUBLIC_IP>:<PORT>`. Use for `SendMessage`, `GetTask`, and `/.well-known/agent-card.json`. |
-| `dep` | The deployment ID, abbreviated to its `dep_` prefix and first 8 hex characters. The full `dep_` + UUID v7 is stored in `~/.murmur/deployments.json` and listed by [`mur deploy ls`](#mur-deploy-ls); `mur destroy` accepts any unambiguous prefix. |
+| `url` | Public A2A endpoint — `http://<host>:<port>`. Use for `SendMessage`, `GetTask`, and `/.well-known/agent-card.json` |
+| `port` | The published port |
+| `deployment` | The full deployment ID, as [`mur deploy ls`](#mur-deploy-ls) lists it; `mur destroy` accepts any unambiguous prefix |
 | `time` | Elapsed wall-clock seconds |
 
-To script against a deployment, read `~/.murmur/deployments.json` or parse `mur deploy ls` — the box is
-for humans and its layout is not a stable interface.
+To script against a deploy, use `--json`: its object is the stable interface, registered as
+`deploy run --json` in [`mur version --json`](#machine-interface). The box and the plain lines are
+for people.
 
 **Deployment flow:**
 
@@ -3427,10 +3464,10 @@ for humans and its layout is not a stable interface.
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
 5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
 6. Upload the `mur` binary, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by an interrupted deploy more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source
-7. Install the upload as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-<id>/` (`<id>` being the first six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`
+7. Install the upload as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`
 8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any; they travel as a file, never on a command line
 9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
-10. Start the capsule as the transient systemd system service `mur-<deployment ID>.service`, described in [The capsule's service](#deploy-service)
+10. With `--port`, ask the VM's `mur` whether `mur run` takes `--port` (`mur run --port 1 --help`). A `mur` that does not is refused with `E-DEPLOY-011` before anything starts. Start the capsule as the transient systemd system service `mur-<deployment ID>.service`, described in [The capsule's service](#deploy-service); `--port <n>` is passed to its `mur run`
 11. Wait for the capsule to come up, within these bounds; a capsule that does not is stopped, see [The capsule's service](#deploy-service):
 
     | Check | Bound |
@@ -3439,7 +3476,15 @@ for humans and its layout is not a stable interface.
     | The unit stays active after that line | 5 s |
     | The door answers an HTTP request on `127.0.0.1:<port>` on the VM; any status line counts | 5 s |
 
-12. Parse the port from the startup line; open it (`iptables` DNAT to loopback, `ufw allow`) and construct the public URL
+12. Parse the port from the startup line and open it with three steps, each reporting one status line. A step that fails stops the unit, as in [The capsule's service](#deploy-service), unless it is `ufw`:
+
+    | Step | Command on the VM | When it fails |
+    |---|---|---|
+    | `route_localnet` | `sysctl -w net.ipv4.conf.all.route_localnet=1` | `E-DEPLOY-010`; no later step runs |
+    | `iptables` | `iptables -t nat -A PREROUTING -p tcp --dport <port> -j DNAT --to-destination 127.0.0.1:<port>`, only when `iptables -t nat -C` finds no identical rule, so a redeploy on one port adds none | `E-DEPLOY-010`; no later step runs |
+    | `ufw` | `ufw allow <port>/tcp`; skipped without a word when `ufw` is not installed | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004); the deploy continues, since a VM whose `ufw` is inactive still forwards the port |
+
+    `E-DEPLOY-010` names the step, quotes its error, and gives the command to run on the VM to see why
 13. Say who may call the published door:
 
     | Manifest | Output |
@@ -3447,7 +3492,7 @@ for humans and its layout is not a stable interface.
     | No [`network.authentication`](manifest.md#field-network-authentication) | [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr, naming the public URL |
     | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token <session_id>` on stdout; for a login that is not root the command is `ssh <user>@<host> sudo -H /usr/local/bin/mur token <session_id>`. No token leaves the VM |
 
-14. Persist to `~/.murmur/deployments.json` with status `running`; print the summary box
+14. Persist to `~/.murmur/deployments.json` with status `running`; print the [output](#mur-deploy-run-output)
 
 Artifacts are pre-staged in step 7, so the remote `mur run` finds them installed and starts without fetching anything. Step 9 compiles them with the VM's own `mur`, so the capsule's first launch loads compiled forms instead of compiling; see [Precompile on the target](#deploy-precompile).
 
@@ -3474,7 +3519,7 @@ The capsule runs as a transient service of the VM's systemd system manager, so i
 | `LimitNOFILE` | `65536` |
 | Working directory, `HOME` | `/root/mur-<id>`, `/root` |
 | stdout, stderr | `/root/mur-<id>/capsule.stdout`, `/root/mur-<id>/capsule.stderr` |
-| Command | `/bin/sh -c '<.env export> exec /usr/local/bin/mur run --manifest <path> --workdir /root/mur-<id> --json [--contained-launch]'` |
+| Command | `/bin/sh -c '<.env export> exec /usr/local/bin/mur run --manifest <path> --workdir /root/mur-<id> --json [--contained-launch] [--port <n>]'` |
 
 `systemctl status mur-<deployment ID>.service` on the VM shows the capsule's processes; `systemctl stop` ends every one of them.
 
@@ -3482,7 +3527,7 @@ A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to t
 
 | What happened | Code |
 |---|---|
-| The capsule exited before printing its startup line | `E-DEPLOY-007` |
+| The capsule exited before printing its startup line; a `--port` already bound on the VM is this, quoting the capsule's `E-RUN-010` | `E-DEPLOY-007` |
 | The capsule exited within the 5 s settle time | `E-DEPLOY-007` |
 | The capsule runs, but its door did not answer within 5 s | `E-DEPLOY-007` |
 | The capsule runs, but printed no startup line within 120 s, or an unusable one | `E-DEPLOY-004` |
@@ -3507,7 +3552,10 @@ mur deploy run \
   --manifest ./my-agent/murmur.yaml \
   --mur-binary ./target/x86_64-unknown-linux-musl/release/mur \
   --env ANTHROPIC_API_KEY=sk-ant-...
-# summary box on stderr: url http://1.2.3.4:9000 / dep dep_01954a3b / time 42s
+  --port 9000 | cat
+# url:        http://1.2.3.4:9000
+# port:       9000
+# deployment: dep_01954a3b7c2d7e8f9a0b1c2d3e4f5a6b
 ```
 
 **Error codes:**
@@ -3521,6 +3569,9 @@ mur deploy run \
 | `E-DEPLOY-006` | The pinned `mur` release could not be fetched from GitHub |
 | `E-DEPLOY-007` | The capsule was not up after its start: it exited before its startup line, exited during the 5 s settle time, or its door did not answer; its unit was stopped |
 | `E-DEPLOY-008` | The VM has no systemd system manager; nothing was uploaded |
+| `E-DEPLOY-009` | The login user is neither root nor allowed passwordless `sudo`; nothing was uploaded |
+| `E-DEPLOY-010` | Opening the port failed at `route_localnet` or `iptables`; its unit was stopped and nothing was recorded |
+| `E-DEPLOY-011` | `--port` was given, but the VM's `mur` does not accept `mur run --port`; nothing was started |
 
 **Warnings** (the deploy continues and exits `0`):
 
@@ -3528,6 +3579,7 @@ mur deploy run \
 |---|---|
 | [`W-DEPLOY-001`](diagnostics.md#w-deploy-001) | The VM compiled none, or not all, of the uploaded artifacts |
 | [`W-DEPLOY-002`](diagnostics.md#w-deploy-002) | The VM's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` differs from this machine's |
+| [`W-DEPLOY-004`](diagnostics.md#w-deploy-004) | `ufw allow <port>/tcp` failed on the VM |
 
 ---
 

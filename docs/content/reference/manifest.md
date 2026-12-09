@@ -1327,7 +1327,7 @@ is never contacted.
 
 | Field | Type | Required | Notes |
 |---|---|---:|---|
-| `network.internal_port` | integer | no | The port the capsule's A2A HTTP server binds. When set, the runtime binds exactly that port and fails with `E-RUN-010` if it is already in use. When omitted, the OS assigns a free port. Either way the bound port is the one `mur run` prints and the one `MURMUR_CAPSULE_URL` carries. |
+| `network.internal_port` | integer | no | The port the capsule's A2A HTTP server binds. When set, the runtime binds exactly that port and fails with `E-RUN-010` if it is already in use. When omitted, the OS assigns a free port. [`mur run --port`](cli.md#mur-run) overrides it. Either way the bound port is the one `mur run` prints and the one `MURMUR_CAPSULE_URL` carries. |
 | `network.authentication` | object | no | Makes the A2A door refuse every caller that presents no token this session minted. Default: absent, a public door that answers every caller that reaches the port. See [`network.authentication`](#field-network-authentication). |
 
 The top-level `network:` block configures the capsule's A2A door. It is unrelated to

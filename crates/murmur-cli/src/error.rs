@@ -64,7 +64,7 @@ pub const E_RUN_006: &str = "E-RUN-006"; // inference driver artifact not instal
 pub const E_RUN_007: &str = "E-RUN-007"; // agent loop failed at runtime
 pub const E_RUN_008: &str = "E-RUN-008"; // required artifact not installed locally
 pub const E_RUN_009: &str = "E-RUN-009"; // system prompt file could not be read
-pub const E_RUN_010: &str = "E-RUN-010"; // network.internal_port already in use
+pub const E_RUN_010: &str = "E-RUN-010"; // the door port (--port or network.internal_port) already in use
 pub const E_RUN_011: &str = "E-RUN-011"; // subprocess killed for exceeding a capabilities.resources limit
 pub const E_RUN_012: &str = "E-RUN-012"; // no cgroup v2 scope could be delegated on Linux
 pub const E_RUN_013: &str = "E-RUN-013"; // work folder, $HOME and $TMPDIR grew past capabilities.resources.workdir_max_bytes
@@ -1288,8 +1288,9 @@ impl From<RuntimeError> for CliError {
             ),
             RuntimeError::PortInUse { port } => CliError::with_hint(
                 E_RUN_010,
-                format!("internal_port {port} is already bound"),
-                "choose another port or omit network.internal_port to use an OS-assigned port",
+                format!("port {port} is already bound"),
+                "choose another port with --port or network.internal_port, or omit both to use \
+                 an OS-assigned port",
             ),
             RuntimeError::Runtime(message) => {
                 if message.contains("matching implementation was not found in the linker") {

@@ -65,6 +65,8 @@ mod delegated_parent;
 mod deploy_cmd;
 #[path = "../deploy_login.rs"]
 mod deploy_login;
+#[path = "../deploy_output.rs"]
+mod deploy_output;
 #[path = "../deploy_precompile.rs"]
 mod deploy_precompile;
 #[path = "../deploy_service.rs"]

@@ -2111,6 +2111,7 @@ fn refusals_before_anything_starts() {
     for conflicting in [
         &["--workdir", "x"][..],
         &["--bind", "0.0.0.0"],
+        &["--port", "9000"],
         &["--capsule", "local/coder", "--capsule-version", "1.2.0"],
         &["--resume"],
         &["--context", "ctx"],
