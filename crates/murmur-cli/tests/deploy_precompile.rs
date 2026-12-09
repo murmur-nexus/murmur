@@ -253,6 +253,7 @@ fn no_precompile_sends_every_command_but_the_compile() {
     let compiled = LoopbackTarget::new();
     let compiled_url = deployer.deploy(&compiled, &real_mur(), &[], None).url;
     compiled.stop_capsules();
+    deployer.forget_records();
 
     let target = LoopbackTarget::new();
     let deployed = deployer.deploy(&target, &real_mur(), &["--no-precompile"], None);
@@ -287,7 +288,8 @@ fn no_precompile_sends_every_command_but_the_compile() {
 // ─── the decompression ceiling ───────────────────────────────────────────────
 
 /// Deploys under the given ceilings, serves one task, and returns the deploy and the listing the
-/// capsule started with, having checked the launch loaded every form in it.
+/// capsule started with, having checked the launch loaded every form in it. Each call deploys to a
+/// fresh target, so the records of earlier calls are forgotten first.
 fn deploy_under_ceilings(
     deployer: &Deployer,
     target: &LoopbackTarget,
@@ -299,6 +301,7 @@ fn deploy_under_ceilings(
         Some(env) => vec!["--env", env],
         None => Vec::new(),
     };
+    deployer.forget_records();
     let deployed = deployer.deploy(target, &real_mur(), &extra, deployer_ceiling);
     let before = target.compiled_before_start();
     assert_forms_of_tool_and_driver(target, &before);

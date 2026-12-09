@@ -26,6 +26,10 @@ pub(crate) struct DeploymentRecord {
     /// `sudo`. A record written before deploy took other users reads as `root`.
     #[serde(default = "default_ssh_user")]
     pub ssh_user: String,
+    /// The private key the deploy logged in with, as an absolute path; `None` when it used the SSH
+    /// agent or the default keys. `mur destroy` logs in with it unless given `--ssh-key`.
+    #[serde(default)]
+    pub ssh_key: Option<String>,
 }
 
 fn default_ssh_user() -> String {
@@ -122,49 +126,69 @@ pub(crate) fn append_deployment(record: DeploymentRecord) -> Result<(), CliError
     save_deployments(&records)
 }
 
+/// The record `id_or_prefix` names: the one whose id it is, else the only one whose id starts with
+/// it. `None` when no record matches; an `E-IO-003` listing the candidates when a prefix matches
+/// more than one. Changes nothing.
 #[cfg(feature = "beta-mur-deploy")]
-pub(crate) fn remove_deployment(deployment_id: &str) -> Result<Option<DeploymentRecord>, CliError> {
-    let mut records = load_deployments()?;
-
-    // Exact match first.
-    if let Some(pos) = records
-        .iter()
-        .position(|r| r.deployment_id == deployment_id)
-    {
-        let removed = records.remove(pos);
-        save_deployments(&records)?;
-        return Ok(Some(removed));
+pub(crate) fn find_deployment(id_or_prefix: &str) -> Result<Option<DeploymentRecord>, CliError> {
+    let records = load_deployments()?;
+    if let Some(exact) = records.iter().find(|r| r.deployment_id == id_or_prefix) {
+        return Ok(Some(exact.clone()));
     }
-
     // Prefix match — lets users pass the short form shown in the box (e.g. "dep_019e9d85").
-    let matches: Vec<usize> = records
+    let matches: Vec<&DeploymentRecord> = records
         .iter()
-        .enumerate()
-        .filter(|(_, r)| r.deployment_id.starts_with(deployment_id))
-        .map(|(i, _)| i)
+        .filter(|r| r.deployment_id.starts_with(id_or_prefix))
         .collect();
-
-    match matches.len() {
-        0 => Ok(None),
-        1 => {
-            let removed = records.remove(matches[0]);
-            save_deployments(&records)?;
-            Ok(Some(removed))
-        }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some((*only).clone())),
         _ => {
             let candidates = matches
                 .iter()
-                .map(|&i| records[i].deployment_id.as_str())
+                .map(|r| r.deployment_id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(CliError::new(
                 E_IO_003,
                 format!(
-                    "ambiguous prefix '{deployment_id}' matches multiple deployments: {candidates}"
+                    "ambiguous prefix '{id_or_prefix}' matches multiple deployments: {candidates}"
                 ),
             ))
         }
     }
+}
+
+/// Every record whose `ip` is exactly `host`, in file order, whatever its provider or stored
+/// status. A hostname and the address it resolves to are different hosts here.
+#[cfg(feature = "beta-mur-deploy")]
+pub(crate) fn deployments_on_host(host: &str) -> Result<Vec<DeploymentRecord>, CliError> {
+    Ok(load_deployments()?
+        .into_iter()
+        .filter(|r| r.ip == host)
+        .collect())
+}
+
+/// Removes the record whose id is exactly `deployment_id`, when there is one.
+#[cfg(feature = "beta-mur-deploy")]
+pub(crate) fn remove_deployment(deployment_id: &str) -> Result<(), CliError> {
+    let mut records = load_deployments()?;
+    records.retain(|r| r.deployment_id != deployment_id);
+    save_deployments(&records)
+}
+
+/// The host and port of a record's `url`, an IPv6 host without its brackets. `None` when the text
+/// is not a URL with a host and a non-zero port (written out, or its scheme's default).
+pub(crate) fn url_host_port(url: &str) -> Option<(String, u16)> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port_or_known_default().filter(|&port| port != 0)?;
+    Some((host, port))
+}
+
+/// The port of `record`'s door, from its `url`; `None` when the URL names none.
+pub(crate) fn record_port(record: &DeploymentRecord) -> Option<u16> {
+    url_host_port(&record.url).map(|(_, port)| port)
 }
 
 #[cfg(test)]
@@ -184,6 +208,7 @@ mod tests {
             started_at: "2026-06-03T00:00:00Z".to_string(),
             status: "running".to_string(),
             ssh_user: "root".to_string(),
+            ssh_key: None,
         }
     }
 
@@ -191,31 +216,6 @@ mod tests {
     fn deployments_are_written_with_a_deployment_id_field() {
         let json = serde_json::to_string(&record()).unwrap();
         assert!(json.contains("\"deployment_id\""), "got: {json}");
-    }
-
-    /// `remove_deployment` accepts an unambiguous prefix, so callers must clean up under the
-    /// returned record's full id rather than the argument they were given — otherwise a
-    /// destroy-by-prefix removes nothing and leaves the private key and staging tree on disk.
-    #[test]
-    fn remove_by_prefix_returns_the_record_carrying_the_full_id() {
-        let full = "dep_018f4b2c1234567890abcdef12345678";
-        let mut r = record();
-        r.deployment_id = full.to_string();
-
-        // Mirrors the prefix branch of `remove_deployment` without touching $HOME.
-        let records = [r];
-        let prefix = "dep_018f4b2c";
-        let hit: Vec<_> = records
-            .iter()
-            .filter(|r| r.deployment_id.starts_with(prefix))
-            .collect();
-
-        assert_eq!(hit.len(), 1);
-        assert_ne!(
-            hit[0].deployment_id, prefix,
-            "the record must carry the full id, not the prefix"
-        );
-        assert_eq!(hit[0].deployment_id, full);
     }
 
     #[cfg(feature = "beta-mur-deploy")]

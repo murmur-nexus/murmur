@@ -100,6 +100,7 @@ fn a_sudo_login_deploys_to_the_state_a_root_login_leaves() {
     }
     let deployer = Deployer::with_manifest_lines(AUTHENTICATED);
     for user in ["deployer", "root"] {
+        deployer.forget_records();
         let target = LoopbackTarget::new();
         let seen = deployer.arrivals().len();
         let deployed = deployer.deploy(&target, &real_mur(), &["--ssh-user", user], None);
@@ -283,6 +284,7 @@ fn leftovers_never_block_a_retry_and_a_failed_attempt_cleans_up() {
 
     // 1. A read-only file at the fixed name an earlier deploy uploaded through.
     {
+        deployer.forget_records();
         let target = LoopbackTarget::new();
         let leftover = target.path().join("tmp/mur-upload");
         fs::write(&leftover, "an earlier attempt").unwrap();
@@ -297,6 +299,7 @@ fn leftovers_never_block_a_retry_and_a_failed_attempt_cleans_up() {
 
     // 2. The artifact upload fails.
     {
+        deployer.forget_records();
         let target = LoopbackTarget::new();
         let wrapper = TempDir::new().unwrap();
         write_script(
@@ -333,6 +336,7 @@ fn leftovers_never_block_a_retry_and_a_failed_attempt_cleans_up() {
 
     // 3. A deploy killed during the binary upload, then a retry.
     {
+        deployer.forget_records();
         let target = LoopbackTarget::new();
         let wrapper = TempDir::new().unwrap();
         let marker = wrapper.path().join("blocked");

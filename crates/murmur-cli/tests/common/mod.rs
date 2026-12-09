@@ -7,6 +7,7 @@
 pub mod a2a_conformance;
 pub mod attestation;
 pub mod deployer;
+pub mod deployments;
 pub mod door_capsule;
 pub mod formation;
 pub mod github_release;

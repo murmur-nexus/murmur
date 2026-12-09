@@ -655,10 +655,27 @@ enum Commands {
         command: DeployCommand,
     },
     #[cfg(feature = "beta-mur-deploy")]
-    /// Terminate a deployed capsule VM and remove it from the deployment list
+    /// Take a deployment down on its host and remove it from the deployment list
+    ///
+    /// For a manual deployment (`mur deploy run --host`) it logs in to the host and stops the
+    /// capsule's service, removes its port forwarding and ufw rule, and deletes its files and
+    /// .env, then removes the record; the shared /usr/local/bin/mur and /root/.murmur stay. A provider deployment's VM is not
+    /// terminated by this build: destroy refuses it (E-DEPLOY-013) and keeps its record. Anything
+    /// it could not change is E-DEPLOY-013, and the record is kept so a retry can finish the job
     Destroy {
         /// Deployment ID returned by `mur deploy run`; a unique prefix is enough
         deployment_id: String,
+        /// SSH login user on the host (default: the user the deploy logged in as)
+        #[arg(long)]
+        ssh_user: Option<String>,
+        /// Path to the SSH private key (default: the key the deploy used, else the SSH agent /
+        /// default keys)
+        #[arg(long)]
+        ssh_key: Option<std::path::PathBuf>,
+        /// Remove the record and local files even when the host could not be cleaned, or the VM
+        /// not terminated
+        #[arg(long)]
+        forget: bool,
     },
     /// Manage opt-in beta features
     Beta {
@@ -1117,6 +1134,7 @@ fn main() {
                     no_precompile,
                     port,
                     json,
+                    replace,
                 } => run_deploy(
                     &host,
                     ssh_key.as_deref(),
@@ -1130,12 +1148,18 @@ fn main() {
                     no_precompile,
                     port,
                     json,
+                    replace,
                 ),
-                DeployCommand::Ls => run_deploy_ls(),
+                DeployCommand::Ls { no_check } => run_deploy_ls(no_check),
             }
         }
         #[cfg(feature = "beta-mur-deploy")]
-        Commands::Destroy { deployment_id } => {
+        Commands::Destroy {
+            deployment_id,
+            ssh_user,
+            ssh_key,
+            forget,
+        } => {
             if !beta_config.is_enabled("mur-deploy") {
                 capsule_runtime::report_eprintln!(
                     "error: unrecognized subcommand 'destroy'\n\n\
@@ -1143,7 +1167,12 @@ fn main() {
                 );
                 std::process::exit(1);
             }
-            run_destroy(&deployment_id)
+            run_destroy(
+                &deployment_id,
+                ssh_user.as_deref(),
+                ssh_key.as_deref(),
+                forget,
+            )
         }
         Commands::Beta { command } => run_beta(&command),
         Commands::Config { command } => run_config(&command),

@@ -7,8 +7,12 @@ use std::fs;
 
 use assert_cmd::Command;
 use murmur_artifact::RuntimeManifest;
-use serde_json::Value;
 use tempfile::tempdir;
+
+use crate::common::deployments::{
+    deploy_keys_dir, deploy_staging_dir, enable_deploy_beta, read_deployments,
+    seed_deployment_dirs, write_deployments,
+};
 
 // ─── fixture ids ──────────────────────────────────────────────────────────────
 
@@ -16,7 +20,6 @@ use tempfile::tempdir;
 // `dep_` prefix followed by 32 lowercase hex characters. Tests slice prefixes out of these, so
 // the length matters as much as the prefix.
 const DEPLOYMENT_ID: &str = "dep_019e9d85f1a37b4e9c0d2f6a8b3c1d5e";
-const OTHER_DEPLOYMENT_ID: &str = "dep_019e9d861c4a7f2b8e5d3a9c6b0f4e17";
 
 // These two share the first 12 characters ("dep_019e9d87") so a short prefix is ambiguous.
 const AMBIGUOUS_ID_A: &str = "dep_019e9d87a1b2c3d4e5f60718293a4b5c";
@@ -30,78 +33,8 @@ fn make_manifest(dir: &std::path::Path) -> std::path::PathBuf {
     p
 }
 
-fn deployments_json_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".murmur").join("deployments.json")
-}
-
-/// Write `deployments.json` with one entry per `(deployment_id, ip)` pair.
-fn write_deployments(home: &std::path::Path, deployments: &[(&str, &str)]) {
-    let json_path = deployments_json_path(home);
-    fs::create_dir_all(json_path.parent().unwrap()).unwrap();
-    let arr: Vec<Value> = deployments
-        .iter()
-        .map(|(deployment_id, ip)| {
-            serde_json::json!({
-                "deployment_id": deployment_id,
-                "provider": "manual",
-                "provider_vm_id": "",
-                "provider_key_id": "",
-                "region": "",
-                "ip": ip,
-                "url": format!("https://{ip}:8080"),
-                "manifest_path": "/tmp/murmur.yaml",
-                "started_at": "2026-06-03T00:00:00Z",
-                "status": "running"
-            })
-        })
-        .collect();
-    fs::write(&json_path, serde_json::to_string_pretty(&arr).unwrap()).unwrap();
-}
-
 fn write_deployment(home: &std::path::Path, deployment_id: &str, ip: &str) {
     write_deployments(home, &[(deployment_id, ip)]);
-}
-
-/// Directory `mur destroy` must remove for `deployment_id` — named after the *full* id, which is
-/// what `deploy_state::deploy_keys_dir` builds and what `destroy.rs` passes it.
-fn deploy_keys_dir(home: &std::path::Path, deployment_id: &str) -> std::path::PathBuf {
-    home.join(".murmur").join("deploy_keys").join(deployment_id)
-}
-
-/// Staging counterpart of [`deploy_keys_dir`], likewise keyed by the full id.
-fn deploy_staging_dir(home: &std::path::Path, deployment_id: &str) -> std::path::PathBuf {
-    home.join(".murmur")
-        .join("deploy_staging")
-        .join(deployment_id)
-}
-
-/// Populate the key and staging directories `mur destroy` is expected to sweep, each holding a
-/// file so an empty-directory removal cannot pass for a real one.
-fn seed_deployment_dirs(home: &std::path::Path, deployment_id: &str) {
-    let keys = deploy_keys_dir(home, deployment_id);
-    fs::create_dir_all(&keys).unwrap();
-    fs::write(keys.join("id_ed25519"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
-
-    let staging = deploy_staging_dir(home, deployment_id);
-    fs::create_dir_all(&staging).unwrap();
-    fs::write(staging.join("murmur.yaml"), "name: test-agent\n").unwrap();
-}
-
-fn read_deployments(home: &std::path::Path) -> Vec<Value> {
-    let raw = fs::read_to_string(deployments_json_path(home)).unwrap();
-    serde_json::from_str(&raw).unwrap()
-}
-
-/// Write ~/.murmur/config.yaml with `mur-deploy` enabled so the binary accepts the
-/// `deploy` and `destroy` commands during integration tests.
-fn enable_deploy_beta(home: &std::path::Path) {
-    let config_dir = home.join(".murmur");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.yaml"),
-        "beta:\n  enabled:\n    - mur-deploy\n",
-    )
-    .unwrap();
 }
 
 // ─── mur deploy ls ────────────────────────────────────────────────────────────
@@ -128,10 +61,11 @@ fn deploy_ls_lists_deployment_from_json() {
     enable_deploy_beta(dir.path());
     write_deployment(dir.path(), DEPLOYMENT_ID, "1.2.3.4");
 
+    // `--no-check` probes nothing, so the listing never reaches 1.2.3.4.
     let out = Command::cargo_bin("mur")
         .unwrap()
         .env("HOME", dir.path())
-        .args(["deploy", "ls"])
+        .args(["deploy", "ls", "--no-check"])
         .output()
         .unwrap();
 
@@ -141,31 +75,6 @@ fn deploy_ls_lists_deployment_from_json() {
     assert!(stdout.contains(DEPLOYMENT_ID), "got: {stdout}");
     assert!(stdout.contains("1.2.3.4"), "got: {stdout}");
     assert!(stdout.contains("https://1.2.3.4:8080"), "got: {stdout}");
-}
-
-#[test]
-fn deploy_ls_multiple_deployments_shows_all() {
-    let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
-    write_deployments(
-        dir.path(),
-        &[
-            (DEPLOYMENT_ID, "10.0.0.1"),
-            (OTHER_DEPLOYMENT_ID, "10.0.0.2"),
-        ],
-    );
-
-    let out = Command::cargo_bin("mur")
-        .unwrap()
-        .env("HOME", dir.path())
-        .args(["deploy", "ls"])
-        .output()
-        .unwrap();
-
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(DEPLOYMENT_ID), "got: {stdout}");
-    assert!(stdout.contains(OTHER_DEPLOYMENT_ID), "got: {stdout}");
 }
 
 /// `mur ps` lists the capsules running on this machine. It carries no alias to `mur deploy ls`,
@@ -255,44 +164,6 @@ fn the_contained_launch_probe_separates_a_mur_that_knows_the_flag() {
 }
 
 // ─── mur destroy ──────────────────────────────────────────────────────────────
-
-/// `mur destroy` accepts an unambiguous prefix but must clean up under the matched record's full
-/// id — the directories are named after the full id, so cleaning up under the argument would
-/// leave the private key and the uploaded staging tree behind for a deployment that is gone.
-#[test]
-fn destroy_by_prefix_removes_key_and_staging_dirs() {
-    let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
-    write_deployment(dir.path(), DEPLOYMENT_ID, "1.2.3.4");
-    seed_deployment_dirs(dir.path(), DEPLOYMENT_ID);
-
-    // Deliberately shorter than the id the directories are named after.
-    let prefix = &DEPLOYMENT_ID[..12];
-    let out = Command::cargo_bin("mur")
-        .unwrap()
-        .env("HOME", dir.path())
-        .args(["destroy", prefix])
-        .output()
-        .unwrap();
-
-    assert!(
-        out.status.success(),
-        "destroy failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !deploy_keys_dir(dir.path(), DEPLOYMENT_ID).exists(),
-        "private key directory survived destroy"
-    );
-    assert!(
-        !deploy_staging_dir(dir.path(), DEPLOYMENT_ID).exists(),
-        "staging directory survived destroy"
-    );
-    assert!(
-        read_deployments(dir.path()).is_empty(),
-        "deployments.json entry survived destroy"
-    );
-}
 
 /// A prefix matching more than one record is refused outright: nothing is removed from disk and
 /// no record is dropped, so the user can retry with a longer prefix.
