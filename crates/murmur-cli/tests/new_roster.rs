@@ -1660,9 +1660,11 @@ fn a_local_index_is_refused_before_the_config_is_read() {
 
 // ── S6: gating ───────────────────────────────────────────────────────────────
 
+/// A build without `beta-mur-new` (`--no-default-features`) offers only `mur new --roster`, and
+/// refuses the task form naming the Cargo feature.
 #[cfg(not(feature = "beta-mur-new"))]
 #[test]
-fn the_default_build_has_only_the_roster_form() {
+fn a_build_without_beta_features_has_only_the_roster_form() {
     let scratch = Scratch::new();
     let help = scratch.run(&["new", "--help"]);
     help.assert_code(0);
@@ -1683,17 +1685,19 @@ fn the_default_build_has_only_the_roster_form() {
     scratch.new_roster("crew").assert_code(0);
 }
 
-/// A build with no beta feature still knows every beta name: `mur beta enable` saves a known one
-/// without calling it enabled and names the Cargo feature it needs, `mur beta list` lists all of
-/// them as not built, and a command a missing feature owns is refused naming that feature, not
-/// parsed as an unknown subcommand or argument.
+/// A build with no beta feature (`--no-default-features`) still knows every beta name: `mur beta
+/// enable` saves a known one without calling it enabled and names the Cargo feature it needs,
+/// `mur beta list` lists all of them as not built, and a command a missing feature owns is
+/// refused naming that feature, not parsed as an unknown subcommand or argument. Every one of
+/// those messages names the route to a build that has the features: the install one-liner and
+/// rebuilding without `--no-default-features`.
 #[cfg(not(any(
     feature = "beta-mur-new",
     feature = "beta-mur-deploy",
     feature = "beta-mur-topology"
 )))]
 #[test]
-fn the_default_build_names_every_beta_feature_and_the_build_it_needs() {
+fn a_build_without_beta_features_names_every_beta_feature_and_the_build_it_needs() {
     let refused = [
         (
             vec!["deploy", "run", "--host", "1.2.3.4"],
@@ -1709,11 +1713,9 @@ fn the_default_build_names_every_beta_feature_and_the_build_it_needs() {
             let out = scratch.run(args);
             out.assert_code(1);
             assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout);
-            assert!(
-                out.stderr.contains(cargo_feature),
-                "{args:?}: {}",
-                out.stderr
-            );
+            for wanted in [*cargo_feature, "install.murmur.rs", "--no-default-features"] {
+                assert!(out.stderr.contains(wanted), "{args:?}: {}", out.stderr);
+            }
             for clap_error in ["unrecognized subcommand", "unexpected argument"] {
                 assert!(!out.stderr.contains(clap_error), "{args:?}: {}", out.stderr);
             }
@@ -1735,12 +1737,14 @@ fn the_default_build_names_every_beta_feature_and_the_build_it_needs() {
     let said = format!("{}{}", enable.stdout, enable.stderr);
     assert!(!said.contains("enabled"), "{said}");
     assert!(said.contains("beta-mur-deploy"), "{said}");
+    assert!(said.contains("install.murmur.rs"), "{said}");
     let config = std::fs::read_to_string(scratch.config_path()).unwrap();
     assert!(config.contains("mur-deploy"), "{config}");
 
     let list = scratch.run(&["beta", "list"]);
     list.assert_code(0);
     assert!(!list.stdout.contains("enabled"), "{}", list.stdout);
+    assert!(list.stdout.contains("install.murmur.rs"), "{}", list.stdout);
     for name in ["mur-new", "mur-deploy", "mur-topology"] {
         let line = list
             .stdout

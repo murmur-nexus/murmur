@@ -10,13 +10,16 @@ the PR if the block is missing or malformed.
 
 ## Adding a beta feature
 
-When a new capability is not yet ready for all users, gate it behind a Cargo feature and a
-runtime flag. The full lifecycle:
+When a new capability is not ready for all users, gate it behind a Cargo feature and a runtime
+flag. The Cargo feature joins `beta-all`, which `murmur-cli`'s `default` enables, so the feature
+ships in every release build, `cargo install murmur-cli` and `cargo build`, refused until the user
+enables its flag. Only a `--no-default-features` build leaves it out. The full lifecycle:
 
 ```
 private branch / draft PR
        ↓
-Cargo feature: beta-<name>    ← compiled in, invisible by default
+Cargo feature: beta-<name>    ← in beta-all, so in every default and release build;
+                                hidden and refused until enabled
        ↓
 mur beta enable <name>        ← user opts into the public beta
        ↓
@@ -27,11 +30,12 @@ graduate: remove the table row and the #[cfg] guards
 
 ### Step 1 — Add a Cargo feature
 
-In `crates/murmur-cli/Cargo.toml`, add the feature and list it in `beta-all`:
+In `crates/murmur-cli/Cargo.toml`, add the feature and list it in `beta-all`. `default` enables
+`beta-all`, so the next release ships the feature behind its flag:
 
 ```toml
 [features]
-default = []
+default = ["beta-all"]
 beta = []
 beta-blueprint = ["beta"]   # ← add one line per new feature
 beta-all = ["beta-blueprint"]

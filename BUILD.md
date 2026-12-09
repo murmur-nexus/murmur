@@ -30,6 +30,9 @@ package provides `libseccomp.so`, which `mur` and `mur-roost` link against.
 | crates.io | `cargo install murmur-cli` and `cargo install mur-roost` | `~/.cargo/bin` |
 | A checkout of this repository | `cargo build --release -p murmur-cli -p mur-roost` | `target/release/` |
 
+Both include every beta feature, each refused until `mur beta enable <name>`; building with
+`--no-default-features` leaves them out.
+
 On Ubuntu 23.10 and later, each of these install paths needs an AppArmor profile:
 [Other install locations](https://docs.murmur.nexus/getting-started/install/#other-install-locations)
 names it and gives the steps.

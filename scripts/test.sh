@@ -4,9 +4,10 @@
 #
 # Why this exists rather than a bare `cargo test --workspace`:
 #
-#   * `topology_cmd`, `deploy_cmd` and the `mur new <task>` tests compile out entirely without their
-#     beta features, so a bare run silently skips them rather than reporting them. `beta-all` turns
-#     on every beta feature.
+#   * `beta-all` turns on every beta feature. `murmur-cli`'s default already includes it, so a bare
+#     build has them too; naming it keeps `topology_cmd`, `deploy_cmd` and the `mur new <task>`
+#     tests in the run, as in CI's `suite` job, should the default change. Only a
+#     `--no-default-features` build compiles them out.
 #
 #   * `race-windows` turns on the named race windows (crates/capsule-runtime/src/race.rs) that the
 #     tests which force a timing hold open. Without it those tests compile out and a fix for a race

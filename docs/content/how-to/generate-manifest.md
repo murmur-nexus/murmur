@@ -2,8 +2,9 @@
 
 !!! warning "Beta feature"
 
-    `mur new "<task description>"` is a beta feature: it exists only in a `mur` built with the
-    `beta-mur-new` feature, and runs only after `mur beta enable mur-new`. Behavior and flags may
+    `mur new "<task description>"` is a beta feature: it runs only after `mur beta enable mur-new`.
+    Every release after 0.14.0, `cargo install murmur-cli` and `cargo build` include it; a build
+    made with `--no-default-features` does not. Behavior and flags may
     change in future releases. To scaffold a formation instead, use
     [`mur new --roster`](../reference/cli.md#mur-new-roster), which is in every build.
 

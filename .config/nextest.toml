@@ -60,8 +60,8 @@ path = "junit.xml"
 store-success-output = true
 
 [profile.ci-default-build]
-# CI's `escape-conformance` job runs its test steps under this profile, the featureless
-# `murmur-cli` one among them. Inheriting `ci` keeps its retries and timeouts; its own name keeps
+# CI's `escape-conformance` job runs its test steps under this profile, and the `suite` job's
+# `--no-default-features` `new_roster` step does too. Inheriting `ci` keeps its retries and timeouts; its own name keeps
 # their JUnit report under target/nextest/ci-default-build/, so a full run's
 # target/nextest/ci/junit.xml in the same checkout survives.
 inherits = "ci"

@@ -75,11 +75,21 @@ pub fn closest_beta_feature(name: &str) -> &'static BetaFeature {
     })
 }
 
+/// The last release of `mur` built without beta features: every release after it includes all
+/// of them. Fixed rather than derived from `CARGO_PKG_VERSION`, which names this build, not the
+/// first release that shipped them.
+const LAST_RELEASE_WITHOUT_BETA: &str = "0.14.0";
+
 /// What a person needs to run `feature` when this build does not include it, as a clause that
-/// follows a semicolon or stands as a sentence.
+/// follows a semicolon or ends a sentence. A default build includes every beta feature, so the
+/// only builds without one are a `--no-default-features` build and a release up to
+/// [`LAST_RELEASE_WITHOUT_BETA`].
 pub fn build_route(feature: &BetaFeature) -> String {
     format!(
-        "it needs a mur built with the `{}` Cargo feature",
+        "this mur was built without its `{}` Cargo feature, which every default build includes: \
+         install a release after {LAST_RELEASE_WITHOUT_BETA} \
+         (`curl -fsSL https://install.murmur.rs | sh` or `cargo install murmur-cli`), \
+         or rebuild without `--no-default-features`",
         feature.cargo_feature
     )
 }
@@ -138,6 +148,28 @@ pub fn gated_command(args: &[OsString]) -> Option<(&str, &'static BetaFeature)> 
         .map(|feature| (command, feature))
 }
 
+/// Whether the invocation `args` can print the top-level command list or `mur new`'s help, the
+/// only output that hiding a disabled beta command changes: `args[1]` is absent, starts with `-`,
+/// is `help` or `new`, or names no subcommand of `cli` (a typo, answered with usage). Any other
+/// invocation parses the command tree unchanged, without reading the config for it.
+#[cfg(any(
+    feature = "beta-mur-new",
+    feature = "beta-mur-deploy",
+    feature = "beta-mur-topology"
+))]
+pub fn can_print_command_list(cli: &clap::Command, args: &[OsString]) -> bool {
+    let Some(first) = args.get(1) else {
+        return true;
+    };
+    let Some(first) = first.to_str() else {
+        return true;
+    };
+    first.starts_with('-')
+        || first == "help"
+        || first == "new"
+        || cli.find_subcommand(first).is_none()
+}
+
 #[cfg(test)]
 mod tests {
     /// The `[features]` table of `crates/murmur-cli/Cargo.toml` as `(name, enabled features)`,
@@ -190,6 +222,17 @@ mod tests {
             .filter(|name| name.starts_with("beta-") && *name != "beta-all")
             .collect();
         assert!(!beta.is_empty(), "no beta-* feature found in [features]");
+        let default = features
+            .iter()
+            .find(|(name, _)| name == "default")
+            .map(|(_, enabled)| enabled.clone())
+            .unwrap_or_default();
+        assert!(
+            default.iter().any(|name| name == "beta-all"),
+            "the default feature list in crates/murmur-cli/Cargo.toml does not enable beta-all \
+             (it is {default:?}); release builds and `cargo install murmur-cli` pass no features \
+             and take their beta features from default"
+        );
         for name in beta {
             assert!(
                 beta_all.contains(name),

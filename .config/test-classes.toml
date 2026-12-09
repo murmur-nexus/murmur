@@ -72,7 +72,7 @@ name = "beta-all"
 args = ["--workspace", "--features", "beta-all"]
 
 [[configuration]]
-# CI's featureless step. `new_roster`'s `the_default_build_has_only_the_roster_form` is compiled
-# only without `beta-mur-new`.
-name = "default"
-args = ["-p", "murmur-cli", "--test", "new_roster"]
+# CI's "Test a build without beta features" step. `murmur-cli`'s default holds every beta
+# feature; `new_roster`'s `a_build_without_beta_features_*` tests are compiled only without them.
+name = "no-default-features"
+args = ["-p", "murmur-cli", "--no-default-features", "--test", "new_roster"]

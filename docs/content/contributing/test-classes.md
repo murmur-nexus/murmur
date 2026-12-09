@@ -60,7 +60,7 @@ The list covers two configurations:
 | `config` | nextest arguments | Why |
 |---|---|---|
 | `beta-all` | `--workspace --features beta-all` | CI's suite run |
-| `default` | `-p murmur-cli --test new_roster` | CI's featureless step: `the_default_build_has_only_the_roster_form` is compiled only without `beta-mur-new` |
+| `no-default-features` | `-p murmur-cli --no-default-features --test new_roster` | CI's "Test a build without beta features" step: `murmur-cli`'s default holds every beta feature, and `new_roster`'s `a_build_without_beta_features_*` tests are compiled only without them |
 
 Ignored tests are listed too, with `ignored` set to `true`.
 
@@ -268,10 +268,10 @@ added, removed or reclassified since the list was written; CI does not fail on t
 `--live` recomputes it from nextest. The [counts table](#classes) on this page follows the list, so
 nothing on the page needs editing after `generate`.
 
-`generate`, `check` and `list --live` build the featureless `new_roster` binary, which replaces
-`target/debug/mur` with a build that has no beta features. Do not run them beside a test run that
-uses the same target directory: that run's capsule launches fail with `E-RUN-066`. The next build
-with `--features beta-all` puts the full `mur` back.
+`generate`, `check` and `list --live` build the `no-default-features` `new_roster` binary, which
+replaces `target/debug/mur` with a build that has no beta features. Do not run them beside a test
+run that uses the same target directory: that run's capsule launches fail with `E-RUN-066`. The
+next default build, `cargo build -p murmur-cli --bin mur`, puts the full `mur` back.
 
 | Exit code | `test-classes.py` and `e2e-coverage.py` |
 |---|---|
