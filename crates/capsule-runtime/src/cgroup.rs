@@ -2463,7 +2463,10 @@ fn delegated_base(declares_io_limit: bool) -> Result<PathBuf, CgroupError> {
     };
     let give_up = match declined.as_deref() {
         None => None,
-        Some(declined) => match base_decision(move_self_into_own_systemd_scope()) {
+        Some(declined) => match after_decline(
+            scope_route(launch_host_facts()),
+            move_self_into_own_systemd_scope,
+        ) {
             BaseDecision::Refuse(reason) => {
                 return Err(with_decline(CgroupError::from(reason), Some(declined)))
             }
@@ -2488,6 +2491,46 @@ fn delegated_base(declares_io_limit: bool) -> Result<PathBuf, CgroupError> {
         })?;
     *cached = Some(base.clone());
     Ok(base)
+}
+
+/// Where a launch that adopted nothing may still look for a scope of its own.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeRoute {
+    /// `mur`'s cgroup is a system unit ([`parent::in_system_unit`]), such as the service
+    /// `mur deploy run` starts it in. It stays in the unit: it is neither attached to
+    /// `cgroup.user_scope` nor asks a systemd user manager for a transient scope, either of which
+    /// would move it under `user@<uid>.service`, whose lifetime is a login's. A decline goes to the
+    /// probe of its own cgroup or to `E-RUN-012`.
+    StayInSystemUnit,
+    /// Any other cgroup: the persistent user scope and then a transient scope of the systemd user
+    /// manager may be asked for, as before.
+    MayAskUserManager,
+}
+
+/// The [`ScopeRoute`] for a launch whose host facts are `facts`, whatever the system manager
+/// answered about its unit.
+#[cfg(target_os = "linux")]
+fn scope_route(facts: &host_setup::HostFacts) -> ScopeRoute {
+    if parent::in_system_unit(&facts.parent) {
+        ScopeRoute::StayInSystemUnit
+    } else {
+        ScopeRoute::MayAskUserManager
+    }
+}
+
+/// [`delegated_base`]'s decision once nothing was adopted: in a system unit, probe the cgroup the
+/// process is in without calling `ask_for_scope`; elsewhere, [`base_decision`] on the transient
+/// scope `ask_for_scope` asks the systemd user manager for.
+#[cfg(target_os = "linux")]
+fn after_decline(
+    route: ScopeRoute,
+    ask_for_scope: impl FnOnce() -> &'static ScopeAttempt,
+) -> BaseDecision {
+    match route {
+        ScopeRoute::StayInSystemUnit => BaseDecision::Probe { give_up: None },
+        ScopeRoute::MayAskUserManager => base_decision(ask_for_scope()),
+    }
 }
 
 /// `error` with `declined`, the reason no delegated parent was adopted, appended to its message
@@ -2577,10 +2620,10 @@ fn adopt_delegated_parent(declares_io_limit: bool) -> &'static parent::ParentAdo
         .0
 }
 
-/// [`adopt_delegated_parent`]'s route: `adopt` first; only when it declines and `facts` hold a
-/// configured `cgroup.user_scope`, `join`. A joined unit becomes
-/// [`parent::ParentAdoption::Adopted`]; a unit that is not used leaves `adopt`'s decline as it was
-/// and comes back beside it as `(unit, why)`.
+/// [`adopt_delegated_parent`]'s route: `adopt` first; only when it declines, `facts` hold a
+/// configured `cgroup.user_scope` and the process is not in a system unit ([`scope_route`]), `join`.
+/// A joined unit becomes [`parent::ParentAdoption::Adopted`]; a unit that is not used leaves
+/// `adopt`'s decline as it was and comes back beside it as `(unit, why)`.
 #[cfg(target_os = "linux")]
 fn adopt_or_join(
     facts: &host_setup::HostFacts,
@@ -2590,6 +2633,7 @@ fn adopt_or_join(
     let adoption = adopt();
     if !matches!(adoption, parent::ParentAdoption::Declined(_))
         || facts.user_scope.setting.is_none()
+        || scope_route(facts) == ScopeRoute::StayInSystemUnit
     {
         return (adoption, None);
     }
@@ -5494,6 +5538,55 @@ mod tests {
                 Some(("murmur-x.scope".to_string(), "why".to_string()))
             )
         );
+    }
+
+    /// A `mur` in a system unit never asks a systemd user manager for a scope or joins
+    /// `cgroup.user_scope`, whether the system manager confirmed the unit or not; a login
+    /// session's `mur` still may.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mur_in_a_system_unit_never_asks_a_user_manager_for_a_scope() {
+        static NOT_CREATED: std::sync::OnceLock<ScopeAttempt> = std::sync::OnceLock::new();
+        let asked = || NOT_CREATED.get_or_init(|| ScopeAttempt::NotCreated("no bus".to_string()));
+        let in_unit = |answer: Option<unit_delegation::UnitAnswer>| {
+            let mut facts = route_facts(Some("capsules.service"));
+            facts.parent.unified_path = Some("/system.slice/mur-dep_x.service".to_string());
+            facts.parent.own_system_unit = answer;
+            facts
+        };
+        let confirmed = unit_delegation::UnitAnswer::Unit(unit_delegation::UnitFacts {
+            name: "mur-dep_x.service".to_string(),
+            control_group: Some("/system.slice/mur-dep_x.service".to_string()),
+            delegate: Some(true),
+            delegate_controllers: Some(vec!["cpu".into(), "memory".into(), "pids".into()]),
+        });
+        let declined = || parent::ParentAdoption::Declined("parent is the root cgroup".to_string());
+        for facts in [
+            in_unit(Some(confirmed)),
+            in_unit(Some(unit_delegation::UnitAnswer::NoUnit)),
+            in_unit(None),
+        ] {
+            assert_eq!(scope_route(&facts), ScopeRoute::StayInSystemUnit);
+            assert_eq!(
+                after_decline(scope_route(&facts), || panic!("asked the user manager")),
+                BaseDecision::Probe { give_up: None }
+            );
+            assert_eq!(
+                adopt_or_join(&facts, declined, |_| panic!("joined the user scope")),
+                (declined(), None)
+            );
+        }
+        let session = route_facts(None);
+        assert_eq!(scope_route(&session), ScopeRoute::MayAskUserManager);
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(
+            after_decline(scope_route(&session), || {
+                calls.set(calls.get() + 1);
+                asked()
+            }),
+            BaseDecision::Probe { give_up: None }
+        );
+        assert_eq!(calls.get(), 1, "a login session's mur asks for its scope");
     }
 
     #[cfg(target_os = "linux")]

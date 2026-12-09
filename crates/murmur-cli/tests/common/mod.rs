@@ -6,6 +6,7 @@
 #[path = "../../../capsule-runtime/src/a2a_conformance.rs"]
 pub mod a2a_conformance;
 pub mod attestation;
+pub mod deployer;
 pub mod door_capsule;
 pub mod formation;
 pub mod github_release;

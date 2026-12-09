@@ -20,6 +20,9 @@
 //! When `mur` sits directly in such a unit — `systemd-run --user --scope -p Delegate=yes mur …` —
 //! there is no parent to adopt, but its own cgroup is a delegated scope: [`decide_own_scope`]
 //! adopts it with no `mkdir` at all, and the base is found exactly as a joined transient scope is.
+//! The same holds for a system unit the systemd system manager confirms has `Delegate=yes`, such
+//! as the `mur-<deployment id>.service` `mur deploy run` starts `mur` in as root: there the owner
+//! test cannot show a boundary (root owns every cgroup), and the system manager's answer can.
 //!
 //! A launch never lists the parent on its way in: it creates its own name and never enters it.
 //! What launches leave behind is removed four ways:
@@ -40,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use super::unit_delegation::{self, Question, UnitAnswer};
+use super::unit_delegation::{self, Manager, Question, UnitAnswer};
 
 /// The controllers the parent must enable for its children and this process's cgroup must list,
 /// in the order a decline names the missing ones.
@@ -82,6 +85,9 @@ pub(super) struct ParentFacts {
     /// What the systemd user manager answered about this process's own cgroup; `None` when it was
     /// not asked ([`own_cgroup_to_ask`]).
     pub own_unit: Option<UnitAnswer>,
+    /// What the systemd system manager answered about this process's own cgroup; `None` when it
+    /// was not asked ([`own_cgroup_to_ask_system`]).
+    pub own_system_unit: Option<UnitAnswer>,
 }
 
 /// This process's own `cgroup.procs`: read at most once, and only when the own-scope check
@@ -137,7 +143,8 @@ pub(super) enum ParentAdoption {
     /// registered. The process is where it was.
     Adopted(PathBuf),
     /// No parent was adopted, but this process's own cgroup, at this absolute path, is a delegated
-    /// scope of this user's systemd user manager: the base is that cgroup, found by
+    /// scope of this user's systemd user manager, or a delegated unit of the systemd system
+    /// manager: the base is that cgroup, found by
     /// [`super::probe_delegation`]. Nothing was created and no exit hook is registered.
     OwnScope(PathBuf),
     /// Nothing was adopted, for this reason; the process is where it was.
@@ -343,7 +350,8 @@ pub(super) fn parent_confirmed_unit(
 /// Which check of [`decide_own_scope`] declined this process's own cgroup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OwnScopeCheck {
-    /// S1: not strictly below `user@<euid>.service`.
+    /// S1: not strictly below `user@<euid>.service`, and not a system unit
+    /// ([`unit_delegation::system_unit_candidate`]).
     NotInUserManager,
     /// S2: a `murmur-*` cgroup another launch created.
     MurmurName,
@@ -351,7 +359,8 @@ pub(super) enum OwnScopeCheck {
     NotOwned,
     /// S4: does not list every needed controller.
     Controllers,
-    /// S6: the systemd user manager does not confirm it, at this question.
+    /// S6: the systemd manager asked (the user manager, or the system manager for a system unit)
+    /// does not confirm it, at this question.
     NotConfirmed(Question),
     /// S5: holds processes other than this launch, or its `cgroup.procs` could not be read.
     Shared,
@@ -375,16 +384,36 @@ pub(super) fn own_cgroup_to_ask(facts: &ParentFacts) -> Option<String> {
     .then(|| unified_path.to_string())
 }
 
+/// This process's own cgroup's relative path when the systemd system manager is asked about it:
+/// it is a system unit ([`unit_delegation::system_unit_candidate`], which holds S2) and S3 passes.
+/// `None` otherwise, which is every login session, user manager and nested launch: a launch there
+/// asks the system manager nothing.
+pub(super) fn own_cgroup_to_ask_system(facts: &ParentFacts) -> Option<String> {
+    let unified_path = facts.unified_path.as_deref()?;
+    (unit_delegation::system_unit_candidate(unified_path) && facts.own_owner == Some(facts.euid))
+        .then(|| unified_path.to_string())
+}
+
+/// Whether this process's own cgroup is a system unit
+/// ([`unit_delegation::system_unit_candidate`]), whatever else is true of it: a launch there
+/// stays in the unit and never asks a systemd user manager for a scope.
+pub(super) fn in_system_unit(facts: &ParentFacts) -> bool {
+    facts
+        .unified_path
+        .as_deref()
+        .is_some_and(unit_delegation::system_unit_candidate)
+}
+
 /// This process's own cgroup as its delegated scope, or the reason it is not: the first of these
 /// checks that fails, in the order listed.
 ///
 /// | # | Check | Decline reason |
 /// |---|---|---|
-/// | S1 | the cgroup lies strictly below `user@<euid>.service` | `mur's cgroup is not in this user's systemd user manager` |
+/// | S1 | the cgroup lies strictly below `user@<euid>.service`, or is shaped as a system unit ([`unit_delegation::system_unit_shaped`]) | `mur's cgroup is not in this user's systemd user manager` |
 /// | S2 | its name does not start with `murmur-` | `mur's cgroup is one mur created for another launch` |
 /// | S3 | its directory is owned by the euid | `mur's cgroup is not owned by this uid` |
 /// | S4 | its `cgroup.controllers` lists the controllers | `mur's cgroup does not list <missing>` |
-/// | S6 | the systemd user manager confirms it ([`ParentFacts::own_unit`]) | `the systemd user manager does not confirm mur's cgroup: <question>` |
+/// | S6 | the systemd user manager confirms it ([`ParentFacts::own_unit`]); for a system unit, the systemd system manager ([`ParentFacts::own_system_unit`]) | `the systemd <user\|system> manager does not confirm mur's cgroup: <question>` |
 /// | S5 | its `cgroup.procs` lists no pid but `own_pid` and `companions` | `mur's cgroup holds processes other than this launch, so it cannot hand controllers to cgroups below it` |
 ///
 /// S6 is asked before S5, so a shared cgroup the user manager never delegated (a terminal's or
@@ -421,8 +450,11 @@ fn decide_own_scope_reading(
     read: impl FnOnce(&Path) -> Option<Vec<u32>>,
 ) -> Result<PathBuf, (OwnScopeCheck, String)> {
     let decline = |check: OwnScopeCheck, reason: String| Err((check, reason));
-    let unified_path = match facts.unified_path.as_deref() {
-        Some(path) if unit_delegation::below_user_manager(path, facts.euid) => path,
+    let (unified_path, manager) = match facts.unified_path.as_deref() {
+        Some(path) if unit_delegation::below_user_manager(path, facts.euid) => {
+            (path, Manager::User)
+        }
+        Some(path) if unit_delegation::system_unit_shaped(path) => (path, Manager::System),
         _ => {
             return decline(
                 OwnScopeCheck::NotInUserManager,
@@ -450,13 +482,20 @@ fn decide_own_scope_reading(
             format!("mur's cgroup does not list {}", not_listed.join(",")),
         );
     }
-    let answer = facts.own_unit.clone().unwrap_or(UnitAnswer::NoBus);
+    let answer = match manager {
+        Manager::User => facts.own_unit.clone(),
+        Manager::System => facts.own_system_unit.clone(),
+    }
+    .unwrap_or(UnitAnswer::NoBus);
     if let Err((question, text)) =
-        unit_delegation::confirms_with_question(&answer, unified_path, facts.euid, &wanted)
+        unit_delegation::confirms_by(manager, &answer, unified_path, facts.euid, &wanted)
     {
         return decline(
             OwnScopeCheck::NotConfirmed(question),
-            format!("the systemd user manager does not confirm mur's cgroup: {text}"),
+            format!(
+                "the systemd {} does not confirm mur's cgroup: {text}",
+                manager.name()
+            ),
         );
     }
     let procs_file = under_mount(&facts.mount, unified_path).join("cgroup.procs");
@@ -543,6 +582,7 @@ pub(super) fn read_parent_facts_from(
         own_procs: OwnProcs::default(),
         parent_unit: None,
         own_unit: None,
+        own_system_unit: None,
     };
     let Some(unified_path) = unified_path else {
         return facts;
@@ -890,6 +930,7 @@ mod tests {
             own_procs: OwnProcs::known(Some(vec![std::process::id()])),
             parent_unit: None,
             own_unit: None,
+            own_system_unit: None,
         }
     }
 
@@ -1465,6 +1506,132 @@ mod tests {
                 (check, reason.clone()),
                 "{reason}"
             );
+        }
+    }
+
+    const DEPLOY_UNIT: &str = "/system.slice/mur-dep_x.service";
+
+    /// Root's `mur` as `mur deploy run` starts it: the main process of a system service with
+    /// `Delegate=yes`, alone in it, and the system manager's answer about it.
+    fn mur_in_a_system_unit() -> ParentFacts {
+        ParentFacts {
+            unified_path: Some(DEPLOY_UNIT.to_string()),
+            euid: 0,
+            parent_owner: Some(0),
+            grandparent_owner: Some(0),
+            own_owner: Some(0),
+            own_system_unit: Some(delegated_unit(DEPLOY_UNIT)),
+            ..system_unit()
+        }
+    }
+
+    #[test]
+    fn mur_in_a_system_unit_is_adopted_only_when_the_system_manager_confirms_it() {
+        let facts = mur_in_a_system_unit();
+        assert_eq!(
+            decide(&facts, true),
+            Err(NOT_A_BOUNDARY.to_string()),
+            "root owns /system.slice and /, so no parent is a boundary"
+        );
+        assert_eq!(
+            own_cgroup_to_ask_system(&facts).as_deref(),
+            Some(DEPLOY_UNIT)
+        );
+        assert_eq!(own_cgroup_to_ask(&facts), None);
+        let adopted = PathBuf::from(format!("/sys/fs/cgroup{DEPLOY_UNIT}"));
+        assert_eq!(
+            decide_own_scope(&facts, true, std::process::id(), &[]),
+            Ok(adopted.clone())
+        );
+        assert_eq!(adopt(&facts, true, &[]), ParentAdoption::OwnScope(adopted));
+
+        let UnitAnswer::Unit(delegated) = delegated_unit(DEPLOY_UNIT) else {
+            unreachable!()
+        };
+        let answered = |answer: Option<UnitAnswer>| ParentFacts {
+            own_system_unit: answer,
+            ..mur_in_a_system_unit()
+        };
+        let pid = std::process::id();
+        for (facts, check) in [
+            (
+                answered(Some(UnitAnswer::Unit(unit_delegation::UnitFacts {
+                    delegate: Some(false),
+                    ..delegated.clone()
+                }))),
+                OwnScopeCheck::NotConfirmed(Question::NotDelegated),
+            ),
+            (
+                answered(Some(UnitAnswer::Unit(unit_delegation::UnitFacts {
+                    control_group: Some("/system.slice/other.service".to_string()),
+                    ..delegated.clone()
+                }))),
+                OwnScopeCheck::NotConfirmed(Question::NoUnit),
+            ),
+            (
+                answered(Some(UnitAnswer::Unit(unit_delegation::UnitFacts {
+                    delegate_controllers: Some(vec!["memory".to_string(), "pids".to_string()]),
+                    ..delegated.clone()
+                }))),
+                OwnScopeCheck::NotConfirmed(Question::Controllers),
+            ),
+            (
+                answered(Some(UnitAnswer::NotThisUsersManager(Some(1000)))),
+                OwnScopeCheck::NotConfirmed(Question::NotThisUsersManager),
+            ),
+            (
+                answered(Some(UnitAnswer::NoAnswer("timed out".to_string()))),
+                OwnScopeCheck::NotConfirmed(Question::NoAnswer),
+            ),
+            (answered(None), OwnScopeCheck::NotConfirmed(Question::NoBus)),
+            (
+                // The user manager's answer is never read for a system unit.
+                ParentFacts {
+                    own_unit: Some(delegated_unit(DEPLOY_UNIT)),
+                    ..answered(None)
+                },
+                OwnScopeCheck::NotConfirmed(Question::NoBus),
+            ),
+            (
+                ParentFacts {
+                    own_procs: OwnProcs::known(Some(vec![pid, 4242])),
+                    ..mur_in_a_system_unit()
+                },
+                OwnScopeCheck::Shared,
+            ),
+            (
+                ParentFacts {
+                    unified_path: Some("/system.slice/murmur-7-0.scope".to_string()),
+                    ..mur_in_a_system_unit()
+                },
+                OwnScopeCheck::MurmurName,
+            ),
+            (
+                ParentFacts {
+                    unified_path: Some("/user.slice/user-0.slice/session-3.scope".to_string()),
+                    ..mur_in_a_system_unit()
+                },
+                OwnScopeCheck::NotInUserManager,
+            ),
+        ] {
+            let path = facts.unified_path.clone();
+            assert_eq!(
+                decide_own_scope(&facts, true, pid, &[]).map_err(|(check, _)| check),
+                Err(check),
+                "{path:?} {:?}",
+                facts.own_system_unit
+            );
+        }
+        for not_a_candidate in [
+            "/system.slice/murmur-7-0.scope",
+            "/user.slice/user-0.slice/session-3.scope",
+            "/user.slice/user-0.slice/user@0.service/app.slice/mur-dep_x.service",
+        ] {
+            let facts = ParentFacts {
+                unified_path: Some(not_a_candidate.to_string()),
+                ..mur_in_a_system_unit()
+            };
+            assert_eq!(own_cgroup_to_ask_system(&facts), None, "{not_a_candidate}");
         }
     }
 

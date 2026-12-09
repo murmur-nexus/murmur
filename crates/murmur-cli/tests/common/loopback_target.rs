@@ -18,6 +18,21 @@
 //!   compare them with [`now_ns`].
 //! - `scp` copies the local source, never rewritten, to the rewritten remote path, honouring
 //!   `-r`, and appends `scp [-r] <remote path>` to `T/scp.log`.
+//!
+//! The target's system manager is this user's systemd user manager, behind two stand-ins first on
+//! the target's `PATH` (`T/noop-bin`):
+//!
+//! - `systemd-run` exits 97 when its arguments hold `--user` or `--scope` (a deploy asking for the
+//!   wrong manager), appends its argument list to `T/systemd-run.log` (each argument
+//!   NUL-terminated, one invocation per line), then runs the real `systemd-run` with `--user` and
+//!   `--setenv=PATH=<the target's PATH>` added, every `--uid=`/`--gid=` dropped and
+//!   `--setenv=HOME=…` replaced by `--setenv=HOME=T/root`.
+//! - `systemctl` runs the real `systemctl --user` with its arguments.
+//!
+//! Both export `XDG_RUNTIME_DIR` (this process's, or `/run/user/<uid>`), which the `ssh` shim's
+//! clean environment drops. [`LoopbackTarget::units`] lists the units started, and dropping the
+//! target stops each of them before it kills what is left. A test that starts a capsule through the
+//! stand-in calls [`skip_without_user_manager`] first.
 
 use std::{
     fs,
@@ -100,6 +115,81 @@ exec cp $recursive "$source" "$local"
 
 const NOOP: &str = "#!/bin/sh\nexit 0\n";
 
+const SYSTEMD_RUN: &str = r#"#!/bin/sh
+T=@T@
+for arg in "$@"; do
+  case "$arg" in
+    --user|--scope)
+      echo "systemd-run stand-in: the deploy asked for $arg; a deployed capsule is a system service" >&2
+      exit 97 ;;
+  esac
+done
+printf '%s\0' "$@" >> "$T/systemd-run.log"
+printf '\n' >> "$T/systemd-run.log"
+export XDG_RUNTIME_DIR=@XDG@
+first=1
+for arg in "$@"; do
+  if [ "$first" = 1 ]; then
+    set -- --user "--setenv=PATH=$T/noop-bin:@PATH@"
+    first=0
+  fi
+  case "$arg" in
+    --uid=*|--gid=*) ;;
+    --setenv=HOME=*) set -- "$@" "--setenv=HOME=$T/root" ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec @SYSTEMD_RUN@ "$@"
+"#;
+
+const SYSTEMCTL: &str = r#"#!/bin/sh
+export XDG_RUNTIME_DIR=@XDG@
+exec @SYSTEMCTL@ --user "$@"
+"#;
+
+/// This process's `XDG_RUNTIME_DIR`, or `/run/user/<uid>` without one.
+fn runtime_dir() -> String {
+    std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
+        // SAFETY: `getuid` takes no arguments and cannot fail.
+        format!("/run/user/{}", unsafe { libc::getuid() })
+    })
+}
+
+/// The absolute path of `program` on this process's `PATH`, or `program` itself when none is.
+fn on_path(program: &str) -> String {
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|dir| Path::new(dir).join(program))
+        .find(|candidate| candidate.is_file())
+        .map_or_else(|| program.to_string(), |path| path.display().to_string())
+}
+
+/// The real `systemctl --user`, with this process's runtime dir.
+fn user_systemctl() -> std::process::Command {
+    let mut command = std::process::Command::new(on_path("systemctl"));
+    command.env("XDG_RUNTIME_DIR", runtime_dir()).arg("--user");
+    command
+}
+
+/// Prints `[SKIP-HOST] <test>: no systemd user manager` and returns true when `systemctl --user`
+/// reaches no manager, which the loopback target's system-manager stand-in needs.
+pub fn skip_without_user_manager(test_name: &str) -> bool {
+    let state = user_systemctl()
+        .arg("is-system-running")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let reachable = matches!(
+        state.as_str(),
+        "running" | "degraded" | "starting" | "initializing" | "maintenance" | "stopping"
+    );
+    if !reachable {
+        eprintln!("[SKIP-HOST] {test_name}: no systemd user manager");
+    }
+    !reachable
+}
+
 /// Nanoseconds since the epoch on the clock the shims stamp with.
 pub fn now_ns() -> u128 {
     SystemTime::now()
@@ -139,6 +229,21 @@ impl LoopbackTarget {
         }
         let quoted = format!("'{}'", t.display());
         let host_path = std::env::var("PATH").unwrap_or_default();
+        let xdg = format!("'{}'", runtime_dir());
+        write_executable(
+            &t.join("noop-bin/systemd-run"),
+            &SYSTEMD_RUN
+                .replace("@T@", &quoted)
+                .replace("@XDG@", &xdg)
+                .replace("@PATH@", &host_path)
+                .replace("@SYSTEMD_RUN@", &format!("'{}'", on_path("systemd-run"))),
+        );
+        write_executable(
+            &t.join("noop-bin/systemctl"),
+            &SYSTEMCTL
+                .replace("@XDG@", &xdg)
+                .replace("@SYSTEMCTL@", &format!("'{}'", on_path("systemctl"))),
+        );
         write_executable(
             &t.join("shim/ssh"),
             &SSH.replace("@T@", &quoted).replace("@PATH@", &host_path),
@@ -228,8 +333,69 @@ impl LoopbackTarget {
             .unwrap()
     }
 
+    /// The argument list of every `systemd-run` the target was given, in order.
+    pub fn systemd_runs(&self) -> Vec<Vec<String>> {
+        fs::read(self.path().join("systemd-run.log"))
+            .unwrap_or_default()
+            .split(|&b| b == b'\n')
+            .filter(|record| !record.is_empty())
+            .map(|record| {
+                record
+                    .split(|&b| b == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The units the target's `systemd-run` was asked to start, by their `--unit=` names.
+    pub fn units(&self) -> Vec<String> {
+        self.systemd_runs()
+            .iter()
+            .flatten()
+            .filter_map(|arg| arg.strip_prefix("--unit="))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The value of `property` of `unit` in the user manager, as `systemctl show --value` prints it.
+    pub fn unit_property(&self, unit: &str, property: &str) -> String {
+        let output = user_systemctl()
+            .args(["show", "-p", property, "--value", unit])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// `unit`'s `MainPID`; 0 when it runs none.
+    pub fn main_pid(&self, unit: &str) -> u32 {
+        self.unit_property(unit, "MainPID").parse().unwrap_or(0)
+    }
+
+    /// `unit`'s `ControlGroup`, relative to the cgroup2 root; empty when it has none.
+    pub fn control_group(&self, unit: &str) -> String {
+        self.unit_property(unit, "ControlGroup")
+    }
+
+    /// Whether `unit` is active.
+    pub fn unit_active(&self, unit: &str) -> bool {
+        user_systemctl()
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Stops `unit` and waits for the stop.
+    pub fn stop_unit(&self, unit: &str) {
+        let _ = user_systemctl().args(["stop", unit]).output();
+    }
+
     /// Kills every process whose command line names `T`, and waits for them to go.
     pub fn stop_capsules(&self) {
+        for unit in self.units() {
+            self.stop_unit(&unit);
+        }
         let survivors = self.kill_all();
         assert!(
             survivors.is_empty(),
@@ -257,7 +423,7 @@ impl LoopbackTarget {
     }
 
     /// Live, non-zombie processes whose command line names `T`, other than this one.
-    fn processes(&self) -> Vec<i32> {
+    pub fn processes(&self) -> Vec<i32> {
         let needle = self.path().to_str().unwrap().as_bytes().to_vec();
         let own = std::process::id() as i32;
         fs::read_dir("/proc")
@@ -281,6 +447,9 @@ impl LoopbackTarget {
 impl Drop for LoopbackTarget {
     fn drop(&mut self) {
         // No assertion: a panic here while a failing test unwinds would abort the whole binary.
+        for unit in self.units() {
+            self.stop_unit(&unit);
+        }
         self.kill_all();
     }
 }

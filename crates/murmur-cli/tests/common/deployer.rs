@@ -1,0 +1,283 @@
+//! The deploying machine for `mur deploy run` tests against a
+//! [`LoopbackTarget`](super::loopback_target::LoopbackTarget): a `HOME` with `mur-deploy` enabled,
+//! an agent capsule whose anthropic driver reaches an in-test upstream, with one WASM tool and one
+//! skill, installed in its global store without precompiling.
+
+use std::{
+    fs,
+    io::Write,
+    net::TcpStream,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use assert_cmd::Command;
+use tempfile::TempDir;
+
+use super::{
+    loopback_target::{now_ns, LoopbackTarget},
+    recording_upstream::{RecordingUpstream, Reply},
+};
+
+// Installed from their `.mur.zip` files, so filed in the `local` scope.
+pub const DRIVER: &str = "local/murmur-driver-anthropic";
+pub const TOOL: &str = "local/echo-tool";
+pub const SKILL: &str = "local/echo-skill";
+pub const VERSION: &str = "0.1.0";
+pub const KEY: &str = "sk-loopback-deploy";
+pub const CEILING_ENV: &str = "MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES";
+
+const END_TURN: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+
+/// The deploying machine: a `HOME` with `mur-deploy` enabled and the capsule's three artifacts in
+/// its global store, installed without precompiling, and the capsule's project directory.
+pub struct Deployer {
+    pub home: TempDir,
+    pub project: TempDir,
+    pub manifest: PathBuf,
+    pub upstream: RecordingUpstream,
+    /// When each upstream request arrived, on the shims' clock.
+    arrivals: Arc<Mutex<Vec<u128>>>,
+}
+
+impl Default for Deployer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Deployer {
+    pub fn new() -> Self {
+        Self::with_manifest_lines("")
+    }
+
+    /// [`Self::new`] with `extra` appended to the capsule's manifest: whole YAML lines, each
+    /// ending in a newline, at the top level.
+    pub fn with_manifest_lines(extra: &str) -> Self {
+        let home = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let artifacts = TempDir::new().unwrap();
+        fs::create_dir_all(home.path().join(".murmur")).unwrap();
+        fs::write(
+            home.path().join(".murmur/config.yaml"),
+            "beta:\n  enabled:\n    - mur-deploy\n",
+        )
+        .unwrap();
+
+        let zips = [
+            super::create_driver_artifact(
+                artifacts.path(),
+                DRIVER,
+                VERSION,
+                &super::fixture_path("drivers/anthropic/driver/murmur-driver-anthropic.wasm"),
+            ),
+            super::create_tool_artifact(
+                artifacts.path(),
+                TOOL,
+                VERSION,
+                &super::fixture_path("run/components/echo-tool.wasm"),
+            ),
+            super::create_skill_artifact(artifacts.path(), SKILL, VERSION, "# echo\n"),
+        ];
+        for zip in &zips {
+            Command::cargo_bin("mur")
+                .unwrap()
+                .env("HOME", home.path())
+                .env_remove(CEILING_ENV)
+                .args(["install", "-g", "--no-precompile", zip.to_str().unwrap()])
+                .assert()
+                .success();
+        }
+        assert!(!home.path().join(".murmur/compiled").exists());
+
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&arrivals);
+        let upstream = RecordingUpstream::with_handler(move |_, _| {
+            recorded.lock().unwrap().push(now_ns());
+            Reply::json(END_TURN)
+        });
+
+        let manifest = project.path().join("murmur.yaml");
+        fs::write(
+            &manifest,
+            format!(
+                "name: deployed-capsule\nversion: 0.1.0\nartifacts:\n  - name: {DRIVER}\n    \
+                 version: {VERSION}\n    runtime: driver\n    gateway:\n      \
+                 endpoint: {}\n      api_key: ${{GATEWAY_TEST_KEY}}\n  - name: {TOOL}\n    \
+                 version: {VERSION}\n    runtime: tool\n  - name: {SKILL}\n    \
+                 version: {VERSION}\n    runtime: skill\ninference:\n  transport: http\n  \
+                 model: test-model\n  driver:\n    artifact: {DRIVER}\n{extra}",
+                upstream.endpoint
+            ),
+        )
+        .unwrap();
+
+        Self {
+            home,
+            project,
+            manifest,
+            upstream,
+            arrivals,
+        }
+    }
+
+    /// `mur deploy run` onto `target` with `mur_binary` as the target's `mur`, `extra` after the
+    /// fixed arguments, and `ceiling` as this machine's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES`.
+    /// Fails the test, quoting the capsule's stderr on the target, unless the deploy succeeds.
+    pub fn deploy(
+        &self,
+        target: &LoopbackTarget,
+        mur_binary: &Path,
+        extra: &[&str],
+        ceiling: Option<&str>,
+    ) -> Deployed {
+        let mut command = self.deploy_command(&target.path_env(), mur_binary, extra);
+        if let Some(ceiling) = ceiling {
+            command.env(CEILING_ENV, ceiling);
+        }
+        let started = Instant::now();
+        let output = command.output().unwrap();
+        let wall = started.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            output.status.success(),
+            "deploy failed ({}):\n{stderr}\ncapsule stderr:\n{}",
+            output.status,
+            capsule_stderr(target)
+        );
+        Deployed {
+            url: self.last_url(),
+            stderr,
+            wall,
+        }
+    }
+
+    /// The `mur deploy run` of [`Self::deploy`], with `path_env` as its `PATH`.
+    pub fn deploy_command(&self, path_env: &str, mur_binary: &Path, extra: &[&str]) -> Command {
+        let mut command = Command::cargo_bin("mur").unwrap();
+        command
+            .env("HOME", self.home.path())
+            .env("PATH", path_env)
+            .env_remove(CEILING_ENV)
+            .current_dir(self.project.path())
+            .timeout(Duration::from_secs(600))
+            .args(["deploy", "run", "--host", "127.0.0.1", "--mur-binary"])
+            .arg(mur_binary)
+            .args([
+                "--manifest",
+                self.manifest.to_str().unwrap(),
+                "--env",
+                &format!("GATEWAY_TEST_KEY={KEY}"),
+            ])
+            .args(extra);
+        command
+    }
+
+    /// The records `deployments.json` holds; none when it does not exist.
+    pub fn records(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(self.home.path().join(".murmur/deployments.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<serde_json::Value>>(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// The URL `deployments.json` records for the latest deploy.
+    pub fn last_url(&self) -> String {
+        self.records().last().expect("a deployment record")["url"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    pub fn arrivals(&self) -> Vec<u128> {
+        self.arrivals.lock().unwrap().clone()
+    }
+
+    /// Posts one task to the capsule at `url` and waits for the upstream request it causes, the
+    /// first after `seen` earlier ones. Returns when it arrived.
+    pub fn serve_one_task(&self, url: &str, seen: usize) -> u128 {
+        let address = url.trim_start_matches("http://").to_string();
+        std::thread::spawn(move || post_task(&address));
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            if let Some(&arrived) = self.arrivals().get(seen) {
+                assert_eq!(
+                    self.upstream.requests()[seen].header_values("x-api-key"),
+                    [KEY],
+                    "the capsule sent the key its `.env` gave it"
+                );
+                return arrived;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the upstream saw no request for the posted task"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+pub struct Deployed {
+    pub url: String,
+    pub stderr: String,
+    pub wall: Duration,
+}
+
+impl Deployed {
+    pub fn warnings(&self, code: &str) -> Vec<&str> {
+        let needle = format!("warning[{code}]");
+        self.stderr
+            .lines()
+            .filter(|line| line.contains(&needle))
+            .collect()
+    }
+}
+
+/// Every `capsule.stderr` under the target's deploy directories, concatenated.
+pub fn capsule_stderr(target: &LoopbackTarget) -> String {
+    let Ok(entries) = fs::read_dir(target.root()) else {
+        return String::new();
+    };
+    let mut stderr = String::new();
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("mur-") {
+            stderr.push_str(
+                &fs::read_to_string(entry.path().join("capsule.stderr")).unwrap_or_default(),
+            );
+        }
+    }
+    stderr
+}
+
+/// One JSON-RPC `SendMessage` to the capsule's door. The reply is not needed: the upstream
+/// request the task causes is what the tests wait on.
+pub fn post_task(address: &str) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "SendMessage",
+        "params": {"configuration": {"returnImmediately": true}, "message": {
+            "messageId": "msg-1",
+            "role": "ROLE_USER",
+            "parts": [{"text": "Say hello.", "mediaType": "text/plain"}]
+        }}
+    })
+    .to_string();
+    let Ok(mut stream) = TcpStream::connect(address) else {
+        return;
+    };
+    let _ = write!(
+        stream,
+        "POST / HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\nA2A-Version: 1.0\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = std::io::Read::read_to_end(&mut stream, &mut Vec::new());
+}
+
+/// The `mur` this test binary was built with.
+pub fn real_mur() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_mur"))
+}
