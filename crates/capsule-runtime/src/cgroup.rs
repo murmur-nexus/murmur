@@ -2621,9 +2621,9 @@ fn adopt_delegated_parent(declares_io_limit: bool) -> &'static parent::ParentAdo
 }
 
 /// [`adopt_delegated_parent`]'s route: `adopt` first; only when it declines, `facts` hold a
-/// configured `cgroup.user_scope` and the process is not in a system unit ([`scope_route`]), `join`. A joined unit becomes
-/// [`parent::ParentAdoption::Adopted`]; a unit that is not used leaves `adopt`'s decline as it was
-/// and comes back beside it as `(unit, why)`.
+/// configured `cgroup.user_scope` and the process is not in a system unit ([`scope_route`]), `join`.
+/// A joined unit becomes [`parent::ParentAdoption::Adopted`]; a unit that is not used leaves
+/// `adopt`'s decline as it was and comes back beside it as `(unit, why)`.
 #[cfg(target_os = "linux")]
 fn adopt_or_join(
     facts: &host_setup::HostFacts,
