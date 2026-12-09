@@ -35,6 +35,24 @@ const E_DEPLOY_006: &str = "E-DEPLOY-006";
 const E_DEPLOY_007: &str = "E-DEPLOY-007";
 /// The target has no systemd system manager to run the capsule as a service.
 const E_DEPLOY_008: &str = "E-DEPLOY-008";
+/// The login user is neither root nor allowed passwordless `sudo`, so deploy cannot install the
+/// capsule's system service.
+const E_DEPLOY_009: &str = "E-DEPLOY-009";
+
+// ─── reaching the target ─────────────────────────────────────────────────────
+
+/// How long deploy retries an SSH login that fails with an unreachable host or a key the server
+/// did not (yet) accept, before it gives up with `E-DEPLOY-003`.
+const SSH_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The line the SSH readiness probe's command prints; a login that does not print it last did not
+/// run deploy's command.
+const SSH_READY_MARKER: &str = "mur-ssh-ok";
+/// How many lines of what the server said a refused login quotes.
+const SERVER_TEXT_LINES: usize = 10;
+/// How many characters of each quoted server line a refused login keeps.
+const SERVER_LINE_CHARS: usize = 300;
+/// The prefix of every staging directory a deploy creates in the login user's home.
+const STAGING_PREFIX: &str = ".mur-deploy-";
 
 // ─── the capsule's service on the target ─────────────────────────────────────
 
@@ -74,7 +92,8 @@ pub(crate) enum DeployCommand {
         #[arg(long)]
         host: String,
 
-        /// SSH user on the target VM (default: root)
+        /// SSH login user on the target VM: root, or a user with passwordless sudo. AWS, GCP and
+        /// Azure Ubuntu images log in as ubuntu
         #[arg(long, default_value = "root")]
         ssh_user: String,
 
@@ -265,76 +284,241 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let second = *chunk.get(1).unwrap_or(&0);
-        let third = *chunk.get(2).unwrap_or(&0);
-        let bits = ((chunk[0] as u32) << 16) | ((second as u32) << 8) | third as u32;
-        let encode = |shift: u32| ALPHABET[((bits >> shift) & 63) as usize] as char;
-        output.extend([
-            encode(18),
-            encode(12),
-            if chunk.len() > 1 { encode(6) } else { '=' },
-            if chunk.len() > 2 { encode(0) } else { '=' },
-        ]);
-    }
-    output
-}
-
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-fn ssh_args_base(key_path: Option<&str>, user: &str, ip: &str) -> Vec<String> {
-    let mut args = vec![
-        "-o".into(),
-        "StrictHostKeyChecking=no".into(),
-        "-o".into(),
-        "UserKnownHostsFile=/dev/null".into(),
-        "-o".into(),
-        "LogLevel=ERROR".into(),
-        "-o".into(),
-        "ConnectTimeout=10".into(),
-    ];
+/// The `-o` options and key every `ssh` and `scp` deploy runs passes. `BatchMode=yes` means no
+/// command can stop at a password or passphrase prompt. `log_level` is `ERROR` for every command
+/// but the readiness probe, which runs at `INFO` so a pre-authentication `Banner` is shown.
+fn ssh_options(key_path: Option<&str>, log_level: &str) -> Vec<String> {
+    let log_level = format!("LogLevel={log_level}");
+    let mut args: Vec<String> = [
+        "StrictHostKeyChecking=no",
+        "UserKnownHostsFile=/dev/null",
+        log_level.as_str(),
+        "ConnectTimeout=10",
+        "BatchMode=yes",
+    ]
+    .iter()
+    .flat_map(|option| ["-o".to_string(), option.to_string()])
+    .collect();
     if let Some(key) = key_path {
         args.push("-i".into());
         args.push(key.to_string());
     }
+    args
+}
+
+fn ssh_args_base(key_path: Option<&str>, user: &str, ip: &str) -> Vec<String> {
+    let mut args = ssh_options(key_path, "ERROR");
     args.push(format!("{user}@{ip}"));
     args
 }
 
-fn wait_for_ssh(
-    ip: &str,
-    key_path: Option<&str>,
+/// The `ssh` arguments of the readiness probe: [`ssh_options`] at `LogLevel=INFO`, the login, and
+/// a command that prints [`SSH_READY_MARKER`].
+fn ssh_probe_args(key_path: Option<&str>, user: &str, ip: &str) -> Vec<String> {
+    let mut args = ssh_options(key_path, "INFO");
+    args.push(format!("{user}@{ip}"));
+    args.push(format!("echo {SSH_READY_MARKER}"));
+    args
+}
+
+/// One run of the SSH readiness probe: `ssh`'s exit status (`None` when a signal ended it), stdout
+/// and stderr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SshAttempt {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// What one [`SshAttempt`] says about the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshClass {
+    /// The login ran the probe's command.
+    Ready,
+    /// `ssh` could not connect, or failed in a way that names no refusal; retried until the bound.
+    Unreachable,
+    /// The server did not accept the key. Retried until the bound: a fresh VM can accept
+    /// connections before cloud-init has written the key.
+    KeyRefused,
+    /// The login ran but deploy's command did not (a forced `command=` in `authorized_keys`, a
+    /// `nologin` shell). Fails at once.
+    AccountRefusesCommands,
+}
+
+/// What `ssh` prints on stderr that a refused login never quotes: its own known-hosts notice.
+fn is_ssh_noise(line: &str) -> bool {
+    line.trim_start().starts_with("Warning: Permanently added ")
+}
+
+/// `text`'s lines without [`is_ssh_noise`] lines.
+fn without_ssh_noise(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.lines().filter(|line| !is_ssh_noise(line))
+}
+
+/// Sorts one readiness-probe attempt into its [`SshClass`].
+fn classify_ssh_attempt(attempt: &SshAttempt) -> SshClass {
+    let marker_last = attempt
+        .stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim() == SSH_READY_MARKER);
+    match attempt.status {
+        Some(0) if marker_last => SshClass::Ready,
+        // `ssh` itself failed: before the login, or at it.
+        Some(255) => {
+            let refused = without_ssh_noise(&attempt.stderr).any(|line| {
+                line.contains("Permission denied")
+                    || line.contains("Too many authentication failures")
+            });
+            if refused {
+                SshClass::KeyRefused
+            } else {
+                SshClass::Unreachable
+            }
+        }
+        None => SshClass::Unreachable,
+        // The login ran, and what it ran was not the probe's command.
+        Some(_) => SshClass::AccountRefusesCommands,
+    }
+}
+
+/// What the server said, as a refused login quotes it: the non-empty lines of stdout then stderr,
+/// without `ssh`'s known-hosts notice, at most [`SERVER_TEXT_LINES`] of them, each cut at a
+/// character boundary to [`SERVER_LINE_CHARS`] characters.
+fn server_text(attempt: &SshAttempt) -> Vec<String> {
+    attempt
+        .stdout
+        .lines()
+        .chain(without_ssh_noise(&attempt.stderr))
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .take(SERVER_TEXT_LINES)
+        .map(|line| line.chars().take(SERVER_LINE_CHARS).collect())
+        .collect()
+}
+
+/// The user a server's refusal asks for, from `as the user "<name>"` (an AWS image's root login
+/// prints `Please login as the user "ubuntu" rather than the user "root".`).
+fn user_the_server_names(lines: &[String]) -> Option<String> {
+    const ASKS: &str = "as the user \"";
+    lines.iter().find_map(|line| {
+        let rest = &line[line.find(ASKS)? + ASKS.len()..];
+        let name = &rest[..rest.find('"')?];
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        valid.then(|| name.to_string())
+    })
+}
+
+/// The `E-DEPLOY-003` message of a readiness probe that gave up on `class` after `attempt`, for
+/// `user` at `host`, `bound` being [`SSH_READY_TIMEOUT`]. It begins `host unreachable` or
+/// `login refused`.
+fn ssh_failure_message(
+    class: SshClass,
+    attempt: &SshAttempt,
     user: &str,
-    timeout: Duration,
+    host: &str,
+    bound: Duration,
+) -> String {
+    if matches!(class, SshClass::Unreachable | SshClass::Ready) {
+        let last = without_ssh_noise(&attempt.stderr)
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(|line| line.chars().take(SERVER_LINE_CHARS).collect::<String>())
+            .unwrap_or_else(|| "(ssh printed no error)".to_string());
+        return format!(
+            "host unreachable: no SSH connection to {host} on port 22 within {} s; the last ssh \
+             error was: {last}",
+            bound.as_secs()
+        );
+    }
+    let lines = server_text(attempt);
+    let what = if class == SshClass::KeyRefused {
+        format!(
+            "{host} did not accept the key for {user} within {} s",
+            bound.as_secs()
+        )
+    } else {
+        format!("{user}@{host} accepted the key but did not run deploy's command")
+    };
+    let mut message = format!("login refused: {what}; the server said:");
+    if lines.is_empty() {
+        message.push_str("\n    (nothing)");
+    }
+    for line in &lines {
+        message.push_str("\n    ");
+        message.push_str(line);
+    }
+    let suggested = user_the_server_names(&lines).unwrap_or_else(|| "<user>".to_string());
+    message.push_str(&format!(
+        "\n  log in as a user the server accepts: --ssh-user {suggested}"
+    ));
+    if class == SshClass::KeyRefused {
+        message.push_str(
+            "\n  mur deploy uses key authentication only (--ssh-key or the ssh agent) and never \
+             types a password or passphrase",
+        );
+    }
+    message
+}
+
+/// Runs the readiness probe through `attempt` until it is [`SshClass::Ready`], backing off
+/// through `sleep` from 2 s to 10 s. A login that refuses commands fails at once; an unreachable
+/// host or a refused key fails once `bound` has passed. Either failure is `E-DEPLOY-003` with
+/// [`ssh_failure_message`]'s text. An `Err` from `attempt` (no `ssh` to run) is returned as is.
+fn await_ssh(
+    user: &str,
+    host: &str,
+    bound: Duration,
+    mut attempt: impl FnMut() -> Result<SshAttempt, CliError>,
+    mut sleep: impl FnMut(Duration),
 ) -> Result<(), CliError> {
     let start = Instant::now();
     let mut delay = Duration::from_secs(2);
-
     loop {
-        let result = Command::new("ssh")
-            .args(ssh_args_base(key_path, user, ip))
-            .arg("true")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-
-        match result {
-            Ok(o) if o.status.success() => return Ok(()),
-            _ => {}
-        }
-
-        if start.elapsed() >= timeout {
+        let result = attempt()?;
+        let class = classify_ssh_attempt(&result);
+        let give_up = match class {
+            SshClass::Ready => return Ok(()),
+            SshClass::AccountRefusesCommands => true,
+            SshClass::Unreachable | SshClass::KeyRefused => start.elapsed() >= bound,
+        };
+        if give_up {
             return Err(CliError::new(
                 E_DEPLOY_003,
-                format!("SSH not available on {ip} after {}s", timeout.as_secs()),
+                ssh_failure_message(class, &result, user, host, bound),
             ));
         }
-        std::thread::sleep(delay);
+        sleep(delay);
         delay = (delay * 2).min(Duration::from_secs(10));
     }
+}
+
+/// Waits for `user` to be able to log in to `ip` and run a command, as [`await_ssh`] describes.
+fn wait_for_ssh(ip: &str, key_path: Option<&str>, user: &str) -> Result<(), CliError> {
+    await_ssh(
+        user,
+        ip,
+        SSH_READY_TIMEOUT,
+        || {
+            let output = Command::new("ssh")
+                .args(ssh_probe_args(key_path, user, ip))
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| CliError::new(E_IO_003, format!("ssh: {e}")))?;
+            Ok(SshAttempt {
+                status: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        },
+        std::thread::sleep,
+    )
 }
 
 fn ssh_exec(
@@ -343,14 +527,7 @@ fn ssh_exec(
     user: &str,
     command: &str,
 ) -> Result<String, CliError> {
-    let mut args = ssh_args_base(key_path, user, ip);
-    args.push(command.to_string());
-
-    let output = Command::new("ssh")
-        .args(&args)
-        .output()
-        .map_err(|e| CliError::new(E_IO_003, format!("ssh exec: {e}")))?;
-
+    let output = ssh_exec_output(ip, key_path, user, command)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CliError::new(
@@ -373,6 +550,7 @@ fn ssh_exec_output(
     args.push(command.to_string());
     Command::new("ssh")
         .args(&args)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| CliError::new(E_IO_003, format!("ssh exec: {e}")))
 }
@@ -385,20 +563,7 @@ fn scp_upload(
     remote: &str,
     recursive: bool,
 ) -> Result<(), CliError> {
-    let mut args = vec![
-        "-o".to_string(),
-        "StrictHostKeyChecking=no".to_string(),
-        "-o".to_string(),
-        "UserKnownHostsFile=/dev/null".to_string(),
-        "-o".to_string(),
-        "LogLevel=ERROR".to_string(),
-        "-o".to_string(),
-        "ConnectTimeout=10".to_string(),
-    ];
-    if let Some(key) = key_path {
-        args.push("-i".to_string());
-        args.push(key.to_string());
-    }
+    let mut args = ssh_options(key_path, "ERROR");
     if recursive {
         args.push("-r".to_string());
     }
@@ -407,6 +572,7 @@ fn scp_upload(
 
     let output = Command::new("scp")
         .args(&args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -423,6 +589,238 @@ fn scp_upload(
         ));
     }
     Ok(())
+}
+
+// ─── the login's privilege, and the target handle ────────────────────────────
+
+/// The command, run as the login user, that says how deploy can act as root on the target. Prints
+/// `root` when the user is root; else `sudo` when `sudo -n true` succeeds; else `refused` followed
+/// by `sudo`'s own output, or `no-sudo` when no `sudo` is on the `PATH`. Always exits 0.
+fn build_privilege_probe() -> String {
+    "if [ \"$(id -u)\" = 0 ]; then echo root; \
+     elif ! command -v sudo >/dev/null 2>&1; then echo no-sudo; \
+     elif out=$(sudo -n true 2>&1); then echo sudo; \
+     else printf 'refused %s\\n' \"$out\"; fi"
+        .to_string()
+}
+
+/// What [`build_privilege_probe`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Privilege {
+    /// The login user is root.
+    Root,
+    /// The login user may run commands as root through `sudo` without a password.
+    Sudo,
+    /// `sudo` refused; the text is its own answer, or what the probe printed instead of an answer.
+    Refused(String),
+    /// No `sudo` on the login user's `PATH`.
+    NoSudo,
+}
+
+/// [`Privilege`] from [`build_privilege_probe`]'s stdout: its last answer line, and for `refused`
+/// every line after it too. Output with no answer line is a refusal quoting that output.
+fn read_privilege_probe(stdout: &str) -> Privilege {
+    let lines: Vec<&str> = stdout.lines().collect();
+    let answer = lines.iter().rposition(|line| {
+        matches!(line.trim(), "root" | "sudo" | "no-sudo" | "refused")
+            || line.starts_with("refused ")
+    });
+    let Some(at) = answer else {
+        let printed = stdout.trim();
+        return Privilege::Refused(if printed.is_empty() {
+            "the privilege probe printed nothing".to_string()
+        } else {
+            format!("the privilege probe printed: {printed}")
+        });
+    };
+    match lines[at].trim() {
+        "root" => Privilege::Root,
+        "sudo" => Privilege::Sudo,
+        "no-sudo" => Privilege::NoSudo,
+        first => {
+            let mut text = first.strip_prefix("refused").unwrap_or(first).to_string();
+            for line in &lines[at + 1..] {
+                text.push('\n');
+                text.push_str(line);
+            }
+            Privilege::Refused(text.trim().to_string())
+        }
+    }
+}
+
+/// How a command that needs root runs on the target, given the login's [`Privilege`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Elevation {
+    /// The login user is root: commands run as given.
+    None,
+    /// Through `sudo -n -H -- sh -c '<command>'`: `-n` never prompts, `-H` gives the command
+    /// root's `HOME`.
+    Sudo,
+}
+
+impl Elevation {
+    /// `command` as it runs with this elevation.
+    fn apply(self, command: &str) -> String {
+        match self {
+            Elevation::None => command.to_string(),
+            Elevation::Sudo => format!("sudo -n -H -- sh -c {}", shell_quote(command)),
+        }
+    }
+
+    /// What a person types before a root command on the target: nothing, or `sudo `.
+    fn person_prefix(self) -> &'static str {
+        match self {
+            Elevation::None => "",
+            Elevation::Sudo => "sudo ",
+        }
+    }
+}
+
+/// `text` as one single-quoted POSIX shell word: each `'` becomes `'\''`.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The `E-DEPLOY-009` message for `user` at `host`: `sudo_answer` is what `sudo` said, `None` when
+/// the login has no `sudo`.
+fn privilege_refusal_message(user: &str, host: &str, sudo_answer: Option<&str>) -> String {
+    let what = match sudo_answer {
+        Some(answer) => format!(
+            "{user}@{host} is not root, and sudo will not run a command for it without a \
+             password; sudo answered: {answer}"
+        ),
+        None => format!("{user}@{host} is not root, and has no sudo on its PATH"),
+    };
+    format!(
+        "{what}\n  mur deploy installs a system service and needs root. Either log in as root \
+         with --ssh-user root, or give {user} passwordless sudo (for example the sudoers line \
+         `{user} ALL=(ALL) NOPASSWD:ALL`)\n  nothing was uploaded"
+    )
+}
+
+/// The target as deploy reaches it once the login's privilege is known: the host, key and login
+/// user every `ssh` and `scp` uses, and the [`Elevation`] of every command that touches the
+/// target's system.
+struct Target<'a> {
+    host: &'a str,
+    key: Option<&'a str>,
+    user: &'a str,
+    elevation: Elevation,
+}
+
+impl Target<'_> {
+    /// Runs `command` as root ([`Elevation::apply`]); a non-zero exit is `E-DEPLOY-003`.
+    fn exec(&self, command: &str) -> Result<String, CliError> {
+        ssh_exec(
+            self.host,
+            self.key,
+            self.user,
+            &self.elevation.apply(command),
+        )
+    }
+
+    /// Runs `command` as root, handing back its output whatever the status.
+    fn exec_output(&self, command: &str) -> Result<std::process::Output, CliError> {
+        ssh_exec_output(
+            self.host,
+            self.key,
+            self.user,
+            &self.elevation.apply(command),
+        )
+    }
+
+    /// Runs `command` as the login user; a non-zero exit is `E-DEPLOY-003`.
+    fn exec_as_login(&self, command: &str) -> Result<String, CliError> {
+        ssh_exec(self.host, self.key, self.user, command)
+    }
+
+    /// Copies `local` to `remote` as the login user.
+    fn upload(&self, local: &Path, remote: &str, recursive: bool) -> Result<(), CliError> {
+        scp_upload(
+            self.host,
+            self.key,
+            self.user,
+            &local.to_string_lossy(),
+            remote,
+            recursive,
+        )
+    }
+}
+
+// ─── the staging directory on the target ─────────────────────────────────────
+
+/// The command, run as the login user, that removes this user's own staging directories older
+/// than a day (a killed deploy leaves its own behind) and creates a fresh one, printing its path.
+/// `mktemp -d` creates it exclusively, mode `0700`, with a random name, in the user's home.
+fn build_staging_command() -> String {
+    format!(
+        "find \"$HOME\" -maxdepth 1 -name '{STAGING_PREFIX}*' -user \"$(id -un)\" -mmin +1440 \
+         -exec rm -rf {{}} + 2>/dev/null; mktemp -d \"$HOME/{STAGING_PREFIX}XXXXXXXXXX\""
+    )
+}
+
+/// The staging directory [`build_staging_command`] printed on its last line, or `None` when that
+/// line is not an absolute path to a `.mur-deploy-*` directory made only of characters every
+/// later command can carry unquoted.
+fn read_staging_command(stdout: &str) -> Option<String> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim();
+    let name = line.rsplit('/').next()?;
+    let plain = line
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    (line.starts_with('/') && name.starts_with(STAGING_PREFIX) && plain && !line.contains(".."))
+        .then(|| line.to_string())
+}
+
+/// The command, run as root, that places what the staging directory `staging` holds:
+///
+/// - `mur` is copied to `/usr/local/bin/.mur-<short id>.new`, made `0755` and renamed over
+///   [`REMOTE_MUR`] (atomic, and safe while an older capsule's `mur` runs); `/usr/local/bin` is
+///   created `0755` when missing;
+/// - `deploy/` is copied into `remote_deploy_dir`, and `.env`, when there is one, ends `0600`;
+/// - `artifacts/`, when there is one, is copied into the target's store.
+///
+/// `cp -R` preserves no ownership, so everything placed belongs to root.
+fn build_place_command(staging: &str, remote_deploy_dir: &str, short_id: &str) -> String {
+    let store = remote_store().root().display().to_string();
+    let new = format!("/usr/local/bin/.mur-{short_id}.new");
+    format!(
+        "set -e; mkdir -p -m 0755 /usr/local/bin; cp {staging}/mur {new}; chmod 0755 {new}; \
+         mv -f {new} {REMOTE_MUR}; mkdir -p {remote_deploy_dir}; \
+         cp -R {staging}/deploy/. {remote_deploy_dir}/; \
+         if [ -f {remote_deploy_dir}/.env ]; then chmod 0600 {remote_deploy_dir}/.env; fi; \
+         if [ -d {staging}/artifacts ]; then mkdir -p {store}; \
+         cp -R {staging}/artifacts/. {store}/; fi"
+    )
+}
+
+/// Removes the staging directory as the login user when dropped, unless disarmed: every failure
+/// after the directory was created leaves nothing of it behind.
+struct RemoteStagingGuard<'a> {
+    target: &'a Target<'a>,
+    path: String,
+    armed: bool,
+}
+
+impl RemoteStagingGuard<'_> {
+    /// Removes the directory now, once; a later drop does nothing.
+    fn remove(&mut self) -> Result<(), CliError> {
+        if std::mem::take(&mut self.armed) {
+            self.target
+                .exec_as_login(&format!("rm -rf {}", self.path))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RemoteStagingGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
 }
 
 // ─── artifact helpers ─────────────────────────────────────────────────────────
@@ -962,9 +1360,13 @@ pub(crate) fn deploy_unit_name(deployment_id: &str) -> String {
 /// The directory on the target a deployment's manifest, files, `.env` and capsule output live in:
 /// `/root/mur-<short id>`, the short id being the first six hex characters after `dep_`.
 pub(crate) fn remote_deploy_dir(deployment_id: &str) -> String {
+    format!("/root/mur-{}", deploy_short_id(deployment_id))
+}
+
+/// The first six hex characters after `dep_` of `deployment_id`.
+fn deploy_short_id(deployment_id: &str) -> String {
     let hex = deployment_id.strip_prefix("dep_").unwrap_or(deployment_id);
-    let short_id: String = hex.chars().take(6).collect();
-    format!("/root/mur-{short_id}")
+    hex.chars().take(6).collect()
 }
 
 /// The command that asks the target whether it runs a systemd system manager that can start the
@@ -1159,8 +1561,7 @@ fn not_up_message(
     unit: &str,
     stderr_lines: &[String],
     remote_deploy_dir: &str,
-    ssh_user: &str,
-    host: &str,
+    target: &Target<'_>,
 ) -> String {
     let mut message = format!(
         "{what}; the unit {unit} was stopped and no deployment was recorded\n  capsule stderr \
@@ -1176,7 +1577,10 @@ fn not_up_message(
         message.push_str(line);
     }
     message.push_str(&format!(
-        "\n  read the whole file: ssh {ssh_user}@{host} cat {remote_deploy_dir}/{CAPSULE_STDERR}"
+        "\n  read the whole file: ssh {}@{} {}cat {remote_deploy_dir}/{CAPSULE_STDERR}",
+        target.user,
+        target.host,
+        target.elevation.person_prefix()
     ));
     message
 }
@@ -1184,9 +1588,7 @@ fn not_up_message(
 /// Stops the capsule's unit on the target when dropped, unless disarmed: every failure after the
 /// start, however it returns, leaves no capsule running unrecorded.
 struct UnitGuard<'a> {
-    host: &'a str,
-    key: Option<&'a str>,
-    user: &'a str,
+    target: &'a Target<'a>,
     unit: String,
     armed: bool,
 }
@@ -1195,12 +1597,9 @@ impl UnitGuard<'_> {
     /// Stops the unit now, once; a later drop does nothing.
     fn stop(&mut self) {
         if std::mem::take(&mut self.armed) {
-            let _ = ssh_exec_output(
-                self.host,
-                self.key,
-                self.user,
-                &format!("systemctl stop {}", self.unit),
-            );
+            let _ = self
+                .target
+                .exec_output(&format!("systemctl stop {}", self.unit));
         }
     }
 }
@@ -1432,17 +1831,6 @@ pub(crate) fn run_deploy(
         None
     };
 
-    let ul_spinners: Vec<ProgressBar> = artifact_refs
-        .iter()
-        .map(|(name, version)| {
-            add_pending(
-                &multi,
-                &pending_l2,
-                format!("{} ↑ {name}@{version}", style("·").dim()),
-            )
-        })
-        .collect();
-
     // ─ Compile on the target ─────────────────────────────────────────────────
     let compile_pb: Option<ProgressBar> = if !no_precompile && n_arts > 0 {
         Some(add_pending(
@@ -1621,7 +2009,7 @@ pub(crate) fn run_deploy(
 
     // ── 3. Wait for SSH ───────────────────────────────────────────────────────
     activate_step(&ssh_pb, &spinner_style, "SSH  connecting...");
-    wait_for_ssh(host, key_ref, ssh_user, Duration::from_secs(30))?;
+    wait_for_ssh(host, key_ref, ssh_user)?;
     finish_step(
         &ssh_pb,
         &done_style,
@@ -1629,10 +2017,40 @@ pub(crate) fn run_deploy(
     );
     multi.remove(&ssh_pb); // collapse SSH once ready — next step appears in its place
 
-    // ── 3.1. The target must run systemd ──────────────────────────────────────
+    // ── 3.1. The login must be root or have passwordless sudo ─────────────────
+    // Asked as the login user, before anything is uploaded: deploy installs a system service.
+    let elevation = match read_privilege_probe(&ssh_exec(
+        host,
+        key_ref,
+        ssh_user,
+        &build_privilege_probe(),
+    )?) {
+        Privilege::Root => Elevation::None,
+        Privilege::Sudo => Elevation::Sudo,
+        Privilege::Refused(answer) => {
+            return Err(CliError::new(
+                E_DEPLOY_009,
+                privilege_refusal_message(ssh_user, host, Some(&answer)),
+            ))
+        }
+        Privilege::NoSudo => {
+            return Err(CliError::new(
+                E_DEPLOY_009,
+                privilege_refusal_message(ssh_user, host, None),
+            ))
+        }
+    };
+    let target = Target {
+        host,
+        key: key_ref,
+        user: ssh_user,
+        elevation,
+    };
+
+    // ── 3.2. The target must run systemd ──────────────────────────────────────
     // The capsule runs as a system service; a target without a system manager is refused before
     // anything is uploaded. An ssh failure here stops the deploy too (`E-DEPLOY-003`).
-    if !read_systemd_probe(&ssh_exec(host, key_ref, ssh_user, &build_systemd_probe())?) {
+    if !read_systemd_probe(&target.exec(&build_systemd_probe())?) {
         return Err(CliError::new(
             E_DEPLOY_008,
             format!(
@@ -1643,10 +2061,27 @@ pub(crate) fn run_deploy(
         ));
     }
 
+    // ── 3.3. A fresh staging directory in the login user's home ──────────────
+    // Every upload lands in it, as the login user; one root command then places it. From here on,
+    // any failure removes it.
+    let staging_output = target.exec_as_login(&build_staging_command())?;
+    let Some(remote_staging) = read_staging_command(&staging_output) else {
+        return Err(CliError::new(
+            E_DEPLOY_003,
+            format!(
+                "could not create a staging directory in {ssh_user}'s home on {host}; the target \
+                 printed: {}",
+                staging_output.trim()
+            ),
+        ));
+    };
+    let mut staging_guard = RemoteStagingGuard {
+        target: &target,
+        path: remote_staging.clone(),
+        armed: true,
+    };
+
     // ── 4. Upload mur binary ──────────────────────────────────────────────────
-    // Upload to /tmp first; then move into /usr/local/bin.
-    // Direct scp to /usr/local/bin/mur fails on some VPS with "dest open: Failure"
-    // because SFTP-mode scp has restricted access to system dirs even as root.
     let binary_size = std::fs::metadata(&local_mur_binary)
         .map(|m| m.len())
         .unwrap_or(0);
@@ -1674,19 +2109,7 @@ pub(crate) fn run_deploy(
         }
     });
 
-    let bin_result = (|| -> Result<(), CliError> {
-        scp_upload(
-            host,
-            key_ref,
-            ssh_user,
-            &local_mur_binary.to_string_lossy(),
-            "/tmp/mur-upload",
-            false,
-        )?;
-        ssh_exec(host, key_ref, ssh_user,
-            "mkdir -p /usr/local/bin && mv /tmp/mur-upload /usr/local/bin/mur && chmod +x /usr/local/bin/mur")?;
-        Ok(())
-    })();
+    let bin_result = target.upload(&local_mur_binary, &format!("{remote_staging}/mur"), false);
 
     bin_running.store(false, Ordering::Relaxed);
     let _ = bin_ticker.join();
@@ -1714,15 +2137,11 @@ pub(crate) fn run_deploy(
         }
     }
 
-    // ── 5. Upload capsule manifest and workdir ────────────────────────────────
+    // ── 5. Upload the capsule's files ─────────────────────────────────────────
+    // Assembled here as `deploy/`: the manifest, the files it references and the `.env`, which is
+    // written owner-only and travels as a file, never on a command line. The workdir follows into
+    // `deploy/workdir`.
     let remote_deploy_dir = remote_deploy_dir(&deployment_id);
-    ssh_exec(
-        host,
-        key_ref,
-        ssh_user,
-        &format!("mkdir -p {remote_deploy_dir}"),
-    )?;
-
     let manifest_filename = manifest_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1735,35 +2154,36 @@ pub(crate) fn run_deploy(
         format!("↑ {manifest_filename}  uploading..."),
     );
 
-    scp_upload(
-        host,
-        key_ref,
-        ssh_user,
-        &manifest_path.to_string_lossy(),
-        &remote_manifest,
-        false,
-    )?;
-
+    let local_deploy = staging_dir.join("deploy");
+    let staging_error = |what: &dyn std::fmt::Display, e: std::io::Error| {
+        CliError::new(E_IO_003, format!("staging {what}: {e}"))
+    };
+    std::fs::create_dir_all(&local_deploy)
+        .map_err(|e| staging_error(&local_deploy.display(), e))?;
+    std::fs::copy(&manifest_path, local_deploy.join(manifest_filename))
+        .map_err(|e| staging_error(&manifest_path.display(), e))?;
     for (local_path, remote_name) in &manifest_files {
-        scp_upload(
-            host,
-            key_ref,
-            ssh_user,
-            &local_path.to_string_lossy(),
-            &format!("{remote_deploy_dir}/{remote_name}"),
-            false,
-        )?;
+        std::fs::copy(local_path, local_deploy.join(remote_name))
+            .map_err(|e| staging_error(&local_path.display(), e))?;
     }
-
+    if !parsed_env.is_empty() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let env_file_content = parsed_env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect::<String>();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(local_deploy.join(".env"))
+            .and_then(|mut file| file.write_all(env_file_content.as_bytes()))
+            .map_err(|e| staging_error(&".env", e))?;
+    }
+    target.upload(&local_deploy, &format!("{remote_staging}/deploy"), true)?;
     if let Some(wd) = workdir_arg {
-        scp_upload(
-            host,
-            key_ref,
-            ssh_user,
-            &wd.to_string_lossy(),
-            &format!("{remote_deploy_dir}/workdir"),
-            true,
-        )?;
+        target.upload(wd, &format!("{remote_staging}/deploy/workdir"), true)?;
     }
 
     let mut capsule_file_names: Vec<String> = vec![manifest_filename.to_string()];
@@ -1780,9 +2200,9 @@ pub(crate) fn run_deploy(
         ),
     );
 
-    // ── 6. Upload pre-staged artifacts (parallel) ─────────────────────────────
-    // Level-1 header activates; level-2 upload spinners run in parallel; collapse
-    // the level-2 bars when all uploads finish, leaving only the header summary.
+    // ── 6. Upload pre-staged artifacts ────────────────────────────────────────
+    // Written here as `artifacts/`, laid out as a store, so each file's staged and placed paths
+    // come from the same builders, and uploaded in one recursive copy.
     if !staged.is_empty() {
         if let Some(ref pb) = ul_header_pb {
             activate_step(
@@ -1791,139 +2211,30 @@ pub(crate) fn run_deploy(
                 format!("↑ {} artifact{}", staged.len(), s(staged.len())),
             );
         }
-
-        // Write all staging files to disk first (fast, sequential).
-        // The staging directory is laid out as a store, so each file's local and remote paths
-        // come from the same builders.
-        let staging_store = LocalRegistry::new(&staging_dir);
+        let local_artifacts = staging_dir.join("artifacts");
+        let staging_store = LocalRegistry::new(&local_artifacts);
         for artifact in &staged {
             let staged_zip = artifact.payload_path_in(&staging_store);
             if let Some(parent) = staged_zip.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    CliError::new(E_IO_003, format!("staging {}: {e}", artifact.name))
-                })?;
+                std::fs::create_dir_all(parent).map_err(|e| staging_error(&artifact.name, e))?;
             }
             std::fs::write(&staged_zip, &artifact.bytes)
-                .map_err(|e| CliError::new(E_IO_003, format!("staging {}: {e}", artifact.name)))?;
+                .map_err(|e| staging_error(&artifact.name, e))?;
             std::fs::write(
                 artifact.sha256_path_in(&staging_store),
                 artifact.sha256.as_bytes(),
             )
-            .map_err(|e| {
-                CliError::new(E_IO_003, format!("staging sha256 {}: {e}", artifact.name))
-            })?;
+            .map_err(|e| staging_error(&format!("sha256 {}", artifact.name), e))?;
         }
-
-        // Parallel scp uploads — each artifact drives its own level-2 progress bar.
-        // scp is a subprocess so we can't stream bytes; a background ticker fills
-        // the bar 0→85% while scp runs, then jumps to 100% on completion.
-        // Returns Ok(bytes_uploaded) on success for the group summary.
-        let ul_raw: Vec<Result<u64, CliError>> = staged
-            .par_iter()
-            .enumerate()
-            .map(|(i, artifact)| -> Result<u64, CliError> {
-                let pb = &ul_spinners[i];
-                let size = artifact.bytes.len() as u64;
-
-                // Set up determinate bar (same template as downloads).
-                pb.set_style(download_l2.clone());
-                pb.set_length(size);
-                pb.set_message(format!("↑ {}@{}", artifact.name, artifact.version));
-                pb.enable_steady_tick(Duration::from_millis(80));
-
-                // Fake ticker: fills 0 → 85% of file size over ~10s.
-                let running = Arc::new(AtomicBool::new(true));
-                let running2 = running.clone();
-                let pb_tick = pb.clone();
-                let ticker = std::thread::spawn(move || {
-                    let target = (size as f64 * 0.85) as u64;
-                    let chunk = (target / 50).max(1024); // ~50 ticks × 200ms = 10s to reach target
-                    loop {
-                        std::thread::sleep(Duration::from_millis(200));
-                        if !running2.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let pos = pb_tick.position();
-                        if pos < target {
-                            pb_tick.set_position((pos + chunk).min(target));
-                        }
-                    }
-                });
-
-                let result = (|| {
-                    let staging_store = LocalRegistry::new(&staging_dir);
-                    let remote_store = remote_store();
-                    let remote_zip = artifact.payload_path_in(&remote_store);
-                    let remote_dir = remote_zip
-                        .parent()
-                        .map(|dir| dir.display().to_string())
-                        .unwrap_or_default();
-                    ssh_exec(host, key_ref, ssh_user, &format!("mkdir -p {remote_dir}"))?;
-                    scp_upload(
-                        host,
-                        key_ref,
-                        ssh_user,
-                        &artifact.payload_path_in(&staging_store).to_string_lossy(),
-                        &remote_zip.to_string_lossy(),
-                        false,
-                    )?;
-                    scp_upload(
-                        host,
-                        key_ref,
-                        ssh_user,
-                        &artifact.sha256_path_in(&staging_store).to_string_lossy(),
-                        &artifact.sha256_path_in(&remote_store).to_string_lossy(),
-                        false,
-                    )?;
-                    Ok(())
-                })();
-
-                // Stop ticker (waits at most one 200ms sleep cycle).
-                running.store(false, Ordering::Relaxed);
-                let _ = ticker.join();
-
-                match result {
-                    Ok(()) => {
-                        pb.set_position(size); // fill bar to 100%
-                        finish_step(
-                            pb,
-                            &done_l2,
-                            format!(
-                                "{} ↑ {}@{}  {}",
-                                style("✓").green().bold(),
-                                artifact.name,
-                                artifact.version,
-                                format_bytes(size)
-                            ),
-                        );
-                        Ok(size)
-                    }
-                    Err(e) => {
-                        abandon_step(
-                            pb,
-                            &done_l2,
-                            format!(
-                                "{} ↑ {}@{}  failed",
-                                style("✗").red().bold(),
-                                artifact.name,
-                                artifact.version
-                            ),
-                        );
-                        Err(e)
-                    }
-                }
-            })
-            .collect();
-
-        // Collapse level-2 upload bars regardless of success/failure.
-        for pb in &ul_spinners {
-            multi.remove(pb);
-        }
-
-        match ul_raw.into_iter().collect::<Result<Vec<u64>, _>>() {
-            Ok(sizes) => {
-                if let Some(ref pb) = ul_header_pb {
-                    let total: u64 = sizes.iter().sum();
+        let result = target.upload(
+            &local_artifacts,
+            &format!("{remote_staging}/artifacts"),
+            true,
+        );
+        if let Some(ref pb) = ul_header_pb {
+            match &result {
+                Ok(()) => {
+                    let total: u64 = staged.iter().map(|a| a.bytes.len() as u64).sum();
                     finish_step(
                         pb,
                         &done_style,
@@ -1936,35 +2247,26 @@ pub(crate) fn run_deploy(
                         ),
                     );
                 }
-            }
-            Err(e) => {
-                if let Some(ref pb) = ul_header_pb {
-                    abandon_step(
-                        pb,
-                        &done_style,
-                        format!("{} ↑ artifacts  upload failed", style("✗").red().bold()),
-                    );
-                }
-                return Err(e);
+                Err(_) => abandon_step(
+                    pb,
+                    &done_style,
+                    format!("{} ↑ artifacts  upload failed", style("✗").red().bold()),
+                ),
             }
         }
+        result?;
     }
 
-    // ── 7. Write .env file to VM ──────────────────────────────────────────────
-    if !parsed_env.is_empty() {
-        let env_file_content = parsed_env
-            .iter()
-            .map(|(k, v)| format!("{k}={v}\n"))
-            .collect::<String>();
-        let encoded = base64_encode(env_file_content.as_bytes());
-        let cmd = format!(
-            "printf '%s' '{encoded}' | base64 -d > {remote_deploy_dir}/.env && chmod 600 {remote_deploy_dir}/.env"
-        );
-        ssh_exec(host, key_ref, ssh_user, &cmd)?;
-    }
+    // ── 7. Place the uploads as root, then remove the staging directory ───────
+    target.exec(&build_place_command(
+        &remote_staging,
+        &remote_deploy_dir,
+        &deploy_short_id(&deployment_id),
+    ))?;
+    staging_guard.remove()?;
 
     // ── 7.1. Compile the uploaded artifacts on the target ─────────────────────
-    // After the `.env` and under its prefix, so the forms are keyed under the ceiling the capsule
+    // After the `.env` is placed and under its prefix, so the forms are keyed under the ceiling the capsule
     // launches with. Nothing here fails the deploy: a form the target did not store is compiled
     // on the capsule's first launch.
     if let Some(ref pb) = compile_pb {
@@ -1976,7 +2278,7 @@ pub(crate) fn run_deploy(
         let remote_zips: Vec<String> = staged.iter().map(remote_payload_path).collect();
         let command = build_precompile_command(&remote_deploy_dir, &remote_zips);
         let compile_start = Instant::now();
-        let (report, stderr) = match ssh_exec_output(host, key_ref, ssh_user, &command) {
+        let (report, stderr) = match target.exec_output(&command) {
             Ok(output) => (
                 read_precompile_report(&String::from_utf8_lossy(&output.stdout)),
                 String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -2040,12 +2342,8 @@ pub(crate) fn run_deploy(
     // Fail closed: the probe always exits 0 on the target, so a non-zero status is ssh itself
     // failing, and it stops the deploy here. Reading it as `refused` would start a `mur` that
     // knows the flag without it, unconfined if the target's global config says so.
-    let accepts_contained_launch = read_contained_launch_probe(&ssh_exec(
-        host,
-        key_ref,
-        ssh_user,
-        &build_contained_launch_probe(REMOTE_MUR),
-    )?);
+    let accepts_contained_launch =
+        read_contained_launch_probe(&target.exec(&build_contained_launch_probe(REMOTE_MUR))?);
     let unit = deploy_unit_name(&deployment_id);
     let start_command = build_start_command(
         &remote_deploy_dir,
@@ -2055,24 +2353,18 @@ pub(crate) fn run_deploy(
     );
     // Armed before the start: from here on, any failure stops the unit.
     let mut unit_guard = UnitGuard {
-        host,
-        key: key_ref,
-        user: ssh_user,
+        target: &target,
         unit: unit.clone(),
         armed: true,
     };
-    ssh_exec(host, key_ref, ssh_user, &start_command)?;
+    target.exec(&start_command)?;
 
     let not_up = |guard: &mut UnitGuard<'_>, code: &'static str, what: String| -> CliError {
         guard.stop();
-        let tail = ssh_exec_output(
-            host,
-            key_ref,
-            ssh_user,
-            &build_stderr_tail(&remote_deploy_dir),
-        )
-        .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
-        .unwrap_or_default();
+        let tail = target
+            .exec_output(&build_stderr_tail(&remote_deploy_dir))
+            .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
+            .unwrap_or_default();
         abandon_step(
             &start_pb,
             &done_style,
@@ -2080,7 +2372,7 @@ pub(crate) fn run_deploy(
         );
         CliError::new(
             code,
-            not_up_message(&what, &unit, &tail, &remote_deploy_dir, ssh_user, host),
+            not_up_message(&what, &unit, &tail, &remote_deploy_dir, &target),
         )
     };
 
@@ -2090,14 +2382,10 @@ pub(crate) fn run_deploy(
         "→ waiting for the capsule's startup line...",
     );
     let startup = read_startup_wait(
-        &ssh_exec_output(
-            host,
-            key_ref,
-            ssh_user,
-            &build_startup_wait(&remote_deploy_dir, &unit),
-        )
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default(),
+        &target
+            .exec_output(&build_startup_wait(&remote_deploy_dir, &unit))
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default(),
     );
     let json_line = match startup {
         StartupWait::Line(line) => line,
@@ -2157,7 +2445,8 @@ pub(crate) fn run_deploy(
         &spinner_style,
         format!("→ capsule settling  {} s...", SETTLE.as_secs()),
     );
-    let settled = ssh_exec_output(host, key_ref, ssh_user, &build_settle_check(&unit))
+    let settled = target
+        .exec_output(&build_settle_check(&unit))
         .map(|output| read_settle_check(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or(false);
     if !settled {
@@ -2172,7 +2461,8 @@ pub(crate) fn run_deploy(
         &spinner_style,
         format!("→ probing the door  port {port}..."),
     );
-    let answered = ssh_exec_output(host, key_ref, ssh_user, &build_door_probe(&port))
+    let answered = target
+        .exec_output(&build_door_probe(&port))
         .map(|output| read_door_probe(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or(false);
     if !answered {
@@ -2188,7 +2478,7 @@ pub(crate) fn run_deploy(
     // to that loopback address. route_localnet is required for DNAT to loopback to work.
     // ufw allow opens the port in the kernel firewall.
     // All three commands are silent/non-fatal — if a mechanism isn't available the others still apply.
-    let _ = ssh_exec(host, key_ref, ssh_user, &format!(
+    let _ = target.exec(&format!(
         "sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1; \
          iptables -t nat -A PREROUTING -p tcp --dport {port} -j DNAT --to-destination 127.0.0.1:{port} >/dev/null 2>&1; \
          ufw allow {port}/tcp >/dev/null 2>&1; \
@@ -2207,7 +2497,14 @@ pub(crate) fn run_deploy(
     );
     // The port is on the network now, whatever the capsule bound: say who may call it.
     multi.suspend(|| {
-        for line in door_lines(&runtime_manifest, &start_info, &public_url, ssh_user, host) {
+        for line in door_lines(
+            &runtime_manifest,
+            &start_info,
+            &public_url,
+            ssh_user,
+            host,
+            elevation,
+        ) {
             match line {
                 DoorLine::Warning(warning) => capsule_runtime::report_eprintln!("{warning}"),
                 DoorLine::TokenHint(hint) => capsule_runtime::report_println!("{hint}"),
@@ -2227,6 +2524,7 @@ pub(crate) fn run_deploy(
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         started_at: Utc::now().to_rfc3339(),
         status: "running".to_string(),
+        ssh_user: ssh_user.to_string(),
     };
     append_deployment(record)?;
     // Recorded: the capsule stays up now, whatever happens to this process.
@@ -2302,7 +2600,8 @@ enum DoorLine {
 /// A manifest without `network.authentication` is `W-SEC-032`, since deploy publishes the
 /// loopback-bound port through DNAT and no bind check ever sees it exposed. An authenticated one
 /// is one line naming the `ssh … mur token` command that reads a token from the session's running
-/// record on the target: no token leaves the target. The session id comes off the remote readiness
+/// record on the target: no token leaves the target. The record lives under root's `HOME`, so a
+/// sudo login's command runs `mur` through `sudo -H`. The session id comes off the remote readiness
 /// line; without one the command names none, which `mur token` reads as `@1`.
 fn door_lines(
     manifest: &RuntimeManifest,
@@ -2310,6 +2609,7 @@ fn door_lines(
     public_url: &str,
     ssh_user: &str,
     host: &str,
+    elevation: Elevation,
 ) -> Vec<DoorLine> {
     if let Some(warning) = capsule_runtime::public_door_warning(
         manifest,
@@ -2317,7 +2617,11 @@ fn door_lines(
     ) {
         return vec![DoorLine::Warning(warning)];
     }
-    let mut command = format!("ssh {ssh_user}@{host} /usr/local/bin/mur token");
+    let sudo = match elevation {
+        Elevation::None => "",
+        Elevation::Sudo => "sudo -H ",
+    };
+    let mut command = format!("ssh {ssh_user}@{host} {sudo}{REMOTE_MUR} token");
     if let Some(session_id) = start_info
         .get("session_id")
         .and_then(serde_json::Value::as_str)
@@ -2339,20 +2643,6 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-
-    #[test]
-    fn base64_encode_matches_rfc_4648_vectors() {
-        for (plain, encoded) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64_encode(plain.as_bytes()), encoded);
-        }
-    }
 
     // ─── build_start_command ──────────────────────────────────────────────────
 
@@ -2404,6 +2694,14 @@ mod tests {
                     --workdir /root/mur-abc123 --json";
         assert_eq!(start(true), format!("{head} --contained-launch'"));
         assert_eq!(start(false), format!("{head}'"));
+        // A root login sends it as built; a sudo login wraps it whole, its single quotes escaped.
+        assert_eq!(Elevation::None.apply(&start(true)), start(true));
+        let esc = r"'\''";
+        let elevated_head = head.replace('\'', esc);
+        assert_eq!(
+            Elevation::Sudo.apply(&start(true)),
+            format!("sudo -n -H -- sh -c '{elevated_head} --contained-launch{esc}'")
+        );
         for script in [start(true), start(false)] {
             for word in ["--user", "--scope", "nohup", "$"] {
                 assert!(!script.contains(word), "{word} in {script}");
@@ -3176,6 +3474,362 @@ mod tests {
         ));
     }
 
+    // ─── the SSH readiness probe ─────────────────────────────────────────────
+
+    fn attempt(status: Option<i32>, stdout: &str, stderr: &str) -> SshAttempt {
+        SshAttempt {
+            status,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    const AWS_ROOT: &str = "Please login as the user \"ubuntu\" rather than the user \"root\".";
+    const KNOWN_HOSTS: &str =
+        "Warning: Permanently added '203.0.113.9' (ED25519) to the list of known hosts.";
+
+    /// Every attempt, taken from real `ssh` output, lands in its class; each failure's message
+    /// leads with `host unreachable` or `login refused`, quotes the server without ssh's own
+    /// known-hosts notice, and names the `--ssh-user` to try.
+    #[test]
+    fn every_ssh_attempt_is_classified() {
+        let long_line = "é".repeat(2000);
+        let banner_then_refusal = format!(
+            "{KNOWN_HOSTS}\r\nAuthorized access only.\nubuntu@203.0.113.9: Permission denied \
+             (publickey).\n"
+        );
+        // (row, attempt, class, quoted text, suggested --ssh-user)
+        let rows: Vec<(&str, SshAttempt, SshClass, &str, &str)> = vec![
+            (
+                "refused port",
+                attempt(
+                    Some(255),
+                    "",
+                    "ssh: connect to host 203.0.113.9 port 22: Connection refused\n",
+                ),
+                SshClass::Unreachable,
+                "ssh: connect to host 203.0.113.9 port 22: Connection refused",
+                "",
+            ),
+            (
+                "timed out",
+                attempt(
+                    Some(255),
+                    "",
+                    "ssh: connect to host 203.0.113.9 port 22: Connection timed out\n",
+                ),
+                SshClass::Unreachable,
+                "Connection timed out",
+                "",
+            ),
+            (
+                "no route",
+                attempt(
+                    Some(255),
+                    "",
+                    "ssh: connect to host 203.0.113.9 port 22: No route to host\n",
+                ),
+                SshClass::Unreachable,
+                "No route to host",
+                "",
+            ),
+            (
+                "unresolvable",
+                attempt(
+                    Some(255),
+                    "",
+                    "ssh: Could not resolve hostname vm.invalid: Name or service not known\n",
+                ),
+                SshClass::Unreachable,
+                "Could not resolve hostname vm.invalid",
+                "",
+            ),
+            (
+                "reset during key exchange",
+                attempt(
+                    Some(255),
+                    "",
+                    "kex_exchange_identification: read: Connection reset by peer\r\n\
+                     Connection reset by 203.0.113.9 port 22\r\n",
+                ),
+                SshClass::Unreachable,
+                "Connection reset by 203.0.113.9 port 22",
+                "",
+            ),
+            (
+                "silent exit 255",
+                attempt(Some(255), "", ""),
+                SshClass::Unreachable,
+                "(ssh printed no error)",
+                "",
+            ),
+            (
+                "key not accepted",
+                attempt(
+                    Some(255),
+                    "",
+                    "ubuntu@203.0.113.9: Permission denied (publickey).\n",
+                ),
+                SshClass::KeyRefused,
+                "ubuntu@203.0.113.9: Permission denied (publickey).",
+                "<user>",
+            ),
+            (
+                "key not accepted after a banner",
+                attempt(Some(255), "", &banner_then_refusal),
+                SshClass::KeyRefused,
+                "Authorized access only.",
+                "<user>",
+            ),
+            (
+                "too many keys offered",
+                attempt(
+                    Some(255),
+                    "",
+                    "Received disconnect from 203.0.113.9 port 22:2: Too many authentication \
+                     failures\n",
+                ),
+                SshClass::KeyRefused,
+                "Too many authentication failures",
+                "<user>",
+            ),
+            (
+                "AWS root login",
+                attempt(Some(142), &format!("{AWS_ROOT}\n\n"), ""),
+                SshClass::AccountRefusesCommands,
+                AWS_ROOT,
+                "ubuntu",
+            ),
+            (
+                "nologin shell",
+                attempt(Some(1), "This account is currently not available.\n", ""),
+                SshClass::AccountRefusesCommands,
+                "This account is currently not available.",
+                "<user>",
+            ),
+            (
+                "forced command exiting 0",
+                attempt(Some(0), "hello from a forced command\n", ""),
+                SshClass::AccountRefusesCommands,
+                "hello from a forced command",
+                "<user>",
+            ),
+            (
+                "a 2 000-character line",
+                attempt(Some(1), &long_line, ""),
+                SshClass::AccountRefusesCommands,
+                &long_line[..SERVER_LINE_CHARS * 'é'.len_utf8()],
+                "<user>",
+            ),
+        ];
+        for (row, attempt, class, quoted, suggested) in rows {
+            assert_eq!(classify_ssh_attempt(&attempt), class, "{row}");
+            let message =
+                ssh_failure_message(class, &attempt, "ubuntu", "203.0.113.9", SSH_READY_TIMEOUT);
+            let lead = if class == SshClass::Unreachable {
+                "host unreachable"
+            } else {
+                "login refused"
+            };
+            assert!(message.starts_with(lead), "{row}: {message}");
+            assert!(message.contains(quoted), "{row}: {message}");
+            assert!(!message.contains("Permanently added"), "{row}: {message}");
+            if class == SshClass::Unreachable {
+                assert!(!message.contains("--ssh-user"), "{row}: {message}");
+            } else {
+                assert!(
+                    message.contains(&format!("--ssh-user {suggested}")),
+                    "{row}: {message}"
+                );
+            }
+            assert_eq!(
+                message.contains("--ssh-key"),
+                class == SshClass::KeyRefused,
+                "{row}: {message}"
+            );
+        }
+        // The 2 000-character line is quoted cut, not whole.
+        let cut = ssh_failure_message(
+            SshClass::AccountRefusesCommands,
+            &attempt(Some(1), &long_line, ""),
+            "root",
+            "h",
+            SSH_READY_TIMEOUT,
+        );
+        assert!(
+            !cut.contains(&long_line[..(SERVER_LINE_CHARS + 1) * 2]),
+            "{cut}"
+        );
+        assert_eq!(
+            classify_ssh_attempt(&attempt(Some(0), "motd\nmur-ssh-ok\n", "")),
+            SshClass::Ready
+        );
+    }
+
+    /// The probe loop stops at once on a login that refuses commands, retries a refused key and
+    /// an unreachable host, and gives up on them once the bound has passed.
+    #[test]
+    fn the_ssh_probe_stops_at_once_only_for_a_login_that_refuses_commands() {
+        let run = |attempts: Vec<SshAttempt>, bound: Duration| {
+            let mut queue = attempts.into_iter();
+            let mut tries = 0;
+            let mut sleeps = 0;
+            let result = await_ssh(
+                "root",
+                "203.0.113.9",
+                bound,
+                || {
+                    tries += 1;
+                    Ok(queue.next().expect("the probe tried once too often"))
+                },
+                |_| sleeps += 1,
+            );
+            (result, tries, sleeps)
+        };
+        let hour = Duration::from_secs(3600);
+        let unreachable = attempt(
+            Some(255),
+            "",
+            "ssh: connect to host h port 22: Connection refused",
+        );
+        let key_refused = attempt(Some(255), "", "root@h: Permission denied (publickey).");
+        let aws = attempt(Some(142), AWS_ROOT, "");
+        let ready = attempt(Some(0), "mur-ssh-ok\n", "");
+
+        let (result, tries, sleeps) = run(vec![unreachable.clone(), aws], hour);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, E_DEPLOY_003);
+        assert!(
+            error.message.starts_with("login refused"),
+            "{}",
+            error.message
+        );
+        assert_eq!((tries, sleeps), (2, 1));
+
+        let (result, tries, _) = run(vec![key_refused, unreachable.clone(), ready], hour);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tries, 3);
+
+        let (result, tries, sleeps) = run(vec![unreachable], Duration::ZERO);
+        assert!(result.unwrap_err().message.starts_with("host unreachable"));
+        assert_eq!((tries, sleeps), (1, 0));
+    }
+
+    // ─── the privilege probe, the elevation and the staging directory ─────────
+
+    #[test]
+    fn the_privilege_probe_its_reader_and_the_elevation_are_pinned() {
+        assert_eq!(
+            build_privilege_probe(),
+            "if [ \"$(id -u)\" = 0 ]; then echo root; \
+             elif ! command -v sudo >/dev/null 2>&1; then echo no-sudo; \
+             elif out=$(sudo -n true 2>&1); then echo sudo; \
+             else printf 'refused %s\\n' \"$out\"; fi"
+        );
+        let refused = |text: &str| Privilege::Refused(text.to_string());
+        for (stdout, read) in [
+            ("root\n", Privilege::Root),
+            ("sudo\n", Privilege::Sudo),
+            ("no-sudo\n", Privilege::NoSudo),
+            (
+                "refused sudo: a password is required\n",
+                refused("sudo: a password is required"),
+            ),
+            (
+                "refused sudo: sorry, you must have a tty to run sudo\n",
+                refused("sudo: sorry, you must have a tty to run sudo"),
+            ),
+            (
+                "a profile's echo\nrefused sudo: first\nsecond\n",
+                refused("sudo: first\nsecond"),
+            ),
+            ("welcome\n", refused("the privilege probe printed: welcome")),
+            ("", refused("the privilege probe printed nothing")),
+        ] {
+            assert_eq!(read_privilege_probe(stdout), read, "{stdout:?}");
+        }
+        let message = privilege_refusal_message(
+            "deployer",
+            "203.0.113.9",
+            Some("sudo: a password is required"),
+        );
+        for part in [
+            "sudo: a password is required",
+            "--ssh-user root",
+            "deployer ALL=(ALL) NOPASSWD:ALL",
+            "nothing was uploaded",
+        ] {
+            assert!(message.contains(part), "{part} missing from {message}");
+        }
+
+        // The elevation quotes the whole command as one word: a shell that runs it hands the
+        // original command, byte for byte, to what stands in the place of `sudo`.
+        let command = start(true);
+        let elevated = Elevation::Sudo.apply(&command);
+        let quoted = elevated
+            .strip_prefix("sudo -n -H -- sh -c ")
+            .expect(&elevated);
+        assert_eq!(quoted, shell_quote(&command));
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\n' {quoted}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{command}\n")
+        );
+        assert_eq!(Elevation::None.apply(&command), command);
+
+        assert_eq!(
+            build_staging_command(),
+            "find \"$HOME\" -maxdepth 1 -name '.mur-deploy-*' -user \"$(id -un)\" -mmin +1440 \
+             -exec rm -rf {} + 2>/dev/null; mktemp -d \"$HOME/.mur-deploy-XXXXXXXXXX\""
+        );
+        for (stdout, read) in [
+            (
+                "/home/ubuntu/.mur-deploy-Ab3dE6gH9j\n",
+                Some("/home/ubuntu/.mur-deploy-Ab3dE6gH9j"),
+            ),
+            (
+                "/root/.mur-deploy-0123456789\n",
+                Some("/root/.mur-deploy-0123456789"),
+            ),
+            ("mktemp: failed to create directory\n", None),
+            ("/home/a b/.mur-deploy-0123456789\n", None),
+            ("/home/ubuntu/elsewhere\n", None),
+            ("", None),
+        ] {
+            assert_eq!(read_staging_command(stdout).as_deref(), read, "{stdout:?}");
+        }
+
+        assert_eq!(
+            build_place_command(
+                "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
+                "/root/mur-abc123",
+                "abc123"
+            ),
+            "set -e; mkdir -p -m 0755 /usr/local/bin; \
+             cp /home/ubuntu/.mur-deploy-Ab3dE6gH9j/mur /usr/local/bin/.mur-abc123.new; \
+             chmod 0755 /usr/local/bin/.mur-abc123.new; \
+             mv -f /usr/local/bin/.mur-abc123.new /usr/local/bin/mur; mkdir -p /root/mur-abc123; \
+             cp -R /home/ubuntu/.mur-deploy-Ab3dE6gH9j/deploy/. /root/mur-abc123/; \
+             if [ -f /root/mur-abc123/.env ]; then chmod 0600 /root/mur-abc123/.env; fi; \
+             if [ -d /home/ubuntu/.mur-deploy-Ab3dE6gH9j/artifacts ]; then \
+             mkdir -p /root/.murmur/artifacts; \
+             cp -R /home/ubuntu/.mur-deploy-Ab3dE6gH9j/artifacts/. /root/.murmur/artifacts/; fi"
+        );
+
+        let ssh = ssh_args_base(Some("/k"), "ubuntu", "203.0.113.9");
+        assert!(ssh.contains(&"BatchMode=yes".to_string()), "{ssh:?}");
+        assert!(ssh.contains(&"LogLevel=ERROR".to_string()), "{ssh:?}");
+        let probe = ssh_probe_args(None, "ubuntu", "203.0.113.9");
+        assert!(probe.contains(&"BatchMode=yes".to_string()), "{probe:?}");
+        assert!(probe.contains(&"LogLevel=INFO".to_string()), "{probe:?}");
+        assert_eq!(probe.last().map(String::as_str), Some("echo mur-ssh-ok"));
+    }
+
     // ─── remote deploy dir name ───────────────────────────────────────────────
 
     #[test]
@@ -3201,7 +3855,8 @@ mod tests {
         let fake_scp = dir.path().join("scp");
         fs::write(
             &fake_scp,
-            "#!/bin/sh\nprintf '%s' 'scp-stderr-sentinel: connection refused' >&2\nexit 1\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n\
+             printf '%s' 'scp-stderr-sentinel: connection refused' >&2\nexit 1\n",
         )
         .unwrap();
         let mut perms = fs::metadata(&fake_scp).unwrap().permissions();
@@ -3236,6 +3891,8 @@ mod tests {
             "error must include captured scp stderr; got: {}",
             err.message
         );
+        let args = fs::read_to_string(dir.path().join("scp.args")).unwrap();
+        assert!(args.lines().any(|arg| arg == "BatchMode=yes"), "{args}");
     }
 
     // ─── ensure_artifact_for_deploy ───────────────────────────────────────────
@@ -3514,6 +4171,7 @@ mod tests {
             "http://203.0.113.9:41873",
             "root",
             "203.0.113.9",
+            Elevation::None,
         );
         assert_eq!(lines.len(), 1);
         let DoorLine::Warning(warning) = &lines[0] else {
@@ -3549,6 +4207,7 @@ mod tests {
             "http://203.0.113.9:41873",
             "root",
             "203.0.113.9",
+            Elevation::None,
         );
         assert_eq!(
             lines,
@@ -3559,6 +4218,22 @@ mod tests {
             )]
         );
         assert!(!format!("{lines:?}").contains("mdt1."), "{lines:?}");
+        // The token lives under root's `HOME`, so a sudo login reads it through `sudo -H`.
+        assert_eq!(
+            door_lines(
+                &manifest,
+                &start_info,
+                "http://203.0.113.9:41873",
+                "ubuntu",
+                "203.0.113.9",
+                Elevation::Sudo,
+            ),
+            vec![DoorLine::TokenHint(
+                "door: bearer — read a token on the target: ssh ubuntu@203.0.113.9 sudo -H \
+                 /usr/local/bin/mur token ses_0199c4e2f1b7712a9d3e4f5061728394"
+                    .to_string()
+            )]
+        );
     }
 
     #[test]
@@ -3571,6 +4246,7 @@ mod tests {
                 "http://203.0.113.9:41873",
                 "ubuntu",
                 "203.0.113.9",
+                Elevation::None,
             ),
             vec![DoorLine::TokenHint(
                 "door: bearer — read a token on the target: ssh ubuntu@203.0.113.9 \

@@ -137,7 +137,7 @@ All output goes to **stderr**. Save the deployment ID from the box — you will 
 |---|---|---|
 | `--host` | *(required)* | VM public IP address or hostname |
 | `--manifest` | `./murmur.yaml` | Path to the capsule manifest |
-| `--ssh-user` | `root` | SSH username on the VM |
+| `--ssh-user` | `root` | SSH login user: `root`, or a user with passwordless `sudo`. AWS, GCP and Azure Ubuntu images log in as `ubuntu` |
 | `--ssh-key` | *(SSH agent)* | Path to SSH private key; falls back to SSH agent / `~/.ssh/id_*` |
 | `--mur-binary` | *(auto-download)* | Path to a pre-built Linux x86_64 `mur` binary; skips the GitHub download |
 | `--env` | *(none)* | `KEY=VALUE` environment variable for `mur run` on the VM; repeat for multiple |
@@ -152,11 +152,11 @@ All output goes to **stderr**. Save the deployment ID from the box — you will 
 2. Checks that every file referenced by the manifest (e.g. `inference.system_prompt_file`) exists locally — fails immediately if any file is missing
 3. Validates every `--env` entry; a missing `=` or empty key causes an immediate exit
 4. Resolves the `mur` binary: uses `deploy.mur_version` from the manifest if set, otherwise the running version; downloads and caches if not already cached
-5. Waits up to 30 seconds for SSH to become available on the VM
-6. Uploads the `mur` binary to `/usr/local/bin/mur`
-7. Uploads the manifest, any manifest-referenced local files, and the optional workdir
-8. Uploads all pre-staged artifacts to `/root/.murmur/artifacts/`
-9. Writes env vars to `/root/mur-{short_id}/.env` with mode `600`; env vars come from `--env`, `--env-file`, or `.env` next to the manifest (auto-detected); skipped when none are set
+5. Waits up to 30 seconds for the login to work; a refused login fails at once with the server's own message and the `--ssh-user` to try
+6. Checks that the login user is root or has passwordless `sudo`; any other user is refused before anything is uploaded
+7. Uploads the `mur` binary, the manifest, any manifest-referenced local files, the optional workdir and all pre-staged artifacts to a temporary directory in the login user's home, then installs them as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-{short_id}/` and the artifacts in `/root/.murmur/artifacts/`
+8. Writes env vars to `/root/mur-{short_id}/.env` with mode `600`; env vars come from `--env`, `--env-file`, or `.env` next to the manifest (auto-detected); skipped when none are set
+9. Removes the temporary upload directory
 10. Sources `/root/mur-{short_id}/.env` (if present) and runs [`mur precompile`](../reference/cli.md#mur-precompile) over the uploaded artifacts with the VM's own `mur`, so the capsule's first launch loads them compiled; about half a second for a small capsule, taken off the start that follows. Skipped with `--no-precompile`. A VM that cannot precompile prints [`W-DEPLOY-001`](../reference/diagnostics.md#w-deploy-001) and the deploy continues
 11. Sources `/root/mur-{short_id}/.env` (if present) and starts `mur run --manifest <path> --json`; waits up to 120 seconds for startup
 12. Appends the deployment record to `~/.murmur/deployments.json`
@@ -353,7 +353,7 @@ artifacts:
 
 When the capsule starts, `mur run` reads `ANTHROPIC_API_KEY` from its environment and substitutes it wherever `${ANTHROPIC_API_KEY}` appears in the manifest. If the variable is not set, `mur run` exits with `E-MAN-003`.
 
-`mur deploy run` writes all `--env` values to `/root/mur-{short_id}/.env` on the VM with mode `600` and sources that file before starting `mur run`. Values are transferred using base64 encoding, so values that contain spaces, equals signs, newlines, or shell metacharacters are preserved exactly. When no `--env` flags are passed, no `.env` file is written.
+`mur deploy run` writes all `--env` values to `/root/mur-{short_id}/.env` on the VM with mode `600` and sources that file before starting `mur run`. Values travel as a file rather than on a command line, so values that contain spaces, equals signs, newlines, or shell metacharacters are preserved exactly. When no `--env` flags are passed, no `.env` file is written.
 
 Every `--env` entry is validated before any SSH connection is made. An entry with no `=` or an empty key causes `mur deploy run` to exit immediately with an error.
 

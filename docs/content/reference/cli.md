@@ -3386,7 +3386,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | Flag | Default | Description |
 |---|---|---|
 | `--host` | — | IP address or hostname of the target VM (required) |
-| `--ssh-user` | `root` | SSH username on the VM |
+| `--ssh-user` | `root` | SSH login user on the VM: `root`, or a user with passwordless `sudo`. AWS, GCP and Azure Ubuntu images log in as `ubuntu` |
 | `--ssh-key` | — | Path to SSH private key; uses SSH agent if omitted |
 | `--manifest` | `./murmur.yaml` | Path to the capsule manifest to deploy |
 | `--workdir` | — | Local directory to upload as the capsule's working directory |
@@ -3423,12 +3423,12 @@ for humans and its layout is not a stable interface.
 
 1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls)
 2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`
-3. Wait up to 30s for SSH to become available on the VM
-4. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
-5. Upload the `mur` binary via `scp` to `/usr/local/bin/mur`
-6. Upload the manifest, the files it references and the optional workdir to `/root/mur-<id>/`, `<id>` being the first six hex characters of the deployment ID
-7. Upload every artifact into the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. A declared `local/` artifact missing from the local stores is refused without asking a source
-8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any
+3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
+4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
+5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
+6. Upload the `mur` binary, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by an interrupted deploy more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source
+7. Install the upload as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-<id>/` (`<id>` being the first six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`
+8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any; they travel as a file, never on a command line
 9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
 10. Start the capsule as the transient systemd system service `mur-<deployment ID>.service`, described in [The capsule's service](#deploy-service)
 11. Wait for the capsule to come up, within these bounds; a capsule that does not is stopped, see [The capsule's service](#deploy-service):
@@ -3445,7 +3445,7 @@ for humans and its layout is not a stable interface.
     | Manifest | Output |
     |---|---|
     | No [`network.authentication`](manifest.md#field-network-authentication) | [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr, naming the public URL |
-    | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token <session_id>` on stdout. No token leaves the VM |
+    | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token <session_id>` on stdout; for a login that is not root the command is `ssh <user>@<host> sudo -H /usr/local/bin/mur token <session_id>`. No token leaves the VM |
 
 14. Persist to `~/.murmur/deployments.json` with status `running`; print the summary box
 

@@ -50,11 +50,12 @@ section that explains it.
 | `E-CFG-005` | A project's `.murmur/config.yaml` says `containment: unconfined`, which only the global config may | [E-CFG-005](#e-cfg-005) |
 | `E-CFG-006` | `mur config set` given a value its key cannot hold | [E-CFG-006](#e-cfg-006) |
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` | [`mur deploy run`](cli.md#mur-deploy-run) |
-| `E-DEPLOY-003` | SSH connection or remote command failed | [`mur deploy run`](cli.md#mur-deploy-run) |
+| `E-DEPLOY-003` | The deploy target was unreachable (`host unreachable`), refused the SSH login (`login refused`, quoting what the server said), or an upload or command on it failed | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-004` | The deployed capsule printed no usable startup line within 120 s; its unit was stopped | [The capsule's service](cli.md#deploy-service) |
 | `E-DEPLOY-006` | The pinned `mur` release could not be fetched from GitHub | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-007` | The deployed capsule was not up after its start: it exited before its startup line, exited during the settle time, or its door did not answer; its unit was stopped and nothing was recorded | [The capsule's service](cli.md#deploy-service) |
 | `E-DEPLOY-008` | The deploy target has no systemd system manager; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |
+| `E-DEPLOY-009` | The SSH login user is neither root nor allowed passwordless `sudo`, which installing the capsule's system service needs; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-EVAL-001` | Eval file parse error (malformed JSON, unknown `record_type`, missing required field); message includes `:line:` number | [`eval.jsonl` schema](observability-schemas.md#structured-evaluation-evaljsonl) |
 | `E-EVAL-002` | No eval file found for the session named on the command line (a full session id is looked up in every records group under `~/.murmur/records`), a full session id whose eval file the workdir's group does not hold and several other records groups do, or no eval-run record for the run `mur eval diff --run` names | [`mur eval`](cli.md#mur-eval), [Session addresses](cli.md#session-addresses) |
 | `E-EVAL-003` | A dataset case's `start` or `check.files` is missing, is not a directory, or holds a symbolic link or special file; its `check.command` is empty; or its `check.timeout_secs` is 0. Names the case and the path or field | [`mur eval run`](cli.md#mur-eval-run) |

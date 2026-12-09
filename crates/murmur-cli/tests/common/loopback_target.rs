@@ -4,20 +4,32 @@
 //! `T/tmp`. Deploy reaches it through `ssh` and `scp` shims that [`LoopbackTarget::path_env`]
 //! puts first on the deploying process's `PATH`:
 //!
-//! - `ssh` drops every option and the `user@host` word, appends the command it was given to
-//!   `T/commands.log` as one NUL-terminated record, rewrites `/root/`, `/usr/local/bin` and `/tmp/`
-//!   into `T` in one pass (a `T` under `/tmp` is never rewritten twice), and runs the result with
-//!   `sh -c` in an environment of its own, as a real `ssh` would: `HOME=T/root` and a `PATH` whose
-//!   first entry holds no-op `sysctl`, `iptables` and `ufw`, so the host's firewall is never
-//!   touched. Nothing else of the deploying process's environment reaches the target.
+//! - `ssh` drops every option, keeps the login of the `user@host` word, appends the command it was
+//!   given to `T/commands.log` as one NUL-terminated record, rewrites `/root/`, `/usr/local/bin`
+//!   and `/tmp/` into `T` in one pass (a path already under `T`, such as one the target printed, is
+//!   left alone), and runs the result with `sh -c` in an environment of its own, as a real `ssh`
+//!   would: `HOME` is `T/root` for the `root` login and `T/home/<user>` (created) for any other,
+//!   `USER`, `LOGNAME` and `MUR_LOOPBACK_LOGIN` name the login, and `PATH` starts with
+//!   `T/login-bin` (the `id` and `sudo` stand-ins) and `T/noop-bin` (no-op `sysctl`, `iptables` and
+//!   `ufw`, so the host's firewall is never touched). Nothing else of the deploying process's
+//!   environment reaches the target.
+//! - `id -u` answers `0` for the `root` login, which the test process is not; anything else goes
+//!   to the real `id`.
+//! - `sudo` is the [`Sudo`] variant the target was made with: passwordless (logs its arguments to
+//!   `T/sudo.log`, one NUL-separated record per line, takes `-n`, `-H` and `--`, and runs the rest
+//!   as this user with `HOME=T/root` and the login `root`, in the environment `ssh` gave),
+//!   password-required (prints `sudo: a password is required`, exits 1) or absent (no `sudo` on the
+//!   target's `PATH`: each host `PATH` directory holding one is replaced by a copy of its links
+//!   without it). A real `sudo` granting root needs root, so none is exercised.
 //! - Before the start script's `mur run --manifest` (not the `mur run --contained-launch --help`
 //!   probe sent ahead of it) it writes a listing of `T/root/.murmur/compiled` to
 //!   `T/compiled-before-start.txt` and appends `start <ns>` to `T/timings.log`; around a
 //!   `mur precompile` command it appends `precompile <start ns> <end ns>`. Times are
 //!   `CLOCK_REALTIME` nanoseconds (`date +%s%N`), the only sub-millisecond clock a shell has, so
 //!   compare them with [`now_ns`].
-//! - `scp` copies the local source, never rewritten, to the rewritten remote path, honouring
-//!   `-r`, and appends `scp [-r] <remote path>` to `T/scp.log`.
+//! - `scp` copies the local source, never rewritten, to the rewritten remote path (a path already
+//!   under `T` is used as is), honouring `-r`, and appends `scp [-r] <remote path>` to
+//!   `T/scp.log`.
 //!
 //! The target's system manager is this user's systemd user manager, behind two stand-ins first on
 //! the target's `PATH` (`T/noop-bin`):
@@ -64,15 +76,23 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+login="${1%@*}"
 shift
 cmd="$*"
 printf '%s\0' "$cmd" >> "$T/commands.log"
-remote=$(printf '%s\n' "$cmd" | sed \
+if [ "$login" = root ]; then
+  home="$T/root"
+else
+  home="$T/home/$login"
+  mkdir -p "$home"
+fi
+remote=$(printf '%s\n' "$cmd" | sed -e "s#$T/#@@MUR_T@@#g" \
   -e 's#/root/#@@MUR_ROOT@@#g' -e 's#/usr/local/bin#@@MUR_BIN@@#g' -e 's#/tmp/#@@MUR_TMP@@#g' \
   -e "s#@@MUR_ROOT@@#$T/root/#g" -e "s#@@MUR_BIN@@#$T/usr/local/bin#g" \
-  -e "s#@@MUR_TMP@@#$T/tmp/#g")
+  -e "s#@@MUR_TMP@@#$T/tmp/#g" -e "s#@@MUR_T@@#$T/#g")
 run() {
-  env -i HOME="$T/root" PATH="$T/noop-bin:@PATH@" LANG=C.UTF-8 sh -c "$remote"
+  env -i HOME="$home" USER="$login" LOGNAME="$login" MUR_LOOPBACK_LOGIN="$login" \
+    PATH="$T/login-bin:$T/noop-bin:@TARGET_PATH@" LANG=C.UTF-8 sh -c "$remote"
 }
 case "$cmd" in
   *"bin/mur run --manifest "*)
@@ -107,13 +127,52 @@ done
 source="$1"
 remote="${2#*:}"
 echo "scp${recursive:+ -r} $remote" >> "$T/scp.log"
-local=$(printf '%s\n' "$remote" | sed \
-  -e 's#^/root/#@@MUR_ROOT@@#' -e 's#^/usr/local/bin#@@MUR_BIN@@#' -e 's#^/tmp/#@@MUR_TMP@@#' \
-  -e "s#@@MUR_ROOT@@#$T/root/#" -e "s#@@MUR_BIN@@#$T/usr/local/bin#" -e "s#@@MUR_TMP@@#$T/tmp/#")
+case "$remote" in
+  "$T"/*) local="$remote" ;;
+  *) local=$(printf '%s\n' "$remote" | sed \
+    -e 's#^/root/#@@MUR_ROOT@@#' -e 's#^/usr/local/bin#@@MUR_BIN@@#' -e 's#^/tmp/#@@MUR_TMP@@#' \
+    -e "s#@@MUR_ROOT@@#$T/root/#" -e "s#@@MUR_BIN@@#$T/usr/local/bin#" -e "s#@@MUR_TMP@@#$T/tmp/#") ;;
+esac
 exec cp $recursive "$source" "$local"
 "#;
 
 const NOOP: &str = "#!/bin/sh\nexit 0\n";
+
+const ID: &str = r#"#!/bin/sh
+if [ "$MUR_LOOPBACK_LOGIN" = root ] && [ "$#" = 1 ] && [ "$1" = -u ]; then
+  echo 0
+  exit 0
+fi
+exec @ID@ "$@"
+"#;
+
+const SUDO_PASSWORDLESS: &str = r#"#!/bin/sh
+T=@T@
+printf '%s\0' "$@" >> "$T/sudo.log"
+printf '\n' >> "$T/sudo.log"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|-H) shift ;;
+    --) shift; break ;;
+    -*) echo "sudo stand-in: unexpected option $1" >&2; exit 1 ;;
+    *) break ;;
+  esac
+done
+HOME="$T/root" USER=root LOGNAME=root MUR_LOOPBACK_LOGIN=root exec "$@"
+"#;
+
+const SUDO_PASSWORD_REQUIRED: &str = "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n";
+
+/// The `sudo` a [`LoopbackTarget`]'s logins find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sudo {
+    /// Runs any command as root without a password.
+    Passwordless,
+    /// Wants a password, which `sudo -n` never gives it.
+    PasswordRequired,
+    /// Not on the target's `PATH`.
+    Absent,
+}
 
 const SYSTEMD_RUN: &str = r#"#!/bin/sh
 T=@T@
@@ -209,7 +268,13 @@ impl Default for LoopbackTarget {
 }
 
 impl LoopbackTarget {
+    /// A target whose logins have a passwordless `sudo`.
     pub fn new() -> Self {
+        Self::with_sudo(Sudo::Passwordless)
+    }
+
+    /// A target whose logins find the `sudo` of `sudo`.
+    pub fn with_sudo(sudo: Sudo) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("mur-target-")
             .tempdir()
@@ -224,7 +289,14 @@ impl LoopbackTarget {
             "{} needs quoting the shims do not do",
             t.display()
         );
-        for sub in ["root", "usr/local/bin", "tmp", "shim", "noop-bin"] {
+        for sub in [
+            "root",
+            "usr/local/bin",
+            "tmp",
+            "shim",
+            "noop-bin",
+            "login-bin",
+        ] {
             fs::create_dir_all(t.join(sub)).unwrap();
         }
         let quoted = format!("'{}'", t.display());
@@ -244,10 +316,30 @@ impl LoopbackTarget {
                 .replace("@XDG@", &xdg)
                 .replace("@SYSTEMCTL@", &format!("'{}'", on_path("systemctl"))),
         );
+        let target_path = if sudo == Sudo::Absent {
+            path_without(t, &host_path, "sudo")
+        } else {
+            host_path.clone()
+        };
         write_executable(
             &t.join("shim/ssh"),
-            &SSH.replace("@T@", &quoted).replace("@PATH@", &host_path),
+            &SSH.replace("@T@", &quoted)
+                .replace("@TARGET_PATH@", &target_path),
         );
+        write_executable(
+            &t.join("login-bin/id"),
+            &ID.replace("@ID@", &format!("'{}'", on_path("id"))),
+        );
+        match sudo {
+            Sudo::Passwordless => write_executable(
+                &t.join("login-bin/sudo"),
+                &SUDO_PASSWORDLESS.replace("@T@", &quoted),
+            ),
+            Sudo::PasswordRequired => {
+                write_executable(&t.join("login-bin/sudo"), SUDO_PASSWORD_REQUIRED)
+            }
+            Sudo::Absent => {}
+        }
         write_executable(&t.join("shim/scp"), &SCP.replace("@T@", &quoted));
         write_executable(&t.join("list-compiled"), LIST_COMPILED);
         for tool in ["sysctl", "iptables", "ufw"] {
@@ -264,6 +356,29 @@ impl LoopbackTarget {
     /// `T/root`, the target's `HOME`.
     pub fn root(&self) -> PathBuf {
         self.path().join("root")
+    }
+
+    /// The `HOME` the `ssh` shim gives `login`: `T/root` for `root`, `T/home/<login>` otherwise.
+    pub fn home_of(&self, login: &str) -> PathBuf {
+        if login == "root" {
+            self.root()
+        } else {
+            self.path().join("home").join(login)
+        }
+    }
+
+    /// The remote path of every `scp`, in the order they ran; none when nothing was uploaded.
+    pub fn scp_destinations(&self) -> Vec<String> {
+        fs::read_to_string(self.path().join("scp.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.rsplit(' ').next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// The argument list of every passwordless `sudo` the target ran, in order.
+    pub fn sudo_runs(&self) -> Vec<Vec<String>> {
+        records(&self.path().join("sudo.log"))
     }
 
     /// The `PATH` for a deploying process: the shims first, then this process's own.
@@ -325,28 +440,22 @@ impl LoopbackTarget {
             .collect()
     }
 
-    /// Runs `command` through the `ssh` shim, as deploy would, and returns its output.
+    /// Runs `command` through the `ssh` shim as `root`, as deploy would, and returns its output.
     pub fn ssh(&self, command: &str) -> std::process::Output {
+        self.ssh_as("root@127.0.0.1", command)
+    }
+
+    /// Runs `command` through the `ssh` shim with the login word `login` (`user@host`).
+    pub fn ssh_as(&self, login: &str, command: &str) -> std::process::Output {
         std::process::Command::new(self.path().join("shim/ssh"))
-            .args(["-o", "LogLevel=ERROR", "root@127.0.0.1", command])
+            .args(["-o", "LogLevel=ERROR", login, command])
             .output()
             .unwrap()
     }
 
     /// The argument list of every `systemd-run` the target was given, in order.
     pub fn systemd_runs(&self) -> Vec<Vec<String>> {
-        fs::read(self.path().join("systemd-run.log"))
-            .unwrap_or_default()
-            .split(|&b| b == b'\n')
-            .filter(|record| !record.is_empty())
-            .map(|record| {
-                record
-                    .split(|&b| b == 0)
-                    .filter(|arg| !arg.is_empty())
-                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                    .collect()
-            })
-            .collect()
+        records(&self.path().join("systemd-run.log"))
     }
 
     /// The units the target's `systemd-run` was asked to start, by their `--unit=` names.
@@ -452,6 +561,44 @@ impl Drop for LoopbackTarget {
         }
         self.kill_all();
     }
+}
+
+/// The records of a log the stand-ins write: one per line, each a list of NUL-terminated fields.
+fn records(log: &Path) -> Vec<Vec<String>> {
+    fs::read(log)
+        .unwrap_or_default()
+        .split(|&b| b == b'\n')
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            record
+                .split(|&b| b == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// `path` with each directory that holds `program` replaced by a directory under `T/without` of
+/// links to everything else in it, so `program` is on no entry of the result.
+fn path_without(t: &Path, path: &str, program: &str) -> String {
+    path.split(':')
+        .enumerate()
+        .map(|(index, dir)| {
+            if !Path::new(dir).join(program).exists() {
+                return dir.to_string();
+            }
+            let copy = t.join("without").join(index.to_string());
+            fs::create_dir_all(&copy).unwrap();
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_name() != program {
+                    let _ = std::os::unix::fs::symlink(entry.path(), copy.join(entry.file_name()));
+                }
+            }
+            copy.display().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn write_executable(path: &Path, content: &str) {

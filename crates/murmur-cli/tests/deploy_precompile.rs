@@ -101,10 +101,11 @@ fn assert_forms_of_tool_and_driver(target: &LoopbackTarget, listing: &str) {
     assert!(!listing.contains(&skill), "{listing}");
 }
 
-/// `commands` with the deploy's `/root/mur-<6 hex>`, its unit's `mur-dep_<32 hex>` and the capsule
-/// port of `url` replaced by placeholders, and the step-6 artifact `mkdir`s, which run in parallel
-/// and so arrive in any order, sorted.
-fn normalised(commands: &[String], url: &str) -> Vec<String> {
+/// `commands` with the target's own path `t` (in the staging directory it printed), the deploy's
+/// `/root/mur-<6 hex>`, its unit's `mur-dep_<32 hex>`, its staging directory's
+/// `.mur-deploy-<10 random>` and the capsule port of `url` replaced by placeholders.
+fn normalised(commands: &[String], url: &str, t: &Path) -> Vec<String> {
+    let t = t.display().to_string();
     let port = url.rsplit(':').next().unwrap();
     let placeholder = |text: &str, marker: &str, len: usize| {
         let mut out = String::new();
@@ -118,29 +119,16 @@ fn normalised(commands: &[String], url: &str) -> Vec<String> {
         out.push_str(rest);
         out
     };
-    let mut commands: Vec<String> = commands
+    commands
         .iter()
         .map(|command| {
-            let out = placeholder(command, "/root/mur-", 6);
+            let out = command.replace(&t, "<T>");
+            let out = placeholder(&out, "/root/mur-", 6);
+            let out = placeholder(&out, ".mur-deploy-", 10);
+            let out = placeholder(&out, "/usr/local/bin/.mur-", 6);
             placeholder(&out, "mur-dep_", 32).replace(port, "<port>")
         })
-        .collect();
-    let mut start = 0;
-    while start < commands.len() {
-        let is_store_mkdir = |c: &String| c.starts_with("mkdir -p /root/.murmur/artifacts/");
-        if is_store_mkdir(&commands[start]) {
-            let end = start
-                + commands[start..]
-                    .iter()
-                    .take_while(|c| is_store_mkdir(c))
-                    .count();
-            commands[start..end].sort();
-            start = end;
-        } else {
-            start += 1;
-        }
-    }
-    commands
+        .collect()
 }
 
 fn position(commands: &[String], what: &str, matches: impl Fn(&str) -> bool) -> usize {
@@ -156,8 +144,10 @@ fn position(commands: &[String], what: &str, matches: impl Fn(&str) -> bool) -> 
     index
 }
 
-fn is_env_write(command: &str) -> bool {
-    command.starts_with("printf '%s' ") && command.contains("/.env && chmod 600 ")
+/// The command that places the staged uploads, the deploy's `.env` among them.
+fn is_place(command: &str) -> bool {
+    command.starts_with("set -e; mkdir -p -m 0755 /usr/local/bin; ")
+        && command.contains("/.env; fi; ")
 }
 
 /// The start command's `mur run`. `mur run --contained-launch --help`, the probe sent before it,
@@ -211,7 +201,7 @@ fn a_deploy_compiles_on_the_target_and_the_first_launch_loads_the_forms() {
 
     let commands = target.commands();
     let precompile = position(&commands, "precompile", is_precompile);
-    assert!(position(&commands, ".env write", is_env_write) < precompile);
+    assert!(position(&commands, "place", is_place) < precompile);
     let start = position(&commands, "start", is_start);
     assert!(precompile < start);
     assert!(position(&commands, "probe", is_contained_launch_probe) < start);
@@ -270,8 +260,8 @@ fn no_precompile_sends_every_command_but_the_compile() {
     let mut expected = compiled.commands();
     expected.remove(position(&expected, "precompile", is_precompile));
     assert_eq!(
-        normalised(&target.commands(), &deployed.url),
-        normalised(&expected, &compiled_url)
+        normalised(&target.commands(), &deployed.url, target.path()),
+        normalised(&expected, &compiled_url, compiled.path())
     );
     assert_eq!(target.compiled_before_start(), "absent\n");
 
