@@ -56,6 +56,8 @@ section that explains it.
 | `E-DEPLOY-007` | The deployed capsule was not up after its start: it exited before its startup line, exited during the settle time, or its door did not answer; its unit was stopped and nothing was recorded | [The capsule's service](cli.md#deploy-service) |
 | `E-DEPLOY-008` | The deploy target has no systemd system manager; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-009` | The SSH login user is neither root nor allowed passwordless `sudo`, which installing the capsule's system service needs; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |
+| `E-DEPLOY-010` | Opening the deployed capsule's port failed at the `route_localnet` or `iptables` step, so its URL cannot be reached; its unit was stopped and nothing was recorded | [`mur deploy run`](cli.md#mur-deploy-run) |
+| `E-DEPLOY-011` | `mur deploy run --port` was given, but the target's `mur` does not accept `mur run --port`; nothing was started | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-EVAL-001` | Eval file parse error (malformed JSON, unknown `record_type`, missing required field); message includes `:line:` number | [`eval.jsonl` schema](observability-schemas.md#structured-evaluation-evaljsonl) |
 | `E-EVAL-002` | No eval file found for the session named on the command line (a full session id is looked up in every records group under `~/.murmur/records`), a full session id whose eval file the workdir's group does not hold and several other records groups do, or no eval-run record for the run `mur eval diff --run` names | [`mur eval`](cli.md#mur-eval), [Session addresses](cli.md#session-addresses) |
 | `E-EVAL-003` | A dataset case's `start` or `check.files` is missing, is not a directory, or holds a symbolic link or special file; its `check.command` is empty; or its `check.timeout_secs` is 0. Names the case and the path or field | [`mur eval run`](cli.md#mur-eval-run) |
@@ -115,7 +117,7 @@ section that explains it.
 | `E-RUN-007` | Agent loop failed at runtime | — |
 | `E-RUN-008` | Required artifact not installed locally. The hint lists any installed artifact with a close name | [`mur run`](cli.md#mur-run) |
 | `E-RUN-009` | `inference.system_prompt_file` (or the compaction system-prompt file) could not be read. For an installed capsule the path is shown as `<scope>/<name>@<version>!/<entry>`, and a missing entry means the package was built without the file | [Paths a manifest names](manifest.md#manifest-relative-paths) |
-| `E-RUN-010` | `network.internal_port` is already bound | — |
+| `E-RUN-010` | The door's port, from `mur run --port` or `network.internal_port`, is already bound | [`network`](manifest.md#field-network) |
 | `E-RUN-011` | A subprocess was killed for exceeding a `capabilities.resources` limit | [Which limit a subprocess hit](resource-limits.md#which-limit) |
 | `E-RUN-012` | The capsule can spawn subprocesses but no cgroup v2 scope could be delegated to bound them (Linux only), or its [guest-worker cgroup](resource-limits.md#cgroup-placement) could not be created with its limits, which the reason names by path before any guest worker starts. The message names the cause found on this host after `this host:`, and the hint carries the fix for that cause. `mur run --explain-scope` reports a delegation failure ahead of the launch as `cgroup scope: unavailable`, with the same reason, and `mur doctor` fails its `Cgroup scope` check, printing the same cause and fix | [Platform behavior](resource-limits.md#platform-behavior), [Whether the launch gets its cgroup scope](containment.md#cgroup-scope), [Cgroup scope](cli.md#doctor-cgroup-scope) |
 | `E-RUN-013` | The work folder, `$HOME` and `$TMPDIR` together grew past `capabilities.resources.workdir_max_bytes` | [Size ceiling](workdir.md#work-folder-ceiling) |
@@ -189,6 +191,7 @@ section that explains it.
 | `W-BLD-003` | A compiled artifact packages build inputs | [W-BLD-003](#w-bld-003) |
 | `W-DEPLOY-001` | A deploy's target compiled none, or not all, of the uploaded artifacts; those compile on the capsule's first launch | [W-DEPLOY-001](#w-deploy-001) |
 | `W-DEPLOY-002` | A deploy's target runs under a different `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` from the deploying machine | [W-DEPLOY-002](#w-deploy-002) |
+| `W-DEPLOY-004` | `ufw allow <port>/tcp` failed on a deploy's target; the deploy succeeded | [W-DEPLOY-004](#w-deploy-004) |
 | `W-REG-002` | A capsule in the spawn closure could not be inspected | [W-REG-002](#w-reg-002) |
 | `W-REG-003` | An installed artifact does not fit the WIT level this `mur` serves | [W-REG-003](#w-reg-003) |
 | `W-REG-004` | A declared artifact's `murmur.lock` pin came from a capsule's runtime pull | [W-REG-004](#w-reg-004) |
@@ -2936,6 +2939,19 @@ The target's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` — the value in the deplo
 default — is not this machine's. The target compiled and the capsule runs under the target's value,
 so the first launch is still warm, but an artifact that extracts here may be refused there, or the
 reverse. To run under this machine's value, pass the `--env` the warning gives.
+
+### W-DEPLOY-004 — ufw did not open the port { #w-deploy-004 }
+
+```text
+warning[W-DEPLOY-004]: ufw did not open port 9000 on 1.2.3.4: ERROR: Could not load logging rules; when ufw is active on 1.2.3.4 it drops connections to the capsule until `ufw allow 9000/tcp` is run there as root
+```
+
+| Cause | Fix |
+|---|---|
+| `ufw allow <port>/tcp` exited non-zero on the target; the warning quotes its first line | Run `ufw allow <port>/tcp` on the target as root. A target whose `ufw` is inactive forwards the port without it |
+
+The capsule is running and recorded, and the deploy exits `0`. A target without `ufw` installed
+skips the step and prints nothing. See the port steps of [`mur deploy run`](cli.md#mur-deploy-run).
 
 ---
 

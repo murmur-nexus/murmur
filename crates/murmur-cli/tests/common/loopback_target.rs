@@ -11,8 +11,9 @@
 //!   would: `HOME` is `T/root` for the `root` login and `T/home/<user>` (created) for any other,
 //!   `USER`, `LOGNAME` and `MUR_LOOPBACK_LOGIN` name the login, and `PATH` starts with
 //!   `T/login-bin` (the `id` and `sudo` stand-ins) and `T/noop-bin` (no-op `sysctl`, `iptables` and
-//!   `ufw`, so the host's firewall is never touched). Nothing else of the deploying process's
-//!   environment reaches the target.
+//!   `ufw`, so the host's firewall is never touched; each appends its name to `T/noop.log`, one
+//!   line per run, and [`LoopbackTarget::fail_on_target`] makes one fail). Nothing else of the
+//!   deploying process's environment reaches the target.
 //! - `id -u` answers `0` for the `root` login, which the test process is not; anything else goes
 //!   to the real `id`.
 //! - `sudo` is the [`Sudo`] variant the target was made with: passwordless (logs its arguments to
@@ -136,7 +137,11 @@ esac
 exec cp $recursive "$source" "$local"
 "#;
 
-const NOOP: &str = "#!/bin/sh\nexit 0\n";
+/// A firewall tool stand-in: logs `@NAME@` to `T/noop.log`, then succeeds.
+const NOOP: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\nexit 0\n";
+
+/// [`NOOP`] that fails: logs, prints `@LINE@` to stderr and exits 1.
+const FAILING: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\necho @LINE@ >&2\nexit 1\n";
 
 const ID: &str = r#"#!/bin/sh
 if [ "$MUR_LOOPBACK_LOGIN" = root ] && [ "$#" = 1 ] && [ "$1" = -u ]; then
@@ -343,9 +348,39 @@ impl LoopbackTarget {
         write_executable(&t.join("shim/scp"), &SCP.replace("@T@", &quoted));
         write_executable(&t.join("list-compiled"), LIST_COMPILED);
         for tool in ["sysctl", "iptables", "ufw"] {
-            write_executable(&t.join("noop-bin").join(tool), NOOP);
+            write_executable(
+                &t.join("noop-bin").join(tool),
+                &NOOP.replace("@NAME@", tool).replace("@T@", &quoted),
+            );
         }
         Self { dir }
+    }
+
+    /// Makes the target's `program` (`sysctl`, `iptables` or `ufw`) print `stderr_line` to stderr
+    /// and exit 1, still logging its run to `T/noop.log`.
+    pub fn fail_on_target(&self, program: &str, stderr_line: &str) {
+        assert!(
+            stderr_line
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " :._-".contains(c)),
+            "{stderr_line:?} needs quoting the stand-in does not do"
+        );
+        write_executable(
+            &self.path().join("noop-bin").join(program),
+            &FAILING
+                .replace("@NAME@", program)
+                .replace("@T@", &format!("'{}'", self.path().display()))
+                .replace("@LINE@", &format!("'{stderr_line}'")),
+        );
+    }
+
+    /// The firewall tool stand-ins that ran, one name per run, in order.
+    pub fn firewall_runs(&self) -> Vec<String> {
+        fs::read_to_string(self.path().join("noop.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     /// `T`.

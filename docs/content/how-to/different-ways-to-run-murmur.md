@@ -225,7 +225,7 @@ Two flags matter when something other than a local script is the caller:
 | `--bind 0.0.0.0` | The caller is on another machine. The printed `url` stays `localhost:PORT` — substitute the host address yourself. Declare [`network.authentication`](../reference/manifest.md#field-network-authentication) so only callers holding a token can reach the capsule; without it `mur run` prints [`W-SEC-032`](../reference/diagnostics.md#w-sec-032) |
 | `--no-env-file` | Running in CI. It skips auto-loading the workspace-root `.env`, so secrets come only from the environment you injected |
 
-For a port that does not change between runs, declare [`network.internal_port`](../reference/manifest.md#field-network) in the manifest. The runtime then binds that exact port and fails with `error[E-RUN-010]` if it is already taken, instead of picking a free one.
+For a port that does not change between runs, declare [`network.internal_port`](../reference/manifest.md#field-network) in the manifest, or pass `mur run --port <n>`, which wins over the manifest. The runtime then binds that exact port and fails with `error[E-RUN-010]` if it is already taken, instead of picking a free one.
 
 ---
 
@@ -378,7 +378,7 @@ A manifest that declares nothing is never gated by this check — the effective 
 | Launch failure with `--json` | Empty stdout, error on stderr, non-zero exit |
 | `--bind 0.0.0.0` | Accepts connections from other machines; the printed `url` still reads `localhost:PORT`. Pair it with [`network.authentication`](../reference/agent-card.md#security) |
 | `--no-env-file` | Skips the workspace-root `.env`; the recommended default in CI |
-| `network.internal_port` | Binds one fixed port; `error[E-RUN-010]` when it is already taken |
+| `network.internal_port` | Binds one fixed port, unless `mur run --port` names another; `error[E-RUN-010]` when it is already taken |
 | `mur run --explain-scope` | Prints declared and achieved containment plus every effective grant, then exits `0` without staging anything |
 | `--explain-scope --json` | The same report as one line, identical to `effective_grants` in `trace.jsonl` |
 | `capabilities.containment` / `--containment` | Strongest of manifest, workspace config, and flag; a host that falls short refuses with `E-CAP-003` |

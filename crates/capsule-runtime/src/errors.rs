@@ -802,7 +802,7 @@ pub enum RuntimeError {
         reason: String,
     },
 
-    #[error("internal_port {port} is already bound; choose another port or omit internal_port to use an OS-assigned port")]
+    #[error("port {port} is already bound; choose another port with --port or network.internal_port, or omit both to use an OS-assigned port")]
     PortInUse { port: u16 },
 
     /// A session whose manifest declares `capabilities.spawn.allow` could not register with

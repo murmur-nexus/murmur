@@ -358,6 +358,7 @@ enum Commands {
                 "lifecycle_after_task",
                 "workdir",
                 "bind",
+                "port",
                 "explain_scope",
                 "output",
                 "readiness_tokens",
@@ -524,6 +525,12 @@ enum Commands {
         /// Use 0.0.0.0 to make the capsule reachable from outside the machine.
         #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
         bind: String,
+
+        /// Bind the door on exactly this port (1-65535), overriding network.internal_port. A port
+        /// already bound fails the launch with E-RUN-010. Without it, the port is
+        /// network.internal_port, or one the OS assigns when the manifest declares none.
+        #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
 
         /// Skip auto-loading the workspace-root .env file for this invocation.
         /// Recommended default for CI/CD pipelines: inject secrets as scoped
@@ -907,6 +914,7 @@ fn main() {
             parent_workdir_snapshot,
             verbose,
             bind,
+            port,
             no_env_file,
             containment,
             unconfined,
@@ -937,6 +945,7 @@ fn main() {
             parent_workdir_snapshot,
             verbose,
             &bind,
+            port,
             no_env_file,
             containment.as_deref(),
             stance::StanceFlags {
@@ -1106,6 +1115,8 @@ fn main() {
                     env_file,
                     deploy_platform,
                     no_precompile,
+                    port,
+                    json,
                 } => run_deploy(
                     &host,
                     ssh_key.as_deref(),
@@ -1117,6 +1128,8 @@ fn main() {
                     env_file.as_deref(),
                     &deploy_platform,
                     no_precompile,
+                    port,
+                    json,
                 ),
                 DeployCommand::Ls => run_deploy_ls(),
             }

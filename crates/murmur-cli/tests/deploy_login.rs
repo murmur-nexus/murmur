@@ -111,7 +111,7 @@ fn a_sudo_login_deploys_to_the_state_a_root_login_leaves() {
         let unit = format!("mur-{id}.service");
         assert!(target.unit_active(&unit), "{user}: {unit} is not active");
 
-        let dir = target.root().join(format!("mur-{}", &id[4..10]));
+        let dir = target.root().join(format!("mur-{}", &id[id.len() - 6..]));
         assert!(target.path().join("usr/local/bin/mur").is_file(), "{user}");
         assert!(dir.join("murmur.yaml").is_file(), "{user}");
         let env_mode = fs::metadata(dir.join(".env")).unwrap().permissions().mode();

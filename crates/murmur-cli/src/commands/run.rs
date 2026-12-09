@@ -150,6 +150,7 @@ pub(crate) fn run_run(
     parent_workdir_snapshot: Option<capsule_runtime::WorkdirSnapshot>,
     verbose: bool,
     bind_addr: &str,
+    port_arg: Option<u16>,
     no_env_file: bool,
     containment_arg: Option<&str>,
     stance_flags: crate::stance::StanceFlags,
@@ -1044,10 +1045,12 @@ pub(crate) fn run_run(
         trace: runtime_manifest.trace,
         workdir: workdir_arg.as_deref().map(absolutise),
         bind_addr: bind_addr.to_string(),
-        internal_port: runtime_manifest
-            .network
-            .as_ref()
-            .and_then(|n| n.internal_port),
+        internal_port: port_arg.or_else(|| {
+            runtime_manifest
+                .network
+                .as_ref()
+                .and_then(|n| n.internal_port)
+        }),
         declared_containment_floor,
         exports: runtime_manifest.exports.clone(),
         control: runtime_manifest.control.clone(),

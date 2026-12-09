@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -10,7 +11,7 @@ use capsule_runtime::precompile::Precompiled;
 use chrono::Utc;
 use clap::Subcommand;
 use console::{measure_text_width, style};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use murmur_artifact::{
     load_runtime_manifest, ArtifactName, LocalRegistry, RuntimeManifest, MANIFEST_FILENAME,
 };
@@ -38,6 +39,11 @@ const E_DEPLOY_008: &str = "E-DEPLOY-008";
 /// The login user is neither root nor allowed passwordless `sudo`, so deploy cannot install the
 /// capsule's system service.
 const E_DEPLOY_009: &str = "E-DEPLOY-009";
+/// Opening the capsule's port on the target failed at `route_localnet` or `iptables`, so the
+/// printed URL cannot be reached; the unit was stopped and nothing was recorded.
+const E_DEPLOY_010: &str = "E-DEPLOY-010";
+/// The deploy was given `--port`, but the target's `mur` does not accept `mur run --port`.
+const E_DEPLOY_011: &str = "E-DEPLOY-011";
 
 // ─── reaching the target ─────────────────────────────────────────────────────
 
@@ -77,6 +83,9 @@ const W_DEPLOY_001: &str = "W-DEPLOY-001";
 /// The target's artifact decompression ceiling differs from this machine's; the capsule runs, and
 /// its forms were compiled, under the target's.
 const W_DEPLOY_002: &str = "W-DEPLOY-002";
+/// `ufw allow <port>/tcp` failed on the target; the deploy succeeded, since a host whose `ufw` is
+/// inactive still forwards the port.
+const W_DEPLOY_004: &str = "W-DEPLOY-004";
 
 // ─── CLI ─────────────────────────────────────────────────────────────────────
 
@@ -134,6 +143,17 @@ pub(crate) enum DeployCommand {
         /// Skip compiling the uploaded WASM artifacts on the target; they compile on the capsule's first launch instead.
         #[arg(long)]
         no_precompile: bool,
+
+        /// The port (1-65535) the capsule is published on, so the firewall can be opened before
+        /// deploying. Default: the manifest's network.internal_port, else one the OS picks; the
+        /// port is printed at the end either way.
+        #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+
+        /// Print one JSON object on stdout, with deployment_id, host, port and url, and draw no
+        /// progress.
+        #[arg(long)]
+        json: bool,
     },
     /// List all deployed capsules
     Ls,
@@ -1326,22 +1346,29 @@ fn precompile_warnings(
     warnings
 }
 
-/// The command that asks the target's `mur` whether it knows
-/// [`capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG`], printing `accepted` or `refused`.
+/// The command that asks the target's `mur` whether `mur run` accepts `args` (a flag, with a value
+/// when it takes one), printing `accepted` or `refused`, and always exiting 0.
 ///
-/// `mur run <flag> --help` prints help and exits 0 when clap knows the flag, and exits 2 on the
+/// `mur run <args> --help` prints help and exits 0 when clap knows the flag, and exits 2 on the
 /// unknown argument before it reaches `--help` when it does not. `mur` is the target binary's
-/// path.
-fn build_contained_launch_probe(mur: &str) -> String {
-    format!(
-        "{mur} run {} --help >/dev/null 2>&1 && echo accepted || echo refused",
-        capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG
-    )
+/// path. Read by [`read_mur_run_probe`].
+fn build_mur_run_probe(mur: &str, args: &str) -> String {
+    format!("{mur} run {args} --help >/dev/null 2>&1 && echo accepted || echo refused")
 }
 
-/// Whether the last non-empty line of [`build_contained_launch_probe`]'s stdout says the target's
-/// `mur` accepts the flag.
-fn read_contained_launch_probe(stdout: &str) -> bool {
+/// The [`build_mur_run_probe`] for [`capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG`].
+fn build_contained_launch_probe(mur: &str) -> String {
+    build_mur_run_probe(mur, capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG)
+}
+
+/// The [`build_mur_run_probe`] for `mur run --port`, sent only for a deploy given `--port`.
+fn build_port_probe(mur: &str) -> String {
+    build_mur_run_probe(mur, "--port 1")
+}
+
+/// Whether the last non-empty line of a [`build_mur_run_probe`]'s stdout says the target's `mur`
+/// accepts the flag.
+fn read_mur_run_probe(stdout: &str) -> bool {
     stdout
         .lines()
         .rev()
@@ -1358,15 +1385,18 @@ pub(crate) fn deploy_unit_name(deployment_id: &str) -> String {
 }
 
 /// The directory on the target a deployment's manifest, files, `.env` and capsule output live in:
-/// `/root/mur-<short id>`, the short id being the first six hex characters after `dep_`.
+/// `/root/mur-<short id>`, the short id being the last six hex characters of the id.
 pub(crate) fn remote_deploy_dir(deployment_id: &str) -> String {
     format!("/root/mur-{}", deploy_short_id(deployment_id))
 }
 
-/// The first six hex characters after `dep_` of `deployment_id`.
+/// The last six hex characters of `deployment_id`. They are random bits of its UUID v7; the first
+/// characters are its timestamp, which every deploy within hours of another shares, and two deploys
+/// sharing a directory would read each other's `capsule.stdout`.
 fn deploy_short_id(deployment_id: &str) -> String {
     let hex = deployment_id.strip_prefix("dep_").unwrap_or(deployment_id);
-    hex.chars().take(6).collect()
+    let skip = hex.chars().count().saturating_sub(6);
+    hex.chars().skip(skip).collect()
 }
 
 /// The command that asks the target whether it runs a systemd system manager that can start the
@@ -1403,10 +1433,13 @@ fn read_systemd_probe(stdout: &str) -> bool {
 /// remote `mur run` exit on argument parsing, which deploy reports as `E-DEPLOY-007`. Artifacts
 /// are pre-staged by the upload step, so no fetch flag belongs here.
 ///
-/// `accepts_contained_launch` is [`read_contained_launch_probe`]'s answer for the target's `mur`.
+/// `accepts_contained_launch` is [`read_mur_run_probe`]'s answer for the target's `mur`.
 /// When it is `true` the command passes [`capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG`],
 /// so a deployed capsule is contained whatever the target's global config says. A `mur` that does
 /// not know the flag has no unconfined stance, so it runs contained without it.
+///
+/// `port` is the deploy's `--port`, passed on as `mur run --port`, last; without it the door's port
+/// is the manifest's `network.internal_port`, or one the OS assigns.
 ///
 /// `systemd-run` expands `$` in a service's command line, so nothing here may contain one.
 fn build_start_command(
@@ -1414,6 +1447,7 @@ fn build_start_command(
     remote_manifest: &str,
     unit: &str,
     accepts_contained_launch: bool,
+    port: Option<u16>,
 ) -> String {
     format!(
         "systemd-run --unit={unit} --collect --quiet -p Type=exec -p Delegate=yes \
@@ -1421,7 +1455,12 @@ fn build_start_command(
          -p StandardError=file:{remote_deploy_dir}/{CAPSULE_STDERR} \
          --working-directory={remote_deploy_dir} --setenv=HOME=/root \
          -- /bin/sh -c '{}'",
-        build_exec_start(remote_deploy_dir, remote_manifest, accepts_contained_launch)
+        build_exec_start(
+            remote_deploy_dir,
+            remote_manifest,
+            accepts_contained_launch,
+            port
+        )
     )
 }
 
@@ -1430,15 +1469,19 @@ fn build_exec_start(
     remote_deploy_dir: &str,
     remote_manifest: &str,
     accepts_contained_launch: bool,
+    port: Option<u16>,
 ) -> String {
     let contained = if accepts_contained_launch {
         format!(" {}", capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG)
     } else {
         String::new()
     };
+    let port = port
+        .map(|port| format!(" --port {port}"))
+        .unwrap_or_default();
     format!(
         "{}exec {REMOTE_MUR} run --manifest {remote_manifest} --workdir {remote_deploy_dir} \
-         --json{contained}",
+         --json{contained}{port}",
         remote_env_prefix(remote_deploy_dir),
     )
 }
@@ -1525,6 +1568,165 @@ fn build_door_probe(port: &str) -> String {
 /// Whether [`build_door_probe`]'s stdout is the start of an HTTP status line.
 fn read_door_probe(stdout: &str) -> bool {
     stdout.trim_start().starts_with("HTTP/")
+}
+
+/// One step of [`build_exposure_script`], in the order it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExposureStep {
+    /// `sysctl -w net.ipv4.conf.all.route_localnet=1`, without which the kernel drops a packet
+    /// DNATed to loopback.
+    RouteLocalnet,
+    /// The `iptables` DNAT rule that forwards the port to `127.0.0.1`.
+    Iptables,
+    /// `ufw allow <port>/tcp`.
+    Ufw,
+}
+
+impl ExposureStep {
+    /// The word that heads the step's line in [`build_exposure_script`]'s output.
+    fn word(self) -> &'static str {
+        match self {
+            ExposureStep::RouteLocalnet => "route_localnet",
+            ExposureStep::Iptables => "iptables",
+            ExposureStep::Ufw => "ufw",
+        }
+    }
+
+    /// The step's command for `port`, as a person runs it on the target as root to see its error.
+    fn command(self, port: u16) -> String {
+        match self {
+            ExposureStep::RouteLocalnet => "sysctl -w net.ipv4.conf.all.route_localnet=1".into(),
+            ExposureStep::Iptables => format!("iptables -t nat -A PREROUTING {}", dnat_rule(port)),
+            ExposureStep::Ufw => format!("ufw allow {port}/tcp"),
+        }
+    }
+}
+
+/// The match and target of the DNAT rule that forwards TCP `port` to `127.0.0.1:<port>`.
+fn dnat_rule(port: u16) -> String {
+    format!("-p tcp --dport {port} -j DNAT --to-destination 127.0.0.1:{port}")
+}
+
+/// How one [`ExposureStep`] went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepResult {
+    Ok,
+    /// The step failed; the first line of its output, or what came back in place of its line.
+    Failed(String),
+    /// `ufw` is not installed on the target.
+    Absent,
+}
+
+/// The script that makes the capsule's loopback door reachable on `port` from outside the target,
+/// one step at a time: `route_localnet`, the DNAT rule, then `ufw`. Each step prints one line,
+/// `<step> ok` or `<step> failed <first line of its output>`; `ufw` prints `ufw absent` when
+/// `command -v ufw` finds nothing. A failed `route_localnet` or `iptables` step ends the script, so
+/// no later step runs. The DNAT rule is added only when `iptables -C` finds no identical rule, so
+/// redeploying on one port does not stack rules. Always exits 0; read by [`read_exposure_script`].
+fn build_exposure_script(port: u16) -> String {
+    let rule = dnat_rule(port);
+    let failed = |word: &str| {
+        format!("printf \"{word} failed %s\\n\" \"$(printf \"%s\\n\" \"$out\" | head -n 1)\"")
+    };
+    format!(
+        "out=$(sysctl -w net.ipv4.conf.all.route_localnet=1 2>&1) && echo route_localnet ok \
+         || {{ {}; exit 0; }}; \
+         out=$(iptables -t nat -C PREROUTING {rule} 2>/dev/null \
+         || iptables -t nat -A PREROUTING {rule} 2>&1) && echo iptables ok \
+         || {{ {}; exit 0; }}; \
+         if command -v ufw >/dev/null 2>&1; then \
+         out=$(ufw allow {port}/tcp 2>&1) && echo ufw ok || {}; \
+         else echo ufw absent; fi; exit 0",
+        failed("route_localnet"),
+        failed("iptables"),
+        failed("ufw"),
+    )
+}
+
+/// Each step's [`StepResult`] from [`build_exposure_script`]'s stdout, in order, up to and
+/// including the first that did not go through: the script runs nothing after a failed
+/// `route_localnet` or `iptables` step. A step whose line is missing or unreadable failed, quoting
+/// what came back in its place.
+fn read_exposure_script(stdout: &str) -> Vec<(ExposureStep, StepResult)> {
+    let mut results = Vec::new();
+    for step in [
+        ExposureStep::RouteLocalnet,
+        ExposureStep::Iptables,
+        ExposureStep::Ufw,
+    ] {
+        let word = step.word();
+        let line = stdout.lines().map(str::trim).find(|line| {
+            line.strip_prefix(word)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        });
+        let result = match line.map(|line| line[word.len()..].trim()) {
+            Some("ok") => StepResult::Ok,
+            Some("absent") if step == ExposureStep::Ufw => StepResult::Absent,
+            Some(rest) if rest == "failed" || rest.starts_with("failed ") => {
+                let quoted = rest["failed".len()..].trim();
+                StepResult::Failed(if quoted.is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    quoted.chars().take(STDERR_LINE_CHARS).collect()
+                })
+            }
+            Some(_) => StepResult::Failed(format!(
+                "unreadable answer: {}",
+                line.unwrap_or_default()
+                    .chars()
+                    .take(STDERR_LINE_CHARS)
+                    .collect::<String>()
+            )),
+            None => StepResult::Failed(match stdout.trim() {
+                "" => format!("no {word} line; the target printed nothing"),
+                printed => format!(
+                    "no {word} line; the target printed: {}",
+                    printed
+                        .lines()
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                        .chars()
+                        .take(STDERR_LINE_CHARS)
+                        .collect::<String>()
+                ),
+            }),
+        };
+        let stop = step != ExposureStep::Ufw && matches!(result, StepResult::Failed(_));
+        results.push((step, result));
+        if stop {
+            break;
+        }
+    }
+    results
+}
+
+/// `E-DEPLOY-010`'s message: opening `port` on `target` failed at `step`, quoting `line`.
+fn exposure_failure_message(
+    step: ExposureStep,
+    line: &str,
+    port: u16,
+    unit: &str,
+    target: &Target<'_>,
+) -> String {
+    format!(
+        "opening port {port} on {host} failed at the {word} step: {line}\n  without it the capsule \
+         cannot be reached on {host}:{port}; the unit {unit} was stopped and no deployment was \
+         recorded\n  see why on the target: ssh {user}@{host} {sudo}{command}",
+        host = target.host,
+        word = step.word(),
+        user = target.user,
+        sudo = target.elevation.person_prefix(),
+        command = step.command(port),
+    )
+}
+
+/// `W-DEPLOY-004`: `ufw allow` failed on `host`, quoting `line`.
+fn ufw_warning(line: &str, port: u16, host: &str) -> String {
+    format!(
+        "warning[{W_DEPLOY_004}]: ufw did not open port {port} on {host}: {line}; when ufw is \
+         active on {host} it drops connections to the capsule until `{}` is run there as root",
+        ExposureStep::Ufw.command(port)
+    )
 }
 
 /// The command that prints the last [`STDERR_TAIL_LINES`] lines of the capsule's stderr.
@@ -1627,6 +1829,8 @@ pub(crate) fn run_deploy(
     env_file_arg: Option<&Path>,
     target_platform: &str,
     no_precompile: bool,
+    port_arg: Option<u16>,
+    json: bool,
 ) -> Result<(), CliError> {
     let deploy_start = Instant::now();
 
@@ -1720,7 +1924,12 @@ pub(crate) fn run_deploy(
     let is_mur_explicit = mur_binary_arg.is_some();
 
     // ── Progress styles ───────────────────────────────────────────────────────
-    let multi = MultiProgress::new();
+    // `--json` draws no progress at all: its stdout is the one JSON line.
+    let multi = if json {
+        MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
+    } else {
+        MultiProgress::new()
+    };
     let tick_chars = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", " "];
 
     // Level-1 styles (main steps, 2-space indent)
@@ -2343,13 +2552,40 @@ pub(crate) fn run_deploy(
     // failing, and it stops the deploy here. Reading it as `refused` would start a `mur` that
     // knows the flag without it, unconfined if the target's global config says so.
     let accepts_contained_launch =
-        read_contained_launch_probe(&target.exec(&build_contained_launch_probe(REMOTE_MUR))?);
+        read_mur_run_probe(&target.exec(&build_contained_launch_probe(REMOTE_MUR))?);
+    // Asked only for `--port`, and failing closed the same way: a target `mur` without
+    // `mur run --port` would exit on the unknown flag, so it is refused before anything starts.
+    if let Some(port) = port_arg {
+        if !read_mur_run_probe(&target.exec(&build_port_probe(REMOTE_MUR))?) {
+            abandon_step(
+                &start_pb,
+                &done_style,
+                format!("{} → capsule  not started", style("✗").red().bold()),
+            );
+            let which = match mur_binary_arg {
+                Some(path) => format!("--mur-binary {}", path.display()),
+                None => format!("mur v{mur_version} for {target_platform}, downloaded"),
+            };
+            return Err(CliError::with_hint(
+                E_DEPLOY_011,
+                format!(
+                    "the target's mur ({which}) does not accept `mur run --port`, so the capsule \
+                     cannot be published on port {port}; nothing was started"
+                ),
+                format!(
+                    "pass a --mur-binary whose `mur run` takes --port, or deploy without --port \
+                     and set network.internal_port: {port} in the manifest"
+                ),
+            ));
+        }
+    }
     let unit = deploy_unit_name(&deployment_id);
     let start_command = build_start_command(
         &remote_deploy_dir,
         &remote_manifest,
         &unit,
         accepts_contained_launch,
+        port_arg,
     );
     // Armed before the start: from here on, any failure stops the unit.
     let mut unit_guard = UnitGuard {
@@ -2430,7 +2666,7 @@ pub(crate) fn run_deploy(
         .rsplit(':')
         .next()
         .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-        .map(str::to_string)
+        .and_then(|port| port.parse::<u16>().ok())
     else {
         return Err(not_up(
             &mut unit_guard,
@@ -2453,7 +2689,7 @@ pub(crate) fn run_deploy(
         return Err(not_up(
             &mut unit_guard,
             E_DEPLOY_007,
-            describe_not_up(NotUp::ExitedWhileSettling, &port),
+            describe_not_up(NotUp::ExitedWhileSettling, &port.to_string()),
         ));
     }
     activate_step(
@@ -2462,28 +2698,64 @@ pub(crate) fn run_deploy(
         format!("→ probing the door  port {port}..."),
     );
     let answered = target
-        .exec_output(&build_door_probe(&port))
+        .exec_output(&build_door_probe(&port.to_string()))
         .map(|output| read_door_probe(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or(false);
     if !answered {
         return Err(not_up(
             &mut unit_guard,
             E_DEPLOY_007,
-            describe_not_up(NotUp::DoorDidNotAnswer, &port),
+            describe_not_up(NotUp::DoorDidNotAnswer, &port.to_string()),
         ));
     }
 
-    // Make the capsule reachable from outside the VM.
-    // mur run binds to 127.0.0.1 (loopback); iptables DNAT redirects external traffic
-    // to that loopback address. route_localnet is required for DNAT to loopback to work.
-    // ufw allow opens the port in the kernel firewall.
-    // All three commands are silent/non-fatal — if a mechanism isn't available the others still apply.
-    let _ = target.exec(&format!(
-        "sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1; \
-         iptables -t nat -A PREROUTING -p tcp --dport {port} -j DNAT --to-destination 127.0.0.1:{port} >/dev/null 2>&1; \
-         ufw allow {port}/tcp >/dev/null 2>&1; \
-         true"
-    ));
+    // ── 9.2. Make the capsule reachable from outside the target ──────────────
+    // `mur run` binds the door on 127.0.0.1; a DNAT rule forwards the port to it, which needs
+    // `route_localnet`, and `ufw allow` opens it in a host firewall. Each step reports.
+    activate_step(
+        &start_pb,
+        &spinner_style,
+        format!("→ opening port {port}..."),
+    );
+    let exposure = match target.exec(&build_exposure_script(port)) {
+        Ok(stdout) => read_exposure_script(&stdout),
+        Err(error) => {
+            unit_guard.stop();
+            abandon_step(
+                &start_pb,
+                &done_style,
+                format!(
+                    "{} → capsule  port {port} not opened",
+                    style("✗").red().bold()
+                ),
+            );
+            return Err(error);
+        }
+    };
+    let mut warnings = Vec::new();
+    for (step, result) in exposure {
+        match (step, result) {
+            (_, StepResult::Ok) | (_, StepResult::Absent) => {}
+            (ExposureStep::Ufw, StepResult::Failed(line)) => {
+                warnings.push(ufw_warning(&line, port, host));
+            }
+            (step, StepResult::Failed(line)) => {
+                unit_guard.stop();
+                abandon_step(
+                    &start_pb,
+                    &done_style,
+                    format!(
+                        "{} → capsule  port {port} not opened",
+                        style("✗").red().bold()
+                    ),
+                );
+                return Err(CliError::new(
+                    E_DEPLOY_010,
+                    exposure_failure_message(step, &line, port, &unit, &target),
+                ));
+            }
+        }
+    }
 
     let public_url = format!("http://{host}:{port}");
 
@@ -2495,20 +2767,25 @@ pub(crate) fn run_deploy(
             style("✓").green().bold()
         ),
     );
-    // The port is on the network now, whatever the capsule bound: say who may call it.
+    // The port is on the network now, whatever the capsule bound: say who may call it. Warnings go
+    // to stderr now; the token hint follows the deploy's output, once the record is written.
+    let mut token_hints = Vec::new();
+    for line in door_lines(
+        &runtime_manifest,
+        &start_info,
+        &public_url,
+        ssh_user,
+        host,
+        elevation,
+    ) {
+        match line {
+            DoorLine::Warning(warning) => warnings.push(warning),
+            DoorLine::TokenHint(hint) => token_hints.push(hint),
+        }
+    }
     multi.suspend(|| {
-        for line in door_lines(
-            &runtime_manifest,
-            &start_info,
-            &public_url,
-            ssh_user,
-            host,
-            elevation,
-        ) {
-            match line {
-                DoorLine::Warning(warning) => capsule_runtime::report_eprintln!("{warning}"),
-                DoorLine::TokenHint(hint) => capsule_runtime::report_println!("{hint}"),
-            }
+        for warning in &warnings {
+            capsule_runtime::report_eprintln!("{warning}");
         }
     });
 
@@ -2530,42 +2807,95 @@ pub(crate) fn run_deploy(
     // Recorded: the capsule stays up now, whatever happens to this process.
     unit_guard.armed = false;
 
-    // ── 11. Success summary box ────────────────────────────────────────────────
-    let elapsed = deploy_start.elapsed().as_secs();
-    let capsule_name = &runtime_manifest.name;
+    // ── 11. Where the capsule is ──────────────────────────────────────────────
+    // Every bar is finished; dropping the progress clears its line before stdout is written.
+    drop(multi);
+    let deployed = Deployed {
+        deployment_id: &deployment_id,
+        host,
+        port,
+        url: &public_url,
+    };
+    if json {
+        let line = serde_json::to_string(&deployed)
+            .map_err(|e| CliError::new(E_IO_003, format!("serialising the deployment: {e}")))?;
+        capsule_runtime::report_println!("{line}");
+        for hint in &token_hints {
+            capsule_runtime::report_eprintln!("{hint}");
+        }
+        return Ok(());
+    }
+    if std::io::stdout().is_terminal() {
+        for line in summary_box(
+            &runtime_manifest.name,
+            &deployed,
+            deploy_start.elapsed().as_secs(),
+        ) {
+            capsule_runtime::report_println!("{line}");
+        }
+    } else {
+        for line in plain_lines(&deployed) {
+            capsule_runtime::report_println!("{line}");
+        }
+    }
+    for hint in &token_hints {
+        capsule_runtime::report_println!("{hint}");
+    }
+    Ok(())
+}
 
-    // Build content lines; measure_text_width strips ANSI codes for accurate width.
+/// Where a deploy put the capsule: what every output mode prints, and, in this field order, the
+/// `--json` object.
+#[derive(Debug, serde::Serialize)]
+struct Deployed<'a> {
+    deployment_id: &'a str,
+    host: &'a str,
+    port: u16,
+    url: &'a str,
+}
+
+/// The lines a deploy prints when stdout is not a terminal: `url`, `port` and `deployment`, with
+/// no styling.
+fn plain_lines(deployed: &Deployed<'_>) -> [String; 3] {
+    [
+        format!("url:        {}", deployed.url),
+        format!("port:       {}", deployed.port),
+        format!("deployment: {}", deployed.deployment_id),
+    ]
+}
+
+/// The summary box a deploy prints when stdout is a terminal: the capsule's name, then the `url`,
+/// `port`, `deployment` and `time` rows.
+fn summary_box(capsule_name: &str, deployed: &Deployed<'_>, elapsed_secs: u64) -> Vec<String> {
     let title = format!(
         "{}  {}",
         style("∞").green().bold(),
         style(capsule_name).cyan().bold()
     );
-    let blank = String::new();
-    let row_url = format!(
-        "{}  {}",
-        style("url ").dim(),
-        style(&public_url).underlined()
-    );
-    // Show "dep_" prefix + first 8 hex chars: "dep_01954a3b" (12 chars, self-describing)
-    let row_job = format!("{}  {}", style("dep ").dim(), &deployment_id[..12]);
-    let row_time = format!("{}  {}s", style("time").dim(), elapsed);
-    let rows: &[&str] = &[&title, &blank, &row_url, &row_job, &row_time];
-
-    let max_vis = rows
+    let row =
+        |label: &str, value: String| format!("{}  {value}", style(format!("{label:<10}")).dim());
+    let rows = [
+        title,
+        String::new(),
+        row("url", style(deployed.url).underlined().to_string()),
+        row("port", deployed.port.to_string()),
+        row("deployment", deployed.deployment_id.to_string()),
+        row("time", format!("{elapsed_secs}s")),
+    ];
+    // measure_text_width strips ANSI codes, so styled rows pad to their visible width.
+    let width = rows
         .iter()
-        .map(|l| measure_text_width(l))
+        .map(|r| measure_text_width(r))
         .max()
         .unwrap_or(30);
-    let h_bar = "─".repeat(max_vis + 4); // 2-space padding each side
-    multi.println(format!("\n  ┌{h_bar}┐"))?;
-    for row in rows {
-        let vis = measure_text_width(row);
-        let pad = " ".repeat(max_vis - vis);
-        multi.println(format!("  │  {row}{pad}  │"))?;
+    let bar = "─".repeat(width + 4);
+    let mut lines = vec![format!("\n  ┌{bar}┐")];
+    for r in &rows {
+        let pad = " ".repeat(width - measure_text_width(r));
+        lines.push(format!("  │  {r}{pad}  │"));
     }
-    multi.println(format!("  └{h_bar}┘\n"))?;
-    drop(multi); // ensure all bars finalize before returning
-    Ok(())
+    lines.push(format!("  └{bar}┘\n"));
+    lines
 }
 
 /// What `E-DEPLOY-007` says happened, for the capsule whose door is on `port`.
@@ -2649,11 +2979,16 @@ mod tests {
     const UNIT: &str = "mur-dep_0193ab.service";
 
     fn start(contained: bool) -> String {
+        start_on(contained, None)
+    }
+
+    fn start_on(contained: bool, port: Option<u16>) -> String {
         build_start_command(
             "/root/mur-abc123",
             "/root/mur-abc123/murmur.yaml",
             UNIT,
             contained,
+            port,
         )
     }
 
@@ -2694,6 +3029,12 @@ mod tests {
                     --workdir /root/mur-abc123 --json";
         assert_eq!(start(true), format!("{head} --contained-launch'"));
         assert_eq!(start(false), format!("{head}'"));
+        // `--port` is passed on last; without it the command is the one above.
+        assert_eq!(
+            start_on(true, Some(9000)),
+            format!("{head} --contained-launch --port 9000'")
+        );
+        assert_eq!(start_on(false, Some(1)), format!("{head} --port 1'"));
         // A root login sends it as built; a sudo login wraps it whole, its single quotes escaped.
         assert_eq!(Elevation::None.apply(&start(true)), start(true));
         let esc = r"'\''";
@@ -2702,7 +3043,7 @@ mod tests {
             Elevation::Sudo.apply(&start(true)),
             format!("sudo -n -H -- sh -c '{elevated_head} --contained-launch{esc}'")
         );
-        for script in [start(true), start(false)] {
+        for script in [start(true), start(false), start_on(true, Some(65535))] {
             for word in ["--user", "--scope", "nohup", "$"] {
                 assert!(!script.contains(word), "{word} in {script}");
             }
@@ -2712,7 +3053,7 @@ mod tests {
         assert!(!unit.starts_with("murmur-"), "{unit}");
         assert_eq!(
             remote_deploy_dir("dep_abc1234567890abcdef1234567890ab"),
-            "/root/mur-abc123"
+            "/root/mur-7890ab"
         );
     }
 
@@ -2797,11 +3138,16 @@ mod tests {
             "/usr/local/bin/mur run --contained-launch --help >/dev/null 2>&1 \
              && echo accepted || echo refused"
         );
-        assert!(read_contained_launch_probe("accepted\n"));
-        assert!(read_contained_launch_probe("motd\naccepted\n\n"));
-        assert!(!read_contained_launch_probe("refused\n"));
-        assert!(!read_contained_launch_probe(""));
-        assert!(!read_contained_launch_probe("accepted\nrefused\n"));
+        assert_eq!(
+            build_port_probe(REMOTE_MUR),
+            "/usr/local/bin/mur run --port 1 --help >/dev/null 2>&1 \
+             && echo accepted || echo refused"
+        );
+        assert!(read_mur_run_probe("accepted\n"));
+        assert!(read_mur_run_probe("motd\naccepted\n\n"));
+        assert!(!read_mur_run_probe("refused\n"));
+        assert!(!read_mur_run_probe(""));
+        assert!(!read_mur_run_probe("accepted\nrefused\n"));
     }
 
     /// A stand-in target `mur` that, like clap, exits 2 on a flag it does not know: one that
@@ -2842,9 +3188,10 @@ mod tests {
             (stand_in("mur-new", "|--contained-launch"), true),
         ] {
             let probe = sh(&build_contained_launch_probe(&mur));
-            let accepted = read_contained_launch_probe(&String::from_utf8_lossy(&probe.stdout));
+            let accepted = read_mur_run_probe(&String::from_utf8_lossy(&probe.stdout));
             assert_eq!(accepted, expect_accepted, "{mur}");
-            let script = build_start_command("/srv/dep", "/srv/dep/murmur.yaml", UNIT, accepted);
+            let script =
+                build_start_command("/srv/dep", "/srv/dep/murmur.yaml", UNIT, accepted, None);
             assert_eq!(script.contains("--contained-launch"), accepted, "{script}");
             let run = script
                 .split_once(" -- /bin/sh -c '")
@@ -2860,6 +3207,99 @@ mod tests {
         }
     }
 
+    // ─── opening the port ─────────────────────────────────────────────────────
+
+    /// The exposure script is pinned, and its reader turns each answer into per-step results that
+    /// stop at the first failed `route_localnet` or `iptables` step; anything missing or unreadable
+    /// is a failure of the first step without its line.
+    #[test]
+    fn the_exposure_script_is_pinned_and_read_step_by_step() {
+        let first_line = |word: &str| {
+            format!("printf \"{word} failed %s\\n\" \"$(printf \"%s\\n\" \"$out\" | head -n 1)\"")
+        };
+        let rule = "-p tcp --dport 9000 -j DNAT --to-destination 127.0.0.1:9000";
+        assert_eq!(
+            build_exposure_script(9000),
+            format!(
+                "out=$(sysctl -w net.ipv4.conf.all.route_localnet=1 2>&1) && echo route_localnet ok \
+                 || {{ {}; exit 0; }}; \
+                 out=$(iptables -t nat -C PREROUTING {rule} 2>/dev/null \
+                 || iptables -t nat -A PREROUTING {rule} 2>&1) && echo iptables ok \
+                 || {{ {}; exit 0; }}; \
+                 if command -v ufw >/dev/null 2>&1; then \
+                 out=$(ufw allow 9000/tcp 2>&1) && echo ufw ok || {}; \
+                 else echo ufw absent; fi; exit 0",
+                first_line("route_localnet"),
+                first_line("iptables"),
+                first_line("ufw"),
+            )
+        );
+
+        use ExposureStep::{Iptables, RouteLocalnet, Ufw};
+        use StepResult::{Absent, Failed, Ok};
+        let failed = |line: &str| Failed(line.to_string());
+        for (stdout, expected) in [
+            (
+                "route_localnet ok\niptables ok\nufw ok\n",
+                vec![(RouteLocalnet, Ok), (Iptables, Ok), (Ufw, Ok)],
+            ),
+            (
+                "route_localnet failed sysctl: permission denied on key\n",
+                vec![(RouteLocalnet, failed("sysctl: permission denied on key"))],
+            ),
+            (
+                "motd\nroute_localnet ok\niptables failed iptables v1.8: can't initialize\n",
+                vec![
+                    (RouteLocalnet, Ok),
+                    (Iptables, failed("iptables v1.8: can't initialize")),
+                ],
+            ),
+            (
+                "route_localnet ok\niptables ok\nufw failed ERROR: You need to be root\n",
+                vec![
+                    (RouteLocalnet, Ok),
+                    (Iptables, Ok),
+                    (Ufw, failed("ERROR: You need to be root")),
+                ],
+            ),
+            (
+                "route_localnet ok\niptables ok\nufw absent\n",
+                vec![(RouteLocalnet, Ok), (Iptables, Ok), (Ufw, Absent)],
+            ),
+            (
+                "",
+                vec![(
+                    RouteLocalnet,
+                    failed("no route_localnet line; the target printed nothing"),
+                )],
+            ),
+            (
+                "route_localnet ok\niptables maybe\n",
+                vec![
+                    (RouteLocalnet, Ok),
+                    (Iptables, failed("unreadable answer: iptables maybe")),
+                ],
+            ),
+            (
+                "route_localnet ok\niptables ok\n",
+                vec![
+                    (RouteLocalnet, Ok),
+                    (Iptables, Ok),
+                    (
+                        Ufw,
+                        failed("no ufw line; the target printed: route_localnet ok | iptables ok"),
+                    ),
+                ],
+            ),
+            (
+                "route_localnet failed\n",
+                vec![(RouteLocalnet, failed("(no output)"))],
+            ),
+        ] {
+            assert_eq!(read_exposure_script(stdout), expected, "{stdout:?}");
+        }
+    }
+
     // ─── precompile on the target ─────────────────────────────────────────────
 
     #[test]
@@ -2869,7 +3309,12 @@ mod tests {
             prefix,
             "[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; "
         );
-        let start = build_exec_start("/root/mur-abc123", "/root/mur-abc123/murmur.yaml", true);
+        let start = build_exec_start(
+            "/root/mur-abc123",
+            "/root/mur-abc123/murmur.yaml",
+            true,
+            None,
+        );
         let compile = build_precompile_command(
             "/root/mur-abc123",
             &["/root/.murmur/artifacts/local/a/0.1.0/a-0.1.0.mur.zip".to_string()],
@@ -3834,10 +4279,15 @@ mod tests {
 
     #[test]
     fn short_id_is_six_hex_chars_after_the_four_char_prefix() {
-        // deployment_id format: "dep_" + 32 hex chars (UUID v7 simple)
+        // deployment_id format: "dep_" + 32 hex chars (UUID v7 simple); the last six are random.
         let deployment_id = "dep_018f4b2c1234567890abcdef12345678";
         let remote_dir = remote_deploy_dir(deployment_id);
-        assert_eq!(remote_dir, "/root/mur-018f4b");
+        assert_eq!(remote_dir, "/root/mur-345678");
+        assert_ne!(
+            remote_deploy_dir("dep_018f4b2c1234567890abcdef12aaaaaa"),
+            remote_dir,
+            "two deploys in the same millisecond get directories of their own"
+        );
         assert!(
             !remote_dir.contains("deploy"),
             "dir must not contain 'deploy': {remote_dir}"
@@ -4263,6 +4713,7 @@ mod tests {
             "/opt/murmur/dep_x/murmur.yaml",
             UNIT,
             true,
+            None,
         );
         assert!(script.contains(" --json "), "{script}");
         assert!(
