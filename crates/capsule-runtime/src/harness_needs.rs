@@ -707,8 +707,8 @@ mod tests {
         }
     }
 
-    /// A scratch home outside `/tmp`, which a granted path may not be under: the workspace's
-    /// `target/`, with murmur's own home and a work folder inside it as a session has them.
+    /// A scratch home, with murmur's own home and a work folder inside it as a session has them,
+    /// in a temporary folder that [`Host::new`] and [`Host::off_tmp`] place.
     struct Host {
         _root: tempfile::TempDir,
         home: PathBuf,
@@ -716,11 +716,68 @@ mod tests {
         workdir: PathBuf,
     }
 
+    fn workspace() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the crate sits two levels below the workspace root")
+    }
+
+    /// A temporary folder in the first of the workspace's `target/` and `$HOME` that resolves to
+    /// a directory whose canonical path is not under `/tmp` or [`crate::temp_dir::canonical_tmp`]
+    /// and that takes a new folder. When none does, as in a checkout under `/tmp` run with `HOME`
+    /// under `/tmp`, the error is one line naming each candidate, why it does not qualify, and the
+    /// fix.
+    fn scratch_root() -> Result<tempfile::TempDir, String> {
+        let tmp = [PathBuf::from("/tmp"), crate::temp_dir::canonical_tmp()];
+        let home = std::env::var_os("HOME");
+        let mut candidates = vec![workspace().join("target")];
+        candidates.extend(home.as_ref().map(PathBuf::from));
+        let mut rejected = Vec::new();
+        for candidate in &candidates {
+            let reason = match std::fs::canonicalize(candidate) {
+                Err(err) => format!("cannot be resolved ({err})"),
+                Ok(path) if !path.is_dir() => "is not a directory".to_string(),
+                Ok(path) if tmp.iter().any(|tmp| path.starts_with(tmp)) => {
+                    "lies under /tmp".to_string()
+                }
+                Ok(path) => match tempfile::tempdir_in(&path) {
+                    Ok(root) => return Ok(root),
+                    Err(err) => format!("cannot be written ({err})"),
+                },
+            };
+            rejected.push(format!("{} {reason}", candidate.display()));
+        }
+        if home.is_none() {
+            rejected.push("HOME is not set".to_string());
+        }
+        Err(format!(
+            "the harness_needs tests need a writable scratch folder outside /tmp, because the \
+             runtime refuses host paths under /tmp, and no candidate qualifies ({}), so clone \
+             the checkout outside /tmp or set HOME to a writable folder outside it",
+            rejected.join("; ").replace('\n', " ")
+        ))
+    }
+
     impl Host {
+        /// A host in [`scratch_root`]'s folder, or in the workspace's `target/` when no candidate
+        /// qualifies, which may then lie under `/tmp`. For tests whose outcome does not depend on
+        /// a path being granted.
         fn new() -> Self {
-            let root =
-                tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-                    .unwrap();
+            Self::at(
+                scratch_root()
+                    .unwrap_or_else(|_| tempfile::tempdir_in(workspace().join("target")).unwrap()),
+            )
+        }
+
+        /// A host in [`scratch_root`]'s folder, for tests that need the runtime to grant a path
+        /// under the home. The runtime refuses granted paths under `/tmp`, so this panics with
+        /// [`scratch_root`]'s reason when no candidate qualifies.
+        fn off_tmp() -> Self {
+            Self::at(scratch_root().unwrap_or_else(|reason| panic!("{reason}")))
+        }
+
+        fn at(root: tempfile::TempDir) -> Self {
             let home = std::fs::canonicalize(root.path()).unwrap().join("home");
             let murmur_home = home.join(".murmur");
             let workdir = home.join("project");
@@ -816,7 +873,7 @@ mod tests {
 
     #[test]
     fn an_allowed_need_under_home_is_granted_at_its_own_path_and_access() {
-        let host = Host::new();
+        let host = Host::off_tmp();
         std::fs::create_dir_all(host.home.join("state/sessions")).unwrap();
         let grants = host.resolve(
             &needs(&[("~/state/sessions", PathAccess::ReadWrite)], &[]),
@@ -903,7 +960,7 @@ mod tests {
     /// against the home itself.
     #[test]
     fn a_read_write_need_over_murmurs_own_home_is_refused_and_a_sibling_is_not() {
-        let host = Host::new();
+        let host = Host::off_tmp();
         std::fs::create_dir_all(host.home.join("sibling")).unwrap();
         let grants = host.resolve(
             &needs(
@@ -933,7 +990,7 @@ mod tests {
     /// not granted at the link's target.
     #[test]
     fn a_need_that_a_symlink_leads_outside_its_entry_is_refused() {
-        let host = Host::new();
+        let host = Host::off_tmp();
         let parent = host.home.join("parent");
         let elsewhere = host.home.join("elsewhere");
         std::fs::create_dir_all(&parent).unwrap();
