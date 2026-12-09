@@ -13,7 +13,7 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use common::{
@@ -87,23 +87,6 @@ fn without_ansi(text: &str) -> String {
 /// `text` quoted for `sh`.
 fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
-}
-
-/// Waits, up to `bound`, until no process naming the target is alive.
-fn await_no_processes(target: &LoopbackTarget, bound: Duration) {
-    let deadline = Instant::now() + bound;
-    loop {
-        let alive = target.processes();
-        if alive.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "processes under {} still alive: {alive:?}",
-            target.path().display()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[test]
@@ -317,7 +300,7 @@ fn a_port_the_target_cannot_open_fails_and_a_ufw_that_cannot_warns() {
         let units = target.units();
         assert_eq!(units.len(), 1, "{program}: {units:?}");
         assert!(!target.unit_active(&units[0]), "{program}: {}", units[0]);
-        await_no_processes(&target, Duration::from_secs(30));
+        target.await_no_processes(Duration::from_secs(30));
         if program == "sysctl" {
             let runs = target.firewall_runs();
             assert!(

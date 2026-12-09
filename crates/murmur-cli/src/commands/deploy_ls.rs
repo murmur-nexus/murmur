@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::CliError;
 
+use super::deploy::read_door_probe;
 use super::deploy_state::{load_deployments, url_host_port};
 
 /// The bound on each door probe, from the moment every probe starts: name lookup, connect and the
@@ -97,7 +98,7 @@ pub(crate) fn probe_door(url: &str, deadline: Instant) -> Liveness {
             Ok(n) => answer.extend_from_slice(&buf[..n]),
         }
     }
-    if answer.starts_with(b"HTTP/") {
+    if read_door_probe(&String::from_utf8_lossy(&answer)) {
         Liveness::Running
     } else {
         Liveness::NotAnswering

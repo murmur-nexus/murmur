@@ -11,7 +11,8 @@ use std::path::Path;
 use crate::error::{CliError, E_IO_003};
 
 use super::deploy::{
-    deploy_unit_name, dnat_rule, remote_deploy_dir, shell_quote, ssh_exec_output, Elevation,
+    deploy_unit_name, dnat_rule, remote_deploy_dir, shell_quote, ssh_exec_output,
+    without_ssh_noise, Elevation, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, record_port, remove_deployment,
@@ -23,12 +24,9 @@ use super::deploy_state::{
 /// for. The record is kept unless `--forget` was given.
 pub(crate) const E_DEPLOY_013: &str = "E-DEPLOY-013";
 
-/// The most DNAT rules for one port the teardown deletes. Each deploy before `iptables -C` guarded
-/// the rule appended another copy; past this many the rule is reported as not removed.
+/// The most copies of one port's DNAT rule the teardown deletes; a host can hold several, and past
+/// this many the rule is reported as not removed.
 pub(crate) const MAX_FORWARD_DELETES: u32 = 16;
-
-/// How many characters of a step's failure text the teardown quotes.
-const REASON_CHARS: usize = 300;
 
 /// One step of [`build_teardown_script`], in the order it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,12 +129,15 @@ impl Teardown {
 /// whose door is on `port` and whose files are in `dir`. It always exits 0 and prints one
 /// `<key>=<status>` line per step, each on one line, in this order:
 ///
-/// 1. `service=`: when `unit`'s `ActiveState` is `active`, `activating` or `reloading`,
-///    `systemctl stop` → `stopped` or `failed <text>`; otherwise `absent`. Then
-///    `systemctl reset-failed`, silenced, so no failed leftover stays listed.
+/// 1. `service=`: when `unit`'s `ActiveState` is `active`, `activating`, `reloading` or
+///    `deactivating`, `systemctl stop` → `stopped` or `failed <text>`; any other state →
+///    `absent`; `systemctl show` itself failing → `failed <text>`, since the state is unknown.
+///    Then `systemctl reset-failed`, silenced, so no failed leftover stays listed.
 /// 2. `forward=`: while `iptables -C` finds the DNAT rule, `-D` it, at most
 ///    [`MAX_FORWARD_DELETES`] times → `removed <n>`, `absent`, or `failed <text>` (a `-D` failed,
-///    or the rule still checks present after the bound). No `iptables` → `absent`.
+///    the rule still checks present after the bound, or `-C` exited with anything but 0 or 1:
+///    only 1 means the rule is missing, a lock or permission error exits 4). No `iptables` →
+///    `absent`.
 /// 3. `ufw=`: `ufw delete allow <port>/tcp` → `removed`, `absent` (ufw's `Could not delete
 ///    non-existent rule`), or `failed <text>`; no `ufw` on the `PATH` → `none`.
 /// 4. `files=`: `rm -rf` of `dir` → `removed`, `absent`, or `failed <text>`.
@@ -145,11 +146,13 @@ impl Teardown {
 pub(crate) fn build_teardown_script(unit: &str, port: Option<u16>, dir: &str) -> String {
     let mut script = format!(
         "u={}; d={}; one() {{ printf '%s' \"$1\" | tr '\\n' ' '; }}; \
-         st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); \
-         case \"$st\" in active|activating|reloading) \
+         if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then \
+         case \"$st\" in active|activating|reloading|deactivating) \
          if out=$(systemctl stop \"$u\" 2>&1); then echo service=stopped; \
          else echo \"service=failed $(one \"$out\")\"; fi ;; \
          *) echo service=absent ;; esac; \
+         else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); \
+         echo \"service=failed $(one \"${{out:-systemctl show exited non-zero}}\")\"; fi; \
          systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
         shell_quote(unit),
         shell_quote(dir),
@@ -158,7 +161,10 @@ pub(crate) fn build_teardown_script(unit: &str, port: Option<u16>, dir: &str) ->
         let rule = dnat_rule(port);
         script.push_str(&format!(
             "if command -v iptables >/dev/null 2>&1; then n=0; f=; \
-             while iptables -t nat -C PREROUTING {rule} >/dev/null 2>&1; do \
+             while :; do \
+             if out=$(iptables -t nat -C PREROUTING {rule} 2>&1); then s=0; else s=$?; fi; \
+             [ \"$s\" = 1 ] && break; \
+             if [ \"$s\" != 0 ]; then f=\"${{out:-iptables -C exited $s}}\"; break; fi; \
              if [ \"$n\" -ge {MAX_FORWARD_DELETES} ]; then \
              f=\"the rule was still present after {MAX_FORWARD_DELETES} deletions\"; break; fi; \
              if out=$(iptables -t nat -D PREROUTING {rule} 2>&1); then n=$((n+1)); \
@@ -182,9 +188,9 @@ pub(crate) fn build_teardown_script(unit: &str, port: Option<u16>, dir: &str) ->
     script
 }
 
-/// `text` cut at a character boundary to [`REASON_CHARS`] characters.
+/// `text` cut at a character boundary to [`STDERR_LINE_CHARS`] characters.
 fn clip(text: &str) -> String {
-    text.chars().take(REASON_CHARS).collect()
+    text.chars().take(STDERR_LINE_CHARS).collect()
 }
 
 /// The [`Teardown`] [`build_teardown_script`] printed. A step whose line is missing or whose
@@ -257,10 +263,9 @@ fn missing_line(key: &str, stdout: &str, stderr: &str) -> String {
 
 /// The last line `ssh` printed on stderr, without its known-hosts notice.
 fn last_ssh_error(stderr: &str) -> String {
-    stderr
-        .lines()
+    without_ssh_noise(stderr)
         .map(str::trim)
-        .rfind(|line| !line.is_empty() && !line.starts_with("Warning: Permanently added "))
+        .rfind(|line| !line.is_empty())
         .map(clip)
         .unwrap_or_else(|| "(ssh printed no error)".to_string())
 }
@@ -524,15 +529,20 @@ mod tests {
         let expected = concat!(
             "u='mur-dep_0193ab00000000000000000000000000.service'; d='/root/mur-0193ab'; ",
             "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ",
-            "st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); ",
-            "case \"$st\" in active|activating|reloading) ",
+            "if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then ",
+            "case \"$st\" in active|activating|reloading|deactivating) ",
             "if out=$(systemctl stop \"$u\" 2>&1); then echo service=stopped; ",
             "else echo \"service=failed $(one \"$out\")\"; fi ;; ",
             "*) echo service=absent ;; esac; ",
+            "else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); ",
+            "echo \"service=failed $(one \"${out:-systemctl show exited non-zero}\")\"; fi; ",
             "systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
             "if command -v iptables >/dev/null 2>&1; then n=0; f=; ",
-            "while iptables -t nat -C PREROUTING -p tcp --dport 9000 -j DNAT --to-destination ",
-            "127.0.0.1:9000 >/dev/null 2>&1; do ",
+            "while :; do ",
+            "if out=$(iptables -t nat -C PREROUTING -p tcp --dport 9000 -j DNAT ",
+            "--to-destination 127.0.0.1:9000 2>&1); then s=0; else s=$?; fi; ",
+            "[ \"$s\" = 1 ] && break; ",
+            "if [ \"$s\" != 0 ]; then f=\"${out:-iptables -C exited $s}\"; break; fi; ",
             "if [ \"$n\" -ge 16 ]; then ",
             "f=\"the rule was still present after 16 deletions\"; break; fi; ",
             "if out=$(iptables -t nat -D PREROUTING -p tcp --dport 9000 -j DNAT ",

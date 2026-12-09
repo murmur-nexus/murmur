@@ -25,7 +25,7 @@ pub fn deployments_json_path(home: &Path) -> PathBuf {
     home.join(".murmur").join("deployments.json")
 }
 
-/// A `manual` record in the shape deploys wrote before they recorded `ssh_user` and `ssh_key`.
+/// A `manual` record without `ssh_user` and `ssh_key`, which a reader defaults to `root` and none.
 pub fn record(deployment_id: &str, ip: &str, url: &str) -> Value {
     serde_json::json!({
         "deployment_id": deployment_id,

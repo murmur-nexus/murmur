@@ -3652,21 +3652,21 @@ root:
 | Service | Stop `mur-<deployment ID>.service` when it is running, which ends every capsule process |
 | Port forwarding | Delete every copy of the DNAT rule deploy added for the port in `URL` (at most 16) |
 | `ufw` | `ufw delete allow <port>/tcp`, when `ufw` is installed |
-| Files | Remove `/root/mur-<id>/`, which holds the capsule's files and its `.env` |
+| Files | Remove `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), which holds the capsule's files and its `.env` |
 
 Shared state stays and is not reported: `/usr/local/bin/mur`, `/root/.murmur/` and the host-wide
 `net.ipv4.conf.all.route_localnet` sysctl, which other deployments may need.
 
 Destroy prints one line per thing it changed and one per thing that was already gone. When every
 step changed its thing or found it gone, it removes the record, then the deployment's key and
-staging directories under `~/.murmur/`, and exits `0`. When a step could not change its thing, or
-the host could not be reached, it exits `E-DEPLOY-013`, naming each such step with the reason, and
-keeps the record so a second `mur destroy` can finish the job. With `--forget` it removes the
-record anyway, says the host was not fully cleaned, and exits `0`.
+staging directories under `~/.murmur/`, and exits `0`. When a step could not check or change its
+thing, or the host could not be reached, it fails with `E-DEPLOY-013`, naming each such step with
+the reason, and keeps the record so a second `mur destroy` can finish the job. With `--forget` it
+removes the record anyway, says the host was not fully cleaned, and exits `0`.
 
-**A provider deployment** (a record whose `provider` is not `manual`): this build has no provider
-client, so destroy sends nothing and does not terminate the VM. It exits `E-DEPLOY-013` naming the
-provider and `provider_vm_id`, to be deleted in the provider's console, and keeps the record;
+**A provider deployment** (a record whose `provider` is not `manual`): `mur` has no client for any
+provider, so destroy sends nothing and does not terminate the VM. It fails with `E-DEPLOY-013`,
+naming the provider and `provider_vm_id` to delete in the provider's console, and keeps the record;
 `--forget` removes it.
 
 **Example:**
@@ -3716,9 +3716,9 @@ A JSON array that tracks all active deployments. Written on `mur deploy run`; en
 |---|---|
 | `deployment_id` | `dep_` + UUID v7 — the deployment's identity across all commands |
 | `provider` | `"manual"` for every record `mur deploy run` writes — VMs are created by the user outside of `mur` |
-| `provider_vm_id` | Always empty — reserved for future provider integrations |
-| `provider_key_id` | Always empty — reserved for future provider integrations |
-| `region` | Always empty — reserved for future provider integrations |
+| `provider_vm_id` | Empty for every record `mur deploy run` writes |
+| `provider_key_id` | Empty for every record `mur deploy run` writes |
+| `region` | Empty for every record `mur deploy run` writes |
 | `ip` | Public IPv4 of the VM (the value passed to `--host`) |
 | `url` | `http://IP:PORT` — the public A2A endpoint |
 | `manifest_path` | Absolute local path to the manifest used at deploy time |

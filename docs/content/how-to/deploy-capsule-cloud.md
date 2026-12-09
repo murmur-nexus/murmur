@@ -120,16 +120,19 @@ After each group completes, level-2 items collapse. SSH disappears once the VM a
   ✓ ⚙ compile 1 artifact  1 compiled · 0 stored · 0 not wasm · 0 failed  0.5s
   ✓ → capsule  started · port 9000
 
-  ┌──────────────────────────────────────────┐
-  │  ∞  my-agent                            │
-  │                                          │
-  │  url   http://1.2.3.4:9000            │
-  │  dep   dep_01954a3b                    │
-  │  time  47s                             │
-  └──────────────────────────────────────────┘
+  ┌──────────────────────────────────────────────────────┐
+  │  ∞  my-agent                                         │
+  │                                                      │
+  │  url         http://1.2.3.4:9000                     │
+  │  port        9000                                    │
+  │  deployment  dep_01954a3b7c2d7e8f9a0b1c2d3e4f5a6b    │
+  │  time        47s                                     │
+  └──────────────────────────────────────────────────────┘
 ```
 
-All output goes to **stderr**. Save the deployment ID from the box — you will need it for `mur deploy ls` and `mur destroy`.
+Progress goes to stderr and the box to stdout. Save the deployment ID from the box — you will need it for `mur destroy`. When stdout is not a terminal, or with `--json`, deploy prints the same facts [without the box](../reference/cli.md#mur-deploy-run-output).
+
+One host holds one deployment: a second `mur deploy run` to the same `--host` is refused with [`E-DEPLOY-012`](../reference/diagnostics.md) until you [destroy the first](#step-7-tear-the-deployment-down) or add `--replace`.
 
 ### All flags
 
@@ -145,13 +148,16 @@ All output goes to **stderr**. Save the deployment ID from the box — you will 
 | `--workdir` | *(none)* | Local directory to upload as the capsule working directory |
 | `--deploy-platform` | `linux-x86_64` | Platform of the VM; picks the `mur` binary uploaded to it |
 | `--no-precompile` | *(off)* | Skip compiling the uploaded WASM artifacts on the VM; the capsule compiles them on its first launch instead |
+| `--port` | the manifest's `network.internal_port`, else one the OS assigns | Port the capsule is published on |
+| `--json` | *(off)* | Print one JSON object on stdout and draw no progress |
+| `--replace` | *(off)* | Tear down the deployment already on `--host`, as `mur destroy` does, then deploy |
 
 ### What `mur deploy run` does
 
 1. Parses the manifest and resolves every declared artifact — fails immediately if any artifact is unavailable, before touching the network
 2. Checks that every file referenced by the manifest (e.g. `inference.system_prompt_file`) exists locally — fails immediately if any file is missing
-3. Validates every `--env` entry; a missing `=` or empty key causes an immediate exit
-4. Resolves the `mur` binary: uses `deploy.mur_version` from the manifest if set, otherwise the running version; downloads and caches if not already cached
+3. Validates every `--env` entry; a missing `=` or empty key causes an immediate exit. A `--host` that already has a deployment is refused here unless `--replace` is given
+4. Resolves the `mur` binary: uses `deploy.mur_version` from the manifest if set, otherwise the running version; downloads and caches if not already cached. With `--replace`, the old deployment is then torn down
 5. Waits up to 30 seconds for the login to work; a refused login fails at once with the server's own message and the `--ssh-user` to try
 6. Checks that the login user is root or has passwordless `sudo`; any other user is refused before anything is uploaded
 7. Uploads the `mur` binary, the manifest, any manifest-referenced local files, the optional workdir and all pre-staged artifacts to a temporary directory in the login user's home, then installs them as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-{short_id}/` and the artifacts in `/root/.murmur/artifacts/`
@@ -279,24 +285,40 @@ mur deploy ls
 ```
 
 ```text
-DEPLOYMENT_ID                           PROVIDER      REGION        STATUS      URL
-----------------------------------------------------------------------------------------------------
-dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b    manual                      running     http://1.2.3.4:9000
+DEPLOYMENT_ID                           PROVIDER      REGION        STATUS                 URL
+---------------------------------------------------------------------------------------------------------------
+dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b    manual                      running                http://1.2.3.4:9000
 ```
 
-All active deployments are stored in `~/.murmur/deployments.json`. Each row maps to one entry.
+`mur deploy ls` asks each capsule whether it is there, from your machine:
+
+| `STATUS` | Meaning |
+|---|---|
+| `running` | The capsule answered |
+| `not answering` | The VM answered, but no capsule did: it has exited, or it is stuck |
+| `unknown (unreachable)` | The VM could not be reached |
+
+`mur deploy ls --no-check` contacts nothing and shows the status recorded at deploy time.
 
 ---
 
-## Step 7 — remove from the deployment list
+## Step 7 — tear the deployment down
 
-When you no longer need a deployment, remove it from the tracking list:
+When you no longer need a deployment, destroy it:
 
 ```bash
 mur destroy dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
 ```
 
-This stops the capsule's service on the VM, removes its port forwarding, `ufw` rule and files, then removes the entry from `~/.murmur/deployments.json`. It does not delete the VM — shut down the VM from your cloud provider's dashboard separately.
+```text
+stopped mur-dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b.service on 1.2.3.4
+removed 1 port forwarding rule for port 9000
+removed the ufw rule allowing 9000/tcp
+removed /root/mur-5f6a7b on 1.2.3.4 (the deployment's files and .env)
+removed record dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
+```
+
+If something on the VM cannot be removed, `mur destroy` says what and why and keeps the deployment listed, so you can run it again. See [`mur destroy`](../reference/cli.md#mur-destroy). The VM itself keeps running: delete it from your cloud provider's dashboard.
 
 ---
 
@@ -390,7 +412,7 @@ CARGO_PROFILE_DEV_DEBUG=0 cargo build --release \
 |---|---|
 | Command | `mur deploy run --host <IP> --manifest <path>` |
 | Progress | All steps shown upfront as pending; each activates in turn; artifact downloads show bytes/total bar; artifact uploads run in parallel (stderr) |
-| Output | Success summary box on **stderr** showing url, deployment id (`dep_` prefix + 8 hex chars), and elapsed time |
+| Output | Summary box on stdout showing url, port, deployment ID and elapsed time; plain lines when piped |
 | VM management | You create and delete VMs through your cloud provider; `mur deploy run` never provisions or terminates VMs |
 | Recommended OS | Ubuntu 22.04 LTS or 24.04 LTS |
 | mur binary | Auto-downloaded from GitHub releases; pin with `deploy.mur_version` in the manifest |

@@ -156,7 +156,7 @@ const NOOP: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\nexit 0\n";
 const FAILING: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\necho @LINE@ >&2\nexit 1\n";
 
 /// The stateful `iptables` stand-in. A verb with a file `T/fail/iptables.<verb>` prints that file
-/// to stderr and exits 1.
+/// to stderr and exits 4, as `iptables` does when it cannot act (a missing rule is exit 1).
 const IPTABLES: &str = r#"#!/bin/sh
 T=@T@
 echo iptables >> "$T/noop.log"
@@ -166,7 +166,7 @@ table=filter
 if [ "$1" = -t ]; then table=$2; shift 2; fi
 verb=$1
 [ $# -gt 0 ] && shift
-if [ -f "$T/fail/iptables.$verb" ]; then cat "$T/fail/iptables.$verb" >&2; exit 1; fi
+if [ -f "$T/fail/iptables.$verb" ]; then cat "$T/fail/iptables.$verb" >&2; exit 4; fi
 line="$table $*"
 case "$verb" in
   -A) printf '%s\n' "$line" >> "$rules" ;;
@@ -427,7 +427,8 @@ impl LoopbackTarget {
     }
 
     /// Makes `verb` of the target's `program` (`iptables` `-A`/`-C`/`-D`, `ufw` `allow`/`delete`)
-    /// print `stderr_line` and exit 1, leaving its rules as they are; its other verbs still work.
+    /// print `stderr_line` and exit non-zero (`iptables` 4, `ufw` 1), leaving its rules as they are;
+    /// its other verbs still work.
     pub fn fail_verb_on_target(&self, program: &str, verb: &str, stderr_line: &str) {
         let dir = self.path().join("fail");
         fs::create_dir_all(&dir).unwrap();
@@ -468,13 +469,8 @@ impl LoopbackTarget {
         fs::write(self.path().join("ssh-refuses"), "").unwrap();
     }
 
-    /// Undoes [`Self::refuse_ssh`].
-    pub fn allow_ssh(&self) {
-        let _ = fs::remove_file(self.path().join("ssh-refuses"));
-    }
-
-    /// Makes the target's `program` (`sysctl`, `iptables` or `ufw`) print `stderr_line` to stderr
-    /// and exit 1, still logging its run to `T/noop.log`.
+    /// Makes the target's `program` (`sysctl`, `iptables`, `ufw` or `systemctl`) print
+    /// `stderr_line` to stderr and exit 1, still logging its run to `T/noop.log`.
     pub fn fail_on_target(&self, program: &str, stderr_line: &str) {
         assert!(
             stderr_line
@@ -680,6 +676,23 @@ impl LoopbackTarget {
                 }
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits, up to `bound`, until no process naming the target is alive.
+    pub fn await_no_processes(&self, bound: std::time::Duration) {
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            let alive = self.processes();
+            if alive.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "processes under {} still alive: {alive:?}",
+                self.path().display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 

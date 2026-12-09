@@ -71,23 +71,6 @@ fn cgroups_below(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Waits, up to `bound`, until no process naming the target is alive.
-fn await_no_processes(target: &LoopbackTarget, bound: Duration) {
-    let deadline = Instant::now() + bound;
-    loop {
-        let alive = target.processes();
-        if alive.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "processes under {} still alive: {alive:?}",
-            target.path().display()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, body).unwrap();
@@ -172,7 +155,7 @@ fn a_deployed_capsule_runs_in_its_own_service_and_stops_with_it() {
     deployer.serve_one_task(&deployed.url, 0);
 
     target.stop_unit(&unit);
-    await_no_processes(&target, Duration::from_secs(30));
+    target.await_no_processes(Duration::from_secs(30));
     let door = deployed.url.trim_start_matches("http://");
     assert!(
         TcpStream::connect(door).is_err(),
@@ -297,7 +280,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             "{row}: {} is active",
             units[0]
         );
-        await_no_processes(&target, Duration::from_secs(10));
+        target.await_no_processes(Duration::from_secs(10));
     }
 }
 

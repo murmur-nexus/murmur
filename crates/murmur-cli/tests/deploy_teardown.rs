@@ -27,6 +27,7 @@ use common::{
         deploy_keys_dir, deploy_staging_dir, deployments_json_path, enable_deploy_beta,
         read_deployments, record, seed_deployment_dirs, write_records,
     },
+    free_port,
     loopback_target::{skip_without_user_manager, LoopbackTarget},
 };
 use tempfile::TempDir;
@@ -35,15 +36,6 @@ use tempfile::TempDir;
 const PROBE_BOUND: Duration = Duration::from_secs(3);
 
 const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
-
-/// A port nothing listens on just now: bound on loopback, then released.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// `mur <args>` with `HOME` at `home` and `PATH` reaching `target`'s shims.
 fn mur(home: &Path, target: &LoopbackTarget, args: &[&str]) -> Output {
@@ -68,23 +60,6 @@ fn row<'a>(stdout: &'a str, id: &str) -> &'a str {
 /// The DNAT rule line the `iptables` stand-in keeps for `port`.
 fn dnat_line(port: u16) -> String {
     format!("nat PREROUTING -p tcp --dport {port} -j DNAT --to-destination 127.0.0.1:{port}")
-}
-
-/// Waits, up to `bound`, until no process naming the target is alive.
-fn await_no_processes(target: &LoopbackTarget, bound: Duration) {
-    let deadline = Instant::now() + bound;
-    loop {
-        let alive = target.processes();
-        if alive.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "processes under {} still alive: {alive:?}",
-            target.path().display()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// Waits, up to 30 s, until `unit` is no longer active.
@@ -246,7 +221,8 @@ fn url_host(url: &str) -> &str {
 
 /// A manual deployment seeded on `target` the way deploy leaves one: its unit running from its
 /// directory (which holds `.env`), the DNAT rule for its port added `dnat_copies` times, `ufw
-/// allow <port>/tcp`, and an old-shape record plus key and staging directories under `home`.
+/// allow <port>/tcp`, and a record without `ssh_user` or `ssh_key` plus key and staging
+/// directories under `home`.
 struct Seeded {
     id: String,
     port: u16,
@@ -361,7 +337,7 @@ fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
         "one teardown ssh command"
     );
     await_inactive(&target, &seeded.unit);
-    await_no_processes(&target, Duration::from_secs(30));
+    target.await_no_processes(Duration::from_secs(30));
     assert_eq!(target.iptables_rules(), [dnat_line(other)]);
     assert!(target.ufw_rules().is_empty(), "{:?}", target.ufw_rules());
     assert!(!seeded.dir.exists(), "{} survived", seeded.dir.display());
@@ -381,9 +357,11 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
     if skip_without_user_manager(NAME) {
         return;
     }
-    const SENTINEL: &str = "sentinel: iptables -D refused";
+    const SENTINEL: &str = "sentinel: the host refused";
     for row in [
         "iptables -D fails",
+        "iptables -C fails",
+        "systemctl fails",
         "ssh refused",
         "ssh refused, --forget",
         "provider",
@@ -402,12 +380,14 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
         let mut args = vec!["destroy", seeded.id.as_str()];
         match row {
             "iptables -D fails" => target.fail_verb_on_target("iptables", "-D", SENTINEL),
+            "iptables -C fails" => target.fail_verb_on_target("iptables", "-C", SENTINEL),
+            "systemctl fails" => target.fail_on_target("systemctl", SENTINEL),
             "ssh refused" => target.refuse_ssh(),
             "ssh refused, --forget" => {
                 target.refuse_ssh();
                 args.push("--forget");
             }
-            _ => {
+            "provider" => {
                 let mut provisioned = record(
                     &seeded.id,
                     "127.0.0.1",
@@ -417,6 +397,7 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
                 provisioned["provider_vm_id"] = "4711".into();
                 write_records(home.path(), &[provisioned]);
             }
+            other => unreachable!("{other}"),
         }
 
         let out = mur(home.path(), &target, &args);
@@ -452,6 +433,22 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
                 assert!(target.iptables_rules().is_empty(), "{row}");
                 assert!(read_deployments(home.path()).is_empty(), "{row}");
             }
+            // A check that errors is not a thing found absent: the rule is still there.
+            "iptables -C fails" => {
+                assert!(!out.status.success(), "{row}");
+                assert!(stderr.contains("E-DEPLOY-013"), "{row}: {stderr}");
+                assert!(stderr.contains(SENTINEL), "{row}: {stderr}");
+                assert_eq!(target.iptables_rules(), rules_before, "{row}");
+                kept();
+            }
+            // A state that cannot be read is not a stopped service: the capsule still runs.
+            "systemctl fails" => {
+                assert!(!out.status.success(), "{row}");
+                assert!(stderr.contains("E-DEPLOY-013"), "{row}: {stderr}");
+                assert!(stderr.contains(SENTINEL), "{row}: {stderr}");
+                assert!(target.unit_active(&seeded.unit), "{row}");
+                kept();
+            }
             "ssh refused" => {
                 assert!(!out.status.success(), "{row}");
                 assert!(stderr.contains("E-DEPLOY-013"), "{row}: {stderr}");
@@ -464,11 +461,14 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
             }
             "ssh refused, --forget" => {
                 assert!(out.status.success(), "{row}: {stderr}");
+                // The output still says why the host was left as it is.
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(stdout.contains("Connection refused"), "{row}: {stdout}");
                 assert!(read_deployments(home.path()).is_empty(), "{row}");
                 assert!(!deploy_keys_dir(home.path(), &seeded.id).exists(), "{row}");
                 assert!(target.unit_active(&seeded.unit), "{row}");
             }
-            _ => {
+            "provider" => {
                 assert!(!out.status.success(), "{row}");
                 assert!(stderr.contains("E-DEPLOY-013"), "{row}: {stderr}");
                 assert!(
@@ -479,6 +479,7 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
                 assert!(target.unit_active(&seeded.unit), "{row}");
                 kept();
             }
+            other => unreachable!("{other}"),
         }
     }
 }
@@ -595,7 +596,7 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         String::from_utf8_lossy(&out.stderr)
     );
     await_inactive(&target, &b_unit);
-    await_no_processes(&target, Duration::from_secs(30));
+    target.await_no_processes(Duration::from_secs(30));
     assert!(
         target.iptables_rules().is_empty(),
         "{:?}",

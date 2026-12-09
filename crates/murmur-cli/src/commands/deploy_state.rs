@@ -169,33 +169,21 @@ pub(crate) fn deployments_on_host(host: &str) -> Result<Vec<DeploymentRecord>, C
         .collect())
 }
 
-/// Removes the record whose id is exactly `deployment_id`; `false` when there is none.
+/// Removes the record whose id is exactly `deployment_id`, when there is one.
 #[cfg(feature = "beta-mur-deploy")]
-pub(crate) fn remove_deployment(deployment_id: &str) -> Result<bool, CliError> {
+pub(crate) fn remove_deployment(deployment_id: &str) -> Result<(), CliError> {
     let mut records = load_deployments()?;
-    let before = records.len();
     records.retain(|r| r.deployment_id != deployment_id);
-    if records.len() == before {
-        return Ok(false);
-    }
-    save_deployments(&records)?;
-    Ok(true)
+    save_deployments(&records)
 }
 
-/// The host and port of a record's `url` (`scheme://host:port[/…]`, the host possibly a bracketed
-/// IPv6 address, which is returned without its brackets). `None` when the URL names no port.
+/// The host and port of a record's `url`, an IPv6 host without its brackets. `None` when the text
+/// is not a URL with a host and a non-zero port (written out, or its scheme's default).
 pub(crate) fn url_host_port(url: &str) -> Option<(String, u16)> {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let (host, after) = bracketed.split_once(']')?;
-        (host, after.strip_prefix(':')?)
-    } else {
-        authority.rsplit_once(':')?
-    };
-    let port: u16 = port.parse().ok().filter(|&p| p != 0)?;
-    (!host.is_empty()).then(|| (host.to_string(), port))
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port_or_known_default().filter(|&port| port != 0)?;
+    Some((host, port))
 }
 
 /// The port of `record`'s door, from its `url`; `None` when the URL names none.

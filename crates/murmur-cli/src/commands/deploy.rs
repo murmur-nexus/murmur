@@ -75,7 +75,7 @@ const DOOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many of `capsule.stderr`'s last lines a failed deploy quotes.
 const STDERR_TAIL_LINES: usize = 20;
 /// How many characters of each quoted stderr line a failed deploy keeps.
-const STDERR_LINE_CHARS: usize = 300;
+pub(crate) const STDERR_LINE_CHARS: usize = 300;
 /// The capsule's stdout and stderr, in the deploy directory on the target.
 const CAPSULE_STDOUT: &str = "capsule.stdout";
 const CAPSULE_STDERR: &str = "capsule.stderr";
@@ -391,7 +391,7 @@ fn is_ssh_noise(line: &str) -> bool {
 }
 
 /// `text`'s lines without [`is_ssh_noise`] lines.
-fn without_ssh_noise(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+pub(crate) fn without_ssh_noise(text: &str) -> impl DoubleEndedIterator<Item = &str> {
     text.lines().filter(|line| !is_ssh_noise(line))
 }
 
@@ -1584,7 +1584,7 @@ fn build_door_probe(port: &str) -> String {
 }
 
 /// Whether [`build_door_probe`]'s stdout is the start of an HTTP status line.
-fn read_door_probe(stdout: &str) -> bool {
+pub(crate) fn read_door_probe(stdout: &str) -> bool {
     stdout.trim_start().starts_with("HTTP/")
 }
 

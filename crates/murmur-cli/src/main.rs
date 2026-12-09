@@ -657,9 +657,9 @@ enum Commands {
     #[cfg(feature = "beta-mur-deploy")]
     /// Take a deployment down on its host and remove it from the deployment list
     ///
-    /// For a manual deployment (`mur deploy run --host`) it logs in to the host and stops the capsule's service, removes
-    /// its port forwarding and ufw rule, and deletes its files and .env, then removes the record;
-    /// the shared /usr/local/bin/mur and /root/.murmur stay. A provider deployment's VM is not
+    /// For a manual deployment (`mur deploy run --host`) it logs in to the host and stops the
+    /// capsule's service, removes its port forwarding and ufw rule, and deletes its files and
+    /// .env, then removes the record; the shared /usr/local/bin/mur and /root/.murmur stay. A provider deployment's VM is not
     /// terminated by this build: destroy refuses it (E-DEPLOY-013) and keeps its record. Anything
     /// it could not change is E-DEPLOY-013, and the record is kept so a retry can finish the job
     Destroy {
