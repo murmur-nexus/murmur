@@ -1432,7 +1432,7 @@ prints the task's exit status on its `status:` line, prints this error and exits
 
 ```text
 status:  failed
-error[E-RUN-040]: the task ended failed: {"error":"driver: failed to parse Anthropic response JSON: EOF while parsing a string at line 1 column 38","stop_reason":"error"}
+error[E-RUN-040]: the task ended failed: driver: failed to parse Anthropic response JSON: EOF while parsing a string at line 1 column 38
   hint: the task's result text is in out/result.txt in the session's records directory, and `mur trace show <session>` shows the turn it ended on and why
 ```
 
