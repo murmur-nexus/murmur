@@ -1,51 +1,141 @@
-/// A beta feature compiled into this build.
+//! Every beta feature any build of `mur` defines, and the refusal printed for a command whose
+//! feature this build lacks or the user has not enabled.
+//!
+//! A beta feature is a Cargo feature `beta-<name>` (compiled in or not) plus a runtime flag
+//! `<name>` the user saves with `mur beta enable <name>`. [`KNOWN_BETA_FEATURES`] lists every one
+//! whatever this build includes, so a message about a feature this build lacks can still name it.
+//! A new beta feature adds one row there, its `beta-<name>` Cargo feature to
+//! `crates/murmur-cli/Cargo.toml` (and to `beta-all`), and its top-level subcommands to the row's
+//! `commands`, which the pre-parse gate in `main.rs` refuses until the flag is enabled.
+
+use std::ffi::OsString;
+
+/// One beta feature, known to every build of `mur`.
+#[derive(Debug)]
 pub struct BetaFeature {
+    /// The runtime flag saved under `beta.enabled`, e.g. `mur-deploy`.
     pub name: &'static str,
+    /// The Cargo feature a build needs to include it, e.g. `beta-mur-deploy`.
+    pub cargo_feature: &'static str,
     pub description: &'static str,
+    /// The top-level subcommands it owns whole; refused before parsing until it is built and
+    /// enabled. Empty for a feature that only adds a form to a command every build has.
+    pub commands: &'static [&'static str],
+    /// Whether this build includes it: `cfg!(feature = <cargo_feature>)`.
+    pub built: bool,
 }
 
-/// Returns all beta features compiled into this binary.
-/// Each feature must add itself here under its own `#[cfg(feature = "beta-<name>")]` guard.
-///
-/// Example (add this block when introducing beta-blueprint):
-///
-/// ```rust,ignore
-/// #[cfg(feature = "beta-blueprint")]
-/// features.push(BetaFeature {
-///     name: "blueprint",
-///     description: "Blueprint file support in taskflow stage slots (Fleet v1.1 preview)",
-/// });
-/// ```
-// Each entry below is `#[cfg]`-gated on its own feature, so the list cannot be written as a
-// `vec![]` literal; with every feature enabled at once clippy sees only the resulting run of
-// unconditional pushes. The push-per-feature shape is also what this module's doc comment tells
-// the next author to follow when registering a beta feature.
-#[allow(clippy::vec_init_then_push)]
-pub fn compiled_beta_features() -> Vec<BetaFeature> {
-    #[allow(unused_mut)]
-    let mut features: Vec<BetaFeature> = Vec::new();
-
-    // ── beta features register here ──────────────────────────────────────
-    #[cfg(feature = "beta-mur-new")]
-    features.push(BetaFeature {
+static KNOWN_BETA_FEATURES: &[BetaFeature] = &[
+    BetaFeature {
         name: "mur-new",
+        cargo_feature: "beta-mur-new",
         description: "LLM-powered manifest generation from a task description",
-    });
-
-    #[cfg(feature = "beta-mur-deploy")]
-    features.push(BetaFeature {
+        // `mur new --roster` is in every build; `main.rs` refuses the task form itself.
+        commands: &[],
+        built: cfg!(feature = "beta-mur-new"),
+    },
+    BetaFeature {
         name: "mur-deploy",
+        cargo_feature: "beta-mur-deploy",
         description: "Cloud deployment to Hetzner, AWS, or DigitalOcean (A2A endpoints are unauthenticated until v2.0.0)",
-    });
-
-    #[cfg(feature = "beta-mur-topology")]
-    features.push(BetaFeature {
+        commands: &["deploy", "destroy"],
+        built: cfg!(feature = "beta-mur-deploy"),
+    },
+    BetaFeature {
         name: "mur-topology",
+        cargo_feature: "beta-mur-topology",
         description: "Capsule session graph viewer — requires a running Grafana Tempo OTel backend",
-    });
-    // ─────────────────────────────────────────────────────────────────────
+        commands: &["topology"],
+        built: cfg!(feature = "beta-mur-topology"),
+    },
+];
 
-    features
+/// Every beta feature any build defines, built into this one or not.
+pub fn known_beta_features() -> &'static [BetaFeature] {
+    KNOWN_BETA_FEATURES
+}
+
+/// The beta feature whose runtime flag is `name`.
+pub fn find_beta_feature(name: &str) -> Option<&'static BetaFeature> {
+    KNOWN_BETA_FEATURES
+        .iter()
+        .find(|feature| feature.name == name)
+}
+
+/// The known feature to suggest for `name`: `mur-<name>` when that is known, else the one at
+/// the least edit distance, the first in table order on a tie.
+pub fn closest_beta_feature(name: &str) -> &'static BetaFeature {
+    find_beta_feature(&format!("mur-{name}")).unwrap_or_else(|| {
+        KNOWN_BETA_FEATURES
+            .iter()
+            .min_by_key(|feature| {
+                murmur_artifact::unknown_manifest_keys::edit_distance(name, feature.name)
+            })
+            .expect("the beta table is not empty")
+    })
+}
+
+/// What a person needs to run `feature` when this build does not include it, as a clause that
+/// follows a semicolon or stands as a sentence.
+pub fn build_route(feature: &BetaFeature) -> String {
+    format!(
+        "it needs a mur built with the `{}` Cargo feature",
+        feature.cargo_feature
+    )
+}
+
+/// Why a beta command is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BetaRefusal {
+    /// This build includes the feature, and its flag is not enabled.
+    NotEnabled,
+    /// This build does not include the feature.
+    NotBuilt,
+}
+
+/// The `error:` and `hint:` lines refusing `subject` (e.g. "`mur deploy`"), which belongs to
+/// `feature`. `aside`, when given, is appended to the hint after a semicolon.
+pub fn render_refusal(
+    subject: &str,
+    feature: &BetaFeature,
+    refusal: BetaRefusal,
+    aside: Option<&str>,
+) -> String {
+    let name = feature.name;
+    let (state, hint) = match refusal {
+        BetaRefusal::NotEnabled => (
+            "which is not enabled",
+            format!("run `mur beta enable {name}` to enable it"),
+        ),
+        BetaRefusal::NotBuilt => (
+            "which this build of mur does not include",
+            format!(
+                "{}; then run `mur beta enable {name}`",
+                build_route(feature)
+            ),
+        ),
+    };
+    let aside = aside.map(|aside| format!("; {aside}")).unwrap_or_default();
+    format!("error: {subject} belongs to the beta feature {name}, {state}\n  hint: {hint}{aside}")
+}
+
+/// The top-level subcommand `args` (the whole argument vector) invokes, and the beta feature
+/// that owns it whole. The subcommand is `args[1]`, or `args[2]` after `help`; `mur` has no global
+/// flags, so an `args[1]` starting with `-` invokes none.
+pub fn gated_command(args: &[OsString]) -> Option<(&str, &'static BetaFeature)> {
+    let first = args.get(1)?.to_str()?;
+    let command = if first == "help" {
+        args.get(2)?.to_str()?
+    } else {
+        first
+    };
+    if command.starts_with('-') {
+        return None;
+    }
+    KNOWN_BETA_FEATURES
+        .iter()
+        .find(|feature| feature.commands.contains(&command))
+        .map(|feature| (command, feature))
 }
 
 #[cfg(test)]
@@ -109,25 +199,32 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "beta-all")]
+    /// Every `beta-<x>` Cargo feature has exactly one row, every row's Cargo feature exists, and
+    /// a `beta-all` build includes every row.
     #[test]
     fn beta_features_in_beta_all_register_themselves() {
-        let registered: Vec<&str> = super::compiled_beta_features()
-            .iter()
-            .map(|feature| feature.name)
-            .collect();
-        for (name, _) in cargo_features() {
-            let Some(short) = name.strip_prefix("beta-") else {
-                continue;
-            };
-            if short == "all" {
+        let features = cargo_features();
+        let table = super::known_beta_features();
+        for (name, _) in &features {
+            if !name.starts_with("beta-") || name == "beta-all" {
                 continue;
             }
-            assert!(
-                registered.contains(&short),
-                "beta feature {name} is enabled but compiled_beta_features() does not register \
-                 '{short}'; push it there under #[cfg(feature = \"{name}\")]"
+            let rows = table.iter().filter(|row| row.cargo_feature == name).count();
+            assert_eq!(
+                rows, 1,
+                "Cargo feature {name} has {rows} rows in KNOWN_BETA_FEATURES; add exactly one"
             );
+        }
+        for row in table {
+            assert!(
+                features.iter().any(|(name, _)| name == row.cargo_feature),
+                "beta feature {} names Cargo feature {}, which [features] does not define",
+                row.name,
+                row.cargo_feature
+            );
+            if cfg!(feature = "beta-all") {
+                assert!(row.built, "a beta-all build does not include {}", row.name);
+            }
         }
     }
 }

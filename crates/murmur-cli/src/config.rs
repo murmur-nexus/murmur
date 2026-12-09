@@ -971,14 +971,14 @@ mod tests {
     #[test]
     fn merge_beta_enabled_is_a_union_not_override() {
         let mut global = MurConfig::default();
-        global.beta.enabled = vec!["deploy".to_string()];
+        global.beta.enabled = vec!["mur-deploy".to_string()];
         let mut project = MurConfig::default();
-        project.beta.enabled = vec!["new".to_string()];
+        project.beta.enabled = vec!["mur-new".to_string()];
 
         let merged = merge_mur_configs(global, Some(project));
 
-        assert!(merged.beta.is_enabled("deploy"));
-        assert!(merged.beta.is_enabled("new"));
+        assert!(merged.beta.is_enabled("mur-deploy"));
+        assert!(merged.beta.is_enabled("mur-new"));
         assert_eq!(merged.beta.enabled.len(), 2);
     }
 

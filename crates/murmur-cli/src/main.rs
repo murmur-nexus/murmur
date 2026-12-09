@@ -724,16 +724,43 @@ fn cancel_arguments(
 }
 
 /// Renders `message` off the `cancel` subcommand so the usage line under it is `mur cancel`'s own.
-/// A freshly built [`Cli::command`] has no `bin_name`, and would print the crate name instead.
 fn cancel_usage_error(message: &str) -> ! {
-    let mut root = Cli::command().bin_name("mur");
-    root.build();
-    root.find_subcommand_mut("cancel")
-        .expect("cancel is a subcommand")
-        .clone()
-        .error(clap::error::ErrorKind::MissingRequiredArgument, message)
-        .exit()
+    subcommand_usage_error(
+        &["cancel"],
+        clap::error::ErrorKind::MissingRequiredArgument,
+        message,
+    )
 }
+
+/// Renders `message` as a usage error of the subcommand at `path` (e.g. `["beta", "enable"]`), so
+/// the usage line under it is that subcommand's own, and exits 2. A freshly built
+/// [`Cli::command`] has no `bin_name`, and would print the crate name instead.
+fn subcommand_usage_error(path: &[&str], kind: clap::error::ErrorKind, message: &str) -> ! {
+    let mut command = Cli::command().bin_name("mur");
+    command.build();
+    for name in path {
+        command = command
+            .find_subcommand_mut(name)
+            .unwrap_or_else(|| panic!("{name} is a subcommand"))
+            .clone();
+    }
+    command.error(kind, message).exit()
+}
+
+/// Refuses a command owned by a beta feature this build lacks or the user has not enabled:
+/// prints the refusal to stderr and exits 1.
+fn exit_on_beta_refusal(
+    subject: &str,
+    feature: &beta::BetaFeature,
+    refusal: beta::BetaRefusal,
+    aside: Option<&str>,
+) -> ! {
+    capsule_runtime::report_eprintln!("{}", beta::render_refusal(subject, feature, refusal, aside));
+    std::process::exit(1)
+}
+
+/// Appended to the refusal of `mur new <task>`: the form of `mur new` every build has.
+const NEW_ROSTER_ASIDE: &str = "`mur new --roster <NAME>` scaffolds a formation without it";
 
 fn main() {
     if let Err(e) = capsule_runtime::security::harden_process_dumpable() {
@@ -762,12 +789,26 @@ fn main() {
         capsule_runtime::secret_mask::register_config_credentials(&path);
     }
 
-    #[cfg(any(
-        feature = "beta-mur-new",
-        feature = "beta-mur-deploy",
-        feature = "beta-mur-topology"
-    ))]
-    let beta_config = config::load_effective_mur_config().unwrap_or_default().beta;
+    // Read on first use: by the gate below only for a beta command this build includes, and by
+    // the hiding of disabled beta commands from `mur --help`, which a build without beta
+    // features skips.
+    let beta_config =
+        std::cell::LazyCell::new(|| config::load_effective_mur_config().unwrap_or_default().beta);
+
+    // A command a beta feature owns whole gets the same answer for its `--help`, for `mur help
+    // <command>` and for the command itself, before clap parses any of them.
+    if let Some((command, feature)) = beta::gated_command(&args) {
+        let refusal = if !feature.built {
+            Some(beta::BetaRefusal::NotBuilt)
+        } else if !beta_config.is_enabled(feature.name) {
+            Some(beta::BetaRefusal::NotEnabled)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            exit_on_beta_refusal(&format!("`mur {command}`"), feature, refusal, None);
+        }
+    }
 
     #[cfg(any(
         feature = "beta-mur-new",
@@ -826,12 +867,12 @@ fn main() {
             index,
         } => {
             if !beta_config.is_enabled("mur-new") {
-                capsule_runtime::report_eprintln!(
-                    "error: `mur new <task>` is a beta feature, and it is not enabled\n  \
-                     hint: run `mur beta enable mur-new` to enable it; \
-                     `mur new --roster <NAME>` scaffolds a formation without it"
+                exit_on_beta_refusal(
+                    "`mur new <task>`",
+                    beta::find_beta_feature("mur-new").expect("mur-new is a known beta feature"),
+                    beta::BetaRefusal::NotEnabled,
+                    Some(NEW_ROSTER_ASIDE),
                 );
-                std::process::exit(1);
             }
             // clap requires --roster or <task>, so a task is present here.
             run_new(&task.unwrap_or_default(), index.as_deref())
@@ -1084,16 +1125,7 @@ fn main() {
             }),
         },
         #[cfg(feature = "beta-mur-topology")]
-        Commands::Topology(args) => {
-            if !beta_config.is_enabled("mur-topology") {
-                capsule_runtime::report_eprintln!(
-                    "error: unrecognized subcommand 'topology'\n\n\
-                     For more information, try '--help'."
-                );
-                std::process::exit(1);
-            }
-            run_topology(&args)
-        }
+        Commands::Topology(args) => run_topology(&args),
         Commands::Watch { session, url } => {
             live_address::target(session.as_deref(), url.as_deref())
                 .and_then(|target| run_watch(&target))
@@ -1112,70 +1144,52 @@ fn main() {
         } => run_token(session.as_deref(), &credential),
         Commands::Stop { session, timeout } => run_stop(&session, timeout),
         #[cfg(feature = "beta-mur-deploy")]
-        Commands::Deploy { command } => {
-            if !beta_config.is_enabled("mur-deploy") {
-                capsule_runtime::report_eprintln!(
-                    "error: unrecognized subcommand 'deploy'\n\n\
-                     For more information, try '--help'."
-                );
-                std::process::exit(1);
-            }
-            match command {
-                DeployCommand::Run {
-                    host,
-                    ssh_user,
-                    ssh_key,
-                    manifest,
-                    workdir,
-                    mur_binary,
-                    env_vars,
-                    env_file,
-                    deploy_platform,
-                    no_precompile,
-                    port,
-                    json,
-                    replace,
-                    allow_exit,
-                } => run_deploy(
-                    &host,
-                    ssh_key.as_deref(),
-                    &ssh_user,
-                    &manifest,
-                    workdir.as_deref(),
-                    mur_binary.as_deref(),
-                    &env_vars,
-                    env_file.as_deref(),
-                    &deploy_platform,
-                    no_precompile,
-                    port,
-                    json,
-                    replace,
-                    allow_exit,
-                ),
-                DeployCommand::Ls { no_check } => run_deploy_ls(no_check),
-            }
-        }
+        Commands::Deploy { command } => match command {
+            DeployCommand::Run {
+                host,
+                ssh_user,
+                ssh_key,
+                manifest,
+                workdir,
+                mur_binary,
+                env_vars,
+                env_file,
+                deploy_platform,
+                no_precompile,
+                port,
+                json,
+                replace,
+                allow_exit,
+            } => run_deploy(
+                &host,
+                ssh_key.as_deref(),
+                &ssh_user,
+                &manifest,
+                workdir.as_deref(),
+                mur_binary.as_deref(),
+                &env_vars,
+                env_file.as_deref(),
+                &deploy_platform,
+                no_precompile,
+                port,
+                json,
+                replace,
+                allow_exit,
+            ),
+            DeployCommand::Ls { no_check } => run_deploy_ls(no_check),
+        },
         #[cfg(feature = "beta-mur-deploy")]
         Commands::Destroy {
             deployment_id,
             ssh_user,
             ssh_key,
             forget,
-        } => {
-            if !beta_config.is_enabled("mur-deploy") {
-                capsule_runtime::report_eprintln!(
-                    "error: unrecognized subcommand 'destroy'\n\n\
-                     For more information, try '--help'."
-                );
-                std::process::exit(1);
-            }
-            run_destroy(
-                &deployment_id,
-                ssh_user.as_deref(),
-                ssh_key.as_deref(),
-                forget,
-            )
-        }
+        } => run_destroy(
+            &deployment_id,
+            ssh_user.as_deref(),
+            ssh_key.as_deref(),
+            forget,
+        ),
         Commands::Beta { command } => run_beta(&command),
         Commands::Config { command } => run_config(&command),
     };
@@ -1203,6 +1217,14 @@ fn main() {
 /// A `--registry` flag refused as an unknown argument is followed by one `hint:` line naming
 /// where the invoked command reads or writes artifacts instead.
 fn exit_on_parse_error(err: &clap::Error) -> ! {
+    if is_new_task_without_beta_mur_new(err) {
+        exit_on_beta_refusal(
+            "`mur new <task>`",
+            beta::find_beta_feature("mur-new").expect("mur-new is a known beta feature"),
+            beta::BetaRefusal::NotBuilt,
+            Some(NEW_ROSTER_ASIDE),
+        );
+    }
     if err.use_stderr() {
         let hint = is_registry_flag(err)
             .then(|| std::env::args_os().nth(1))
@@ -1222,6 +1244,21 @@ fn exit_on_parse_error(err: &clap::Error) -> ! {
         }
         _ => std::process::exit(err.exit_code()),
     }
+}
+
+/// Whether `err` refuses a positional argument to `mur new` in a build without `beta-mur-new`,
+/// where `new` has no task positional: that argument is a task for the form this build lacks.
+fn is_new_task_without_beta_mur_new(err: &clap::Error) -> bool {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    !cfg!(feature = "beta-mur-new")
+        && err.kind() == ErrorKind::UnknownArgument
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|first| first == "new")
+        && matches!(
+            err.get(ContextKind::InvalidArg),
+            Some(ContextValue::String(arg)) if !arg.starts_with('-')
+        )
 }
 
 /// Whether `err` refuses an unknown `--registry` or `--registry=<value>` argument.

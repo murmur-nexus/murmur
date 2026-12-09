@@ -240,8 +240,9 @@ fn destroy_unknown_id_points_at_deploy_ls() {
 
 // ─── beta gating ──────────────────────────────────────────────────────────────
 
-/// The runtime opt-in is checked on the `deploy` group, not on its members, so every subcommand
-/// under it is refused together and `mur --help` advertises none of them.
+/// The runtime opt-in is checked before clap parses, on the whole `deploy` group and `destroy`, so
+/// every subcommand, its `--help` and `mur help <command>` get the same refusal naming the flag,
+/// a typo of the command keeps clap's own error, and `mur --help` advertises neither command.
 #[test]
 fn deploy_group_is_hidden_until_the_beta_is_enabled() {
     let dir = tempdir().unwrap();
@@ -250,6 +251,10 @@ fn deploy_group_is_hidden_until_the_beta_is_enabled() {
         vec!["deploy", "ls"],
         vec!["deploy", "run", "--host", "1.2.3.4"],
         vec!["destroy", "dep_01954a3b"],
+        vec!["deploy", "run", "--help"],
+        vec!["deploy", "--help"],
+        vec!["help", "deploy"],
+        vec!["destroy", "--help"],
     ] {
         let out = Command::cargo_bin("mur")
             .unwrap()
@@ -258,10 +263,14 @@ fn deploy_group_is_hidden_until_the_beta_is_enabled() {
             .output()
             .unwrap();
 
-        assert!(!out.status.success(), "{args:?} was accepted");
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?} got: {stderr}");
         assert!(
-            stderr.contains("unrecognized subcommand"),
+            stderr.contains("mur beta enable mur-deploy"),
+            "{args:?} got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("unrecognized subcommand"),
             "{args:?} got: {stderr}"
         );
         assert!(
@@ -269,6 +278,16 @@ fn deploy_group_is_hidden_until_the_beta_is_enabled() {
             "{args:?} wrote to stdout"
         );
     }
+
+    let typo = Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", dir.path())
+        .args(["deplyo", "ls"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&typo.stderr);
+    assert_eq!(typo.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
 
     let help = Command::cargo_bin("mur")
         .unwrap()
@@ -561,6 +580,145 @@ fn missing_local_artifact_fails_without_asking_a_source() {
     }
     listener.set_nonblocking(true).unwrap();
     assert!(listener.accept().is_err(), "a local/ miss asked a source");
+}
+
+// ─── E-DEPLOY-006: the mur binary to upload ─────────────────────────────────
+
+/// A loopback GitHub API answering every request with `reply` (status line, header lines, body),
+/// recording each request's path.
+fn github_stub(
+    reply: (&'static str, Vec<String>, &'static str),
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&paths);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let Ok(clone) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(clone);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if header.trim().is_empty() => break,
+                    Ok(_) => {}
+                }
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+            seen.lock().unwrap().push(path.to_string());
+            let (status, headers, body) = &reply;
+            let mut head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n",
+                body.len()
+            );
+            for header in headers {
+                head.push_str(header);
+                head.push_str("\r\n");
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (api_base, paths)
+}
+
+/// With no `--mur-binary` and nothing cached, a development version is refused before GitHub is
+/// asked, and it and an unpublished version lead with `--mur-binary`; only an answer classified
+/// as a rate limit names `GITHUB_TOKEN`.
+#[test]
+fn a_mur_binary_that_cannot_be_downloaded_names_the_fix_that_applies() {
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let rate_limited = (
+        "403 Forbidden",
+        vec![
+            "x-ratelimit-limit: 60".to_string(),
+            "x-ratelimit-remaining: 0".to_string(),
+            format!("x-ratelimit-reset: {reset}"),
+        ],
+        "{\"message\":\"API rate limit exceeded for 127.0.0.1.\"}",
+    );
+    let not_found = ("404 Not Found", Vec::new(), "{\"message\":\"Not Found\"}");
+    // (deploy.mur_version, the stub's answer, whether a request may arrive, a rate limit)
+    let cases = [
+        ("0.14.0-dev", not_found.clone(), false, false),
+        ("0.14.0", not_found, true, false),
+        ("0.14.0", rate_limited, true, true),
+    ];
+    for (version, reply, asks, limited) in cases {
+        let home = tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".murmur")).unwrap();
+        fs::write(
+            home.path().join(".murmur").join("config.yaml"),
+            "beta:\n  enabled:\n    - mur-deploy\nregistry:\n  sources: []\n",
+        )
+        .unwrap();
+        let manifest = home.path().join("murmur.yaml");
+        fs::write(
+            &manifest,
+            format!(
+                "name: test-agent\nversion: 0.1.0\nruntime: agent\ndeploy:\n  \
+                 mur_version: \"{version}\"\n"
+            ),
+        )
+        .unwrap();
+        let (api_base, paths) = github_stub(reply);
+
+        let out = Command::cargo_bin("mur")
+            .unwrap()
+            .env("HOME", home.path())
+            .env("MUR_GITHUB_API_BASE", &api_base)
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .args([
+                "deploy",
+                "run",
+                "--host",
+                "192.0.2.1", // TEST-NET; never reached because the binary is resolved first
+                "--manifest",
+                manifest.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+
+        let label = format!("mur_version {version}, rate limited: {limited}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{label}: {stderr}");
+        assert!(stderr.contains("E-DEPLOY-006"), "{label}: {stderr}");
+        assert!(!stderr.contains("SSH"), "{label} reached SSH: {stderr}");
+        let requests = paths.lock().unwrap().clone();
+        assert_eq!(!requests.is_empty(), asks, "{label}: requests {requests:?}");
+        let hint = stderr
+            .lines()
+            .find(|line| line.trim_start().starts_with("hint:"))
+            .unwrap_or_else(|| panic!("{label}: no hint in {stderr}"));
+        if limited {
+            assert!(stderr.contains("rate limit"), "{label}: {stderr}");
+            assert!(hint.contains("GITHUB_TOKEN"), "{label}: {hint}");
+        } else {
+            assert!(!stderr.contains("GITHUB_TOKEN"), "{label}: {stderr}");
+            let first_flag = hint.find("--").map(|at| &hint[at..]);
+            assert!(
+                first_flag.is_some_and(|flag| flag.starts_with("--mur-binary")),
+                "{label}: the hint does not lead with --mur-binary: {hint}"
+            );
+        }
+    }
 }
 
 // ─── deploy.mur_version ──────────────────────────────────────────────────────

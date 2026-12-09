@@ -275,36 +275,7 @@ impl GitHubSource {
         response: &mut ureq::http::Response<ureq::Body>,
         unreadable: &str,
     ) -> SourceError {
-        let status = response.status().as_u16();
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-        };
-        let remaining = header("x-ratelimit-remaining");
-        let reset = header("x-ratelimit-reset");
-        let retry_after = header("retry-after");
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .unwrap_or_else(|_| unreadable.to_string());
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or(0);
-        classify_http_failure(
-            status,
-            RateLimitHeaders {
-                remaining: remaining.as_deref(),
-                reset: reset.as_deref(),
-                retry_after: retry_after.as_deref(),
-            },
-            body,
-            self.effective_token().is_some(),
-            now_unix,
-        )
+        classify_response(response, unreadable, self.effective_token().is_some())
     }
 
     fn repository(&self) -> Result<GitHubRepository, SourceError> {
@@ -393,6 +364,46 @@ struct GitHubRelease {
 struct GitHubReleaseAsset {
     id: u64,
     name: String,
+}
+
+/// [`classify_http_failure`] of a non-success GitHub `response`, reading its status, rate-limit
+/// headers and body. `unreadable` is the message used when the body cannot be read;
+/// `authenticated` is whether the request carried a token.
+pub(crate) fn classify_response(
+    response: &mut ureq::http::Response<ureq::Body>,
+    unreadable: &str,
+    authenticated: bool,
+) -> SourceError {
+    let status = response.status().as_u16();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let remaining = header("x-ratelimit-remaining");
+    let reset = header("x-ratelimit-reset");
+    let retry_after = header("retry-after");
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .unwrap_or_else(|_| unreadable.to_string());
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    classify_http_failure(
+        status,
+        RateLimitHeaders {
+            remaining: remaining.as_deref(),
+            reset: reset.as_deref(),
+            retry_after: retry_after.as_deref(),
+        },
+        body,
+        authenticated,
+        now_unix,
+    )
 }
 
 /// The raw rate-limit header values of a GitHub response, `None` for a header that is absent.

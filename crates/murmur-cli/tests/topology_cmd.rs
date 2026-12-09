@@ -2,8 +2,9 @@
 //
 // `topology` is gated twice: by the `beta-mur-topology` Cargo feature at compile time, and by
 // `beta.enabled` in the user's config at run time. Both have to be satisfied or the binary
-// answers with a clap-shaped `unrecognized subcommand 'topology'` — so this file is compiled
-// only under the feature, and every invocation runs against a `HOME` whose config opts in.
+// refuses the command, naming the Cargo feature or `mur beta enable mur-topology` — so this file
+// is compiled only under the feature, and every invocation runs against a `HOME` whose config
+// opts in.
 #![cfg(feature = "beta-mur-topology")]
 
 use crate::common::pinned_port;
