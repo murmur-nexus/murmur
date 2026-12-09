@@ -3382,7 +3382,7 @@ Upload the `mur` binary and capsule files to an existing VM via SSH, start the c
 mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
                [--manifest <path>] [--workdir <path>] [--mur-binary <path>]
                [--env KEY=VALUE] [--env-file <path>] [--deploy-platform <platform>]
-               [--no-precompile] [--port <n>] [--json] [--replace]
+               [--no-precompile] [--port <n>] [--json] [--replace] [--allow-exit]
 ```
 
 | Flag | Default | Description |
@@ -3400,6 +3400,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--port` | the manifest's [`network.internal_port`](manifest.md#field-network), else one the OS assigns | Port the capsule is published on, 1–65535, passed to the target's `mur run` as `--port`. Set it to open the cloud firewall before deploying. The port is printed either way |
 | `--json` | off | Print one JSON object on stdout and draw no progress |
 | `--replace` | off | Tear down every deployment `~/.murmur/deployments.json` holds for `--host` first, as [`mur destroy`](#mur-destroy) does, logging in with this deploy's `--ssh-user` and `--ssh-key`. Without it, a deploy to such a host is refused with `E-DEPLOY-012` |
+| `--allow-exit` | off | The capsule is meant to end on its own: skip the [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) lifecycle warning |
 
 **Output.** On success, standard output says where the capsule is, in one of three forms. On
 failure it carries nothing; the `error[…]` line goes to stderr. Warnings, `W-SEC-032` among them,
@@ -3459,7 +3460,7 @@ for people.
 
 **Deployment flow:**
 
-1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. The match is on the literal `--host` string, so a hostname and its IP address are different hosts here
+1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. The match is on the literal `--host` string, so a hostname and its IP address are different hosts here. Then check the manifest's [`lifecycle`](manifest.md#idle-timeout): when it ends the capsule on its own — every combination but `task_acceptance: queue` with `after_task: sleep` — print [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) on stderr, unless `--allow-exit` is given; the deploy continues
 2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. With `--replace`, then tear down each deployment on the host as [`mur destroy`](#mur-destroy) does, printing the same lines (on stderr under `--json`); a step that fails stops the deploy with `E-DEPLOY-013` before anything is uploaded
 3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`

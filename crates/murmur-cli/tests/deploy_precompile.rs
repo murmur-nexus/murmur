@@ -229,8 +229,19 @@ fn a_deploy_compiles_on_the_target_and_the_first_launch_loads_the_forms() {
         "the launch compiled or rewrote a form instead of loading the stored one"
     );
     assert!(
-        !deployed.stderr.contains("W-DEPLOY-"),
+        deployed.warnings("W-DEPLOY-001").is_empty(),
         "{}",
+        deployed.stderr
+    );
+    assert!(
+        deployed.warnings("W-DEPLOY-002").is_empty(),
+        "{}",
+        deployed.stderr
+    );
+    assert_eq!(
+        deployed.warnings("W-DEPLOY-003").len(),
+        1,
+        "a manifest without lifecycle: warns once and still serves: {}",
         deployed.stderr
     );
     target.stop_capsules();
@@ -269,7 +280,12 @@ fn no_precompile_sends_every_command_but_the_compile() {
     deployer.serve_one_task(&deployed.url, 0);
     assert_forms_of_tool_and_driver(&target, &target.compiled_listing());
     assert!(
-        !deployed.stderr.contains("W-DEPLOY-"),
+        deployed.warnings("W-DEPLOY-001").is_empty(),
+        "{}",
+        deployed.stderr
+    );
+    assert!(
+        deployed.warnings("W-DEPLOY-002").is_empty(),
         "{}",
         deployed.stderr
     );
@@ -391,7 +407,12 @@ fn an_aligned_ceiling_warns_nothing_and_the_launch_is_warm() {
         Some(RAISED_CEILING),
     );
     assert!(
-        !deployed.stderr.contains("W-DEPLOY-"),
+        deployed.warnings("W-DEPLOY-001").is_empty(),
+        "{}",
+        deployed.stderr
+    );
+    assert!(
+        deployed.warnings("W-DEPLOY-002").is_empty(),
         "{}",
         deployed.stderr
     );

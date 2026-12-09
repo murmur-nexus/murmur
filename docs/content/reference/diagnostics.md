@@ -193,6 +193,7 @@ section that explains it.
 | `W-BLD-003` | A compiled artifact packages build inputs | [W-BLD-003](#w-bld-003) |
 | `W-DEPLOY-001` | A deploy's target compiled none, or not all, of the uploaded artifacts; those compile on the capsule's first launch | [W-DEPLOY-001](#w-deploy-001) |
 | `W-DEPLOY-002` | A deploy's target runs under a different `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` from the deploying machine | [W-DEPLOY-002](#w-deploy-002) |
+| `W-DEPLOY-003` | The deployed capsule's lifecycle ends it on its own: it ends after a task, or when no task arrives in its idle window | [W-DEPLOY-003](#w-deploy-003) |
 | `W-DEPLOY-004` | `ufw allow <port>/tcp` failed on a deploy's target; the deploy succeeded | [W-DEPLOY-004](#w-deploy-004) |
 | `W-REG-002` | A capsule in the spawn closure could not be inspected | [W-REG-002](#w-reg-002) |
 | `W-REG-003` | An installed artifact does not fit the WIT level this `mur` serves | [W-REG-003](#w-reg-003) |
@@ -2910,9 +2911,14 @@ Static artifacts (`runtime: skill`) are exempt: their files *are* their content.
 
 ## Deploy warnings
 
-[`mur deploy run`](cli.md#mur-deploy-run) prints these on stderr after it has asked the target to
-compile the uploaded artifacts. The deploy continues, the capsule starts, and `mur deploy run` exits
-`0`. See [Precompile on the target](cli.md#deploy-precompile).
+[`mur deploy run`](cli.md#mur-deploy-run) prints these on stderr. The deploy continues and the
+capsule starts.
+
+| Code | Printed |
+|---|---|
+| [`W-DEPLOY-001`](#w-deploy-001), [`W-DEPLOY-002`](#w-deploy-002) | After the target has been asked to compile the uploaded artifacts; see [Precompile on the target](cli.md#deploy-precompile) |
+| [`W-DEPLOY-003`](#w-deploy-003) | After the manifest is read, before the deploy connects to the target |
+| [`W-DEPLOY-004`](#w-deploy-004) | While the capsule's port is opened on the target, when `ufw` fails |
 
 ### W-DEPLOY-001 — the target did not precompile { #w-deploy-001 }
 
@@ -2941,6 +2947,28 @@ The target's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` — the value in the deplo
 default — is not this machine's. The target compiled and the capsule runs under the target's value,
 so the first launch is still warm, but an artifact that extracts here may be refused there, or the
 reverse. To run under this machine's value, pass the `--env` the warning gives.
+
+### W-DEPLOY-003 — the deployed capsule will end on its own { #w-deploy-003 }
+
+Two forms:
+
+```text
+warning[W-DEPLOY-003]: the deployed capsule will end on its own: under lifecycle task_acceptance: single, after_task: exit (the defaults) it waits 30 s (MURMUR_A2A_TIMEOUT_SECS) for a first task, ends if none arrives, and ends after the first task it runs. To keep it serving, declare lifecycle: task_acceptance: queue, after_task: sleep; for a capsule meant to end, pass --allow-exit (https://docs.murmur.nexus/reference/diagnostics/#w-deploy-003)
+warning[W-DEPLOY-003]: the deployed capsule will end on its own: under lifecycle task_acceptance: none, after_task: exit its door takes no task, so it ends after its workdir task, or at once without one. To keep it serving, declare lifecycle: task_acceptance: queue, after_task: sleep; for a capsule meant to end, pass --allow-exit (https://docs.murmur.nexus/reference/diagnostics/#w-deploy-003)
+```
+
+The manifest's [`lifecycle.task_acceptance`](manifest.md#lifecycle-task-acceptance) and
+[`lifecycle.after_task`](manifest.md#lifecycle-after-task), with their defaults applied, end the
+deployed capsule without anyone asking. `(the defaults)` marks a manifest with no `lifecycle:`
+block. A capsule with no `inference:` block is never warned about.
+
+| Lifecycle | Cause | Fix |
+|---|---|---|
+| `task_acceptance: single` or `queue`, any `after_task` but `queue` with `sleep` | The capsule waits its [idle timeout](manifest.md#idle-timeout) for a first task and ends if none arrives. It ends after its first task: `single` always does, and `after_task: exit` does under `queue`. The seconds are the deploy's `MURMUR_A2A_TIMEOUT_SECS`, from `--env` or the `.env` it uploads, else `30` | Declare `lifecycle:` with `task_acceptance: queue` and `after_task: sleep` |
+| `task_acceptance: none` | The capsule's door takes no task. It runs a `task.md` or `input.txt` from the uploaded workdir and ends, or ends at once without one | Declare `lifecycle:` with `task_acceptance: queue` and `after_task: sleep` |
+
+For a capsule meant to end on its own, pass [`--allow-exit`](cli.md#mur-deploy-run) to skip the
+warning.
 
 ### W-DEPLOY-004 — ufw did not open the port { #w-deploy-004 }
 

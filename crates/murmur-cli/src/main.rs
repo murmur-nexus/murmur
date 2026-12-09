@@ -1135,6 +1135,7 @@ fn main() {
                     port,
                     json,
                     replace,
+                    allow_exit,
                 } => run_deploy(
                     &host,
                     ssh_key.as_deref(),
@@ -1149,6 +1150,7 @@ fn main() {
                     port,
                     json,
                     replace,
+                    allow_exit,
                 ),
                 DeployCommand::Ls { no_check } => run_deploy_ls(no_check),
             }
