@@ -408,7 +408,7 @@ impl WorkerConn {
     /// applied in arrival order, before any reply that arrived after them.
     fn dispatch(self: &Arc<Self>, message: FromWorker) {
         match message {
-            FromWorker::Hello { .. } => {}
+            FromWorker::Hello { .. } | FromWorker::Refused { .. } => {}
             FromWorker::Reply { req, reply } => {
                 let waiter = self
                     .pending
@@ -1752,6 +1752,7 @@ fn handshake(
                 }
             }
         }
+        FromWorker::Refused { reason } => return Err(reason),
         other => return Err(format!("its first frame was not a hello: {other:?}")),
     };
     reader

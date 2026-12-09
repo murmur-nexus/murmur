@@ -264,8 +264,46 @@ pub fn entry_kind(args: impl IntoIterator<Item = OsString>) -> Option<WorkerEntr
     )
 }
 
-/// A worker process's whole life. Refuses a non-empty environment and a missing connection with
-/// exit code 2; otherwise serves until `Shutdown` or end of file.
+/// Name prefixes of variables the platform itself sets in a worker before `main` runs, and that
+/// a worker therefore does not refuse. On macOS, CoreFoundation sets `__CF_USER_TEXT_ENCODING`
+/// (the user's text encoding) in every process that links it; `mur` links it through its DNS
+/// resolver and time-zone dependencies.
+const MACOS_PLATFORM_PREFIXES: &[&[u8]] = &[b"__CF_"];
+
+/// The most variable names a worker's refusal lists before it says how many more there are.
+const REFUSAL_NAME_CAP: usize = 8;
+
+/// The names in `names` a worker refuses to start with, sorted and deduplicated. `macos` drops
+/// the names the macOS platform sets itself ([`MACOS_PLATFORM_PREFIXES`]); without it every name
+/// is refused, since a worker is started with an empty environment.
+pub fn unexpected_variables(names: impl IntoIterator<Item = OsString>, macos: bool) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut unexpected: Vec<String> = names
+        .into_iter()
+        .filter(|name| {
+            !(macos
+                && MACOS_PLATFORM_PREFIXES
+                    .iter()
+                    .any(|prefix| name.as_bytes().starts_with(prefix)))
+        })
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    unexpected.sort();
+    unexpected.dedup();
+    unexpected
+}
+
+/// `names` as a comma-separated list of at most [`REFUSAL_NAME_CAP`] names, then `and N more`.
+fn name_list(names: &[String]) -> String {
+    let shown = names[..names.len().min(REFUSAL_NAME_CAP)].join(", ");
+    match names.len().saturating_sub(REFUSAL_NAME_CAP) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
+/// A worker process's whole life. Refuses an environment holding a variable `mur` did not set
+/// and a missing connection with exit code 2; otherwise serves until `Shutdown` or end of file.
 pub fn worker_main(entry: WorkerEntry) -> i32 {
     let kind = match entry {
         WorkerEntry::Kind(kind) => kind,
@@ -276,13 +314,25 @@ pub fn worker_main(entry: WorkerEntry) -> i32 {
             return 2;
         }
     };
-    let count = std::env::vars_os().count();
-    if count != 0 {
+    // Names only: a value is never read, so none can reach the refusal.
+    let unexpected = unexpected_variables(
+        std::env::vars_os().map(|(name, _)| name),
+        cfg!(target_os = "macos"),
+    );
+    if !unexpected.is_empty() {
+        let names = name_list(&unexpected);
         crate::diagnostic::to_stderr(&format!(
-            "mur {ENTRY} {kind}: refused to start: its environment holds {count} variable(s); a \
-             guest worker starts with an empty environment",
+            "mur {ENTRY} {kind}: refused to start: its environment holds variables mur did not \
+             set: {names}; a guest worker starts with an empty environment",
             kind = kind.as_str()
         ));
+        let reason = format!(
+            "it refused to start: its environment holds variables mur did not set: {names}"
+        );
+        // The supervisor, when there is one, reports the reason in `E-RUN-066`.
+        if let Some(mut stream) = connection_on_fd3() {
+            let _ = wire::write_frame(&mut stream, &wire::FromWorker::Refused { reason });
+        }
         return 2;
     }
     let Some(stream) = connection_on_fd3() else {

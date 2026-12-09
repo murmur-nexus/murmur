@@ -125,21 +125,27 @@ impl Home {
     }
 
     fn spawn(&self, capsule: &Capsule) -> Child {
+        self.spawn_with(capsule, &[])
+    }
+
+    /// [`Home::spawn`], with `extra` appended to the `mur run` arguments.
+    fn spawn_with(&self, capsule: &Capsule, extra: &[&str]) -> Child {
         Command::new(mur())
             .env("HOME", self.home.path())
             .env("MURMUR_TEST_CANARY", KEY)
             .current_dir(capsule.project.path())
             .args(["run", "--manifest", capsule.manifest.to_str().unwrap()])
             .args(["--task", "Say hello.", "--verbose"])
+            .args(extra)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
     }
 
-    fn run(&self, capsule: &Capsule) -> Run {
-        let child = self.spawn(capsule);
-        finish(child, WAIT)
+    /// Runs `capsule` to the end, with `extra` appended to the `mur run` arguments.
+    fn run(&self, capsule: &Capsule, extra: &[&str]) -> Run {
+        finish(self.spawn_with(capsule, extra), WAIT)
     }
 }
 
@@ -415,55 +421,64 @@ fn leak_forms(secret: &str) -> Vec<String> {
     ]
 }
 
-/// A task with a WASM tool completes `ok` through the driver and tools workers: the tool's result
-/// reaches the model fenced, and the driver's request reached the provider with the key the
-/// supervisor attached.
+/// A task with a WASM tool completes `ok` through the driver and tools workers, with and without
+/// `--unconfined`: the tool's result reaches the model fenced, and the driver's request reached
+/// the provider with the key the supervisor attached.
 #[test]
 fn a_task_runs_through_the_driver_and_tools_workers() {
     let home = Home::new();
-    let upstream = Upstream::start(vec![
-        common::tool_use_response("toolu_echo", "echo-tool", json!({"text": "ping"})),
-        END_TURN.to_string(),
-    ]);
     let tool = format!("  - name: {ECHO_TOOL}\n    version: {VERSION}\n    runtime: tool\n");
-    let capsule = home.capsule(ANTHROPIC, &upstream.endpoint, &tool);
-    let run = home.run(&capsule);
+    // The same task under the default containment and with `--unconfined`; each starts its
+    // workers and runs. The macOS CI job runs this test on a Darwin kernel.
+    for extra in [&[][..], &["--unconfined"][..]] {
+        let upstream = Upstream::start(vec![
+            common::tool_use_response("toolu_echo", "echo-tool", json!({"text": "ping"})),
+            END_TURN.to_string(),
+        ]);
+        let capsule = home.capsule(ANTHROPIC, &upstream.endpoint, &tool);
+        let run = home.run(&capsule, extra);
 
-    assert_eq!(run.output.status.code(), Some(0), "{}", run.context());
-    let types = run.event_types();
-    let expected = [
-        "session_start",
-        "task_start",
-        "inference",
-        "tool_call",
-        "inference",
-        "task_end",
-        "session_end",
-    ];
-    let mut at = 0;
-    for event in &types {
-        if at < expected.len() && event == expected[at] {
-            at += 1;
-        }
-    }
-    assert_eq!(at, expected.len(), "trace order {types:?}");
-    assert_eq!(run.of_type("task_end")[0]["exit_status"], "ok");
-    let bodies = upstream.bodies.lock().unwrap().clone();
-    let result = common::find_tool_result(&bodies, "toolu_echo")
-        .map(|block| common::extract_result_text(&block))
-        .unwrap_or_else(|| panic!("no tool result fed back: {bodies:#?}"));
-    assert!(
-        result.contains("<untrusted-content") && result.contains("tool:echo-tool"),
-        "the tool result reached the model fenced: {result}"
-    );
-    let heads = upstream.heads.lock().unwrap().clone();
-    assert!(heads.len() >= 2, "{heads:#?}");
-    for head in &heads {
-        assert!(
-            head.lines()
-                .any(|line| line.eq_ignore_ascii_case(&format!("x-api-key: {KEY}"))),
-            "the supervisor attached the key: {head}"
+        assert_eq!(
+            run.output.status.code(),
+            Some(0),
+            "{extra:?}: {}",
+            run.context()
         );
+        let types = run.event_types();
+        let expected = [
+            "session_start",
+            "task_start",
+            "inference",
+            "tool_call",
+            "inference",
+            "task_end",
+            "session_end",
+        ];
+        let mut at = 0;
+        for event in &types {
+            if at < expected.len() && event == expected[at] {
+                at += 1;
+            }
+        }
+        assert_eq!(at, expected.len(), "trace order {types:?}");
+        assert_eq!(run.of_type("task_end")[0]["exit_status"], "ok");
+        let bodies = upstream.bodies.lock().unwrap().clone();
+        let result = common::find_tool_result(&bodies, "toolu_echo")
+            .map(|block| common::extract_result_text(&block))
+            .unwrap_or_else(|| panic!("no tool result fed back: {bodies:#?}"));
+        assert!(
+            result.contains("<untrusted-content") && result.contains("tool:echo-tool"),
+            "the tool result reached the model fenced: {result}"
+        );
+        let heads = upstream.heads.lock().unwrap().clone();
+        assert!(heads.len() >= 2, "{heads:#?}");
+        for head in &heads {
+            assert!(
+                head.lines()
+                    .any(|line| line.eq_ignore_ascii_case(&format!("x-api-key: {KEY}"))),
+                "the supervisor attached the key: {head}"
+            );
+        }
     }
 }
 
@@ -549,11 +564,13 @@ fn a_worker_environment_is_unreadable() {
     }
 }
 
-/// `mur __guest-worker` started by hand, with an environment, refuses to start.
+/// `mur __guest-worker` started by hand, with an environment, refuses to start and names the
+/// variables, never their values. `__CF_` names are refused everywhere but macOS, where
+/// CoreFoundation sets them before `main`; there the worker gets as far as fd 3.
 #[test]
 fn a_worker_with_an_environment_refuses_to_start() {
     let output = Command::new("env")
-        .args(["-i", "FOO=bar"])
+        .args(["-i", "FOO=bar", "BAZ=qux"])
         .arg(mur())
         .args(["__guest-worker", "tools"])
         .output()
@@ -562,10 +579,32 @@ fn a_worker_with_an_environment_refuses_to_start() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("refused to start")
-            && stderr.contains("1 variable(s)")
-            && stderr.contains("empty environment"),
+            && stderr.contains("BAZ")
+            && stderr.contains("FOO")
+            && stderr.contains("empty environment")
+            && !stderr.contains("bar")
+            && !stderr.contains("qux"),
         "{stderr}"
     );
+    let output = Command::new("env")
+        .args(["-i", "__CF_USER_TEXT_ENCODING=0x1F5:0:0"])
+        .arg(mur())
+        .args(["__guest-worker", "tools"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if cfg!(target_os = "macos") {
+        assert!(
+            stderr.contains("fd 3 is not its connection") && !stderr.contains("__CF_"),
+            "{stderr}"
+        );
+    } else {
+        assert!(
+            stderr.contains("refused to start") && stderr.contains("__CF_USER_TEXT_ENCODING"),
+            "{stderr}"
+        );
+    }
     let misuse = Command::new(mur())
         .args(["__guest-worker", "nope"])
         .output()
@@ -1659,7 +1698,7 @@ fn probe_cannot_read_key_or_records() {
             project,
             manifest: manifest_path.clone(),
         };
-        let run = home.run(&capsule);
+        let run = home.run(&capsule, &[]);
         if containment == "sealed"
             && run.output.status.code() != Some(0)
             && run.context().contains("E-CAP-")
