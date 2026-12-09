@@ -987,6 +987,50 @@ fn target_mur_version(manifest: &RuntimeManifest) -> &str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// `E-DEPLOY-006` for a GitHub answer `failure` to the request for `what`; `release_lookup` is
+/// whether that request was the release lookup, whose 404 means the version is not published.
+/// Only a rate limit names a token; every other answer leads with `mur_binary_hint`.
+fn github_download_error(
+    what: &str,
+    release_lookup: bool,
+    failure: &crate::source::SourceError,
+    version: &str,
+    platform: &str,
+    mur_binary_hint: &str,
+) -> CliError {
+    use crate::source::SourceError;
+    match failure {
+        SourceError::RateLimited { authenticated, .. } => {
+            let hint = if *authenticated {
+                format!(
+                    "the token's GitHub rate limit is used up: wait for the reset, or pass \
+                     --mur-binary <path to a mur built for {platform}>"
+                )
+            } else {
+                format!(
+                    "export GITHUB_TOKEN (or GH_TOKEN) and retry, or pass --mur-binary <path to \
+                     a mur built for {platform}>"
+                )
+            };
+            CliError::with_hint(
+                E_DEPLOY_006,
+                format!("could not fetch {what}: {}", failure.reason()),
+                hint,
+            )
+        }
+        SourceError::Http { status: 404, .. } if release_lookup => CliError::with_hint(
+            E_DEPLOY_006,
+            format!("mur v{version} has no published release on GitHub (HTTP 404)"),
+            mur_binary_hint,
+        ),
+        _ => CliError::with_hint(
+            E_DEPLOY_006,
+            format!("could not fetch {what} from GitHub: {}", failure.reason()),
+            mur_binary_hint,
+        ),
+    }
+}
+
 /// Inner implementation of mur binary resolution; takes an explicit home directory so
 /// unit tests can exercise cache-hit logic without mutating process environment variables.
 /// `version` is [`target_mur_version`]'s answer; an explicit `--mur-binary` takes precedence over
@@ -1016,6 +1060,22 @@ fn resolve_mur_binary_impl(
     // Return cached copy if it exists and is non-empty.
     if cache_path.exists() && cache_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         return Ok(cache_path);
+    }
+
+    let mur_binary_hint = format!(
+        "pass --mur-binary <path to a mur built for {platform}>, or set deploy.mur_version in \
+         murmur.yaml to a released version"
+    );
+    // `main` carries an `X.Y.Z-dev` version between releases, and no release is ever cut from one.
+    if version.ends_with("-dev") {
+        return Err(CliError::with_hint(
+            E_DEPLOY_006,
+            format!(
+                "mur {version} is a development build, and has no release to download for \
+                 {platform}"
+            ),
+            mur_binary_hint,
+        ));
     }
 
     let client = crate::http::blocking_agent(std::time::Duration::from_secs(60));
@@ -1053,24 +1113,26 @@ fn resolve_mur_binary_impl(
     }
 
     let mut release_resp = release_req.call().map_err(|e| {
-        CliError::new(
+        CliError::with_hint(
             E_DEPLOY_006,
-            format!(
-                "could not fetch release v{version} from GitHub: {e}\n  \
-                 Build from source or pass --mur-binary <path> to provide one manually."
-            ),
+            format!("could not fetch release v{version} from GitHub: {e}"),
+            &mur_binary_hint,
         )
     })?;
 
     if !release_resp.status().is_success() {
-        let status = release_resp.status();
-        return Err(CliError::new(
-            E_DEPLOY_006,
-            format!(
-                "could not fetch release v{version} from GitHub: HTTP {status}\n  \
-                 Ensure GITHUB_TOKEN is exported and has repo read access.\n  \
-                 Build from source or pass --mur-binary <path> to provide one manually."
-            ),
+        let failure = crate::source::github::classify_response(
+            &mut release_resp,
+            "<unreadable body>",
+            token.is_some(),
+        );
+        return Err(github_download_error(
+            &format!("release v{version}"),
+            true,
+            &failure,
+            version,
+            platform,
+            &mur_binary_hint,
         ));
     }
 
@@ -1090,12 +1152,10 @@ fn resolve_mur_binary_impl(
                 .and_then(|a| a["id"].as_u64())
         })
         .ok_or_else(|| {
-            CliError::new(
+            CliError::with_hint(
                 E_DEPLOY_006,
-                format!(
-                    "asset '{asset_name}' not found in release v{version}\n  \
-                     Build from source or pass --mur-binary <path> to provide one manually."
-                ),
+                format!("release v{version} has no asset '{asset_name}'"),
+                &mur_binary_hint,
             )
         })?;
 
@@ -1111,23 +1171,26 @@ fn resolve_mur_binary_impl(
     }
 
     let mut asset_resp = asset_req.call().map_err(|e| {
-        CliError::new(
+        CliError::with_hint(
             E_DEPLOY_006,
-            format!(
-                "could not download mur binary for {platform} v{version}: {e}\n  \
-                 Build from source or pass --mur-binary <path> to provide one manually."
-            ),
+            format!("could not download mur binary for {platform} v{version}: {e}"),
+            &mur_binary_hint,
         )
     })?;
 
     if !asset_resp.status().is_success() {
-        let status = asset_resp.status();
-        return Err(CliError::new(
-            E_DEPLOY_006,
-            format!(
-                "could not download mur binary for {platform} v{version}: HTTP {status}\n  \
-                 Build from source or pass --mur-binary <path> to provide one manually."
-            ),
+        let failure = crate::source::github::classify_response(
+            &mut asset_resp,
+            "<unreadable body>",
+            token.is_some(),
+        );
+        return Err(github_download_error(
+            &format!("asset '{asset_name}' of release v{version}"),
+            false,
+            &failure,
+            version,
+            platform,
+            &mur_binary_hint,
         ));
     }
 
@@ -1164,12 +1227,10 @@ fn resolve_mur_binary_impl(
     };
 
     if bytes.is_empty() {
-        return Err(CliError::new(
+        return Err(CliError::with_hint(
             E_DEPLOY_006,
-            format!(
-                "downloaded mur binary is empty — check that v{version} is released\n  \
-                 Build from source or pass --mur-binary <path> to provide one manually."
-            ),
+            format!("the downloaded mur binary for {platform} v{version} is empty"),
+            mur_binary_hint,
         ));
     }
 

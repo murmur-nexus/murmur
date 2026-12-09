@@ -1676,9 +1676,88 @@ fn the_default_build_has_only_the_roster_form() {
     );
 
     let task = scratch.run(&["new", "summarise a doc"]);
-    task.assert_code(2);
+    task.assert_code(1);
+    assert!(task.stderr.contains("beta-mur-new"), "{}", task.stderr);
     assert!(scratch.tree().is_empty(), "{:?}", scratch.tree());
 
+    scratch.new_roster("crew").assert_code(0);
+}
+
+/// A build with no beta feature still knows every beta name: `mur beta enable` saves a known one
+/// without calling it enabled and names the Cargo feature it needs, `mur beta list` lists all of
+/// them as not built, and a command a missing feature owns is refused naming that feature, not
+/// parsed as an unknown subcommand or argument.
+#[cfg(not(any(
+    feature = "beta-mur-new",
+    feature = "beta-mur-deploy",
+    feature = "beta-mur-topology"
+)))]
+#[test]
+fn the_default_build_names_every_beta_feature_and_the_build_it_needs() {
+    let refused = [
+        (
+            vec!["deploy", "run", "--host", "1.2.3.4"],
+            "beta-mur-deploy",
+        ),
+        (vec!["deploy", "--help"], "beta-mur-deploy"),
+        (vec!["help", "destroy"], "beta-mur-deploy"),
+        (vec!["topology"], "beta-mur-topology"),
+        (vec!["new", "summarise a doc"], "beta-mur-new"),
+    ];
+    let check_gates = |scratch: &Scratch| {
+        for (args, cargo_feature) in &refused {
+            let out = scratch.run(args);
+            out.assert_code(1);
+            assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout);
+            assert!(
+                out.stderr.contains(cargo_feature),
+                "{args:?}: {}",
+                out.stderr
+            );
+            for clap_error in ["unrecognized subcommand", "unexpected argument"] {
+                assert!(!out.stderr.contains(clap_error), "{args:?}: {}", out.stderr);
+            }
+        }
+        let typo = scratch.run(&["deplyo"]);
+        typo.assert_code(2);
+        assert!(
+            typo.stderr.contains("unrecognized subcommand"),
+            "{}",
+            typo.stderr
+        );
+    };
+
+    let scratch = Scratch::new();
+    check_gates(&scratch);
+
+    let enable = scratch.run(&["beta", "enable", "mur-deploy"]);
+    enable.assert_code(0);
+    let said = format!("{}{}", enable.stdout, enable.stderr);
+    assert!(!said.contains("enabled"), "{said}");
+    assert!(said.contains("beta-mur-deploy"), "{said}");
+    let config = std::fs::read_to_string(scratch.config_path()).unwrap();
+    assert!(config.contains("mur-deploy"), "{config}");
+
+    let list = scratch.run(&["beta", "list"]);
+    list.assert_code(0);
+    assert!(!list.stdout.contains("enabled"), "{}", list.stdout);
+    for name in ["mur-new", "mur-deploy", "mur-topology"] {
+        let line = list
+            .stdout
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("no line for {name}: {}", list.stdout));
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(&words[1..3], ["not", "built"], "{line}");
+        if name == "mur-deploy" {
+            assert_eq!(words[3], "saved", "{line}");
+        } else {
+            assert_eq!(&words[3..5], ["not", "saved"], "{line}");
+        }
+    }
+
+    // A saved flag changes nothing in a build that lacks its feature.
+    check_gates(&scratch);
     scratch.new_roster("crew").assert_code(0);
 }
 

@@ -9,9 +9,12 @@ use assert_cmd::Command;
 use murmur_artifact::RuntimeManifest;
 use tempfile::tempdir;
 
-use crate::common::deployments::{
-    deploy_keys_dir, deploy_staging_dir, enable_deploy_beta, read_deployments,
-    seed_deployment_dirs, write_deployments,
+use crate::common::{
+    deployments::{
+        deploy_keys_dir, deploy_staging_dir, enable_deploy_beta, read_deployments,
+        seed_deployment_dirs, write_deployments,
+    },
+    github_release::MockGitHub,
 };
 
 // ─── fixture ids ──────────────────────────────────────────────────────────────
@@ -240,8 +243,9 @@ fn destroy_unknown_id_points_at_deploy_ls() {
 
 // ─── beta gating ──────────────────────────────────────────────────────────────
 
-/// The runtime opt-in is checked on the `deploy` group, not on its members, so every subcommand
-/// under it is refused together and `mur --help` advertises none of them.
+/// The runtime opt-in is checked before clap parses, on the whole `deploy` group and `destroy`, so
+/// every subcommand, its `--help` and `mur help <command>` get the same refusal naming the flag,
+/// a typo of the command keeps clap's own error, and `mur --help` advertises neither command.
 #[test]
 fn deploy_group_is_hidden_until_the_beta_is_enabled() {
     let dir = tempdir().unwrap();
@@ -250,6 +254,10 @@ fn deploy_group_is_hidden_until_the_beta_is_enabled() {
         vec!["deploy", "ls"],
         vec!["deploy", "run", "--host", "1.2.3.4"],
         vec!["destroy", "dep_01954a3b"],
+        vec!["deploy", "run", "--help"],
+        vec!["deploy", "--help"],
+        vec!["help", "deploy"],
+        vec!["destroy", "--help"],
     ] {
         let out = Command::cargo_bin("mur")
             .unwrap()
@@ -258,10 +266,14 @@ fn deploy_group_is_hidden_until_the_beta_is_enabled() {
             .output()
             .unwrap();
 
-        assert!(!out.status.success(), "{args:?} was accepted");
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?} got: {stderr}");
         assert!(
-            stderr.contains("unrecognized subcommand"),
+            stderr.contains("mur beta enable mur-deploy"),
+            "{args:?} got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("unrecognized subcommand"),
             "{args:?} got: {stderr}"
         );
         assert!(
@@ -269,6 +281,16 @@ fn deploy_group_is_hidden_until_the_beta_is_enabled() {
             "{args:?} wrote to stdout"
         );
     }
+
+    let typo = Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", dir.path())
+        .args(["deplyo", "ls"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&typo.stderr);
+    assert_eq!(typo.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
 
     let help = Command::cargo_bin("mur")
         .unwrap()
@@ -561,6 +583,89 @@ fn missing_local_artifact_fails_without_asking_a_source() {
     }
     listener.set_nonblocking(true).unwrap();
     assert!(listener.accept().is_err(), "a local/ miss asked a source");
+}
+
+// ─── E-DEPLOY-006: the mur binary to upload ─────────────────────────────────
+
+/// With no `--mur-binary` and nothing cached, a development version is refused before GitHub is
+/// asked, and it and an unpublished version lead with `--mur-binary`; only an answer classified
+/// as a rate limit names `GITHUB_TOKEN`.
+#[test]
+fn a_mur_binary_that_cannot_be_downloaded_names_the_fix_that_applies() {
+    // (deploy.mur_version, whether GitHub is asked, whether it answers with a rate limit)
+    let cases = [
+        ("0.14.0-dev", false, false),
+        ("0.14.0", true, false),
+        ("0.14.0", true, true),
+    ];
+    for (version, asks, limited) in cases {
+        let home = tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".murmur")).unwrap();
+        fs::write(
+            home.path().join(".murmur").join("config.yaml"),
+            "beta:\n  enabled:\n    - mur-deploy\nregistry:\n  sources: []\n",
+        )
+        .unwrap();
+        let manifest = home.path().join("murmur.yaml");
+        fs::write(
+            &manifest,
+            format!(
+                "name: test-agent\nversion: 0.1.0\nruntime: agent\ndeploy:\n  \
+                 mur_version: \"{version}\"\n"
+            ),
+        )
+        .unwrap();
+        // The stub serves no repository, so every request not replaced below is a 404.
+        let github = MockGitHub::start();
+        if limited {
+            github.reply(
+                &format!("/repos/murmur-nexus/murmur/releases/tags/v{version}"),
+                403,
+                &[("x-ratelimit-remaining", "0")],
+                "{\"message\":\"API rate limit exceeded for 127.0.0.1.\"}",
+            );
+        }
+
+        let out = Command::cargo_bin("mur")
+            .unwrap()
+            .env("HOME", home.path())
+            .env("MUR_GITHUB_API_BASE", &github.api_base)
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .args([
+                "deploy",
+                "run",
+                "--host",
+                "192.0.2.1", // TEST-NET; never reached because the binary is resolved first
+                "--manifest",
+                manifest.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+
+        let label = format!("mur_version {version}, rate limited: {limited}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{label}: {stderr}");
+        assert!(stderr.contains("E-DEPLOY-006"), "{label}: {stderr}");
+        assert!(!stderr.contains("SSH"), "{label} reached SSH: {stderr}");
+        let requests = github.paths();
+        assert_eq!(!requests.is_empty(), asks, "{label}: requests {requests:?}");
+        let hint = stderr
+            .lines()
+            .find(|line| line.trim_start().starts_with("hint:"))
+            .unwrap_or_else(|| panic!("{label}: no hint in {stderr}"));
+        if limited {
+            assert!(stderr.contains("rate limit"), "{label}: {stderr}");
+            assert!(hint.contains("GITHUB_TOKEN"), "{label}: {hint}");
+        } else {
+            assert!(!stderr.contains("GITHUB_TOKEN"), "{label}: {stderr}");
+            let first_flag = hint.find("--").map(|at| &hint[at..]);
+            assert!(
+                first_flag.is_some_and(|flag| flag.starts_with("--mur-binary")),
+                "{label}: the hint does not lead with --mur-binary: {hint}"
+            );
+        }
+    }
 }
 
 // ─── deploy.mur_version ──────────────────────────────────────────────────────

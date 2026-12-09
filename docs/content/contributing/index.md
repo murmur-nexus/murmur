@@ -20,57 +20,63 @@ Cargo feature: beta-<name>    ← compiled in, invisible by default
        ↓
 mur beta enable <name>        ← user opts into the public beta
        ↓
-graduate: remove is_enabled() check, remove #[cfg] guards
+graduate: remove the table row and the #[cfg] guards
        ↓
 (optional) remove Cargo feature if it is now core behaviour
 ```
 
 ### Step 1 — Add a Cargo feature
 
-In `crates/murmur-cli/Cargo.toml`:
+In `crates/murmur-cli/Cargo.toml`, add the feature and list it in `beta-all`:
 
 ```toml
 [features]
 default = []
 beta = []
 beta-blueprint = ["beta"]   # ← add one line per new feature
+beta-all = ["beta-blueprint"]
 ```
 
-### Step 2 — Register in the feature list
+### Step 2 — Add a row to the beta table
 
-In `crates/murmur-cli/src/beta.rs`, add a block to `compiled_beta_features()`:
+In `crates/murmur-cli/src/beta.rs`, add a row to `KNOWN_BETA_FEATURES`. The row is not behind
+`#[cfg]`: every build knows every beta name.
 
 ```rust
-#[cfg(feature = "beta-blueprint")]
-features.push(BetaFeature {
+BetaFeature {
     name: "blueprint",
+    cargo_feature: "beta-blueprint",
     description: "Blueprint file support in taskflow stage slots (preview)",
-});
+    commands: &["blueprint"],
+    built: cfg!(feature = "beta-blueprint"),
+},
 ```
+
+A test fails when a `beta-*` Cargo feature and the table disagree.
 
 ### Step 3 — Gate the code
 
-Wrap any new commands, handlers, or registrations in `#[cfg(feature = "beta-blueprint")]`.
-For runtime visibility, also check the enabled flag before registering subcommands in `main.rs`:
+Wrap the new commands and handlers in `#[cfg(feature = "beta-blueprint")]`. Each subcommand named
+in the row's `commands` is then refused, along with its `--help`, until the user enables the
+feature. In `main.rs`, hide it from `mur --help` while it is disabled:
 
 ```rust
 #[cfg(feature = "beta-blueprint")]
-{
-    let beta_cfg = load_mur_config().map(|c| c.beta).unwrap_or_default();
-    if beta_cfg.is_enabled("blueprint") {
-        // register the subcommand
-    }
+if !beta_config.is_enabled("blueprint") {
+    cmd = cmd.mut_subcommand("blueprint", |sc| sc.hide(true));
 }
 ```
+
+A feature that only adds a form to an existing command leaves `commands` empty and refuses that
+form itself, as `mur new "<task>"` does.
 
 ### Step 4 — Graduate to stable
 
 When the feature is ready for all users:
 
-1. Remove the `#[cfg(feature = "beta-blueprint")]` guards from `main.rs` and the command file.
-2. Remove the `is_enabled("blueprint")` check — always register the subcommand.
-3. Remove the entry from `compiled_beta_features()` in `beta.rs`.
-4. Optionally remove the `beta-blueprint` Cargo feature (keeping it as a no-op is harmless).
+1. Remove the row from `KNOWN_BETA_FEATURES` in `beta.rs`.
+2. Remove the `#[cfg(feature = "beta-blueprint")]` guards and the block that hides the subcommand.
+3. Remove the `beta-blueprint` Cargo feature and its `beta-all` entry.
 
 ## Running tests
 

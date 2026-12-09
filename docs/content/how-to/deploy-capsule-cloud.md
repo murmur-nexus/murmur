@@ -3,7 +3,7 @@
 !!! warning "Beta feature"
 
     `mur deploy` is a beta feature and is hidden by default. Enable it first with
-    `mur beta enable deploy`. The same flag also enables `mur deploy ls` and the
+    `mur beta enable mur-deploy`. The same flag also enables `mur deploy ls` and the
     teardown counterpart `mur destroy` (both used below) — they are gated together.
     Behavior and flags may change in future releases.
 
