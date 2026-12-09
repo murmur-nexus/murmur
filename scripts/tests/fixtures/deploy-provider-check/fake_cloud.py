@@ -15,6 +15,11 @@ Environment:
                           credential variable, so a test can prove the script redacts it.
     FAKE_CLOUD_KEEP       comma-separated delete command keys that report success but keep
                           the resource ("server delete", "ec2 terminate-instances").
+    FAKE_CLOUD_LOSE       comma-separated command keys that do their work and then fail, as a
+                          create whose answer is lost on the network does.
+    FAKE_CLOUD_BLOCK      comma-separated command keys that do their work, write the file
+                          `blocked` in the state directory, then wait (up to 120 s) to be
+                          interrupted, dying of SIGINT without answering.
 
 Instances are created pending (initializing, new) and are running (active) from the second look
 on; their public IPv4 is 127.0.0.1.
@@ -24,7 +29,9 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -466,6 +473,13 @@ def main() -> int:
         else:
             out = run_doctl(cloud, pos, flags)
         save(state)
+        if key in env_list("FAKE_CLOUD_LOSE"):
+            raise CliError(f"fake {prog}: {key}: connection reset before the answer", 1)
+        if key in env_list("FAKE_CLOUD_BLOCK"):
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            (state_dir() / "blocked").write_text(key)
+            time.sleep(120)
+            raise CliError(f"fake {prog}: {key} was never interrupted", 1)
     except CliError as e:
         print(str(e), file=sys.stderr)
         return e.code

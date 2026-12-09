@@ -53,7 +53,7 @@ the account to show nothing from the run is left.
 
 ## Run it
 
-From the project directory:
+From the project directory, calling the script by its path in your murmur checkout:
 
 | Provider | Command |
 |---|---|
@@ -93,10 +93,13 @@ the smallest VM.
 7. Sends the task "When I say Ping you say?" and expects `TASK_STATE_COMPLETED`.
 8. Runs `mur destroy <deployment id>`.
 9. Deletes every ledger entry, the VM first, and prints `deleted <provider> <kind> <id>` for each.
+   A resource the provider lists under the run id but never confirmed, because the call failed or
+   was interrupted, is deleted too.
 10. Lists the account's instances, keys, firewalls or security groups, IPs and volumes, and counts
     what still carries this run's tag or name.
 
-Steps 8 to 10 also run when a step fails or you press Ctrl-C.
+Steps 8 to 10 also run when a step fails, you press Ctrl-C or the terminal closes, including
+when the output is piped to a program such as `tee`.
 
 ## Reading the result
 

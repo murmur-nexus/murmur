@@ -3,7 +3,8 @@
     python3 -I fake_mur.py <mur arguments>
 
 Answers the three commands scripts/deploy-provider-check.sh runs:
-    deploy ls --no-check      exit 0 (FAKE_MUR_NO_DEPLOY=1: clap's "unrecognized subcommand", exit 2)
+    deploy ls --no-check      exit 0 (FAKE_MUR_NO_DEPLOY=1: the beta refusal `mur` prints when
+                              mur-deploy is not enabled, exit 1)
     deploy run ... --json     one line {"deployment_id": "dep_<hex>", "host": ..., "port": ...,
                               "url": "http://<host>:<port>"}, as `mur deploy run --json` prints
     destroy <id> [--ssh-key]  the per-change lines `mur destroy` prints; unknown id exits 1
@@ -40,8 +41,9 @@ def main() -> int:
     deployments = json.loads(store.read_text()) if store.exists() else {}
 
     if args[:1] == ["deploy"] and os.environ.get("FAKE_MUR_NO_DEPLOY") == "1":
-        print("error: unrecognized subcommand 'deploy'", file=sys.stderr)
-        return 2
+        print("error: `mur deploy` belongs to the beta feature mur-deploy, which is not enabled\n"
+              "  hint: run `mur beta enable mur-deploy` to enable it", file=sys.stderr)
+        return 1
     if args[:3] == ["deploy", "ls", "--no-check"]:
         print("No deployments.")
         return 0

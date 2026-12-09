@@ -53,7 +53,8 @@
 #   digitalocean  the tag murmur-check:<run id>, an SSH key (named only: keys take no tag),
 #                 one droplet carrying the tag, and a cloud firewall (named only)
 # Each one is written to a ledger in the scratch directory the moment the provider confirms
-# it, and deleted from that ledger's list on exit, failure or Ctrl-C.
+# it. On exit, failure, Ctrl-C or hangup the script adds to the ledger anything the provider
+# lists under the run id that it never got an answer for, then deletes every entry.
 #
 # Environment:
 #   MURMUR_CHECK_POLL_SECS      poll interval of every wait (default 5)
@@ -367,9 +368,12 @@ on_signal() {
     exit 1
 }
 
+# SIGPIPE stays ignored: a Ctrl-C also kills a `| tee`, and the teardown must outlive its output.
+trap '' PIPE
 trap 'on_exit' EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
 
 # ---------------------------------------------------------------------------------------------
 # Listing: one normalised row per resource, "<id>\t<name>\t<run id or empty>". A resource
@@ -454,9 +458,7 @@ elif provider == "digitalocean":
         run = run or from_name(r.get("name"))
         if kind == "droplet":
             add(r["id"], r.get("name"), run, [r.get("id")])
-        elif kind == "ssh-key":
-            add(r["id"], r.get("name"), run)
-        elif kind == "firewall":
+        elif kind in ("ssh-key", "firewall"):
             add(r["id"], r.get("name"), run)
         elif kind == "reserved-ip":
             add(r.get("ip"), r.get("ip"), run, [(r.get("droplet") or {}).get("id")])
@@ -554,15 +556,48 @@ delete_one() {
     done
 }
 
+# The kinds the script creates itself, and so has to delete.
+created_kinds() {
+    case "$PROVIDER" in
+        aws) echo "instance security-group key-pair" ;;
+        hetzner) echo "server firewall ssh-key" ;;
+        digitalocean) echo "droplet firewall ssh-key tag" ;;
+    esac
+}
+
+# A provider can create a resource and the script never hear of it: the answer is lost to a
+# network error, or Ctrl-C kills the CLI mid-call. Add each one listed under this run id to the
+# ledger, so the teardown deletes it.
+adopt_unrecorded() {
+    local kind rows id name run
+    for kind in $(created_kinds); do
+        if ! rows="$(list_kind "$kind")"; then
+            echo "could not list ${kind}s: $(last_error)"
+            ST_TEARDOWN="fail"
+            continue
+        fi
+        while IFS="$(printf '\t')" read -r id name run <&3; do
+            [ "$run" = "$RUN_ID" ] || continue
+            awk -v kind="$kind" -v id="$id" '$1 == kind && $2 == id { found = 1 } END { exit found ? 0 : 1 }' "$LEDGER" && continue
+            printf '%s %s %s\n' "$kind" "$id" "$name" >>"$LEDGER"
+            echo "found $PROVIDER $kind $id ($name), created without an answer"
+        done 3<<<"$rows"
+    done
+}
+
 teardown_resources() {
-    local reversed="$SCRATCH/ledger.reversed" kind id name pass
+    local reversed="$SCRATCH/ledger.reversed" kind id name pass this
     awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' "$LEDGER" >"$reversed"
-    # Instances first, so firewalls, security groups and keys are free to go.
-    for pass in instances rest; do
+    # Instances first, so firewalls, security groups and keys are free to go; the tag last.
+    for pass in instances rest tag; do
         while read -r kind id name <&3; do
             [ -n "$kind" ] || continue
-            case "$kind" in instance|server|droplet) [ "$pass" = instances ] || continue ;;
-                *) [ "$pass" = rest ] || continue ;; esac
+            case "$kind" in
+                instance|server|droplet) this=instances ;;
+                tag) this=tag ;;
+                *) this=rest ;;
+            esac
+            [ "$this" = "$pass" ] || continue
             delete_one "$kind" "$id" || ST_TEARDOWN="fail"
         done 3<"$reversed"
     done
@@ -616,7 +651,7 @@ on_exit() {
     local rc=$?
     [ "$TEARDOWN_STARTED" = 1 ] && return 0
     TEARDOWN_STARTED=1
-    trap '' INT TERM
+    trap '' INT TERM HUP
     set +e
     # A step still current here was cut short, whatever the exit status says.
     if [ -z "$FAILED_STEP" ] && { [ -n "$CURRENT_STEP" ] || [ "$rc" != 0 ]; }; then
@@ -627,6 +662,7 @@ on_exit() {
         run_destroy
     fi
     echo "teardown: deleting what run $RUN_ID created"
+    adopt_unrecorded
     teardown_resources
     leak_check
 

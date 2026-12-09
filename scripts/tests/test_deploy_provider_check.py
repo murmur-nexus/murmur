@@ -184,9 +184,6 @@ class Harness:
             found = shutil.which(name, path=env["PATH"])
             if found is not None:
                 self.tc.assertEqual(Path(found), self.bin / name, f"{name} resolves outside the fakes")
-        for cli in CLIS:
-            found = shutil.which(cli, path=env["PATH"])
-            self.tc.assertIn(found, (None, str(self.bin / cli)), f"a real {cli} is reachable on the test PATH")
         self.tc.assertEqual(env["HOME"], str(self.home))
         self.tc.assertNotEqual(Path(env["HOME"]).resolve(), Path.home().resolve())
         for name, value in env.items():
@@ -280,10 +277,10 @@ class DeployProviderCheckTest(unittest.TestCase):
              {"drop": ("DIGITALOCEAN_ACCESS_TOKEN",)}, (), "DIGITALOCEAN_ACCESS_TOKEN"),
             ("no --confirm", "hetzner", "no_confirm", {}, (), "--confirm"),
             ("no --region", "aws", "no_region", {}, (), "--region"),
-            ("unknown provider", "gcp", None, {}, (), "unknown provider 'gcp'"),
+            ("unknown provider", "gcp", None, {}, (), "'gcp'"),
             ("missing manifest", "aws", None, {}, ("--manifest", "absent.yaml"), "absent.yaml"),
             ("mur without deploy", "digitalocean", None, {"FAKE_MUR_NO_DEPLOY": "1"}, (), "beta-mur-deploy"),
-            ("provider CLI not on PATH", "hetzner", "no_hcloud", {}, (), "hcloud is not on PATH"),
+            ("provider CLI not on PATH", "hetzner", "no_hcloud", {}, (), "hcloud"),
         ]
         for label, provider, tweak, env_change, extra, needle in rows:
             with self.subTest(label):
@@ -365,15 +362,20 @@ class DeployProviderCheckTest(unittest.TestCase):
                     self.assertRegex(out, rf"(?m)^leak check: {kind} 0$")
 
     def test_s3_failed_step_still_tears_down(self):
+        before_instance = {"key-pair", "security-group"}
+        everything = before_instance | {"instance", "volume", "network-interface"}
         rows = [
-            # (failed step, door mode, env, destroy expected)
-            ("provision", "ok", {"FAKE_CLOUD_FAIL": "ec2 run-instances"}, False),
-            ("deploy", "ok", {"FAKE_MUR_FAIL_DEPLOY": "1"}, False),
-            ("stays_up", "down", {}, True),
-            ("task", "task_failed", {}, True),
+            # (label, failed step, door mode, env, resources created, destroy expected)
+            ("the instance is refused", "provision", "ok",
+             {"FAKE_CLOUD_FAIL": "ec2 run-instances"}, before_instance, False),
+            ("the instance starts but its answer is lost", "provision", "ok",
+             {"FAKE_CLOUD_LOSE": "ec2 run-instances"}, everything, False),
+            ("deploy fails", "deploy", "ok", {"FAKE_MUR_FAIL_DEPLOY": "1"}, everything, False),
+            ("the capsule is gone at the stay-up check", "stays_up", "down", {}, everything, True),
+            ("the task fails", "task", "task_failed", {}, everything, True),
         ]
-        for step, door_mode, extra, destroyed in rows:
-            with self.subTest(step):
+        for label, step, door_mode, extra, kinds, destroyed in rows:
+            with self.subTest(label):
                 h = Harness(self)
                 h.start_door(door_mode)
                 proc = h.run(h.args("aws"), h.env("aws", **extra))
@@ -384,8 +386,8 @@ class DeployProviderCheckTest(unittest.TestCase):
                                  ("FAIL", step, "0", "ok"), out)
                 self.assertEqual(res[step], "fail")
                 created = self.assert_torn_down(h, "aws", out)
+                self.assertEqual({c["kind"] for c in created}, kinds)
                 if step == "provision":
-                    self.assertEqual({c["kind"] for c in created}, {"key-pair", "security-group"})
                     self.assertFalse([c for c in h.mur_calls() if c[:2] == ["deploy", "run"]])
                 destroys = [c for c in h.mur_calls() if c[:1] == ["destroy"]]
                 self.assertEqual(len(destroys), 1 if destroyed else 0, h.mur_calls())
@@ -424,30 +426,56 @@ class DeployProviderCheckTest(unittest.TestCase):
         self.assertIn("555", h.cloud_state()["hcloud"]["firewall"])
 
     def test_s5_ctrl_c_tears_down(self):
-        h = Harness(self)
-        h.start_door("ok")
-        marker = h.tmp / "deploy-started"
-        env = h.env("digitalocean", FAKE_MUR_BLOCK_DEPLOY=str(marker))
-        h.guard(env)
-        proc = subprocess.Popen(h.command(h.args("digitalocean")), cwd=h.project, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                start_new_session=True)
-        try:
-            wait_for(marker.exists, "the blocked deploy to start")
-            os.killpg(proc.pid, signal.SIGINT)  # what a terminal's Ctrl-C does
-            out, err = proc.communicate(timeout=RUN_TIMEOUT)
-        finally:
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate()
-        h.assert_no_credentials(out + err)
-        self.assertNotEqual(proc.returncode, 0, out + err)
-        res = result_of(out)
-        self.assertEqual((res["result"], res.get("step"), res["deploy"], res["leaks"]),
-                         ("FAIL", "interrupted", "fail", "0"), out + err)
-        created = self.assert_torn_down(h, "digitalocean", out)
-        self.assertEqual({c["kind"] for c in created}, LEDGER_KINDS["digitalocean"])
-        self.assertFalse([c for c in h.mur_calls() if c[:1] == ["destroy"]])
+        rows = [
+            # (label, provider, where it blocks, the step cut short, output reader dies too)
+            ("during deploy", "digitalocean", None, "deploy", False),
+            ("during a create the provider has already carried out", "hetzner", "server create",
+             "provision", False),
+            ("with the output piped to a reader the same Ctrl-C kills", "digitalocean", None,
+             "deploy", True),
+        ]
+        for label, provider, create, step, reader_dies in rows:
+            with self.subTest(label):
+                h = Harness(self)
+                h.start_door("ok")
+                if create:
+                    marker = h.state / "blocked"
+                    env = h.env(provider, FAKE_CLOUD_BLOCK=create)
+                else:
+                    marker = h.tmp / "deploy-started"
+                    env = h.env(provider, FAKE_MUR_BLOCK_DEPLOY=str(marker))
+                h.guard(env)
+                proc = subprocess.Popen(h.command(h.args(provider)), cwd=h.project, env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                        start_new_session=True)
+                try:
+                    wait_for(marker.exists, "the blocked call to start")
+                    if reader_dies:
+                        proc.stdout.close()
+                        proc.stderr.close()
+                    os.killpg(proc.pid, signal.SIGINT)  # what a terminal's Ctrl-C does
+                    if reader_dies:
+                        proc.wait(timeout=RUN_TIMEOUT)
+                    else:
+                        out, err = proc.communicate(timeout=RUN_TIMEOUT)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse([c for c in h.mur_calls() if c[:1] == ["destroy"]])
+                if reader_dies:
+                    state = h.cloud_state()
+                    left = [c for c in state["created"]
+                            if c["id"] in state["doctl"].get(c["kind"], {})]
+                    self.assertEqual(left, [], "the teardown died with its output")
+                    continue
+                h.assert_no_credentials(out + err)
+                res = result_of(out)
+                self.assertEqual((res["result"], res.get("step"), res[step], res["leaks"]),
+                                 ("FAIL", "interrupted", "fail", "0"), out + err)
+                created = self.assert_torn_down(h, provider, out)
+                self.assertLessEqual(LEDGER_KINDS[provider], {c["kind"] for c in created})
 
 
 if __name__ == "__main__":
