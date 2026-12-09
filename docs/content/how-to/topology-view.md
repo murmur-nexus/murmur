@@ -3,7 +3,7 @@
 !!! warning "Beta feature"
 
     `mur topology` is a beta feature and is hidden by default. Enable it first with
-    `mur beta enable topology`. It also requires a running OpenTelemetry trace
+    `mur beta enable mur-topology`. It also requires a running OpenTelemetry trace
     backend (e.g. Grafana Tempo) to query for spans — see Step 1 below. Behavior
     and flags may change in future releases.
 

@@ -9,9 +9,12 @@ use assert_cmd::Command;
 use murmur_artifact::RuntimeManifest;
 use tempfile::tempdir;
 
-use crate::common::deployments::{
-    deploy_keys_dir, deploy_staging_dir, enable_deploy_beta, read_deployments,
-    seed_deployment_dirs, write_deployments,
+use crate::common::{
+    deployments::{
+        deploy_keys_dir, deploy_staging_dir, enable_deploy_beta, read_deployments,
+        seed_deployment_dirs, write_deployments,
+    },
+    github_release::MockGitHub,
 };
 
 // ─── fixture ids ──────────────────────────────────────────────────────────────
@@ -584,83 +587,18 @@ fn missing_local_artifact_fails_without_asking_a_source() {
 
 // ─── E-DEPLOY-006: the mur binary to upload ─────────────────────────────────
 
-/// A loopback GitHub API answering every request with `reply` (status line, header lines, body),
-/// recording each request's path.
-fn github_stub(
-    reply: (&'static str, Vec<String>, &'static str),
-) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    use std::io::{BufRead, BufReader, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let api_base = format!("http://{}", listener.local_addr().unwrap());
-    let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = std::sync::Arc::clone(&paths);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let Ok(clone) = stream.try_clone() else {
-                continue;
-            };
-            let mut reader = BufReader::new(clone);
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).is_err() {
-                continue;
-            }
-            loop {
-                let mut header = String::new();
-                match reader.read_line(&mut header) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if header.trim().is_empty() => break,
-                    Ok(_) => {}
-                }
-            }
-            let path = request_line.split_whitespace().nth(1).unwrap_or("/");
-            seen.lock().unwrap().push(path.to_string());
-            let (status, headers, body) = &reply;
-            let mut head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n",
-                body.len()
-            );
-            for header in headers {
-                head.push_str(header);
-                head.push_str("\r\n");
-            }
-            head.push_str("\r\n");
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-            let _ = stream.flush();
-        }
-    });
-    (api_base, paths)
-}
-
 /// With no `--mur-binary` and nothing cached, a development version is refused before GitHub is
 /// asked, and it and an unpublished version lead with `--mur-binary`; only an answer classified
 /// as a rate limit names `GITHUB_TOKEN`.
 #[test]
 fn a_mur_binary_that_cannot_be_downloaded_names_the_fix_that_applies() {
-    let reset = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 600;
-    let rate_limited = (
-        "403 Forbidden",
-        vec![
-            "x-ratelimit-limit: 60".to_string(),
-            "x-ratelimit-remaining: 0".to_string(),
-            format!("x-ratelimit-reset: {reset}"),
-        ],
-        "{\"message\":\"API rate limit exceeded for 127.0.0.1.\"}",
-    );
-    let not_found = ("404 Not Found", Vec::new(), "{\"message\":\"Not Found\"}");
-    // (deploy.mur_version, the stub's answer, whether a request may arrive, a rate limit)
+    // (deploy.mur_version, whether GitHub is asked, whether it answers with a rate limit)
     let cases = [
-        ("0.14.0-dev", not_found.clone(), false, false),
-        ("0.14.0", not_found, true, false),
-        ("0.14.0", rate_limited, true, true),
+        ("0.14.0-dev", false, false),
+        ("0.14.0", true, false),
+        ("0.14.0", true, true),
     ];
-    for (version, reply, asks, limited) in cases {
+    for (version, asks, limited) in cases {
         let home = tempdir().unwrap();
         fs::create_dir_all(home.path().join(".murmur")).unwrap();
         fs::write(
@@ -677,12 +615,21 @@ fn a_mur_binary_that_cannot_be_downloaded_names_the_fix_that_applies() {
             ),
         )
         .unwrap();
-        let (api_base, paths) = github_stub(reply);
+        // The stub serves no repository, so every request not replaced below is a 404.
+        let github = MockGitHub::start();
+        if limited {
+            github.reply(
+                &format!("/repos/murmur-nexus/murmur/releases/tags/v{version}"),
+                403,
+                &[("x-ratelimit-remaining", "0")],
+                "{\"message\":\"API rate limit exceeded for 127.0.0.1.\"}",
+            );
+        }
 
         let out = Command::cargo_bin("mur")
             .unwrap()
             .env("HOME", home.path())
-            .env("MUR_GITHUB_API_BASE", &api_base)
+            .env("MUR_GITHUB_API_BASE", &github.api_base)
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
             .args([
@@ -701,7 +648,7 @@ fn a_mur_binary_that_cannot_be_downloaded_names_the_fix_that_applies() {
         assert_eq!(out.status.code(), Some(1), "{label}: {stderr}");
         assert!(stderr.contains("E-DEPLOY-006"), "{label}: {stderr}");
         assert!(!stderr.contains("SSH"), "{label} reached SSH: {stderr}");
-        let requests = paths.lock().unwrap().clone();
+        let requests = github.paths();
         assert_eq!(!requests.is_empty(), asks, "{label}: requests {requests:?}");
         let hint = stderr
             .lines()

@@ -32,7 +32,7 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
-        name: "S1: names no build defines are refused",
+        name: "names no build defines are refused",
         config: Some("beta:\n  enabled: []\n"),
         steps: &[
             Step {
@@ -56,7 +56,7 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
-        name: "S2: disable refuses an unknown name unless an older mur saved it",
+        name: "disable refuses an unknown name unless an older mur saved it",
         config: Some("beta:\n  enabled:\n  - deploy\n"),
         steps: &[
             Step {
@@ -74,7 +74,7 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
-        name: "S3: a known name is saved once and removed once",
+        name: "a known name is saved once and removed once",
         config: None,
         steps: &[
             Step {
@@ -163,7 +163,7 @@ fn beta_names_are_checked_against_every_known_feature() {
         }
     }
 
-    // S4: the list names every known feature as built in, and only the enabled one as enabled.
+    // The list names every known feature as built in, and only the enabled one as enabled.
     let home = tempfile::tempdir().unwrap();
     assert_eq!(
         mur(home.path(), &["beta", "enable", "mur-deploy"])

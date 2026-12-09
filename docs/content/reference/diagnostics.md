@@ -52,7 +52,7 @@ section that explains it.
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-003` | The deploy target was unreachable (`host unreachable`), refused the SSH login (`login refused`, quoting what the server said), or an upload or command on it failed | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-004` | The deployed capsule printed no usable startup line within 120 s; its unit was stopped | [The capsule's service](cli.md#deploy-service) |
-| `E-DEPLOY-006` | The pinned `mur` release could not be fetched from GitHub | [`mur deploy run`](cli.md#mur-deploy-run) |
+| `E-DEPLOY-006` | There is no `mur` binary to upload: it could not be downloaded from GitHub | [Getting the `mur` binary](cli.md#deploy-mur-binary) |
 | `E-DEPLOY-007` | The deployed capsule was not up after its start: it exited before its startup line, exited during the settle time, or its door did not answer; its unit was stopped and nothing was recorded | [The capsule's service](cli.md#deploy-service) |
 | `E-DEPLOY-008` | The deploy target has no systemd system manager; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-009` | The SSH login user is neither root nor allowed passwordless `sudo`, which installing the capsule's system service needs; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |

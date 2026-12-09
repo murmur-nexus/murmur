@@ -496,8 +496,8 @@ None of the steps changes a generated file.
 !!! warning "Beta feature"
 
     This form exists only in a `mur` built with the `beta-mur-new` feature, and runs only after
-    `mur beta enable mur-new`. Without the flag, `mur new "<task description>"` exits 1 and names
-    the command that enables it.
+    `mur beta enable mur-new`. Otherwise it exits 1 and
+    [says which of the two is missing](#beta-refusals).
 
 Generate a ready-to-refine `murmur.yaml` in the current directory from a plain-language task description. `mur new` cold-boots a short-lived generator capsule backed by the configured inference provider, which searches an artifact index and produces a manifest tailored to the task.
 
@@ -3568,7 +3568,7 @@ mur deploy run \
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` |
 | `E-DEPLOY-003` | SSH connection or remote command failed |
 | `E-DEPLOY-004` | The capsule printed no usable startup line within 120 s; its unit was stopped |
-| `E-DEPLOY-006` | The pinned `mur` release could not be fetched from GitHub |
+| `E-DEPLOY-006` | There is no `mur` binary to upload: it could not be downloaded from GitHub. See [Getting the `mur` binary](#deploy-mur-binary) |
 | `E-DEPLOY-007` | The capsule was not up after its start: it exited before its startup line, exited during the 5 s settle time, or its door did not answer; its unit was stopped |
 | `E-DEPLOY-008` | The VM has no systemd system manager; nothing was uploaded |
 | `E-DEPLOY-009` | The login user is neither root nor allowed passwordless `sudo`; nothing was uploaded |
@@ -3584,6 +3584,18 @@ mur deploy run \
 | [`W-DEPLOY-001`](diagnostics.md#w-deploy-001) | The VM compiled none, or not all, of the uploaded artifacts |
 | [`W-DEPLOY-002`](diagnostics.md#w-deploy-002) | The VM's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` differs from this machine's |
 | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004) | `ufw allow <port>/tcp` failed on the VM |
+
+### Getting the `mur` binary { #deploy-mur-binary }
+
+Without `--mur-binary` and without a cached copy, `E-DEPLOY-006` says which of these happened:
+
+| Cause | Fix |
+|---|---|
+| The version ends in `-dev`. Nothing is asked of GitHub | `--mur-binary`, or set `deploy.mur_version` to a released version |
+| GitHub has no release for the version (HTTP 404) | The same |
+| GitHub rate-limited the request, sent without a token | Export `GITHUB_TOKEN` or `GH_TOKEN` and retry, or `--mur-binary` |
+| GitHub rate-limited the request, sent with a token | Wait for the reset, or `--mur-binary` |
+| Any other failure: another HTTP status, no connection, no asset for the platform, an empty download | `--mur-binary`, or set `deploy.mur_version` to a released version |
 
 ---
 
@@ -5749,8 +5761,8 @@ The keys print in this order. `mur --version` prints `murmur-cli <version>` only
 
 ## `mur beta`
 
-Manage opt-in beta features. Beta features are capabilities that are compiled into the binary
-but hidden behind a runtime flag until explicitly enabled.
+List, enable and disable beta features. A beta feature works when the `mur` you run was built with
+its Cargo feature **and** you have enabled it.
 
 ```bash
 mur beta list
@@ -5758,58 +5770,72 @@ mur beta enable  <feature>
 mur beta disable <feature>
 ```
 
-### `mur beta list`
+| Feature | Cargo feature | Commands it unlocks |
+|---|---|---|
+| `mur-new` | `beta-mur-new` | [`mur new "<task description>"`](#mur-new-task) |
+| `mur-deploy` | `beta-mur-deploy` | [`mur deploy`](#mur-deploy-run), [`mur destroy`](#mur-destroy) |
+| `mur-topology` | `beta-mur-topology` | [`mur topology`](#mur-topology) |
 
-Reads the effective (global + project-level, merged) config — see
-[Configuration files](config.md#configuration-files) — so a `beta.enabled` flag set in either
-`~/.murmur/config.yaml` or `<cwd>/.murmur/config.yaml` shows as enabled. Lists all beta features
-compiled into this build and their current enabled status. On a
-standard release build with no beta features compiled in, prints:
+### Running a beta command { #beta-refusals }
 
-```text
-This build has no beta features.
+A beta command that cannot run exits `1` and says why. `--help` and `mur help <command>` get the
+same answer as the command itself. `mur --help` lists a beta command only once it is enabled.
+
+| Your `mur` | The message says | What to do |
+|---|---|---|
+| Includes the feature, which is not enabled | `which is not enabled` | `mur beta enable <feature>` |
+| Was built without the feature | `which this build of mur does not include` | Use a `mur` built with the Cargo feature it names, then enable it |
+
+```bash
+mur deploy ls
+# error: `mur deploy` belongs to the beta feature mur-deploy, which is not enabled
+#   hint: run `mur beta enable mur-deploy` to enable it
 ```
 
-When beta features are present:
+### `mur beta list`
+
+Lists every beta feature, whether this build includes it, and whether it is enabled. It reads the
+global and project config merged (see [Configuration files](config.md#configuration-files)), so a
+feature enabled in either `~/.murmur/config.yaml` or `<cwd>/.murmur/config.yaml` counts.
 
 ```text
-Beta features compiled into this build:
+Beta features:
 
-  blueprint            disabled  Blueprint file support in taskflow stage slots
-  dag-topology         enabled   DAG-based multi-stage topology (Fleet v1.1 preview)
+  mur-new        built in   disabled   LLM-powered manifest generation from a task description
+  mur-deploy     built in   enabled    Cloud deployment to Hetzner, AWS, or DigitalOcean (A2A endpoints are unauthenticated until v2.0.0)
+  mur-topology   built in   disabled   Capsule session graph viewer — requires a running Grafana Tempo OTel backend
 
 Use `mur beta enable <name>` or `mur beta disable <name>` to opt in or out.
 ```
 
+| Build column | State column | Meaning |
+|---|---|---|
+| `built in` | `enabled` or `disabled` | This `mur` includes the feature |
+| `not built` | `saved` or `not saved` | This `mur` lacks the feature; `saved` means the name is in your config for a build that has it |
+
+When any feature is `not built`, the list also names the Cargo feature each one needs.
+
 ### `mur beta enable <feature>`
 
-Adds `feature` to the `enabled` list in `~/.murmur/config.yaml` (global — there is no `-g`/project
-flag on this command). If `feature` is not compiled
-into this build, a warning is printed and the flag is saved anyway (useful for pre-enabling
-before upgrading to a build that includes the feature).
+Adds `feature` to `beta.enabled` in `~/.murmur/config.yaml`; there is no project-level flag.
+Enabling a feature twice changes nothing and exits `0`. On a `mur` built without the feature, the
+name is saved, exit `0`, and the output says it has no effect in this build.
+
+A name that is not in the table of beta features is refused with exit `2`, and nothing is written:
 
 ```bash
-mur beta enable blueprint
-# Warning: 'blueprint' is not compiled into this build. The flag will be saved
-# but has no effect until a build that includes it is installed.
-# Beta feature 'blueprint' enabled.
+mur beta enable deploy
+# error: 'deploy' is not a beta feature of mur
+#
+#   tip: did you mean 'mur-deploy'?
+#   known beta features: mur-new, mur-deploy, mur-topology
 ```
-
-Idempotent: calling `enable` on an already-enabled feature prints "already enabled" and makes
-no change to the config.
 
 ### `mur beta disable <feature>`
 
-Removes `feature` from the enabled list. Idempotent: if the feature is not currently enabled,
-prints "already disabled" and exits `0`.
-
-```bash
-mur beta disable blueprint
-# Beta feature 'blueprint' disabled.
-
-mur beta disable blueprint
-# Beta feature 'blueprint' is already disabled.
-```
+Removes `feature` from `beta.enabled` in `~/.murmur/config.yaml`. Disabling a feature that is not
+enabled exits `0`. A name that is not a beta feature is removed if the file holds it, and refused
+with exit `2` if it does not.
 
 **Persistence:** enabled flags are written to `~/.murmur/config.yaml` under the `beta:` section.
 See [Configuration files](config.md#configuration-files).

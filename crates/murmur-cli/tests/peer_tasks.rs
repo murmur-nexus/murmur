@@ -677,8 +677,10 @@ fn peer_task_consent_is_not_a_controllable_setting() {
 fn no_launcher_flag_names_peer_tasks() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    // `mur deploy` exists only in a build with its beta feature compiled in.
+    // `mur deploy` exists only in a build with its beta feature compiled in, and prints its help
+    // only once the beta is enabled.
     let commands: &[&str] = if cfg!(feature = "beta-mur-deploy") {
+        crate::common::deployments::enable_deploy_beta(home.path());
         &["run", "deploy"]
     } else {
         &["run"]
