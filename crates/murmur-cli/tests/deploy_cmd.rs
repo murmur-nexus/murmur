@@ -454,6 +454,70 @@ fn missing_artifact_fails_before_ssh_attempt() {
     );
 }
 
+/// A capsule whose lifecycle ends it on its own is warned about once, before staging and SSH, and
+/// the warning is silenced by a queue+sleep lifecycle or by `--allow-exit`.
+#[test]
+fn lifecycle_warning_prints_before_staging_unless_the_capsule_serves_or_may_exit() {
+    let cases: [(&str, &str, &[&str], usize); 3] = [
+        ("no lifecycle block", "", &[], 1),
+        (
+            "queue+sleep",
+            "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n",
+            &[],
+            0,
+        ),
+        ("--allow-exit", "", &["--allow-exit"], 0),
+    ];
+    for (case, lifecycle, extra_args, expected_warnings) in cases {
+        let dir = tempdir().unwrap();
+        let config_dir = dir.path().join(".murmur");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join("config.yaml"),
+            "registry:\n  sources: []\nbeta:\n  enabled:\n    - mur-deploy\n",
+        )
+        .unwrap();
+        let manifest_p = dir.path().join("murmur.yaml");
+        fs::write(
+            &manifest_p,
+            format!(
+                "name: my-agent\nversion: 0.1.0\nartifacts:\n  - name: ana/missing-driver\n    \
+                 version: 9.9.9\n    runtime: driver\n    gateway:\n      endpoint: \
+                 https://api.example.com\n      api_key: k\ninference:\n  transport: http\n  model: m\n  \
+                 driver:\n    artifact: ana/missing-driver\n{lifecycle}"
+            ),
+        )
+        .unwrap();
+
+        let out = Command::cargo_bin("mur")
+            .unwrap()
+            .env("HOME", dir.path())
+            .args([
+                "deploy",
+                "run",
+                "--host",
+                "192.0.2.1", // TEST-NET; never reached because staging fails first
+                "--manifest",
+                manifest_p.to_str().unwrap(),
+            ])
+            .args(extra_args)
+            .output()
+            .unwrap();
+
+        assert!(!out.status.success(), "{case}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("error[E-REG-") && stderr.contains("ana/missing-driver"),
+            "{case}: the deploy must fail staging the missing artifact, got: {stderr}"
+        );
+        let warnings = stderr
+            .lines()
+            .filter(|line| line.contains("warning[W-DEPLOY-003]"))
+            .count();
+        assert_eq!(warnings, expected_warnings, "{case}: {stderr}");
+    }
+}
+
 /// A `local/` artifact comes only from a `.mur.zip` file, so a store miss is refused naming that
 /// file without asking any source, even with the built-in source configured.
 #[test]

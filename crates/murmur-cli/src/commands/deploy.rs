@@ -86,6 +86,8 @@ const W_DEPLOY_001: &str = "W-DEPLOY-001";
 /// The target's artifact decompression ceiling differs from this machine's; the capsule runs, and
 /// its forms were compiled, under the target's.
 const W_DEPLOY_002: &str = "W-DEPLOY-002";
+/// The manifest's resolved lifecycle ends the deployed capsule without anyone asking.
+const W_DEPLOY_003: &str = "W-DEPLOY-003";
 /// `ufw allow <port>/tcp` failed on the target; the deploy succeeded, since a host whose `ufw` is
 /// inactive still forwards the port.
 const W_DEPLOY_004: &str = "W-DEPLOY-004";
@@ -163,6 +165,10 @@ pub(crate) enum DeployCommand {
         /// is refused (E-DEPLOY-012).
         #[arg(long)]
         replace: bool,
+
+        /// The capsule is meant to end on its own; skip the W-DEPLOY-003 lifecycle warning.
+        #[arg(long)]
+        allow_exit: bool,
     },
     /// List every deployment and whether its capsule answers now
     ///
@@ -1364,6 +1370,66 @@ fn precompile_warnings(
     warnings
 }
 
+/// The `MURMUR_A2A_TIMEOUT_SECS` default the runtime applies when the variable is unset or does
+/// not parse as a whole number of seconds.
+const DEFAULT_A2A_IDLE_SECS: u64 = 30;
+
+/// The [`W_DEPLOY_003`] warning for a capsule whose resolved lifecycle ends it without anyone
+/// asking, or `None` when it serves until stopped.
+///
+/// `deploy_env` holds the entries the deploy writes to the target's `.env`; the idle window is the
+/// last `MURMUR_A2A_TIMEOUT_SECS` among them, parsed as the runtime parses it. This machine's
+/// environment is not read, because it does not reach the target. A capsule without `inference:`
+/// binds no door, so its lifecycle does not decide how it ends and it is never warned about.
+fn lifecycle_end_warning(
+    manifest: &RuntimeManifest,
+    deploy_env: &[(&str, &str)],
+) -> Option<String> {
+    use murmur_artifact::{AfterTask, TaskAcceptance};
+
+    manifest.inference.as_ref()?;
+    let lifecycle = manifest.effective_lifecycle();
+    if lifecycle.can_receive_background_tasks() {
+        return None;
+    }
+    let task_acceptance = match lifecycle.task_acceptance {
+        TaskAcceptance::None => "none",
+        TaskAcceptance::Single => "single",
+        TaskAcceptance::Queue => "queue",
+    };
+    let after_task = match lifecycle.after_task {
+        AfterTask::Exit => "exit",
+        AfterTask::Sleep => "sleep",
+    };
+    let defaults = if manifest.lifecycle.is_none() {
+        " (the defaults)"
+    } else {
+        ""
+    };
+    let ending = if lifecycle.task_acceptance == TaskAcceptance::None {
+        "its door takes no task, so it ends after its workdir task, or at once without one"
+            .to_string()
+    } else {
+        let idle_secs = deploy_env
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == "MURMUR_A2A_TIMEOUT_SECS")
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_A2A_IDLE_SECS);
+        format!(
+            "it waits {idle_secs} s (MURMUR_A2A_TIMEOUT_SECS) for a first task, ends if none \
+             arrives, and ends after the first task it runs"
+        )
+    };
+    Some(format!(
+        "warning[{W_DEPLOY_003}]: the deployed capsule will end on its own: under lifecycle \
+         task_acceptance: {task_acceptance}, after_task: {after_task}{defaults} {ending}. To keep it \
+         serving, declare lifecycle: task_acceptance: queue, after_task: sleep; for a capsule \
+         meant to end, pass --allow-exit ({})",
+        murmur_artifact::diagnostic_link(W_DEPLOY_003)
+    ))
+}
+
 /// The command that asks the target's `mur` whether `mur run` accepts `args` (a flag, with a value
 /// when it takes one), printing `accepted` or `refused`, and always exiting 0.
 ///
@@ -1850,6 +1916,7 @@ pub(crate) fn run_deploy(
     port_arg: Option<u16>,
     json: bool,
     replace: bool,
+    allow_exit: bool,
 ) -> Result<(), CliError> {
     let deploy_start = Instant::now();
 
@@ -1933,6 +2000,11 @@ pub(crate) fn run_deploy(
     // ── 0.4. Load manifest, artifacts, sources ────────────────────────────────
     let runtime_manifest =
         load_runtime_manifest(&manifest_path).map_err(super::runtime_manifest_error_to_cli)?;
+    if !allow_exit {
+        if let Some(warning) = lifecycle_end_warning(&runtime_manifest, &parsed_env) {
+            capsule_runtime::report_eprintln!("{warning}");
+        }
+    }
     let artifact_refs = collect_deploy_artifacts(&runtime_manifest);
     let local_registry = LocalRegistry::from_default_home().map_err(CliError::from)?;
     let sources = Sources::load_global()?;
@@ -4665,6 +4737,128 @@ mod tests {
                 err.message
             );
             assert!(source.fetched().is_empty());
+        }
+    }
+
+    #[test]
+    fn lifecycle_end_warning_classifies_each_resolved_lifecycle() {
+        let lifecycle = |acceptance: &str, after: &str| {
+            format!("lifecycle:\n  task_acceptance: {acceptance}\n  after_task: {after}\n")
+        };
+        let script =
+            RuntimeManifest::from_yaml_str("name: cap\nversion: 0.1.0\nartifacts: []\n").unwrap();
+        // (case, manifest, deploy env, expected substrings; empty means no warning)
+        type Case = (
+            &'static str,
+            RuntimeManifest,
+            Vec<(&'static str, &'static str)>,
+            Vec<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "queue+sleep",
+                door_manifest(&lifecycle("queue", "sleep")),
+                vec![],
+                vec![],
+            ),
+            (
+                "queue+exit",
+                door_manifest(&lifecycle("queue", "exit")),
+                vec![],
+                vec![
+                    "task_acceptance: queue",
+                    "after_task: exit",
+                    "30 s",
+                    "MURMUR_A2A_TIMEOUT_SECS",
+                ],
+            ),
+            (
+                "single+exit",
+                door_manifest(&lifecycle("single", "exit")),
+                vec![],
+                vec![
+                    "task_acceptance: single",
+                    "after_task: exit",
+                    "30 s",
+                    "MURMUR_A2A_TIMEOUT_SECS",
+                ],
+            ),
+            (
+                "single+sleep",
+                door_manifest(&lifecycle("single", "sleep")),
+                vec![],
+                vec![
+                    "task_acceptance: single",
+                    "after_task: sleep",
+                    "30 s",
+                    "MURMUR_A2A_TIMEOUT_SECS",
+                ],
+            ),
+            (
+                "none+exit",
+                door_manifest(&lifecycle("none", "exit")),
+                vec![],
+                vec!["task_acceptance: none", "after_task: exit"],
+            ),
+            (
+                "none+sleep",
+                door_manifest(&lifecycle("none", "sleep")),
+                vec![],
+                vec!["task_acceptance: none", "after_task: sleep"],
+            ),
+            (
+                "no lifecycle block",
+                door_manifest(""),
+                vec![],
+                vec![
+                    "task_acceptance: single",
+                    "after_task: exit",
+                    "default",
+                    "30 s",
+                ],
+            ),
+            ("no inference", script, vec![], vec![]),
+            (
+                "deploy env sets the window",
+                door_manifest(""),
+                vec![
+                    ("MURMUR_A2A_TIMEOUT_SECS", "15"),
+                    ("MURMUR_A2A_TIMEOUT_SECS", "90"),
+                ],
+                vec!["90 s", "MURMUR_A2A_TIMEOUT_SECS"],
+            ),
+            (
+                "unparseable window",
+                door_manifest(""),
+                vec![("MURMUR_A2A_TIMEOUT_SECS", "soon")],
+                vec!["30 s", "MURMUR_A2A_TIMEOUT_SECS"],
+            ),
+        ];
+        for (case, manifest, env, expected) in cases {
+            let warning = lifecycle_end_warning(&manifest, &env);
+            if expected.is_empty() {
+                assert!(warning.is_none(), "{case}: {warning:?}");
+                continue;
+            }
+            let warning = warning.unwrap_or_else(|| panic!("{case}: expected a warning"));
+            for needle in ["W-DEPLOY-003", "queue", "sleep", "--allow-exit"]
+                .into_iter()
+                .chain(expected)
+            {
+                assert!(
+                    warning.contains(needle),
+                    "{case}: no {needle:?} in {warning}"
+                );
+            }
+            if case.starts_with("none") {
+                assert!(
+                    !warning.contains("MURMUR_A2A_TIMEOUT_SECS"),
+                    "{case}: {warning}"
+                );
+            }
+            if !case.contains("no lifecycle") && !case.contains("window") {
+                assert!(!warning.contains("default"), "{case}: {warning}");
+            }
         }
     }
 
