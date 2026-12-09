@@ -57,6 +57,21 @@ fn end_turn(id: &str, text: &str) -> String {
     .to_string()
 }
 
+/// A turn the provider refused, with `stop_details` as given.
+fn refusal(stop_details: Value) -> String {
+    json!({
+        "id": "msg_refused",
+        "type": "message",
+        "role": "assistant",
+        "model": "test-model",
+        "content": [],
+        "stop_reason": "refusal",
+        "stop_details": stop_details,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string()
+}
+
 /// A turn that asks for a tool the capsule does not have, so the loop wants a second turn.
 fn tool_call(id: &str) -> String {
     json!({
@@ -349,6 +364,108 @@ fn s3_a_body_cut_off_in_transit_fails_the_task() {
 
     let failed = assert_failed_with(&run, &trace, "driver_error");
     println!("task_failed: {failed}");
+}
+
+/// A refused turn reports the provider's stop reason, category and explanation on `E-RUN-040`,
+/// the `task_failed` reason and the failed `inference` record, with a held credential masked and
+/// nothing from the request. Each row: a capsule name, the body's `stop_details`, the substrings
+/// all three texts carry, and the substrings none of them carries.
+#[test]
+fn s14_a_refused_turn_says_what_the_provider_said() {
+    let rows: [(&str, Value, &[&str], &[&str]); 4] = [
+        (
+            "refusal-explained",
+            json!({
+                "type": "refusal",
+                "category": "cyber",
+                "explanation": "This request asks for\nworking exploit code.",
+                "fallback_credit_token": "fct_do_not_echo"
+            }),
+            &[
+                "refusal",
+                "cyber",
+                "This request asks for working exploit code.",
+            ],
+            &[],
+        ),
+        (
+            "refusal-unexplained",
+            json!({"type": "refusal", "category": "bio", "explanation": null}),
+            &["refusal", "bio", "no explanation"],
+            &[],
+        ),
+        (
+            "refusal-no-details",
+            Value::Null,
+            &["refusal", "none given", "no explanation"],
+            &["null"],
+        ),
+        (
+            "refusal-masked",
+            json!({
+                "type": "refusal",
+                "category": "cyber",
+                "explanation": "the request carried test-key in its body"
+            }),
+            &["[redacted]"],
+            &["test-key"],
+        ),
+    ];
+
+    for (name, stop_details, required, forbidden) in rows {
+        let home = home_with_driver();
+        let server = common::ScriptedServer::start(vec![refusal(stop_details)]);
+        let project = project(&queue_manifest(name, &server.endpoint, ""));
+        let run = run_queue_exit(&home, &project);
+        let trace = run.trace();
+
+        let failed = assert_failed_with(&run, &trace, "driver_error");
+        let errors: Vec<&Value> = TaskRecords::of_task_md(&trace)
+            .named("inference")
+            .into_iter()
+            .filter(|record| {
+                record["decision"] == "error" && record["error_code"] == "driver_error"
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{name}: one failed inference record");
+
+        let error_line = run.error_lines("E-RUN-040")[0];
+        println!("{name}: {error_line}");
+        let texts = [
+            ("E-RUN-040", error_line),
+            ("task_failed reason", failed["reason"].as_str().unwrap()),
+            ("inference error", errors[0]["error"].as_str().unwrap()),
+        ];
+        for (place, text) in texts {
+            for needle in required {
+                assert!(
+                    text.contains(needle),
+                    "{name}: {place} names {needle:?}: {text}"
+                );
+            }
+            for needle in forbidden.iter().chain(&[TASK, "fct_do_not_echo"]) {
+                assert!(
+                    !text.contains(needle),
+                    "{name}: {place} leaves out {needle:?}: {text}"
+                );
+            }
+        }
+
+        if name == "refusal-explained" {
+            let trace_path = run.records_dir().join("trace.jsonl");
+            let show = Command::cargo_bin("mur")
+                .unwrap()
+                .env("HOME", home.path())
+                .args(["trace", "show", trace_path.to_str().unwrap()])
+                .assert()
+                .success();
+            let show = String::from_utf8(show.get_output().stdout.clone()).unwrap();
+            assert!(
+                show.contains("This request asks for working exploit code."),
+                "{show}"
+            );
+        }
+    }
 }
 
 // ── A response the loop cannot act on ─────────────────────────────────────────

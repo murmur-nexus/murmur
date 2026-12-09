@@ -1438,10 +1438,22 @@ error[E-RUN-040]: the task ended failed: {"error":"driver: failed to parse Anthr
 
 | Exit status | Reason printed |
 |---|---|
-| `failed` | The `reason` of the run's [`task_failed`](observability-schemas.md#task-failed) line, whose `cause` names the kind of failure |
+| `failed` | The `reason` of the run's [`task_failed`](observability-schemas.md#task-failed) line, whose `cause` names the kind of failure. When a driver call failed, it is the text the driver reported |
 | `max_turns_reached` | That the task used every turn `inference.max_turns` allows |
 | `spend_ceiling_reached` | That a spend ceiling refused the next inference call. The [`spend_ceiling_reached`](observability-schemas.md#spend-ceiling-reached) line names which ceiling and the numbers |
 | `canceled` | That the task was canceled, by `CancelTask`, [`murmur.StopSession`](agent-card.md#stop-session), `mur stop`, `SIGTERM` or the end of the session that delegated it. A task canceled by its formation's end is no error: the member ends [`formation_ended`](cli.md#mur-run-status) |
+
+For a turn the provider refused, the anthropic driver's text names:
+
+- the provider's stop reason, `refusal`
+- its refusal category, or `none given`
+- its explanation, or `the provider gave no explanation`
+
+```text
+status:  failed
+error[E-RUN-040]: the task ended failed: Anthropic response refused (stop_reason: refusal, category: cyber): This request asks for working exploit code.
+  hint: the task's result text is in out/result.txt in the session's records directory, and `mur trace show <session>` shows the turn it ended on and why
+```
 
 For `canceled` the hint says there is no result to read:
 
