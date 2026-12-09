@@ -37,7 +37,7 @@ static KNOWN_BETA_FEATURES: &[BetaFeature] = &[
     BetaFeature {
         name: "mur-deploy",
         cargo_feature: "beta-mur-deploy",
-        description: "Cloud deployment to Hetzner, AWS, or DigitalOcean (A2A endpoints are unauthenticated until v2.0.0)",
+        description: "Deploy a capsule over SSH to a Linux VM you already run; mur creates and deletes no VMs (the A2A door answers any caller unless network.authentication is declared)",
         commands: &["deploy", "destroy"],
         built: cfg!(feature = "beta-mur-deploy"),
     },
