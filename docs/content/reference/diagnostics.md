@@ -52,7 +52,7 @@ section that explains it.
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-003` | The deploy target was unreachable (`host unreachable`), refused the SSH login (`login refused`, quoting what the server said), or an upload or command on it failed | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-004` | The deployed capsule printed no usable startup line within 120 s; its unit was stopped, the deploy's files and `.env` were removed from the host, and nothing was recorded | [The capsule's service](cli.md#deploy-service) |
-| `E-DEPLOY-006` | There is no `mur` binary to upload: it could not be downloaded from GitHub | [Getting the `mur` binary](cli.md#deploy-mur-binary) |
+| `E-DEPLOY-006` | There is no `mur` or `mur-roost` binary to upload: it could not be downloaded from GitHub, or, for a capsule that spawns, no `mur-roost` lies beside `--mur-binary` | [Getting the `mur` binary](cli.md#deploy-mur-binary) |
 | `E-DEPLOY-007` | The deployed capsule was not up after its start: it exited before its startup line, exited during the settle time, or its door did not answer; its unit was stopped, the deploy's files and `.env` were removed from the host, and nothing was recorded | [The capsule's service](cli.md#deploy-service) |
 | `E-DEPLOY-008` | The deploy target has no systemd system manager; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-009` | The SSH login user is neither root nor allowed passwordless `sudo`, which installing the capsule's system service needs; nothing was uploaded | [`mur deploy run`](cli.md#mur-deploy-run) |
@@ -87,7 +87,7 @@ section that explains it.
 | `E-NEW-005` | `mur new` was given `--index local`, the global store, which is not a published artifact index | [`mur new`](cli.md#mur-new) |
 | `E-NEW-006` | `mur new` could not read the artifact index it takes the versions of the artifacts it writes from | [E-NEW-006](#e-new-006) |
 | `E-NEW-007` | The artifact index `mur new` read lists no version of an artifact it writes that fits this `mur` | [E-NEW-007](#e-new-007) |
-| `E-REG-001` | The scope's index lists no such name, no such version, or no version that fits this `mur`; or a `local/` artifact is not in the store, and no source serves the `local` scope | [E-REG-001](#e-reg-001) |
+| `E-REG-001` | The scope's index lists no such name, no such version, or no version that fits this `mur`; or a `local/` artifact is not in the store, and no source serves the `local` scope; or `mur deploy run` of a capsule that spawns finds the capsule, or a capsule it may spawn, missing from the global store | [E-REG-001](#e-reg-001) |
 | `E-REG-002` | Artifact bytes do not match the sha256 recorded for them or listed in the source's index, or an artifact's packed `name:` or `version:` is not the one it is installed as | [E-REG-002](#e-reg-002) |
 | `E-REG-003` | An artifact of that name and version is already published | [`mur publish`](cli.md#mur-publish) |
 | `E-REG-004` | Reserved version string (`latest`, `stable`, `edge`), given to `mur publish` or `mur install` | [`mur install`](cli.md#mur-install) |
@@ -3284,6 +3284,14 @@ A launch whose `murmur.yaml` names an artifact neither store holds is refused at
 error[E-REG-001]: artifact ana/tool-gi@1.0.0 is not in the store
   hint: install it: mur install ana/tool-gi@1.0.0
 ```
+
+[`mur deploy run`](cli.md#deploy-spawn) of a capsule that declares `capabilities.spawn.allow` refuses, before anything is sent, when the global store lacks one of these:
+
+| Missing | Fix |
+|---|---|
+| The deployed capsule, `local/<name>@<version>` from its manifest | `mur build`, then `mur install -g <zip>`; see [what the manifest needs](../how-to/deploy-capsule-cloud.md#reference-deploying-a-capsule-that-spawns) |
+| A capsule a `spawn.allow` names, at any version; the message names the capsule whose `spawn.allow` names it | `mur install -g` it |
+| A readable packed manifest in such a capsule | Rebuild and reinstall it |
 
 ### E-REG-002 — an artifact's bytes or name do not match { #e-reg-002 }
 

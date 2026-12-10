@@ -73,6 +73,8 @@ mod deploy_output;
 mod deploy_precompile;
 #[path = "../deploy_service.rs"]
 mod deploy_service;
+#[path = "../deploy_spawn.rs"]
+mod deploy_spawn;
 #[path = "../deploy_teardown.rs"]
 mod deploy_teardown;
 #[path = "../dev_version_script.rs"]

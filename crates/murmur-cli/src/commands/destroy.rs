@@ -3,8 +3,9 @@
 //!
 //! For a `manual` deployment three SSH commands run on the host as root, in this order:
 //!
-//! 1. [`build_stop_script`] stops the capsule's service and removes its unit file, so nothing of
-//!    it comes back at the next boot.
+//! 1. [`build_stop_script`] stops the capsule's service, then the service of its `mur-roost` when
+//!    the capsule spawns, and removes their unit files, so nothing of either comes back at the
+//!    next boot.
 //! 2. [`build_copy_command`] sends the deployment's session records (each session without its
 //!    scratch `home/` and `tmp/`) and the host's record-seal public key as one tar stream, which
 //!    [`copy_records`] unpacks into `~/.murmur/records/deployments/<deployment id>/` here, so
@@ -30,9 +31,9 @@ use std::{
 use crate::error::{CliError, E_IO_003};
 
 use super::deploy::{
-    deploy_unit_name, dnat_rule, one_line, remote_deploy_dir, remote_state_dir, shell_quote,
-    ssh_exec_output, ssh_stream_command, unit_file_path, without_ssh_noise, Elevation, HOST_LEDGER,
-    REMOTE_MUR, STDERR_LINE_CHARS,
+    deploy_roost_unit_name, deploy_unit_name, dnat_rule, one_line, remote_deploy_dir,
+    remote_state_dir, shell_quote, ssh_exec_output, ssh_stream_command, unit_file_path,
+    without_ssh_noise, Elevation, HOST_LEDGER, REMOTE_MUR, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, record_port, remove_deployment,
@@ -65,6 +66,8 @@ pub(crate) enum TeardownStep {
     /// Stop `mur-<deployment id>.service`, disable it and remove its unit file
     /// ([`build_stop_script`]).
     Service,
+    /// The same for `mur-<deployment id>-roost.service`, the `mur-roost` of a capsule that spawns.
+    Roost,
     /// Copy the deployment's session records to this machine ([`copy_records`]).
     Copy,
     /// Delete every copy of the DNAT rule for the deployment's port.
@@ -83,8 +86,9 @@ pub(crate) enum TeardownStep {
 }
 
 impl TeardownStep {
-    const ALL: [TeardownStep; 8] = [
+    const ALL: [TeardownStep; 9] = [
         TeardownStep::Service,
+        TeardownStep::Roost,
         TeardownStep::Copy,
         TeardownStep::Forward,
         TeardownStep::Ufw,
@@ -108,6 +112,7 @@ impl TeardownStep {
     fn key(self) -> &'static str {
         match self {
             TeardownStep::Service => "service",
+            TeardownStep::Roost => "roost",
             TeardownStep::Copy => "copy",
             TeardownStep::Forward => "forward",
             TeardownStep::Ufw => "ufw",
@@ -151,6 +156,7 @@ pub(crate) enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Teardown {
     pub service: Outcome,
+    pub roost: Outcome,
     pub copy: Outcome,
     pub forward: Outcome,
     pub ufw: Outcome,
@@ -166,6 +172,7 @@ impl Teardown {
         let failed = || Outcome::Failed(reason.to_string());
         Teardown {
             service: failed(),
+            roost: failed(),
             copy: failed(),
             forward: failed(),
             ufw: failed(),
@@ -176,9 +183,10 @@ impl Teardown {
         }
     }
 
-    pub(crate) fn steps(&self) -> [(TeardownStep, &Outcome); 8] {
+    pub(crate) fn steps(&self) -> [(TeardownStep, &Outcome); 9] {
         [
             (TeardownStep::Service, &self.service),
+            (TeardownStep::Roost, &self.roost),
             (TeardownStep::Copy, &self.copy),
             (TeardownStep::Forward, &self.forward),
             (TeardownStep::Ufw, &self.ufw),
@@ -192,6 +200,7 @@ impl Teardown {
     fn outcome_mut(&mut self, step: TeardownStep) -> &mut Outcome {
         match step {
             TeardownStep::Service => &mut self.service,
+            TeardownStep::Roost => &mut self.roost,
             TeardownStep::Copy => &mut self.copy,
             TeardownStep::Forward => &mut self.forward,
             TeardownStep::Ufw => &mut self.ufw,
@@ -236,22 +245,23 @@ const GROUP: &str = "rd=$(realpath -m \"$d\") && [ -n \"$rd\" ] \
                      || { echo \"cannot resolve $d with realpath\" >&2; exit 1; }; \
                      g=\"/root/.murmur/records$rd\"; ";
 
-/// The script, run as root on the host, that stops the deployment's service `unit` and removes
-/// its unit file. Prints one `service=` line and always exits 0:
+/// The script, run as root on the host, that stops the deployment's service `unit`, then its
+/// `mur-roost` service `roost_unit`, and removes their unit files. Prints one `service=` line,
+/// then one `roost=` line, and always exits 0. For each unit:
 ///
-/// 1. When `unit`'s `ActiveState` is `active`, `activating`, `reloading` or `deactivating`,
+/// 1. When its `ActiveState` is `active`, `activating`, `reloading` or `deactivating`,
 ///    `systemctl stop` it; `systemctl show` itself failing is `failed <text>`, since the state is
 ///    unknown, and so is a failed stop.
-/// 2. Unless step 1 failed, when the unit file ([`unit_file_path`]) exists: `systemctl disable`,
+/// 2. Unless step 1 failed, when its unit file ([`unit_file_path`]) exists: `systemctl disable`,
 ///    remove the file, `systemctl daemon-reload`.
 /// 3. `systemctl reset-failed`, silenced, so no failed leftover stays listed.
 ///
 /// The status: `stopped` (it was running), `removed` (not running, unit file removed), `absent`
-/// (neither: also every deployment whose unit was transient), or `failed <text>`. Read by
-/// [`read_steps`].
-pub(crate) fn build_stop_script(unit: &str) -> String {
+/// (neither: also every deployment whose unit was transient, and the `mur-roost` of every capsule
+/// that spawns nothing), or `failed <text>`. Read by [`read_steps`].
+pub(crate) fn build_stop_script(unit: &str, roost_unit: &str) -> String {
     format!(
-        "u={}; uf={}; {ONE}\
+        "{ONE}stop() {{ u=$1; uf=$2; \
          if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then \
          case \"$st\" in active|activating|reloading|deactivating) \
          if out=$(systemctl stop \"$u\" 2>&1); then ss=stopped; \
@@ -264,9 +274,12 @@ pub(crate) fn build_stop_script(unit: &str) -> String {
          if out=$(systemctl disable \"$u\" 2>&1) && out=$(rm -f \"$uf\" 2>&1); then \
          if [ \"$ss\" = absent ]; then ss=removed; fi; systemctl daemon-reload >/dev/null 2>&1; \
          else ss=\"failed $(one \"$out\")\"; fi; fi ;; esac; \
-         echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; exit 0",
+         systemctl reset-failed \"$u\" >/dev/null 2>&1; }}; \
+         stop {} {}; echo \"service=$ss\"; stop {} {}; echo \"roost=$ss\"; exit 0",
         shell_quote(unit),
         shell_quote(&unit_file_path(unit)),
+        shell_quote(roost_unit),
+        shell_quote(&unit_file_path(roost_unit)),
     )
 }
 
@@ -489,7 +502,7 @@ fn read_steps(stdout: &str, stderr: &str, steps: &[TeardownStep], teardown: &mut
 
 /// One step's [`Outcome`] from the status after its `<key>=`.
 fn read_status(step: TeardownStep, status: &str) -> Outcome {
-    use TeardownStep::{Files, Forward, Records, Service, Sessions, Shared, Ufw};
+    use TeardownStep::{Files, Forward, Records, Roost, Service, Sessions, Shared, Ufw};
     if status == "failed" || status.starts_with("failed ") {
         let reason = status["failed".len()..].trim();
         return Outcome::Failed(if reason.is_empty() {
@@ -505,12 +518,12 @@ fn read_status(step: TeardownStep, status: &str) -> Outcome {
             .filter(|n| *n > 0)
     };
     match (step, status) {
-        (Service, "stopped") => Outcome::Changed(1),
-        (Service, "removed") => Outcome::Removed,
+        (Service | Roost, "stopped") => Outcome::Changed(1),
+        (Service | Roost, "removed") => Outcome::Removed,
         (Ufw | Files | Records, "removed") => Outcome::Changed(1),
         (Ufw, "removed-inactive") => Outcome::ChangedInactive,
         (Ufw | Shared, "none") => Outcome::Untouched,
-        (Service | Forward | Ufw | Files | Sessions | Records, "absent") => Outcome::Absent,
+        (Service | Roost | Forward | Ufw | Files | Sessions | Records, "absent") => Outcome::Absent,
         (Forward | Sessions, status) => {
             count(status).map_or_else(|| unreadable(step, status), Outcome::Changed)
         }
@@ -845,7 +858,10 @@ pub(crate) fn tear_down_on(
             &login.elevation.apply(script),
         )
     };
-    let stop = run(&build_stop_script(&deploy_unit_name(deployment_id)))?;
+    let stop = run(&build_stop_script(
+        &deploy_unit_name(deployment_id),
+        &deploy_roost_unit_name(deployment_id),
+    ))?;
     if stop.status.code() == Some(255) {
         return Ok(Teardown::all_failed(&login.unreachable(&stop.stderr)));
     }
@@ -853,7 +869,7 @@ pub(crate) fn tear_down_on(
     read_steps(
         &String::from_utf8_lossy(&stop.stdout),
         &String::from_utf8_lossy(&stop.stderr),
-        &[TeardownStep::Service],
+        &[TeardownStep::Service, TeardownStep::Roost],
         &mut teardown,
     );
     let stopped = matches!(
@@ -989,6 +1005,14 @@ pub(crate) fn step_lines(
         (S::Service, Outcome::Changed(_)) => format!("stopped {unit} on {host}"),
         (S::Service, Outcome::Removed) => format!("removed the stopped service {unit} on {host}"),
         (S::Service, Outcome::Absent) => format!("{unit} was not running on {host}"),
+        (S::Roost, Outcome::Changed(_)) => format!(
+            "stopped {} on {host} (the deployment's mur-roost)",
+            deploy_roost_unit_name(subject.id)
+        ),
+        (S::Roost, Outcome::Removed) => format!(
+            "removed the stopped service {} on {host} (the deployment's mur-roost)",
+            deploy_roost_unit_name(subject.id)
+        ),
         (S::Copy, Outcome::Changed(n)) => format!(
             "copied the records of {n} session{} to {}",
             if *n == 1 { "" } else { "s" },
@@ -1071,6 +1095,7 @@ pub(crate) fn failure_lines(subject: &Subject<'_>, teardown: &Teardown) -> Vec<S
                     )
                 }
                 TeardownStep::Service => deploy_unit_name(subject.id),
+                TeardownStep::Roost => deploy_roost_unit_name(subject.id),
                 TeardownStep::Forward => format!("the port forwarding for port {port}"),
                 TeardownStep::Ufw => format!("the ufw rule allowing {port}/tcp"),
                 TeardownStep::Files => format!(
@@ -1256,7 +1281,7 @@ mod tests {
     fn read_teardown_script(stdout: &str, stderr: &str) -> Teardown {
         let mut teardown = Teardown::all_failed("");
         teardown.copy = Outcome::Untouched;
-        let mut steps = vec![TeardownStep::Service];
+        let mut steps = vec![TeardownStep::Service, TeardownStep::Roost];
         steps.extend(TeardownStep::REMOVE);
         read_steps(stdout, stderr, &steps, &mut teardown);
         teardown
@@ -1265,11 +1290,10 @@ mod tests {
     #[test]
     fn the_teardown_script_is_pinned() {
         assert_eq!(
-            build_stop_script(&deploy_unit_name(ID)),
+            build_stop_script(&deploy_unit_name(ID), &deploy_roost_unit_name(ID)),
             concat!(
-                "u='mur-dep_0193ab00000000000000000000c0ffee.service'; ",
-                "uf='/etc/systemd/system/mur-dep_0193ab00000000000000000000c0ffee.service'; ",
                 "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ",
+                "stop() { u=$1; uf=$2; ",
                 "if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then ",
                 "case \"$st\" in active|activating|reloading|deactivating) ",
                 "if out=$(systemctl stop \"$u\" 2>&1); then ss=stopped; ",
@@ -1283,7 +1307,13 @@ mod tests {
                 "if [ \"$ss\" = absent ]; then ss=removed; fi; ",
                 "systemctl daemon-reload >/dev/null 2>&1; ",
                 "else ss=\"failed $(one \"$out\")\"; fi; fi ;; esac; ",
-                "echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; exit 0",
+                "systemctl reset-failed \"$u\" >/dev/null 2>&1; }; ",
+                "stop 'mur-dep_0193ab00000000000000000000c0ffee.service' ",
+                "'/etc/systemd/system/mur-dep_0193ab00000000000000000000c0ffee.service'; ",
+                "echo \"service=$ss\"; ",
+                "stop 'mur-dep_0193ab00000000000000000000c0ffee-roost.service' ",
+                "'/etc/systemd/system/mur-dep_0193ab00000000000000000000c0ffee-roost.service'; ",
+                "echo \"roost=$ss\"; exit 0",
             )
         );
         assert_eq!(
@@ -1465,11 +1495,12 @@ mod tests {
         let cases: Vec<(&str, &str, Teardown)> = vec![
             (
                 "everything changed, the last deployment out",
-                "service=stopped\nforward=removed 2\nufw=removed\nfiles=removed\n\
+                "service=stopped\nroost=stopped\nforward=removed 2\nufw=removed\nfiles=removed\n\
                  sessions=removed 3\nrecords=removed\n\
                  shared=removed mur home route_localnet:0 ledger\n",
                 Teardown {
                     service: Changed(1),
+                    roost: Changed(1),
                     copy: Untouched,
                     forward: Changed(2),
                     ufw: Changed(1),
@@ -1481,10 +1512,11 @@ mod tests {
             ),
             (
                 "everything already gone, no ufw, no ledger, motd before",
-                "Welcome\nservice=absent\nforward=absent\nufw=none\nfiles=absent\n\
+                "Welcome\nservice=absent\nroost=absent\nforward=absent\nufw=none\nfiles=absent\n\
                  sessions=absent\nrecords=absent\nshared=none\n",
                 Teardown {
                     service: Absent,
+                    roost: Absent,
                     copy: Untouched,
                     forward: Absent,
                     ufw: Untouched,
@@ -1496,10 +1528,11 @@ mod tests {
             ),
             (
                 "an ended capsule: its unit file removed",
-                "service=removed\nforward=removed 1\nufw=none\nfiles=removed\n\
+                "service=removed\nroost=removed\nforward=removed 1\nufw=none\nfiles=removed\n\
                  sessions=removed 1\nrecords=removed\nshared=removed mur home ledger\n",
                 Teardown {
                     service: Removed,
+                    roost: Removed,
                     copy: Untouched,
                     forward: Changed(1),
                     ufw: Untouched,
@@ -1511,11 +1544,12 @@ mod tests {
             ),
             (
                 "an inactive ufw, other deployments on the host",
-                "service=stopped\nforward=removed 1\nufw=removed-inactive\nfiles=removed\n\
+                "service=stopped\nroost=absent\nforward=removed 1\nufw=removed-inactive\nfiles=removed\n\
                  sessions=absent\nrecords=removed\n\
                  shared=kept /root/mur-abc123 /root/.murmur-deploy/dep_x\n",
                 Teardown {
                     service: Changed(1),
+                    roost: Absent,
                     copy: Untouched,
                     forward: Changed(1),
                     ufw: ChangedInactive,
@@ -1527,12 +1561,13 @@ mod tests {
             ),
             (
                 "ufw absent, failures quoted",
-                "service=failed Failed to stop: denied \nforward=failed sentinel: D refused\n\
+                "service=failed Failed to stop: denied \nroost=failed Unit stuck\nforward=failed sentinel: D refused\n\
                  ufw=absent\nfiles=failed\nsessions=failed rm: denied\n\
                  records=failed the records were not copied\n\
                  shared=failed held back: forward did not finish\n",
                 Teardown {
                     service: failed("Failed to stop: denied"),
+                    roost: failed("Unit stuck"),
                     copy: Untouched,
                     forward: failed("sentinel: D refused"),
                     ufw: Absent,
@@ -1544,10 +1579,11 @@ mod tests {
             ),
             (
                 "garbled statuses",
-                "service=maybe\nforward=removed 0\nufw=none-ish\nfiles=removed 3\n\
+                "service=maybe\nroost=gone\nforward=removed 0\nufw=none-ish\nfiles=removed 3\n\
                  sessions=removed 0\nrecords=kept\nshared=removed mur everything\n",
                 Teardown {
                     service: failed("unreadable answer: service=maybe"),
+                    roost: failed("unreadable answer: roost=gone"),
                     copy: Untouched,
                     forward: failed("unreadable answer: forward=removed 0"),
                     ufw: failed("unreadable answer: ufw=none-ish"),
@@ -1559,10 +1595,11 @@ mod tests {
             ),
             (
                 "statuses another step prints",
-                "service=removed-inactive\nforward=none\nufw=stopped\nfiles=removed-inactive\n\
+                "service=removed-inactive\nroost=none\nforward=none\nufw=stopped\nfiles=removed-inactive\n\
                  sessions=none\nrecords=none\nshared=kept\n",
                 Teardown {
                     service: failed("unreadable answer: service=removed-inactive"),
+                    roost: failed("unreadable answer: roost=none"),
                     copy: Untouched,
                     forward: failed("unreadable answer: forward=none"),
                     ufw: failed("unreadable answer: ufw=stopped"),
@@ -1577,6 +1614,7 @@ mod tests {
                 "service=stopped\n",
                 Teardown {
                     service: Changed(1),
+                    roost: failed("no roost line; the host printed: service=stopped"),
                     copy: Untouched,
                     forward: failed("no forward line; the host printed: service=stopped"),
                     ufw: failed("no ufw line; the host printed: service=stopped"),
@@ -1607,6 +1645,6 @@ mod tests {
             refused.service,
             failed("no service line; the host printed: sudo: a password is required")
         );
-        assert_eq!(refused.failures().len(), 7);
+        assert_eq!(refused.failures().len(), 8);
     }
 }

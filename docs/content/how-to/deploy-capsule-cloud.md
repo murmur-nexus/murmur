@@ -22,6 +22,7 @@ The relevant manifest options are:
 | [inference.driver.artifact](../reference/manifest.md#field-inference) | The driver the capsule reaches its model through |
 | [inference.system_prompt_file](../reference/manifest.md#inference-system-prompt) | A local file deploy uploads as the system prompt |
 | [deploy.mur_version](../reference/manifest.md#field-deploy) | The `mur` release installed on the VM |
+| [capabilities.spawn.allow](../reference/manifest.md#field-capabilities) | The sub-capsules the capsule may delegate to, which deploy installs on the VM with `mur-roost` |
 
 ---
 
@@ -611,6 +612,60 @@ The other causes of `E-DEPLOY-006`, such as a GitHub rate limit, are listed unde
 
 ---
 
+## Reference: deploying a capsule that spawns
+
+A capsule that declares `capabilities.spawn.allow` delegates tasks to sub-capsules through the
+`mur-roost` daemon. Deploy runs a `mur-roost` of its own on the VM as a second service,
+`mur-<deployment ID>-roost.service`, and starts the capsule only once the daemon answers. The daemon
+resolves the capsule and each sub-capsule from the VM's store, so deploy uploads them from your
+global store, `~/.murmur/artifacts`, the store a local run of the capsule reads.
+
+1. Add [`runtime: capsule` and `execution: static`](../reference/manifest.md#artifact-manifest) to
+   the top of the capsule's `murmur.yaml`, so that `mur build` can package a capsule that has no
+   `.wasm` file of its own:
+
+    ```yaml
+    name: my-agent
+    version: "0.1.0"
+    runtime: capsule
+    execution: static
+    ```
+
+    Then build it and install it into the global store:
+
+    ```bash
+    mur build
+    mur install -g ./my-agent-0.1.0.mur.zip
+    ```
+
+2. Install every sub-capsule its `spawn.allow` names, and theirs in turn, the same way. Rebuild and
+   reinstall a capsule after you edit its manifest. Deploy uploads
+   every installed version of each, with the artifacts each one declares. A missing one is refused
+   with `E-REG-001`, naming it and the capsule whose `spawn.allow` names it, before anything is sent.
+
+3. Deploy as before. With a released `mur`, deploy downloads the `mur-roost` of the same release.
+   With a development build, put `mur-roost` beside the `mur` you pass, or name it:
+
+    ```bash
+    cargo build --release --target x86_64-unknown-linux-musl -p murmur-cli -p mur-roost
+    mur deploy run \
+      --host 203.0.113.10 \
+      --port 8080 \
+      --ssh-user ubuntu \
+      --env ANTHROPIC_API_KEY=sk-ant-... \
+      --mur-binary ./target/x86_64-unknown-linux-musl/release/mur
+    ```
+
+    A `--mur-binary` with no `mur-roost` beside it is refused with `E-DEPLOY-006`; pass
+    `--roost-binary <path>` to name one elsewhere.
+
+If `mur-roost` crashes, the VM restarts it and the capsule with it. `mur destroy` stops both
+services and removes `mur-roost` with the deployment's files. See
+[A capsule that spawns](../reference/cli.md#deploy-spawn) for the daemon's port, its unit file and
+how the capsule's service is bound to it.
+
+---
+
 ## Reference: pinning the `mur` version
 
 To install a release other than your own `mur`'s version on the VM, set `deploy.mur_version`:
@@ -647,3 +702,4 @@ starts.
 | Tear down | `mur destroy <id>` stops the service and removes its unit file, copies the session records to `~/.murmur/records/deployments/<id>/`, removes the port forward, the `ufw` rule, `/root/mur-<id>/`, `/root/mur-<id>-state/` and the records, and, as the last deployment on the VM, `/usr/local/bin/mur` and `/root/.murmur/`; then the record. A failed step keeps the record (`E-DEPLOY-013`) |
 | VM deletion | In your provider's console, with the firewall rules |
 | Development builds | A `-dev` `mur` has no release to install: pass `--mur-binary`, or `E-DEPLOY-006` |
+| A capsule that spawns | Install it and its sub-capsules with `mur install -g` first; deploy uploads them and runs `mur-roost` as `mur-<deployment ID>-roost.service` beside it, from beside `--mur-binary` or `--roost-binary` for a dev build |
