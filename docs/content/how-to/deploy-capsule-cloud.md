@@ -620,15 +620,26 @@ A capsule that declares `capabilities.spawn.allow` delegates tasks to sub-capsul
 resolves the capsule and each sub-capsule from the VM's store, so deploy uploads them from your
 global store, `~/.murmur/artifacts`, the store a local run of the capsule reads.
 
-1. Build the capsule and install it into the global store under the name and version its manifest
-   gives:
+1. Add [`runtime: capsule` and `execution: static`](../reference/manifest.md#artifact-manifest) to
+   the top of the capsule's `murmur.yaml`, so that `mur build` can package a capsule that has no
+   `.wasm` file of its own:
+
+    ```yaml
+    name: my-agent
+    version: "0.1.0"
+    runtime: capsule
+    execution: static
+    ```
+
+    Then build it and install it into the global store:
 
     ```bash
     mur build
     mur install -g ./my-agent-0.1.0.mur.zip
     ```
 
-2. Install every sub-capsule its `spawn.allow` names, and theirs in turn, the same way. Deploy uploads
+2. Install every sub-capsule its `spawn.allow` names, and theirs in turn, the same way. Rebuild and
+   reinstall a capsule after you edit its manifest. Deploy uploads
    every installed version of each, with the artifacts each one declares. A missing one is refused
    with `E-REG-001`, naming it and the capsule whose `spawn.allow` names it, before anything is sent.
 
@@ -648,7 +659,8 @@ global store, `~/.murmur/artifacts`, the store a local run of the capsule reads.
     A `--mur-binary` with no `mur-roost` beside it is refused with `E-DEPLOY-006`; pass
     `--roost-binary <path>` to name one elsewhere.
 
-`mur destroy` stops both services and removes `mur-roost` with the deployment's files. See
+If `mur-roost` crashes, the VM restarts it and the capsule with it. `mur destroy` stops both
+services and removes `mur-roost` with the deployment's files. See
 [A capsule that spawns](../reference/cli.md#deploy-spawn) for the daemon's port, its unit file and
 how the capsule's service is bound to it.
 

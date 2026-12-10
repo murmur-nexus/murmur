@@ -363,7 +363,7 @@ fn declared_env_allow(manifest: &RuntimeManifest) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn declared_spawn_allow(manifest: &RuntimeManifest) -> Vec<String> {
+pub(crate) fn declared_spawn_allow(manifest: &RuntimeManifest) -> Vec<String> {
     manifest
         .capabilities
         .as_ref()
@@ -480,10 +480,11 @@ impl Walk<'_> {
 
         // Only a *missing* artifact falls through to the global store, the same rule
         // `FallbackRegistry` applies: a name the project store holds is that store's answer.
-        let mut installed = installed_versions(&self.project_registry, name);
+        // A store that cannot be listed reads as holding nothing: the walk reports findings.
+        let mut installed = installed_versions(&self.project_registry, name).unwrap_or_default();
         if installed.is_empty() {
             if let Some(global) = &self.global_registry {
-                installed = installed_versions(global, name);
+                installed = installed_versions(global, name).unwrap_or_default();
             }
         }
 
@@ -607,18 +608,19 @@ impl Walk<'_> {
 }
 
 /// Every version of `name` this store holds, sorted and without duplicates.
-fn installed_versions(registry: &LocalRegistry, name: &str) -> Vec<String> {
-    let Ok(index) = registry.list_index() else {
-        return Vec::new();
-    };
-    let mut versions: Vec<String> = index
+pub(crate) fn installed_versions(
+    registry: &LocalRegistry,
+    name: &str,
+) -> Result<Vec<String>, murmur_artifact::RegistryError> {
+    let mut versions: Vec<String> = registry
+        .list_index()?
         .into_iter()
         .filter(|meta| meta.name == name)
         .map(|meta| meta.version)
         .collect();
     versions.sort();
     versions.dedup();
-    versions
+    Ok(versions)
 }
 
 #[cfg(test)]

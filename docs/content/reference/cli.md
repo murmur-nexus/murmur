@@ -3606,7 +3606,7 @@ A capsule that declares [`capabilities.spawn.allow`](manifest.md#field-capabilit
 
 | Artifact | Missing |
 |---|---|
-| The capsule itself, `local/<name>@<version>` from the manifest | `E-REG-001`: build it with `mur build`, then `mur install -g <zip>` |
+| The capsule itself, `local/<name>@<version>` from the manifest | `E-REG-001`: build it with `mur build`, then `mur install -g <zip>`. A capsule with no `.wasm` file of its own declares `runtime: capsule` and `execution: static` to be built |
 | Every capsule named in its `spawn.allow`, then in each one's own `spawn.allow`, at every installed version | `E-REG-001`, naming the capsule and the one whose `spawn.allow` names it |
 | The `artifacts:` of each of those capsules | `E-REG-001` |
 
@@ -3618,9 +3618,9 @@ A capsule that declares [`capabilities.spawn.allow`](manifest.md#field-capabilit
 | `StandardOutput`, `StandardError` | `append:/root/mur-<id>/roost.stdout`, `append:/root/mur-<id>/roost.stderr` |
 | `ExecStart` | `/root/mur-<id>-state/mur-roost --port <n> --registry-path /root/.murmur/artifacts --spawn-allow local/<name>` |
 
-Step 13 adds the boot, start-limit and restart settings of the capsule's final unit file, without the markers. The port stays the same in both unit files.
+Step 13 adds the boot, start-limit and restart settings of the capsule's final unit file, without the markers, and `Wants=` naming the capsule's service. The port stays the same in both unit files.
 
-**The capsule's unit** gains `BindsTo=` and `After=` naming the `mur-roost` service, so the capsule starts after it, at boot too, and stops whenever it stops: a restarted daemon has revoked every credential it issued. Its `ExecStart` sets `MURMUR_ROOST_URL=http://127.0.0.1:<n>` after the `.env` is exported, so no `.env` entry can change it.
+**The capsule's unit** gains `BindsTo=` and `After=` naming the `mur-roost` service, so the capsule starts after it, at boot too, and stops whenever it stops: a restarted daemon has revoked every credential it issued. When systemd restarts a crashed `mur-roost`, the capsule is started again with it, as a new session. Its `ExecStart` sets `MURMUR_ROOST_URL=http://127.0.0.1:<n>` after the `.env` is exported, so no `.env` entry can change it.
 
 On a terminal, the progress gains `↑ mur-roost` and `→ mur-roost  started · 127.0.0.1:<n>`.
 

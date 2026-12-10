@@ -1,7 +1,8 @@
 //! `mur deploy run` of a capsule that declares `capabilities.spawn.allow`: the deployment runs its
 //! own `mur-roost` as a service beside the capsule's, the capsule and everything it may spawn are
-//! put in the target's store, and a delegating task completes on the target. `mur destroy` takes
-//! both services down. A missing piece is refused before anything is sent.
+//! put in the target's store, and a delegating task completes on the target. A crashed `mur-roost`
+//! comes back with its capsule, and `mur destroy` takes both services down. A missing piece is
+//! refused before anything is sent.
 //!
 //! Every deploy goes to a [`LoopbackTarget`]; the target's `mur-roost` is the one `cargo build -p
 //! mur-roost` puts beside the `mur` under test.
@@ -306,6 +307,18 @@ fn a_capsule_that_spawns_deploys_beside_its_own_mur_roost_and_destroy_removes_bo
         "{outcome}"
     );
     assert!(outcome.contains(WORKER_ANSWER), "{outcome}");
+
+    // A crashed daemon takes the capsule down with it; systemd's restart of the daemon brings the
+    // capsule back.
+    let first_pid = target.main_pid(&unit);
+    let killed = target.ssh(&format!("systemctl kill -s KILL {roost_unit}"));
+    assert!(killed.status.success(), "{killed:?}");
+    wait_for(
+        Duration::from_secs(60),
+        "the capsule did not come back after its mur-roost crashed",
+        || target.unit_active(&unit) && ![0, first_pid].contains(&target.main_pid(&unit)),
+    );
+    assert!(target.unit_active(&roost_unit));
 
     // Destroy takes both services down and the deployment's directories with them.
     let destroyed = mur_against(deployer.home.path(), &target, &["destroy", &id]);

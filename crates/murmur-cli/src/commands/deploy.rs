@@ -20,6 +20,7 @@ use rayon::prelude::*;
 use uuid::Uuid;
 
 use crate::{
+    env_requirements::{declared_spawn_allow, installed_versions},
     error::{CliError, E_IO_001, E_IO_003},
     source::Sources,
 };
@@ -111,7 +112,7 @@ const ROOST_STDOUT: &str = "roost.stdout";
 const ROOST_STDERR: &str = "roost.stderr";
 /// The file name of `mur-roost` in the staging directory and in the deployment's state directory.
 const ROOST_FILE: &str = "mur-roost";
-/// The ports, on `127.0.0.1`, the target's `mur-roost` may listen on: the first that refuses a
+/// The ports, on `127.0.0.1`, the target's `mur-roost` may listen on: one that refuses a
 /// connection when deploy asks.
 const ROOST_PORTS: std::ops::RangeInclusive<u16> = 7700..=7799;
 /// How long deploy waits for `mur-roost` to answer `GET /health`, stopping earlier when its unit
@@ -1141,15 +1142,7 @@ fn collect_spawn_closure(
     use crate::error::E_REG_001;
     use murmur_artifact::Registry;
 
-    let declared = |manifest: &RuntimeManifest| -> Vec<String> {
-        manifest
-            .capabilities
-            .as_ref()
-            .and_then(|capabilities| capabilities.spawn.as_ref())
-            .map(|spawn| spawn.allow.clone())
-            .unwrap_or_default()
-    };
-    let root_allow = declared(manifest);
+    let root_allow = declared_spawn_allow(manifest);
     if root_allow.is_empty() {
         return Ok(SpawnClosure::default());
     }
@@ -1187,7 +1180,6 @@ fn collect_spawn_closure(
     };
     let mut seen: std::collections::HashSet<(ArtifactName, String)> =
         closure.capsules.iter().cloned().collect();
-    let index = registry.list_index().unwrap_or_default();
     // Each entry: a name some capsule's `spawn.allow` declares, and that capsule.
     let mut pending: std::collections::VecDeque<(String, String)> = root_allow
         .into_iter()
@@ -1206,13 +1198,7 @@ fn collect_spawn_closure(
             )
         };
         let artifact = ArtifactName::parse(&name).map_err(|_| not_installed())?;
-        let mut versions: Vec<String> = index
-            .iter()
-            .filter(|meta| meta.name == artifact)
-            .map(|meta| meta.version.clone())
-            .collect();
-        versions.sort();
-        versions.dedup();
+        let versions = installed_versions(registry, &name)?;
         if versions.is_empty() {
             return Err(not_installed());
         }
@@ -1246,7 +1232,7 @@ fn collect_spawn_closure(
             }
             let child_text = format!("{name}@{version}");
             pending.extend(
-                declared(&child)
+                declared_spawn_allow(&child)
                     .into_iter()
                     .map(|grandchild| (grandchild, child_text.clone())),
             );
@@ -1377,11 +1363,9 @@ impl ReleaseBinary {
         format!("{}-{version}-{platform}", self.program)
     }
 
-    /// Where a downloaded copy is cached: `~/.murmur/bin/<asset>`.
-    fn cache_path(self, home: &Path, version: &str, platform: &str) -> PathBuf {
-        home.join(".murmur")
-            .join("bin")
-            .join(self.asset(version, platform))
+    /// Where a downloaded copy is cached: `<cache_dir>/<asset>`.
+    fn cache_path(self, cache_dir: &Path, version: &str, platform: &str) -> PathBuf {
+        cache_dir.join(self.asset(version, platform))
     }
 }
 
@@ -1506,11 +1490,8 @@ fn resolve_release_binary(
         return Ok(p.to_path_buf());
     }
 
-    let cache_path = binary.cache_path(home, version, platform);
-    let cache_dir = cache_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".murmur").join("bin"));
+    let cache_dir = home.join(".murmur").join("bin");
+    let cache_path = binary.cache_path(&cache_dir, version, platform);
 
     // Return cached copy if it exists and is non-empty.
     if cache_path.exists() && cache_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
@@ -2238,8 +2219,9 @@ fn build_unit(
 /// Its output is appended to [`ROOST_STDOUT`] and [`ROOST_STDERR`] in the deploy directory.
 ///
 /// Without `durable` it carries no restart property, as [`build_first_unit`]; with it, it takes
-/// [`build_final_unit`]'s boot, start-limit and restart settings. The port is fixed in both, since
-/// the capsule's unit names it. Nothing here holds a `$` or a `%`, which systemd expands.
+/// [`build_final_unit`]'s boot, start-limit and restart settings, and `Wants=` the capsule's unit.
+/// The port is fixed in both, since the capsule's unit names it. Nothing here holds a `$` or a `%`,
+/// which systemd expands.
 fn build_roost_unit(
     deployment_id: &str,
     remote_deploy_dir: &str,
@@ -2252,9 +2234,12 @@ fn build_roost_unit(
     let store = remote_store().root().display().to_string();
     let mut unit = format!("[Unit]\nDescription=mur deploy mur-roost {deployment_id}\n");
     if durable {
+        // A crash here stops the capsule (its `BindsTo=`), a stop its own `Restart=` does not
+        // undo: only `Wants=` starts it again when this unit is restarted.
         unit.push_str(&format!(
-            "After=network-online.target\nWants=network-online.target\n\
-             StartLimitIntervalSec={START_LIMIT_INTERVAL_SEC}\nStartLimitBurst={START_LIMIT_BURST}\n"
+            "Wants={}\nAfter=network-online.target\nWants=network-online.target\n\
+             StartLimitIntervalSec={START_LIMIT_INTERVAL_SEC}\nStartLimitBurst={START_LIMIT_BURST}\n",
+            deploy_unit_name(deployment_id)
         ));
     }
     unit.push_str(&format!(
@@ -5064,6 +5049,7 @@ mod tests {
             roost_final,
             format!(
                 "[Unit]\nDescription=mur deploy mur-roost dep_0193ab\n\
+                 Wants=mur-dep_0193ab.service\n\
                  After=network-online.target\nWants=network-online.target\n\
                  StartLimitIntervalSec=300\nStartLimitBurst=5\n{roost_service}\
                  Restart=on-failure\nRestartSec=2\n{roost_start}\

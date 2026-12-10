@@ -3289,7 +3289,7 @@ error[E-REG-001]: artifact ana/tool-gi@1.0.0 is not in the store
 
 | Missing | Fix |
 |---|---|
-| The deployed capsule, `local/<name>@<version>` from its manifest | `mur build`, then `mur install -g <zip>` |
+| The deployed capsule, `local/<name>@<version>` from its manifest | `mur build`, then `mur install -g <zip>`; see [what the manifest needs](../how-to/deploy-capsule-cloud.md#reference-deploying-a-capsule-that-spawns) |
 | A capsule a `spawn.allow` names, at any version; the message names the capsule whose `spawn.allow` names it | `mur install -g` it |
 | A readable packed manifest in such a capsule | Rebuild and reinstall it |
 
