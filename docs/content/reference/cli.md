@@ -3533,6 +3533,7 @@ A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to t
 | The capsule exited within the 5 s settle time | `E-DEPLOY-007` |
 | The capsule runs, but its door did not answer within 5 s | `E-DEPLOY-007` |
 | The capsule runs, but printed no startup line within 120 s, or an unusable one | `E-DEPLOY-004` |
+| The command that starts the unit failed, which it can for a capsule that exits at once | `E-DEPLOY-003` |
 
 ### A failed or interrupted deploy { #deploy-failure }
 
@@ -3546,7 +3547,14 @@ From step 6 on, a deploy that fails, or is interrupted by `SIGINT` (Ctrl-C), `SI
 
 When the VM cannot be reached for the cleanup, each line names what is left there and the command that removes it, such as `ssh <user>@<host> sudo rm -rf /root/mur-<id>` or `ssh <user>@<host> sudo systemctl stop mur-<deployment ID>.service` (no `sudo` for a root login).
 
-An interrupt is acted on when the command in flight on the VM ends. Ctrl-C in a terminal ends that command at once; a `SIGTERM` sent to `mur` alone waits for it, at most the 120 s startup wait. What the cleanup cannot cover:
+An interrupt is acted on when the command in flight on the VM ends:
+
+| Interrupt | The command in flight |
+|---|---|
+| Ctrl-C in a terminal | Ends at once, unless it installs the files (step 7), starts the capsule (step 10) or opens the port (step 12): deploy lets those finish, then cleans up |
+| `SIGTERM` sent to `mur` alone | Runs to its end, at most the 120 s startup wait |
+
+What the cleanup cannot cover:
 
 | Event | Left on the VM |
 |---|---|

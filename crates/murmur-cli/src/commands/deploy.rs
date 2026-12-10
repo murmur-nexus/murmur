@@ -7,6 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use capsule_runtime::formation_launch::{caught_signal, signal_name};
 use capsule_runtime::precompile::Precompiled;
 use chrono::Utc;
 use clap::Subcommand;
@@ -25,7 +26,7 @@ use crate::{
 
 use super::deploy_state::{append_deployment, deployments_on_host, DeploymentRecord};
 use super::destroy::{
-    build_teardown_script, last_ssh_error, read_teardown_script, Outcome, Teardown,
+    build_teardown_script, clip, last_ssh_error, read_teardown_script, Outcome, Teardown,
 };
 use super::precompile::PrecompileReport;
 
@@ -577,7 +578,11 @@ fn ssh_exec(
     user: &str,
     command: &str,
 ) -> Result<String, CliError> {
-    let output = ssh_exec_output(ip, key_path, user, command)?;
+    require_success(ssh_exec_output(ip, key_path, user, command)?)
+}
+
+/// The stdout of a finished `ssh`; a non-zero exit is `E-DEPLOY-003`.
+fn require_success(output: std::process::Output) -> Result<String, CliError> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CliError::new(
@@ -596,12 +601,27 @@ pub(crate) fn ssh_exec_output(
     user: &str,
     command: &str,
 ) -> Result<std::process::Output, CliError> {
-    let mut args = ssh_args_base(key_path, user, ip);
-    args.push(command.to_string());
-    Command::new("ssh")
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
+    run_ssh(ssh_command(ip, key_path, user, command, &[]))
+}
+
+/// The `ssh` that runs `command` as `user` on `ip`, with `options` before the login.
+fn ssh_command(
+    ip: &str,
+    key_path: Option<&str>,
+    user: &str,
+    command: &str,
+    options: &[&str],
+) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.args(options)
+        .args(ssh_args_base(key_path, user, ip))
+        .arg(command)
+        .stdin(Stdio::null());
+    ssh
+}
+
+fn run_ssh(mut ssh: Command) -> Result<std::process::Output, CliError> {
+    ssh.output()
         .map_err(|e| CliError::new(E_IO_003, format!("ssh exec: {e}")))
 }
 
@@ -769,6 +789,22 @@ impl Target<'_> {
         )
     }
 
+    /// [`Self::exec`] for a command that changes the host: its `ssh` runs in a process group of
+    /// its own, so a terminal's Ctrl-C does not end it. A killed `ssh` client leaves its command
+    /// running on the host, where it would still write after the cleanup had looked.
+    fn exec_to_completion(&self, command: &str) -> Result<String, CliError> {
+        let mut ssh = ssh_command(
+            self.host,
+            self.key,
+            self.user,
+            &self.elevation.apply(command),
+            // Ctrl-C cannot end a hung connection, so `ssh` gives one up itself.
+            &["-o", "ServerAliveInterval=15"],
+        );
+        std::os::unix::process::CommandExt::process_group(&mut ssh, 0);
+        require_success(run_ssh(ssh)?)
+    }
+
     /// Runs `command` as root, handing back its output whatever the status.
     fn exec_output(&self, command: &str) -> Result<std::process::Output, CliError> {
         ssh_exec_output(
@@ -895,17 +931,14 @@ impl RemoteStagingGuard<'_> {
     }
 }
 
-/// `text`'s non-empty lines joined by ` | `, cut at a character boundary to
-/// [`STDERR_LINE_CHARS`] characters.
+/// `text`'s non-empty lines joined by ` | `, [`clip`]ped.
 fn one_line(text: &str) -> String {
-    text.lines()
+    let lines: Vec<&str> = text
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ")
-        .chars()
-        .take(STDERR_LINE_CHARS)
-        .collect()
+        .collect();
+    clip(&lines.join(" | "))
 }
 
 impl Drop for RemoteStagingGuard<'_> {
@@ -2043,10 +2076,9 @@ impl HostCleanup<'_> {
         } = *self.target;
         let sudo = elevation.person_prefix();
         let (unit, dir) = (&self.unit, &self.dir);
-        let failures = teardown.failures();
-        let unreachable = failures.len() == 4 && failures.iter().all(|(_, r)| *r == failures[0].1);
+        let never_ran = teardown.never_ran();
         let because = |reason: &str| {
-            if unreachable {
+            if never_ran.is_some() {
                 String::new()
             } else {
                 format!(": {reason}")
@@ -2054,8 +2086,8 @@ impl HostCleanup<'_> {
         };
         let mut done = Vec::new();
         let mut left = Vec::new();
-        if unreachable {
-            left.push(format!("could not clean up on {host}: {}", failures[0].1));
+        if let Some(reason) = never_ran {
+            left.push(format!("could not clean up on {host}: {reason}"));
         }
         if self.started {
             match &teardown.service {
@@ -2117,19 +2149,9 @@ impl Drop for HostCleanup<'_> {
 /// Fails the step when [`catch_launcher_signals`](capsule_runtime::formation_launch) caught a
 /// signal; the deploy's error handling turns it into `E-DEPLOY-014`.
 fn stop_if_interrupted() -> Result<(), CliError> {
-    match capsule_runtime::formation_launch::caught_signal() {
+    match caught_signal() {
         Some(signal) => Err(CliError::new(E_DEPLOY_014, signal_name(signal))),
         None => Ok(()),
-    }
-}
-
-/// `SIGINT`, `SIGTERM` or `SIGHUP`, or `signal <n>` for any other.
-fn signal_name(signal: i32) -> String {
-    match signal {
-        libc::SIGINT => "SIGINT".to_string(),
-        libc::SIGTERM => "SIGTERM".to_string(),
-        libc::SIGHUP => "SIGHUP".to_string(),
-        other => format!("signal {other}"),
     }
 }
 
@@ -2142,7 +2164,7 @@ fn failed_deploy_error(
     staging: &mut RemoteStagingGuard<'_>,
 ) -> CliError {
     let host = cleanup.target.host;
-    let mut error = match capsule_runtime::formation_launch::caught_signal() {
+    let mut error = match caught_signal() {
         Some(signal) => CliError::new(
             E_DEPLOY_014,
             format!(
@@ -2661,8 +2683,10 @@ pub(crate) fn run_deploy(
     }
 
     // ── 3.25. From the first write to the host, a failure or an interrupt cleans up ─────
-    // `SIGINT`, `SIGTERM` and `SIGHUP` no longer end `mur`: the remote step in flight fails or
-    // ends, the check after it stops the deploy, and the cleanup below runs before it exits.
+    // From here `SIGINT`, `SIGTERM` and `SIGHUP` do not end `mur`: the remote step in flight
+    // fails or ends, the check after it stops the deploy, and the cleanup below runs before it
+    // exits. A step that changes the host must run through `Target::exec_to_completion`, so it
+    // has finished by the time the cleanup looks.
     capsule_runtime::formation_launch::catch_launcher_signals().map_err(|error| {
         CliError::new(
             E_IO_003,
@@ -2889,7 +2913,7 @@ pub(crate) fn run_deploy(
         // Armed before the place command, which can fail half way with the `.env` already placed:
         // from here on, any failure tears down what this deploy put on the host.
         cleanup.armed = true;
-        target.exec(&build_place_command(
+        target.exec_to_completion(&build_place_command(
             &remote_staging,
             &remote_deploy_dir,
             &deploy_short_id(&deployment_id),
@@ -3012,11 +3036,6 @@ pub(crate) fn run_deploy(
             accepts_contained_launch,
             port_arg,
         );
-        // Set before the start: from here on, the cleanup names the unit.
-        cleanup.started = true;
-        target.exec(&start_command)?;
-        stop_if_interrupted()?;
-
         // The unit is stopped and the capsule's stderr read before the cleanup removes the directory.
         let not_up =
             |cleanup: &mut HostCleanup<'_>, code: &'static str, what: String| -> CliError {
@@ -3032,6 +3051,19 @@ pub(crate) fn run_deploy(
                 );
                 CliError::new(code, not_up_message(&what, &tail, &remote_deploy_dir))
             };
+
+        // Set before the start: from here on, the cleanup names the unit.
+        cleanup.started = true;
+        // `systemd-run` also fails for a capsule that exits at once, so a failed start quotes the
+        // capsule's stderr like any capsule that is not up.
+        if let Err(error) = target.exec_to_completion(&start_command) {
+            return Err(not_up(
+                &mut cleanup,
+                error.code,
+                error.message.trim_end().to_string(),
+            ));
+        }
+        stop_if_interrupted()?;
 
         activate_step(
             &start_pb,
@@ -3141,7 +3173,7 @@ pub(crate) fn run_deploy(
             &spinner_style,
             format!("→ opening port {port}..."),
         );
-        let exposure = match target.exec(&build_exposure_script(port)) {
+        let exposure = match target.exec_to_completion(&build_exposure_script(port)) {
             Ok(stdout) => {
                 let exposure = read_exposure_script(&stdout);
                 // A forwarding rule exists only once the iptables step went through.

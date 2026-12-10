@@ -584,6 +584,7 @@ starts.
 | Service | `mur-<deployment ID>.service` under the VM's systemd, files in `/root/mur-<id>/`; survives logout, not a reboot |
 | Token | Read on the VM with the `door:` line's `ssh … /usr/local/bin/mur token <session>` command; sent as `Authorization: Bearer <token>`; no token, `401` |
 | Agent card | `/.well-known/agent-card.json` answers without a token and advertises the bearer scheme |
+| Failed deploy | A deploy that fails, or is stopped with Ctrl-C, removes its files and `.env` from the VM and records nothing; see [A failed or interrupted deploy](../reference/cli.md#deploy-failure) |
 | One host, one deployment | A second deploy to a host is refused with `E-DEPLOY-012`; `--replace` tears the first down |
 | List | `mur deploy ls` asks each door now: `running`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
 | Tear down | `mur destroy <id>` stops the service and removes the port forward, the `ufw` rule and `/root/mur-<id>/`, then the record; keeps `/usr/local/bin/mur` and `/root/.murmur/`; a failed step keeps the record (`E-DEPLOY-013`) |
