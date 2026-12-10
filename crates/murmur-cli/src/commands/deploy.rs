@@ -36,6 +36,9 @@ use super::precompile::PrecompileReport;
 
 const E_DEPLOY_003: &str = "E-DEPLOY-003";
 const E_DEPLOY_004: &str = "E-DEPLOY-004";
+/// No `mur` or `mur-roost` binary to upload: the release has none for the platform, could not be
+/// fetched, or the version is a development build, or (for a capsule that spawns, given
+/// `--mur-binary`) no `mur-roost` lies beside it.
 const E_DEPLOY_006: &str = "E-DEPLOY-006";
 /// The capsule was not up after its start: it exited before its startup line, exited during the
 /// settle time, or its door did not answer on the target.
@@ -103,6 +106,17 @@ const REACH_CHECK_STDERR_BYTES: usize = 64 * 1024;
 /// The capsule's stdout and stderr, in the deploy directory on the target.
 const CAPSULE_STDOUT: &str = "capsule.stdout";
 const CAPSULE_STDERR: &str = "capsule.stderr";
+/// `mur-roost`'s stdout and stderr, in the deploy directory on the target.
+const ROOST_STDOUT: &str = "roost.stdout";
+const ROOST_STDERR: &str = "roost.stderr";
+/// The file name of `mur-roost` in the staging directory and in the deployment's state directory.
+const ROOST_FILE: &str = "mur-roost";
+/// The ports, on `127.0.0.1`, the target's `mur-roost` may listen on: the first that refuses a
+/// connection when deploy asks.
+const ROOST_PORTS: std::ops::RangeInclusive<u16> = 7700..=7799;
+/// How long deploy waits for `mur-roost` to answer `GET /health`, stopping earlier when its unit
+/// is no longer active.
+const ROOST_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The target stored no compiled form for some or all of the uploaded artifacts; those compile on
 /// the capsule's first launch.
@@ -174,6 +188,13 @@ pub(crate) enum DeployCommand {
         /// from GitHub releases and cached at ~/.murmur/bin/mur-{version}-{platform}.
         #[arg(long)]
         mur_binary: Option<std::path::PathBuf>,
+
+        /// Path to a pre-built mur-roost binary for the target platform, uploaded only for a
+        /// capsule that declares capabilities.spawn.allow. If omitted, mur-roost beside
+        /// --mur-binary is used; without --mur-binary, the same release's mur-roost is downloaded
+        /// and cached at ~/.murmur/bin/mur-roost-{version}-{platform}.
+        #[arg(long)]
+        roost_binary: Option<std::path::PathBuf>,
 
         /// Environment variables for mur run on the remote VM: --env KEY=VALUE (repeatable).
         /// If neither --env nor --env-file is passed, .env in the manifest directory is
@@ -956,7 +977,9 @@ enum PlacedBinary<'a> {
 ///   another binary;
 /// - `deploy/` is copied into `remote_deploy_dir`, and `.env`, when there is one, ends `0600`;
 /// - `remote_state_dir` ([`remote_state_dir`]) is created `0700`, empty;
-/// - `artifacts/`, when there is one, is copied into the target's store.
+/// - `artifacts/`, when there is one, is copied into the target's store;
+/// - with `roost`, `mur-roost` is copied into the state directory, mode `0755`: root runs it, so it
+///   is kept out of the capsule's work folder, whose files the capsule's own commands can replace.
 ///
 /// `cp -R` preserves no ownership, so everything placed belongs to root.
 fn build_place_command(
@@ -965,6 +988,7 @@ fn build_place_command(
     remote_state_dir: &str,
     deployment_id: &str,
     binary: PlacedBinary<'_>,
+    roost: bool,
 ) -> String {
     let store = remote_store().root().display().to_string();
     let ledger = HOST_LEDGER;
@@ -983,6 +1007,12 @@ fn build_place_command(
              placed' >&2; exit 1; fi"
         ),
     };
+    let roost_step = if roost {
+        let placed = format!("{remote_state_dir}/{ROOST_FILE}");
+        format!("; cp {staging}/{ROOST_FILE} {placed}; chmod 0755 {placed}")
+    } else {
+        String::new()
+    };
     format!(
         "set -e; mkdir -p -m 0700 {ledger} {ledger}/host {ledger}/{deployment_id}; \
          [ -e {REMOTE_MUR} ] || [ -e {ledger}/host/mur ] || : > {ledger}/host/mur; \
@@ -992,7 +1022,7 @@ fn build_place_command(
          cp -R {staging}/deploy/. {remote_deploy_dir}/; \
          if [ -f {remote_deploy_dir}/.env ]; then chmod 0600 {remote_deploy_dir}/.env; fi; \
          if [ -d {staging}/artifacts ]; then mkdir -p {store}; \
-         cp -R {staging}/artifacts/. {store}/; fi"
+         cp -R {staging}/artifacts/. {store}/; fi{roost_step}"
     )
 }
 
@@ -1082,6 +1112,147 @@ fn collect_deploy_artifacts(manifest: &RuntimeManifest) -> Vec<(ArtifactName, St
         }
     }
     result
+}
+
+/// The store pairs a deploy of a capsule that declares `capabilities.spawn.allow` adds to
+/// [`collect_deploy_artifacts`]'s, so the target's store holds what `mur-roost` and every child
+/// resolve from it. Each `name@version` appears once across both lists.
+#[derive(Default)]
+struct SpawnClosure {
+    /// The deployed capsule, `local/<manifest name>@<manifest version>`, whose packed manifest
+    /// `mur-roost` reads as the envelope of its registration; then every name in its
+    /// `spawn.allow` and in each child's packed `spawn.allow`, at every version of that name the
+    /// store holds, since a model may delegate to any of them. Capsule zips hold no component,
+    /// so `mur precompile` reports each one `failed`.
+    capsules: Vec<(ArtifactName, String)>,
+    /// The `artifacts:` of each child's packed manifest, read without its `${VAR}` values.
+    artifacts: Vec<(ArtifactName, String)>,
+}
+
+/// Reads the [`SpawnClosure`] of `manifest` from `registry` (the global store).
+///
+/// Refused with `E-REG-001` when the deployed capsule is not installed, when a name in a
+/// `spawn.allow` has no installed version, or when a child's packed manifest cannot be read.
+/// Both lists are empty for a manifest whose `spawn.allow` is empty.
+fn collect_spawn_closure(
+    manifest: &RuntimeManifest,
+    registry: &LocalRegistry,
+) -> Result<SpawnClosure, CliError> {
+    use crate::error::E_REG_001;
+    use murmur_artifact::Registry;
+
+    let declared = |manifest: &RuntimeManifest| -> Vec<String> {
+        manifest
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.spawn.as_ref())
+            .map(|spawn| spawn.allow.clone())
+            .unwrap_or_default()
+    };
+    let root_allow = declared(manifest);
+    if root_allow.is_empty() {
+        return Ok(SpawnClosure::default());
+    }
+
+    let root_text = format!(
+        "{}/{}@{}",
+        murmur_artifact::LOCAL_SCOPE,
+        manifest.name,
+        manifest.version
+    );
+    let root_missing = |reason: String| {
+        CliError::with_hint(
+            E_REG_001,
+            format!(
+                "{root_text} is not in the local store ({reason}); it is the deployed capsule, \
+                 which declares capabilities.spawn.allow, and mur-roost on the target resolves \
+                 it from the store"
+            ),
+            "build the capsule with `mur build`, then install it with `mur install -g <zip>`",
+        )
+    };
+    let root_name = ArtifactName::parse(&format!(
+        "{}/{}",
+        murmur_artifact::LOCAL_SCOPE,
+        manifest.name
+    ))
+    .map_err(|error| root_missing(error.to_string()))?;
+    registry
+        .resolve(&root_name, &manifest.version)
+        .map_err(|error| root_missing(error.to_string()))?;
+
+    let mut closure = SpawnClosure {
+        capsules: vec![(root_name, manifest.version.clone())],
+        artifacts: Vec::new(),
+    };
+    let mut seen: std::collections::HashSet<(ArtifactName, String)> =
+        closure.capsules.iter().cloned().collect();
+    let index = registry.list_index().unwrap_or_default();
+    // Each entry: a name some capsule's `spawn.allow` declares, and that capsule.
+    let mut pending: std::collections::VecDeque<(String, String)> = root_allow
+        .into_iter()
+        .map(|name| (name, root_text.clone()))
+        .collect();
+    while let Some((name, declaring)) = pending.pop_front() {
+        let not_installed = || {
+            CliError::with_hint(
+                E_REG_001,
+                format!(
+                    "{name} is not in the local store; {declaring} names it in \
+                     capabilities.spawn.allow, and the target resolves every capsule it may \
+                     spawn from the store"
+                ),
+                format!("install every version of {name} it may run with `mur install -g`"),
+            )
+        };
+        let artifact = ArtifactName::parse(&name).map_err(|_| not_installed())?;
+        let mut versions: Vec<String> = index
+            .iter()
+            .filter(|meta| meta.name == artifact)
+            .map(|meta| meta.version.clone())
+            .collect();
+        versions.sort();
+        versions.dedup();
+        if versions.is_empty() {
+            return Err(not_installed());
+        }
+        for version in versions {
+            let key = (artifact.clone(), version.clone());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let unreadable = |reason: String| {
+                CliError::new(
+                    E_REG_001,
+                    format!(
+                        "cannot read the packed manifest of {name}@{version}, which {declaring} \
+                         may spawn: {reason}"
+                    ),
+                )
+            };
+            let resolved = registry
+                .resolve(&artifact, &version)
+                .map_err(|error| unreadable(error.to_string()))?;
+            let yaml =
+                capsule_runtime::artifact::extract_manifest_yaml(&name, &version, &resolved.bytes)
+                    .map_err(|error| unreadable(error.to_string()))?;
+            let child = RuntimeManifest::from_yaml_str_without_secrets(&yaml)
+                .map_err(|error| unreadable(error.to_string()))?;
+            closure.capsules.push(key);
+            for pair in collect_deploy_artifacts(&child) {
+                if seen.insert(pair.clone()) {
+                    closure.artifacts.push(pair);
+                }
+            }
+            let child_text = format!("{name}@{version}");
+            pending.extend(
+                declared(&child)
+                    .into_iter()
+                    .map(|grandchild| (grandchild, child_text.clone())),
+            );
+        }
+    }
+    Ok(closure)
 }
 
 /// Returns `(local_absolute_path, remote_filename)` for every file that is
@@ -1179,29 +1350,66 @@ fn target_mur_version(manifest: &RuntimeManifest) -> &str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// A binary deploy uploads that each `mur` release ships as an asset of its own, named
+/// `<program>-<version>-<platform>`, which is also its cache file's name in `~/.murmur/bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReleaseBinary {
+    program: &'static str,
+    /// The `mur deploy run` flag that names a local copy instead.
+    flag: &'static str,
+}
+
+/// The `mur` every capsule runs under.
+const MUR_BINARY: ReleaseBinary = ReleaseBinary {
+    program: "mur",
+    flag: "--mur-binary",
+};
+
+/// The daemon a capsule that declares `capabilities.spawn.allow` registers with.
+const ROOST_BINARY: ReleaseBinary = ReleaseBinary {
+    program: "mur-roost",
+    flag: "--roost-binary",
+};
+
+impl ReleaseBinary {
+    /// The release asset of this binary, and its cache file's name.
+    fn asset(self, version: &str, platform: &str) -> String {
+        format!("{}-{version}-{platform}", self.program)
+    }
+
+    /// Where a downloaded copy is cached: `~/.murmur/bin/<asset>`.
+    fn cache_path(self, home: &Path, version: &str, platform: &str) -> PathBuf {
+        home.join(".murmur")
+            .join("bin")
+            .join(self.asset(version, platform))
+    }
+}
+
 /// `E-DEPLOY-006` for a GitHub answer `failure` to the request for `what`; `release_lookup` is
 /// whether that request was the release lookup, whose 404 means the version is not published.
-/// Only a rate limit names a token; every other answer leads with `mur_binary_hint`.
+/// Only a rate limit names a token; every other answer leads with `binary_hint`.
 fn github_download_error(
+    binary: ReleaseBinary,
     what: &str,
     release_lookup: bool,
     failure: &crate::source::SourceError,
     version: &str,
     platform: &str,
-    mur_binary_hint: &str,
+    binary_hint: &str,
 ) -> CliError {
+    let ReleaseBinary { program, flag } = binary;
     use crate::source::SourceError;
     match failure {
         SourceError::RateLimited { authenticated, .. } => {
             let hint = if *authenticated {
                 format!(
                     "the token's GitHub rate limit is used up: wait for the reset, or pass \
-                     --mur-binary <path to a mur built for {platform}>"
+                     {flag} <path to a {program} built for {platform}>"
                 )
             } else {
                 format!(
-                    "export GITHUB_TOKEN (or GH_TOKEN) and retry, or pass --mur-binary <path to \
-                     a mur built for {platform}>"
+                    "export GITHUB_TOKEN (or GH_TOKEN) and retry, or pass {flag} <path to \
+                     a {program} built for {platform}>"
                 )
             };
             CliError::with_hint(
@@ -1213,21 +1421,17 @@ fn github_download_error(
         SourceError::Http { status: 404, .. } if release_lookup => CliError::with_hint(
             E_DEPLOY_006,
             format!("mur v{version} has no published release on GitHub (HTTP 404)"),
-            mur_binary_hint,
+            binary_hint,
         ),
         _ => CliError::with_hint(
             E_DEPLOY_006,
             format!("could not fetch {what} from GitHub: {}", failure.reason()),
-            mur_binary_hint,
+            binary_hint,
         ),
     }
 }
 
-/// Inner implementation of mur binary resolution; takes an explicit home directory so
-/// unit tests can exercise cache-hit logic without mutating process environment variables.
-/// `version` is [`target_mur_version`]'s answer; an explicit `--mur-binary` takes precedence over
-/// it. `dl_progress`: optional ProgressBar to show download progress (pass `None` on cache hit
-/// or in tests).
+/// [`resolve_release_binary`] for `mur`.
 fn resolve_mur_binary_impl(
     explicit: Option<&Path>,
     version: &str,
@@ -1235,27 +1439,86 @@ fn resolve_mur_binary_impl(
     home: &Path,
     dl_progress: Option<&ProgressBar>,
 ) -> Result<std::path::PathBuf, CliError> {
+    resolve_release_binary(MUR_BINARY, explicit, version, platform, home, dl_progress)
+}
+
+/// The `mur-roost` a deploy of a capsule that spawns uploads, from the first of:
+///
+/// 1. `explicit` (`--roost-binary`), which must exist (`E-IO-001`);
+/// 2. `mur-roost` in the directory of `mur_binary` (`--mur-binary`), a dev build's layout, else
+///    `E-DEPLOY-006` naming `--roost-binary`;
+/// 3. the asset `mur-roost-<version>-<platform>` of the same release as `mur`, through
+///    [`resolve_release_binary`] and its cache.
+fn resolve_roost_binary(
+    explicit: Option<&Path>,
+    mur_binary: Option<&Path>,
+    version: &str,
+    platform: &str,
+    home: &Path,
+) -> Result<PathBuf, CliError> {
+    if explicit.is_none() {
+        if let Some(mur) = mur_binary {
+            let beside = mur.with_file_name(ROOST_BINARY.program);
+            if !beside.is_file() {
+                return Err(CliError::with_hint(
+                    E_DEPLOY_006,
+                    format!(
+                        "the capsule declares capabilities.spawn.allow, so deploy uploads \
+                         mur-roost with it, and there is no {} beside --mur-binary",
+                        beside.display()
+                    ),
+                    format!(
+                        "pass --roost-binary <path to a mur-roost built for {platform}>, or put \
+                         one beside the --mur-binary (cargo build -p mur-roost builds it there)"
+                    ),
+                ));
+            }
+            return Ok(beside);
+        }
+    }
+    resolve_release_binary(ROOST_BINARY, explicit, version, platform, home, None)
+}
+
+/// Resolves `binary` for the target: `explicit`, which must exist (`E-IO-001`), else its cached
+/// copy ([`ReleaseBinary::cache_path`]), else its asset of the `mur` release `version`
+/// ([`target_mur_version`]'s answer), downloaded and cached; every failure to get one is
+/// `E-DEPLOY-006` with a hint naming the binary's flag. Takes an explicit home directory so unit
+/// tests can exercise cache-hit logic without mutating process environment variables.
+/// `dl_progress`: optional ProgressBar to show download progress (pass `None` on cache hit or in
+/// tests).
+fn resolve_release_binary(
+    binary: ReleaseBinary,
+    explicit: Option<&Path>,
+    version: &str,
+    platform: &str,
+    home: &Path,
+    dl_progress: Option<&ProgressBar>,
+) -> Result<std::path::PathBuf, CliError> {
+    let ReleaseBinary { program, flag } = binary;
     // Honour an explicitly supplied binary first.
     if let Some(p) = explicit {
         if !p.exists() {
             return Err(CliError::new(
                 E_IO_001,
-                format!("--mur-binary not found: {}", p.display()),
+                format!("{flag} not found: {}", p.display()),
             ));
         }
         return Ok(p.to_path_buf());
     }
 
-    let cache_dir = home.join(".murmur").join("bin");
-    let cache_path = cache_dir.join(format!("mur-{version}-{platform}"));
+    let cache_path = binary.cache_path(home, version, platform);
+    let cache_dir = cache_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".murmur").join("bin"));
 
     // Return cached copy if it exists and is non-empty.
     if cache_path.exists() && cache_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         return Ok(cache_path);
     }
 
-    let mur_binary_hint = format!(
-        "pass --mur-binary <path to a mur built for {platform}>, or set deploy.mur_version in \
+    let binary_hint = format!(
+        "pass {flag} <path to a {program} built for {platform}>, or set deploy.mur_version in \
          murmur.yaml to a released version"
     );
     // `main` carries an `X.Y.Z-dev` version between releases, and no release is ever cut from one.
@@ -1266,7 +1529,7 @@ fn resolve_mur_binary_impl(
                 "mur {version} is a development build, and has no release to download for \
                  {platform}"
             ),
-            mur_binary_hint,
+            binary_hint,
         ));
     }
 
@@ -1294,7 +1557,7 @@ fn resolve_mur_binary_impl(
         .unwrap_or_else(|| "https://api.github.com".to_string());
 
     let release_url = format!("{api_base}/repos/murmur-nexus/murmur/releases/tags/v{version}");
-    let asset_name = format!("mur-{version}-{platform}");
+    let asset_name = binary.asset(version, platform);
 
     let mut release_req = client
         .get(&release_url)
@@ -1308,7 +1571,7 @@ fn resolve_mur_binary_impl(
         CliError::with_hint(
             E_DEPLOY_006,
             format!("could not fetch release v{version} from GitHub: {e}"),
-            &mur_binary_hint,
+            &binary_hint,
         )
     })?;
 
@@ -1319,12 +1582,13 @@ fn resolve_mur_binary_impl(
             token.is_some(),
         );
         return Err(github_download_error(
+            binary,
             &format!("release v{version}"),
             true,
             &failure,
             version,
             platform,
-            &mur_binary_hint,
+            &binary_hint,
         ));
     }
 
@@ -1347,7 +1611,7 @@ fn resolve_mur_binary_impl(
             CliError::with_hint(
                 E_DEPLOY_006,
                 format!("release v{version} has no asset '{asset_name}'"),
-                &mur_binary_hint,
+                &binary_hint,
             )
         })?;
 
@@ -1365,8 +1629,8 @@ fn resolve_mur_binary_impl(
     let mut asset_resp = asset_req.call().map_err(|e| {
         CliError::with_hint(
             E_DEPLOY_006,
-            format!("could not download mur binary for {platform} v{version}: {e}"),
-            &mur_binary_hint,
+            format!("could not download {program} binary for {platform} v{version}: {e}"),
+            &binary_hint,
         )
     })?;
 
@@ -1377,12 +1641,13 @@ fn resolve_mur_binary_impl(
             token.is_some(),
         );
         return Err(github_download_error(
+            binary,
             &format!("asset '{asset_name}' of release v{version}"),
             false,
             &failure,
             version,
             platform,
-            &mur_binary_hint,
+            &binary_hint,
         ));
     }
 
@@ -1400,7 +1665,7 @@ fn resolve_mur_binary_impl(
             .map_err(|e| {
                 CliError::new(
                     E_IO_003,
-                    format!("failed to read downloaded mur binary: {e}"),
+                    format!("failed to read downloaded {program} binary: {e}"),
                 )
             })?
     } else {
@@ -1413,7 +1678,7 @@ fn resolve_mur_binary_impl(
             .map_err(|e| {
                 CliError::new(
                     E_IO_003,
-                    format!("failed to read downloaded mur binary: {e}"),
+                    format!("failed to read downloaded {program} binary: {e}"),
                 )
             })?
     };
@@ -1421,8 +1686,8 @@ fn resolve_mur_binary_impl(
     if bytes.is_empty() {
         return Err(CliError::with_hint(
             E_DEPLOY_006,
-            format!("the downloaded mur binary for {platform} v{version} is empty"),
-            mur_binary_hint,
+            format!("the downloaded {program} binary for {platform} v{version} is empty"),
+            binary_hint,
         ));
     }
 
@@ -1432,8 +1697,12 @@ fn resolve_mur_binary_impl(
             format!("failed to create binary cache directory: {e}"),
         )
     })?;
-    std::fs::write(&cache_path, &bytes)
-        .map_err(|e| CliError::new(E_IO_003, format!("failed to write cached mur binary: {e}")))?;
+    std::fs::write(&cache_path, &bytes).map_err(|e| {
+        CliError::new(
+            E_IO_003,
+            format!("failed to write cached {program} binary: {e}"),
+        )
+    })?;
 
     #[cfg(unix)]
     {
@@ -1728,6 +1997,13 @@ pub(crate) fn deploy_unit_name(deployment_id: &str) -> String {
     format!("mur-{deployment_id}.service")
 }
 
+/// The systemd system service the `mur-roost` of `deployment_id` runs as on the target, beside its
+/// capsule's [`deploy_unit_name`]: `mur-<deployment id>-roost.service`. Only a deployment of a
+/// capsule that declares `capabilities.spawn.allow` has one.
+pub(crate) fn deploy_roost_unit_name(deployment_id: &str) -> String {
+    format!("mur-{deployment_id}-roost.service")
+}
+
 /// The directory on the target a deployment's manifest, files, `.env` and capsule output live in:
 /// `/root/mur-<short id>`, the short id being the last six hex characters of the id.
 pub(crate) fn remote_deploy_dir(deployment_id: &str) -> String {
@@ -1817,12 +2093,26 @@ struct CapsuleCommand<'a> {
     /// assigned at the first start. Without it the door's port is the manifest's
     /// `network.internal_port`, or one the OS assigns.
     port: Option<u16>,
+    /// The deployment's `mur-roost`, for a capsule that declares `capabilities.spawn.allow`: the
+    /// unit binds to its unit and `mur run` is given its address. `None` for every other capsule.
+    roost: Option<RoostBinding<'a>>,
+}
+
+/// The deployment's `mur-roost`, as the capsule's unit names it.
+#[derive(Debug, Clone, Copy)]
+struct RoostBinding<'a> {
+    /// [`deploy_roost_unit_name`].
+    unit: &'a str,
+    /// The port it listens on, on `127.0.0.1`.
+    port: u16,
 }
 
 /// The script the unit's `/bin/sh` runs: the `.env` prefix, then `exec mur run …`. `/bin/sh`
 /// sources the deploy's `.env` with the same [`remote_env_prefix`] the compile used, so both share
 /// one `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES`, then `exec`s `mur`, which is the unit's only
-/// process and its main PID.
+/// process and its main PID. With a [`RoostBinding`], `MURMUR_ROOST_URL` is set on the `exec`
+/// itself, after the `.env` is sourced, so no `.env` entry can point the capsule at another
+/// daemon.
 fn build_exec_start(command: &CapsuleCommand<'_>) -> String {
     let contained = if command.accepts_contained_launch {
         format!(" {}", capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG)
@@ -1837,8 +2127,12 @@ fn build_exec_start(command: &CapsuleCommand<'_>) -> String {
         .port
         .map(|port| format!(" --port {port}"))
         .unwrap_or_default();
+    let roost = command
+        .roost
+        .map(|roost| format!("MURMUR_ROOST_URL=http://127.0.0.1:{} ", roost.port))
+        .unwrap_or_default();
     format!(
-        "{}exec {REMOTE_MUR} run --manifest {manifest} --workdir {dir} --json{contained}{door_key}{port}",
+        "{}{roost}exec {REMOTE_MUR} run --manifest {manifest} --workdir {dir} --json{contained}{door_key}{port}",
         remote_env_prefix(command.remote_deploy_dir),
         manifest = command.remote_manifest,
         dir = command.remote_deploy_dir,
@@ -1894,6 +2188,11 @@ fn build_unit(
 ) -> String {
     let dir = command.remote_deploy_dir;
     let mut unit = format!("[Unit]\nDescription=mur deploy capsule {deployment_id}\n");
+    // Started after its `mur-roost` (also at boot), and stopped whenever it stops: a restarted
+    // daemon has revoked every credential the old one issued.
+    if let Some(roost) = command.roost {
+        unit.push_str(&format!("BindsTo={0}\nAfter={0}\n", roost.unit));
+    }
     if let Some((state, _)) = durable {
         unit.push_str(&format!(
             "After=network-online.target\nWants=network-online.target\n\
@@ -1931,6 +2230,116 @@ fn build_unit(
         ));
     }
     unit
+}
+
+/// The unit file of the deployment's `mur-roost` ([`deploy_roost_unit_name`]): `<state dir>/mur-roost`
+/// listening on `127.0.0.1:<port>`, resolving from the target's store ([`remote_store`]), and
+/// admitting a registration from the deployed capsule `capsule` (`local/<manifest name>`) alone.
+/// Its output is appended to [`ROOST_STDOUT`] and [`ROOST_STDERR`] in the deploy directory.
+///
+/// Without `durable` it carries no restart property, as [`build_first_unit`]; with it, it takes
+/// [`build_final_unit`]'s boot, start-limit and restart settings. The port is fixed in both, since
+/// the capsule's unit names it. Nothing here holds a `$` or a `%`, which systemd expands.
+fn build_roost_unit(
+    deployment_id: &str,
+    remote_deploy_dir: &str,
+    remote_state_dir: &str,
+    capsule: &str,
+    port: u16,
+    durable: bool,
+) -> String {
+    let dir = remote_deploy_dir;
+    let store = remote_store().root().display().to_string();
+    let mut unit = format!("[Unit]\nDescription=mur deploy mur-roost {deployment_id}\n");
+    if durable {
+        unit.push_str(&format!(
+            "After=network-online.target\nWants=network-online.target\n\
+             StartLimitIntervalSec={START_LIMIT_INTERVAL_SEC}\nStartLimitBurst={START_LIMIT_BURST}\n"
+        ));
+    }
+    unit.push_str(&format!(
+        "\n[Service]\nType=exec\nWorkingDirectory={dir}\nEnvironment=HOME=/root\n\
+         StandardOutput=append:{dir}/{ROOST_STDOUT}\nStandardError=append:{dir}/{ROOST_STDERR}\n"
+    ));
+    if durable {
+        unit.push_str(&format!("Restart=on-failure\nRestartSec={RESTART_SEC}\n"));
+    }
+    unit.push_str(&format!(
+        "ExecStart={remote_state_dir}/{ROOST_FILE} --port {port} --registry-path {store} \
+         --spawn-allow {capsule}\n"
+    ));
+    if durable {
+        unit.push_str("\n[Install]\nWantedBy=multi-user.target\n");
+    }
+    unit
+}
+
+/// The command that prints `port <n>` for a port of [`ROOST_PORTS`] on which a `bash` `/dev/tcp`
+/// connect to `127.0.0.1` is refused (exit 1; a connect that hangs is not taken as free), or
+/// `none` when every one answers. The ports are tried in `shuf` order: a picked port stays free
+/// until its `mur-roost` binds it, and two deploys picking at once from the same end of the
+/// range would get the same one. Read by [`read_roost_port_pick`].
+fn build_roost_port_pick() -> String {
+    format!(
+        "for p in $(seq {} {} | shuf); do \
+         timeout 1 bash -c \"exec 3<>/dev/tcp/127.0.0.1/$p\" 2>/dev/null; \
+         [ $? = 1 ] && {{ echo \"port $p\"; exit 0; }}; done; echo none",
+        ROOST_PORTS.start(),
+        ROOST_PORTS.end()
+    )
+}
+
+/// The port the last non-empty line of [`build_roost_port_pick`]'s stdout names: `Some` only for
+/// `port <n>` with `n` in [`ROOST_PORTS`].
+fn read_roost_port_pick(stdout: &str) -> Option<u16> {
+    let line = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
+    let port = line.trim().strip_prefix("port ")?.parse::<u16>().ok()?;
+    ROOST_PORTS.contains(&port).then_some(port)
+}
+
+/// The command that polls `mur-roost`'s `GET /health` on `127.0.0.1:<port>` for up to
+/// [`ROOST_READY_TIMEOUT`], stopping as soon as `unit` is no longer active. Prints `ready` when it
+/// answered `200` with `unit` still active (a `200` from another process holding the port while
+/// `unit` failed is not ready), `exited` when the unit ended first, `timeout` when the bound
+/// passed with the unit running. Read by [`read_roost_readiness`].
+fn build_roost_readiness(port: u16, unit: &str) -> String {
+    format!(
+        "end=$(( $(date +%s) + {} )); while :; do \
+         timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port} && \
+         printf \"GET /health HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\" >&3 && \
+         head -n 1 <&3' 2>/dev/null | grep -q '^HTTP/1\\.[01] 200' && \
+         systemctl is-active --quiet {unit} && {{ echo ready; exit 0; }}; \
+         systemctl is-active --quiet {unit} || {{ echo exited; exit 0; }}; \
+         [ $(date +%s) -ge $end ] && {{ echo timeout; exit 0; }}; \
+         sleep 0.2; done",
+        ROOST_READY_TIMEOUT.as_secs()
+    )
+}
+
+/// What [`build_roost_readiness`] printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoostReadiness {
+    /// `GET /health` answered `200`.
+    Ready,
+    /// The unit ended before it answered.
+    Exited,
+    /// The bound passed with the unit running and no answer.
+    Timeout,
+}
+
+/// [`RoostReadiness`] from [`build_roost_readiness`]'s stdout, the last `ready`, `exited` or
+/// `timeout` line counting; anything else (a dropped connection, a motd) reads as
+/// [`RoostReadiness::Exited`].
+fn read_roost_readiness(stdout: &str) -> RoostReadiness {
+    for line in stdout.lines().rev() {
+        match line.trim() {
+            "ready" => return RoostReadiness::Ready,
+            "timeout" => return RoostReadiness::Timeout,
+            "exited" => return RoostReadiness::Exited,
+            _ => {}
+        }
+    }
+    RoostReadiness::Exited
 }
 
 /// The command that writes `unit_text` as `unit`'s unit file ([`unit_file_path`]), through a
@@ -2230,7 +2639,12 @@ fn ufw_warning(line: &str, port: u16, host: &str) -> String {
 
 /// The command that prints the last [`STDERR_TAIL_LINES`] lines of the capsule's stderr.
 fn build_stderr_tail(remote_deploy_dir: &str) -> String {
-    format!("tail -n {STDERR_TAIL_LINES} {remote_deploy_dir}/{CAPSULE_STDERR} 2>/dev/null; true")
+    build_log_tail(remote_deploy_dir, CAPSULE_STDERR)
+}
+
+/// The command that prints the last [`STDERR_TAIL_LINES`] lines of `file` in the deploy directory.
+fn build_log_tail(remote_deploy_dir: &str, file: &str) -> String {
+    format!("tail -n {STDERR_TAIL_LINES} {remote_deploy_dir}/{file} 2>/dev/null; true")
 }
 
 /// The last [`STDERR_TAIL_LINES`] lines of `stderr`, each cut at a character boundary to
@@ -2257,8 +2671,25 @@ enum NotUp {
 /// The message of a deploy whose capsule is not up: `what` happened, then the capsule's own last
 /// stderr lines, read from `remote_deploy_dir` before the cleanup removed it.
 fn not_up_message(what: &str, stderr_lines: &[String], remote_deploy_dir: &str) -> String {
+    tail_message(
+        what,
+        "capsule",
+        CAPSULE_STDERR,
+        stderr_lines,
+        remote_deploy_dir,
+    )
+}
+
+/// `what` happened, then the last lines of `who`'s stderr, `file` in `remote_deploy_dir`.
+fn tail_message(
+    what: &str,
+    who: &str,
+    file: &str,
+    stderr_lines: &[String],
+    remote_deploy_dir: &str,
+) -> String {
     let mut message = format!(
-        "{what}\n  capsule stderr (last {} line{} of {remote_deploy_dir}/{CAPSULE_STDERR}):",
+        "{what}\n  {who} stderr (last {} line{} of {remote_deploy_dir}/{file}):",
         stderr_lines.len(),
         if stderr_lines.len() == 1 { "" } else { "s" }
     );
@@ -2518,8 +2949,13 @@ struct HostCleanup<'a> {
     /// Whether the start command was sent, so the unit file can be there, the unit running, and
     /// its sessions can have written records.
     started: bool,
-    /// Whether [`Self::stop_unit`] saw the unit not running.
+    /// Whether [`Self::stop_unit`] saw the unit, and the deployment's `mur-roost` unit when there
+    /// is one, not running.
     stopped: bool,
+    /// `mur-<deployment id>-roost.service`, for a capsule that declares `capabilities.spawn.allow`.
+    roost_unit: Option<String>,
+    /// Whether the start command of [`Self::roost_unit`] was sent.
+    roost_started: bool,
     armed: bool,
 }
 
@@ -2528,11 +2964,19 @@ impl HostCleanup<'_> {
     /// read, and notes whether the unit is not running afterwards.
     fn stop_unit(&mut self) {
         let unit = &self.unit;
+        // The capsule first, then the daemon it is bound to.
+        let command = match &self.roost_unit {
+            None => {
+                format!("systemctl stop {unit} 2>/dev/null; ! systemctl is-active --quiet {unit}")
+            }
+            Some(roost) => format!(
+                "systemctl stop {unit} 2>/dev/null; systemctl stop {roost} 2>/dev/null; \
+                 ! systemctl is-active --quiet {unit} && ! systemctl is-active --quiet {roost}"
+            ),
+        };
         self.stopped = self
             .target
-            .exec_output(&format!(
-                "systemctl stop {unit} 2>/dev/null; ! systemctl is-active --quiet {unit}"
-            ))
+            .exec_output(&command)
             .is_ok_and(|output| output.status.success());
     }
 
@@ -2608,6 +3052,24 @@ impl HostCleanup<'_> {
                      ssh {user}@{host} {sudo}rm {unit_file}",
                     because(reason)
                 ));
+            }
+        }
+        if let (true, Some(roost)) = (self.roost_started, &self.roost_unit) {
+            match &teardown.roost {
+                Outcome::Failed(reason) => {
+                    let unit_file = unit_file_path(roost);
+                    left.push(format!(
+                        "left the unit {roost} on {host} (the deployment's mur-roost), which may \
+                         still run and which a reboot may start{}\n    remove it with: ssh \
+                         {user}@{host} {sudo}systemctl stop {roost}, then ssh {user}@{host} \
+                         {sudo}systemctl disable {roost}, then ssh {user}@{host} {sudo}rm \
+                         {unit_file}",
+                        because(reason)
+                    ));
+                }
+                _ => done.push(format!(
+                    "the unit {roost} (the deployment's mur-roost) is stopped"
+                )),
             }
         }
         if let Some(port) = self.port {
@@ -2769,6 +3231,7 @@ pub(crate) fn run_deploy(
     manifest_arg: &Path,
     workdir_arg: Option<&Path>,
     mur_binary_arg: Option<&Path>,
+    roost_binary_arg: Option<&Path>,
     env_vars: &[String],
     env_file_arg: Option<&Path>,
     target_platform: &str,
@@ -2866,8 +3329,33 @@ pub(crate) fn run_deploy(
             capsule_runtime::report_eprintln!("{warning}");
         }
     }
-    let artifact_refs = collect_deploy_artifacts(&runtime_manifest);
+    let mut artifact_refs = collect_deploy_artifacts(&runtime_manifest);
     let local_registry = LocalRegistry::from_default_home().map_err(CliError::from)?;
+    // A capsule that spawns runs beside `mur-roost`, which resolves the capsule and every child
+    // from the target's store: they, and what each child runs, travel with the manifest's own
+    // artifacts through every step below.
+    let spawn_closure = collect_spawn_closure(&runtime_manifest, &local_registry)?;
+    let spawning = !spawn_closure.capsules.is_empty();
+    for pair in spawn_closure
+        .capsules
+        .iter()
+        .chain(&spawn_closure.artifacts)
+    {
+        if !artifact_refs.contains(pair) {
+            artifact_refs.push(pair.clone());
+        }
+    }
+    // Step 7.1 sends the target every staged zip but the closure's capsules.
+    let compiled = |name: &ArtifactName, version: &str| {
+        !spawn_closure
+            .capsules
+            .iter()
+            .any(|(capsule, at)| capsule == name && at == version)
+    };
+    let n_compile = artifact_refs
+        .iter()
+        .filter(|(name, version)| compiled(name, version))
+        .count();
     let sources = Sources::load_global()?;
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let manifest_files = collect_manifest_files(&runtime_manifest, manifest_dir)?;
@@ -2985,6 +3473,13 @@ pub(crate) fn run_deploy(
         &pending_style,
         format!("{} ↑ mur binary", style("·").dim()),
     );
+    let roost_upload_pb = spawning.then(|| {
+        add_pending(
+            &multi,
+            &pending_style,
+            format!("{} ↑ mur-roost", style("·").dim()),
+        )
+    });
     let files_pb = add_pending(
         &multi,
         &pending_style,
@@ -3003,22 +3498,29 @@ pub(crate) fn run_deploy(
     };
 
     // ─ Compile on the target ─────────────────────────────────────────────────
-    let compile_pb: Option<ProgressBar> = if !no_precompile && n_arts > 0 {
+    let compile_pb: Option<ProgressBar> = if !no_precompile && n_compile > 0 {
         Some(add_pending(
             &multi,
             &pending_style,
             format!(
                 "{} ⚙ compile {} artifact{}",
                 style("·").dim(),
-                n_arts,
-                s(n_arts)
+                n_compile,
+                s(n_compile)
             ),
         ))
     } else {
         None
     };
 
-    // ─ Start capsule ─────────────────────────────────────────────────────────
+    // ─ Start mur-roost, then the capsule ─────────────────────────────────────
+    let roost_start_pb = spawning.then(|| {
+        add_pending(
+            &multi,
+            &pending_style,
+            format!("{} → start mur-roost", style("·").dim()),
+        )
+    });
     let start_pb = add_pending(
         &multi,
         &pending_style,
@@ -3190,6 +3692,19 @@ pub(crate) fn run_deploy(
             )
         })?;
 
+    // ── 2.2. mur-roost, for a capsule that spawns ─────────────────────────────
+    let local_roost_binary = if spawning {
+        Some(resolve_roost_binary(
+            roost_binary_arg,
+            mur_binary_arg,
+            mur_version,
+            target_platform,
+            &home,
+        )?)
+    } else {
+        None
+    };
+
     // ── 2.9. --replace: tear down what this machine deployed on the host ──────
     // After every local step that can fail, so a deploy that would fail anyway leaves the old
     // deployment running; before the first upload, so a failed teardown uploads nothing.
@@ -3292,6 +3807,8 @@ pub(crate) fn run_deploy(
         port: None,
         started: false,
         stopped: false,
+        roost_unit: spawning.then(|| deploy_roost_unit_name(&deployment_id)),
+        roost_started: false,
         armed: false,
     };
     let mut staging_guard = RemoteStagingGuard {
@@ -3397,6 +3914,33 @@ pub(crate) fn run_deploy(
             }
         }
         stop_if_interrupted()?;
+
+        // ── 4.1. Upload mur-roost, for a capsule that spawns ──────────────────────
+        // Never skipped as unchanged: each deployment runs its own copy.
+        if let (Some(roost), Some(pb)) = (&local_roost_binary, &roost_upload_pb) {
+            activate_step(pb, &spinner_style, "↑ mur-roost  uploading...");
+            let size = std::fs::metadata(roost).map(|m| m.len()).unwrap_or(0);
+            match target.upload(roost, &format!("{remote_staging}/{ROOST_FILE}"), false) {
+                Ok(()) => finish_step(
+                    pb,
+                    &done_style,
+                    format!(
+                        "{} ↑ mur-roost  {}",
+                        style("✓").green().bold(),
+                        format_bytes(size)
+                    ),
+                ),
+                Err(error) => {
+                    abandon_step(
+                        pb,
+                        &done_style,
+                        format!("{} ↑ mur-roost  failed", style("✗").red().bold()),
+                    );
+                    return Err(error);
+                }
+            }
+            stop_if_interrupted()?;
+        }
 
         // ── 5. Upload the capsule's files ─────────────────────────────────────────
         // Assembled here as `deploy/`: the manifest, the files it references and the `.env`, which is
@@ -3536,6 +4080,7 @@ pub(crate) fn run_deploy(
             } else {
                 PlacedBinary::Staged
             },
+            spawning,
         ))?;
         staging_guard.remove()?;
         stop_if_interrupted()?;
@@ -3548,9 +4093,13 @@ pub(crate) fn run_deploy(
             activate_step(
                 pb,
                 &spinner_style,
-                format!("⚙ compile {} artifact{}", n_arts, s(n_arts)),
+                format!("⚙ compile {} artifact{}", n_compile, s(n_compile)),
             );
-            let remote_zips: Vec<String> = staged.iter().map(remote_payload_path).collect();
+            let remote_zips: Vec<String> = staged
+                .iter()
+                .filter(|artifact| compiled(&artifact.name, &artifact.version))
+                .map(remote_payload_path)
+                .collect();
             let command = build_precompile_command(&remote_deploy_dir, &remote_zips);
             let compile_start = Instant::now();
             let (report, stderr) = match target.exec_output(&command) {
@@ -3586,8 +4135,8 @@ pub(crate) fn run_deploy(
                         &done_style,
                         format!(
                             "{mark} ⚙ compile {} artifact{}  {} compiled · {} stored · {} not wasm · {failed} failed  {elapsed:.1}s",
-                            n_arts,
-                            s(n_arts),
+                            n_compile,
+                            s(n_compile),
                             count(Precompiled::Compiled),
                             count(Precompiled::AlreadyStored),
                             count(Precompiled::NotWasm),
@@ -3694,12 +4243,126 @@ pub(crate) fn run_deploy(
             accepted
         };
         stop_if_interrupted()?;
+
+        // ── 8.1. mur-roost, for a capsule that spawns ─────────────────────────────
+        // It answers before the capsule starts, since the capsule registers with it at once.
+        let roost_unit = deploy_roost_unit_name(&deployment_id);
+        let roost_capsule = format!("{}/{}", murmur_artifact::LOCAL_SCOPE, runtime_manifest.name);
+        let roost_port = match &roost_start_pb {
+            None => None,
+            Some(pb) => {
+                activate_step(pb, &spinner_style, "→ starting mur-roost...");
+                let picked = target.exec(&build_roost_port_pick())?;
+                let Some(port) = read_roost_port_pick(&picked) else {
+                    abandon_step(
+                        pb,
+                        &done_style,
+                        format!("{} → mur-roost  not started", style("✗").red().bold()),
+                    );
+                    return Err(CliError::new(
+                        E_DEPLOY_003,
+                        format!(
+                            "no port in {}-{} on 127.0.0.1 of {host} is free for mur-roost, the \
+                             daemon the capsule spawns through; the target printed: {}; nothing \
+                             was started",
+                            ROOST_PORTS.start(),
+                            ROOST_PORTS.end(),
+                            one_line(&picked)
+                        ),
+                    ));
+                };
+                // Both units are stopped, and mur-roost's stderr read, before the cleanup removes
+                // the directory.
+                let roost_not_up = |cleanup: &mut HostCleanup<'_>, what: String| -> CliError {
+                    cleanup.stop_unit();
+                    let tail = target
+                        .exec_output(&build_log_tail(&remote_deploy_dir, ROOST_STDERR))
+                        .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
+                        .unwrap_or_default();
+                    abandon_step(
+                        pb,
+                        &done_style,
+                        format!("{} → mur-roost  not up", style("✗").red().bold()),
+                    );
+                    CliError::new(
+                        E_DEPLOY_007,
+                        tail_message(&what, "mur-roost", ROOST_STDERR, &tail, &remote_deploy_dir),
+                    )
+                };
+                // Set before the unit file is written: from here on, the cleanup names the unit.
+                cleanup.roost_started = true;
+                let first_roost_unit = build_roost_unit(
+                    &deployment_id,
+                    &remote_deploy_dir,
+                    &remote_state_dir,
+                    &roost_capsule,
+                    port,
+                    false,
+                );
+                if let Err(error) =
+                    target.exec_to_completion(&build_start_command(&roost_unit, &first_roost_unit))
+                {
+                    return Err(roost_not_up(
+                        &mut cleanup,
+                        format!(
+                            "mur-roost, the daemon the capsule spawns through, did not start: {}",
+                            error.message.trim_end()
+                        ),
+                    ));
+                }
+                stop_if_interrupted()?;
+                let readiness = read_roost_readiness(
+                    &target
+                        .exec_output(&build_roost_readiness(port, &roost_unit))
+                        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                        .unwrap_or_default(),
+                );
+                stop_if_interrupted()?;
+                match readiness {
+                    RoostReadiness::Ready => {}
+                    RoostReadiness::Exited => {
+                        return Err(roost_not_up(
+                            &mut cleanup,
+                            format!(
+                                "mur-roost, the daemon the capsule spawns through, exited before \
+                                 it answered on 127.0.0.1:{port}; the capsule was not started"
+                            ),
+                        ))
+                    }
+                    RoostReadiness::Timeout => {
+                        return Err(roost_not_up(
+                            &mut cleanup,
+                            format!(
+                                "mur-roost, the daemon the capsule spawns through, is running but \
+                                 did not answer GET /health on 127.0.0.1:{port} within {} s; the \
+                                 capsule was not started",
+                                ROOST_READY_TIMEOUT.as_secs()
+                            ),
+                        ))
+                    }
+                }
+                finish_step(
+                    pb,
+                    &done_style,
+                    format!(
+                        "{} → mur-roost  started · 127.0.0.1:{port}",
+                        style("✓").green().bold()
+                    ),
+                );
+                Some(port)
+            }
+        };
+
         let mut capsule_command = CapsuleCommand {
             remote_deploy_dir: &remote_deploy_dir,
             remote_manifest: &remote_manifest,
             accepts_contained_launch,
             door_key_file: keeps_door_key.then_some(door_key.as_str()),
             port: port_arg,
+            roost: roost_port.map(|port| RoostBinding {
+                unit: &roost_unit,
+                port,
+            }),
         };
         let start_command =
             build_start_command(&unit, &build_first_unit(&deployment_id, &capsule_command));
@@ -3902,6 +4565,28 @@ pub(crate) fn run_deploy(
         // pinned when the OS assigned it, and is enabled for boot. The running capsule carries on.
         if pins_port {
             capsule_command.port = Some(port);
+        }
+        // mur-roost first: the capsule's final unit binds to a unit that is enabled for boot too.
+        if let Some(roost_port) = roost_port {
+            let final_roost_unit = build_roost_unit(
+                &deployment_id,
+                &remote_deploy_dir,
+                &remote_state_dir,
+                &roost_capsule,
+                roost_port,
+                true,
+            );
+            if let Err(error) =
+                target.exec_to_completion(&build_durable_command(&roost_unit, &final_roost_unit))
+            {
+                abandon_step(
+                    &start_pb,
+                    &done_style,
+                    format!("{} → mur-roost  not enabled", style("✗").red().bold()),
+                );
+                return Err(error);
+            }
+            stop_if_interrupted()?;
         }
         let durable = build_durable_command(
             &unit,
@@ -4213,6 +4898,7 @@ mod tests {
             accepts_contained_launch: contained,
             door_key_file,
             port,
+            roost: None,
         }
     }
 
@@ -4302,10 +4988,101 @@ mod tests {
             build_exec_start(&command(false, None, Some(1))),
             format!("{exec} --port 1")
         );
+
+        // A capsule that spawns: bound to its mur-roost, which it is told the address of after
+        // the `.env` is sourced. The roost unit's first and final forms, port fixed in both.
+        let roost = RoostBinding {
+            unit: "mur-dep_0193ab-roost.service",
+            port: 7701,
+        };
+        let spawning = |port| CapsuleCommand {
+            roost: Some(roost),
+            ..command(true, None, port)
+        };
+        let binding = "BindsTo=mur-dep_0193ab-roost.service\nAfter=mur-dep_0193ab-roost.service\n";
+        let roost_exec = "[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && \
+                          set +a; MURMUR_ROOST_URL=http://127.0.0.1:7701 \
+                          exec /usr/local/bin/mur run --manifest /root/mur-abc123/murmur.yaml \
+                          --workdir /root/mur-abc123 --json --contained-launch";
+        assert_eq!(build_exec_start(&spawning(None)), roost_exec);
+        let spawning_first = build_first_unit(ID, &spawning(None));
+        assert_eq!(
+            spawning_first,
+            format!(
+                "[Unit]\nDescription=mur deploy capsule dep_0193ab\n{binding}\n[Service]\n\
+                 Type=exec\nDelegate=yes\nLimitNOFILE=65536\nWorkingDirectory=/root/mur-abc123\n\
+                 Environment=HOME=/root\n\
+                 StandardOutput=append:/root/mur-abc123/capsule.stdout\n\
+                 StandardError=append:/root/mur-abc123/capsule.stderr\n\
+                 ExecStart=/bin/sh -c '{roost_exec}'\n"
+            )
+        );
+        let spawning_final = build_final_unit(ID, &spawning(Some(41873)), STATE, 41873);
+        assert!(
+            spawning_final.starts_with(&format!(
+                "[Unit]\nDescription=mur deploy capsule dep_0193ab\n{binding}\
+                 After=network-online.target\n"
+            )),
+            "{spawning_final}"
+        );
+        assert!(
+            spawning_final.contains(&format!(
+                "ExecStart=/bin/sh -c '{roost_exec} --port 41873'\n"
+            )),
+            "{spawning_final}"
+        );
+        let roost_first = build_roost_unit(
+            ID,
+            "/root/mur-abc123",
+            STATE,
+            "local/deployed-capsule",
+            7701,
+            false,
+        );
+        let roost_service = "\n[Service]\nType=exec\nWorkingDirectory=/root/mur-abc123\n\
+                             Environment=HOME=/root\n\
+                             StandardOutput=append:/root/mur-abc123/roost.stdout\n\
+                             StandardError=append:/root/mur-abc123/roost.stderr\n";
+        let roost_start = "ExecStart=/root/mur-abc123-state/mur-roost --port 7701 \
+                           --registry-path /root/.murmur/artifacts \
+                           --spawn-allow local/deployed-capsule\n";
+        assert_eq!(
+            roost_first,
+            format!(
+                "[Unit]\nDescription=mur deploy mur-roost dep_0193ab\n{roost_service}{roost_start}"
+            )
+        );
+        let roost_final = build_roost_unit(
+            ID,
+            "/root/mur-abc123",
+            STATE,
+            "local/deployed-capsule",
+            7701,
+            true,
+        );
+        assert_eq!(
+            roost_final,
+            format!(
+                "[Unit]\nDescription=mur deploy mur-roost dep_0193ab\n\
+                 After=network-online.target\nWants=network-online.target\n\
+                 StartLimitIntervalSec=300\nStartLimitBurst=5\n{roost_service}\
+                 Restart=on-failure\nRestartSec=2\n{roost_start}\
+                 \n[Install]\nWantedBy=multi-user.target\n"
+            )
+        );
+        assert_eq!(
+            deploy_roost_unit_name("dep_0193ab"),
+            "mur-dep_0193ab-roost.service"
+        );
+
         let units = [
             first.clone(),
             final_unit.clone(),
             build_first_unit(ID, &command(false, None, Some(65535))),
+            spawning_first,
+            spawning_final,
+            roost_first,
+            roost_final,
         ];
         for unit in &units {
             assert!(!unit.contains('%'), "{unit}");
@@ -4430,6 +5207,49 @@ mod tests {
             build_stderr_tail("/root/mur-abc123"),
             "tail -n 20 /root/mur-abc123/capsule.stderr 2>/dev/null; true"
         );
+        assert_eq!(
+            build_log_tail("/root/mur-abc123", ROOST_STDERR),
+            "tail -n 20 /root/mur-abc123/roost.stderr 2>/dev/null; true"
+        );
+
+        // A capsule that spawns: its mur-roost's port, then whether the daemon answers.
+        assert_eq!(
+            build_roost_port_pick(),
+            "for p in $(seq 7700 7799 | shuf); do \
+             timeout 1 bash -c \"exec 3<>/dev/tcp/127.0.0.1/$p\" 2>/dev/null; \
+             [ $? = 1 ] && { echo \"port $p\"; exit 0; }; done; echo none"
+        );
+        for (stdout, read) in [
+            ("motd\nport 7701\n", Some(7701)),
+            ("port 7799\n", Some(7799)),
+            ("none\n", None),
+            ("port 7800\n", None),
+            ("port 80\n", None),
+            ("port seven\n", None),
+            ("", None),
+        ] {
+            assert_eq!(read_roost_port_pick(stdout), read, "{stdout:?}");
+        }
+        assert_eq!(
+            build_roost_readiness(7701, "mur-dep_0193ab-roost.service"),
+            "end=$(( $(date +%s) + 15 )); while :; do \
+             timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/7701 && \
+             printf \"GET /health HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\" >&3 && \
+             head -n 1 <&3' 2>/dev/null | grep -q '^HTTP/1\\.[01] 200' && \
+             systemctl is-active --quiet mur-dep_0193ab-roost.service && { echo ready; exit 0; }; \
+             systemctl is-active --quiet mur-dep_0193ab-roost.service || { echo exited; exit 0; }; \
+             [ $(date +%s) -ge $end ] && { echo timeout; exit 0; }; \
+             sleep 0.2; done"
+        );
+        for (stdout, read) in [
+            ("motd\nready\n", RoostReadiness::Ready),
+            ("exited\n", RoostReadiness::Exited),
+            ("timeout\n", RoostReadiness::Timeout),
+            ("Connection closed\n", RoostReadiness::Exited),
+            ("", RoostReadiness::Exited),
+        ] {
+            assert_eq!(read_roost_readiness(stdout), read, "{stdout:?}");
+        }
     }
 
     #[test]
@@ -4521,6 +5341,7 @@ mod tests {
                     accepts_contained_launch: accepted,
                     door_key_file: None,
                     port: None,
+                    roost: None,
                 },
             );
             assert_eq!(unit.contains("--contained-launch"), accepted, "{unit}");
@@ -5608,7 +6429,8 @@ mod tests {
                 "/root/mur-abc123",
                 "/root/mur-abc123-state",
                 "dep_0193ab00000000000000000000abc123",
-                PlacedBinary::Staged
+                PlacedBinary::Staged,
+                false,
             ),
             "set -e; mkdir -p -m 0700 /root/.murmur-deploy /root/.murmur-deploy/host \
              /root/.murmur-deploy/dep_0193ab00000000000000000000abc123; \
@@ -5627,6 +6449,29 @@ mod tests {
              mkdir -p /root/.murmur/artifacts; \
              cp -R /home/ubuntu/.mur-deploy-Ab3dE6gH9j/artifacts/. /root/.murmur/artifacts/; fi"
         );
+        // A capsule that spawns: the same, then mur-roost into the state directory.
+        let staged = build_place_command(
+            "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
+            "/root/mur-abc123",
+            "/root/mur-abc123-state",
+            "dep_0193ab00000000000000000000abc123",
+            PlacedBinary::Staged,
+            false,
+        );
+        assert_eq!(
+            build_place_command(
+                "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
+                "/root/mur-abc123",
+                "/root/mur-abc123-state",
+                "dep_0193ab00000000000000000000abc123",
+                PlacedBinary::Staged,
+                true,
+            ),
+            format!(
+                "{staged}; cp /home/ubuntu/.mur-deploy-Ab3dE6gH9j/mur-roost \
+                 /root/mur-abc123-state/mur-roost; chmod 0755 /root/mur-abc123-state/mur-roost"
+            )
+        );
         let sha = "0123456789abcdef".repeat(4);
         assert_eq!(
             build_place_command(
@@ -5634,7 +6479,8 @@ mod tests {
                 "/root/mur-abc123",
                 "/root/mur-abc123-state",
                 "dep_0193ab00000000000000000000abc123",
-                PlacedBinary::Kept { sha256: &sha }
+                PlacedBinary::Kept { sha256: &sha },
+                false,
             ),
             format!(
                 "set -e; mkdir -p -m 0700 /root/.murmur-deploy /root/.murmur-deploy/host \
@@ -5676,6 +6522,7 @@ mod tests {
                 host.path().join("state").to_str().unwrap(),
                 "dep_0193ab00000000000000000000abc123",
                 PlacedBinary::Kept { sha256: &checked },
+                false,
             )
             .replace(REMOTE_MUR, mur.to_str().unwrap())
             // The ledger and the global store, which share this prefix.

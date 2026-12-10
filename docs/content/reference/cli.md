@@ -3384,7 +3384,7 @@ Upload the `mur` binary and capsule files to an existing VM via SSH, start the c
 ```bash
 mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
                [--manifest <path>] [--workdir <path>] [--mur-binary <path>]
-               [--env KEY=VALUE] [--env-file <path>] [--deploy-platform <platform>]
+               [--roost-binary <path>] [--env KEY=VALUE] [--env-file <path>] [--deploy-platform <platform>]
                [--no-precompile] [--port <n>] [--json] [--replace] [--allow-exit]
                [--reach-check <command>]
 ```
@@ -3397,6 +3397,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--manifest` | `./murmur.yaml` | Path to the capsule manifest to deploy |
 | `--workdir` | — | Local directory to upload as the capsule's working directory |
 | `--mur-binary` | — | Path to a `mur` binary for `--deploy-platform` to upload. When omitted, the release named by [`deploy.mur_version`](manifest.md#field-deploy) in the manifest (or the running `mur` version) is downloaded from GitHub and cached at `~/.murmur/bin/mur-{version}-{platform}` |
+| `--roost-binary` | `mur-roost` beside `--mur-binary`; without `--mur-binary`, the same release's `mur-roost`, cached at `~/.murmur/bin/mur-roost-{version}-{platform}` | Path to a `mur-roost` binary for `--deploy-platform`, uploaded only for a capsule that declares [`capabilities.spawn.allow`](manifest.md#field-capabilities); ignored for any other capsule. See [A capsule that spawns](#deploy-spawn) |
 | `--env` | — | Environment variable in `KEY=VALUE` format; repeat for multiple vars |
 | `--env-file` | — | Path to a `.env` file of `KEY=VALUE` lines, `#` comments ignored. Takes precedence over the `.env` beside the manifest, which is loaded when neither `--env` nor `--env-file` is given |
 | `--deploy-platform` | `linux-x86_64` | Platform of the VM; picks the `mur` binary uploaded to it |
@@ -3466,21 +3467,21 @@ for people.
 **Deployment flow:**
 
 1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. The match is on the literal `--host` string, so a hostname and its IP address are different hosts here. Then check the manifest's [`lifecycle`](manifest.md#idle-timeout): when it ends the capsule on its own — every combination but `task_acceptance: queue` with `after_task: sleep` — print [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) on stderr, unless `--allow-exit` is given; the deploy continues
-2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. With `--replace`, then tear down each deployment on the host as [`mur destroy`](#mur-destroy) does, without its shared step, printing the same lines (on stderr under `--json`); a step that fails, a records copy included, stops the deploy with `E-DEPLOY-013` before anything is uploaded
+2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. For a capsule that declares `capabilities.spawn.allow`, also resolve what [A capsule that spawns](#deploy-spawn) adds, from the global store, and the `mur-roost` binary; a missing piece is refused before anything is sent. With `--replace`, then tear down each deployment on the host as [`mur destroy`](#mur-destroy) does, without its shared step, printing the same lines (on stderr under `--json`); a step that fails, a records copy included, stops the deploy with `E-DEPLOY-013` before anything is uploaded
 3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
 5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemctl` is on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
-6. Upload the `mur` binary, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by a deploy that was killed more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source. The binary is uploaded only when `/usr/local/bin/mur` on the VM is not already the same file. It counts as the same file when it is:
+6. Upload the `mur` binary, `mur-roost` for a capsule that spawns, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by a deploy that was killed more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source. The binary is uploaded only when `/usr/local/bin/mur` on the VM is not already the same file. It counts as the same file when it is:
 
     - a regular file, not a symlink
     - owned by root, mode `755`
     - of the same SHA-256 as the binary this deploy uses: `--mur-binary`, or the [downloaded release](#deploy-mur-binary)
 
     A deploy that keeps it says so: on a terminal its progress line reads `↑ mur binary  unchanged, not uploaded`; otherwise one stderr line names the host, `/usr/local/bin/mur` and the first 12 hex characters of the SHA-256. A VM without `sha256sum`, or a check that fails, gets the upload. To force an upload, change or remove `/usr/local/bin/mur` on the VM
-7. Install the upload as root: the binary at `/usr/local/bin/mur` when it was uploaded, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. Create the deployment's [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, mode `700`. First, before anything is created, deploy notes in the [host ledger](#deploy-host-ledger) what it is about to create. A kept binary is then checked against its SHA-256 once more; when it changed since step 6, the deploy fails with `E-DEPLOY-003` and nothing is placed
+7. Install the upload as root: the binary at `/usr/local/bin/mur` when it was uploaded, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. Create the deployment's [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, mode `700`, and place `mur-roost` in it, mode `755`, for a capsule that spawns. First, before anything is created, deploy notes in the [host ledger](#deploy-host-ledger) what it is about to create. A kept binary is then checked against its SHA-256 once more; when it changed since step 6, the deploy fails with `E-DEPLOY-003` and nothing is placed
 8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any; they travel as a file, never on a command line
-9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
-10. Ask the VM's `mur` whether `mur run` takes the flags the capsule's service needs (`mur run <flag> --help`), then write the service's first unit file and start it, as [The capsule's service](#deploy-service) describes:
+9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact but the capsules of a [capsule that spawns](#deploy-spawn), with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
+10. Ask the VM's `mur` whether `mur run` takes the flags the capsule's service needs (`mur run <flag> --help`), then write the service's first unit file and start it, as [The capsule's service](#deploy-service) describes. For a capsule that spawns, its `mur-roost` service is started first and must answer, as [A capsule that spawns](#deploy-spawn) describes:
 
     | Flag | Asked when | A `mur` that does not take it |
     |---|---|---|
@@ -3504,7 +3505,7 @@ for people.
     | `ufw` | `ufw allow <port>/tcp`, only when `ufw status` says `Status: active`; a rule ufw reports as existing is left as it is. Skipped without a word when `ufw` is not installed or not active. A rule this deploy added is noted in the host ledger | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004); the deploy continues |
 
     `E-DEPLOY-010` names the step, quotes its error, and gives the command to run on the VM to see why
-13. Rewrite the unit file into its final form, reload the system manager and `systemctl enable` the unit, so the capsule is restarted after a crash and started at boot. When the OS assigned the port, the final `ExecStart` passes it as `--port <port>`, so every later start binds the same one. The running capsule is not restarted. A command that fails stops the deploy with `E-DEPLOY-003`, as in [A failed or interrupted deploy](#deploy-failure)
+13. Rewrite the unit file into its final form (for a capsule that spawns, the `mur-roost` unit file first), reload the system manager and `systemctl enable` the unit, so the capsule is restarted after a crash and started at boot. When the OS assigned the port, the final `ExecStart` passes it as `--port <port>`, so every later start binds the same one. The running capsule is not restarted. A command that fails stops the deploy with `E-DEPLOY-003`, as in [A failed or interrupted deploy](#deploy-failure)
 14. Check that the capsule answers at `http://<host>:<port>`, the URL the deploy prints, from outside the VM:
 
     | Check | Passes when |
@@ -3597,6 +3598,32 @@ A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to t
 | The capsule runs, but printed no startup line within 120 s, or an unusable one | `E-DEPLOY-004` |
 | The command that starts the unit failed, which it can for a capsule that exits at once | `E-DEPLOY-003` |
 
+### A capsule that spawns { #deploy-spawn }
+
+A capsule that declares [`capabilities.spawn.allow`](manifest.md#field-capabilities) registers with a `mur-roost` daemon, which resolves the capsule and every capsule it delegates to from the VM's global store. Such a deployment gets three things more; a capsule that spawns nothing gets none of them.
+
+**In the VM's store.** With the declared artifacts, deploy uploads these, read from this machine's global store `~/.murmur/artifacts`:
+
+| Artifact | Missing |
+|---|---|
+| The capsule itself, `local/<name>@<version>` from the manifest | `E-REG-001`: build it with `mur build`, then `mur install -g <zip>` |
+| Every capsule named in its `spawn.allow`, then in each one's own `spawn.allow`, at every installed version | `E-REG-001`, naming the capsule and the one whose `spawn.allow` names it |
+| The `artifacts:` of each of those capsules | `E-REG-001` |
+
+**`mur-roost`, a service of its own**, `mur-<deployment ID>-roost.service`, from `/etc/systemd/system/mur-<deployment ID>-roost.service`. Before step 10 starts the capsule, deploy picks a port of `7700`–`7799` at random among those that refuse a connection on `127.0.0.1` (none free: `E-DEPLOY-003`), starts the service, and waits up to 15 s for `GET /health` to answer `200` while the service is running. A daemon that exits or does not answer fails the deploy with `E-DEPLOY-007`, quoting up to the last 20 lines of `/root/mur-<id>/roost.stderr`, and the capsule is not started.
+
+| Property | Value |
+|---|---|
+| `Type`, `WorkingDirectory`, `Environment=HOME` | `exec`, `/root/mur-<id>`, `/root` |
+| `StandardOutput`, `StandardError` | `append:/root/mur-<id>/roost.stdout`, `append:/root/mur-<id>/roost.stderr` |
+| `ExecStart` | `/root/mur-<id>-state/mur-roost --port <n> --registry-path /root/.murmur/artifacts --spawn-allow local/<name>` |
+
+Step 13 adds the boot, start-limit and restart settings of the capsule's final unit file, without the markers. The port stays the same in both unit files.
+
+**The capsule's unit** gains `BindsTo=` and `After=` naming the `mur-roost` service, so the capsule starts after it, at boot too, and stops whenever it stops: a restarted daemon has revoked every credential it issued. Its `ExecStart` sets `MURMUR_ROOST_URL=http://127.0.0.1:<n>` after the `.env` is exported, so no `.env` entry can change it.
+
+On a terminal, the progress gains `↑ mur-roost` and `→ mur-roost  started · 127.0.0.1:<n>`.
+
 ### A failed or interrupted deploy { #deploy-failure }
 
 From step 6 on, a deploy that fails, or is interrupted by `SIGINT` (Ctrl-C), `SIGTERM` or `SIGHUP`, removes what it put on the VM before it exits, and writes no record. The error keeps the failure's own code, or is `E-DEPLOY-014` for an interrupt, and ends with one line per thing removed or left:
@@ -3656,12 +3683,13 @@ mur deploy run \
 
 | Code | Meaning |
 |---|---|
-| `E-IO-001` | `--manifest`, `--workdir`, or `--mur-binary` path not found |
+| `E-IO-001` | `--manifest`, `--workdir`, `--mur-binary` or `--roost-binary` path not found |
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` |
 | `E-DEPLOY-003` | SSH connection or remote command failed |
 | `E-DEPLOY-004` | The capsule printed no usable startup line within 120 s; its unit was stopped and its files removed |
-| `E-DEPLOY-006` | There is no `mur` binary to upload: it could not be downloaded from GitHub. See [Getting the `mur` binary](#deploy-mur-binary) |
-| `E-DEPLOY-007` | The capsule was not up after its start: it exited before its startup line, exited during the 5 s settle time, or its door did not answer; its unit was stopped and its files removed |
+| `E-DEPLOY-006` | There is no `mur` or `mur-roost` binary to upload: it could not be downloaded from GitHub, or no `mur-roost` lies beside `--mur-binary`. See [Getting the `mur` binary](#deploy-mur-binary) |
+| `E-DEPLOY-007` | The capsule was not up after its start: it exited before its startup line, exited during the 5 s settle time, or its door did not answer; or the `mur-roost` of a capsule that spawns did not answer within 15 s. Its units were stopped and its files removed |
+| `E-REG-001` | An artifact is in no store; for a capsule that spawns, also the capsule itself, or a capsule its `spawn.allow` names, missing from the global store. Nothing was sent |
 | `E-DEPLOY-008` | The VM has no systemd system manager; nothing was uploaded |
 | `E-DEPLOY-009` | The login user is neither root nor allowed passwordless `sudo`; nothing was uploaded |
 | `E-DEPLOY-010` | Opening the port failed at `route_localnet` or `iptables`; its unit was stopped, its files removed and nothing was recorded |
@@ -3682,7 +3710,7 @@ mur deploy run \
 
 ### Getting the `mur` binary { #deploy-mur-binary }
 
-Without `--mur-binary` and without a cached copy, `E-DEPLOY-006` says which of these happened:
+Without `--mur-binary` and without a cached copy, `E-DEPLOY-006` says which of these happened. A capsule that spawns also needs `mur-roost`, from `--roost-binary`, else beside `--mur-binary`, else as the release asset `mur-roost-{version}-{platform}` of the same release, cached at `~/.murmur/bin/mur-roost-{version}-{platform}`. Getting it fails with `E-DEPLOY-006` for the same causes, and when `--mur-binary` is given with no `mur-roost` beside it; each fix then names `--roost-binary` in place of `--mur-binary`. `cargo build -p mur-roost` puts a dev build beside a dev `mur`.
 
 | Cause | Fix |
 |---|---|
@@ -3759,6 +3787,7 @@ as root: stop, copy, remove. Nothing is deleted before the copy has landed.
 | Step | Command | On the host |
 |---|---|---|
 | Service | stop | Stop `mur-<deployment ID>.service` when it is running, which ends every capsule process; then, when `/etc/systemd/system/mur-<deployment ID>.service` exists, `systemctl disable` it, remove the file and reload the system manager, so nothing starts it at the next boot. When this step fails, the copy is skipped and the sessions, records and shared steps change nothing |
+| `mur-roost` | stop | The same for `mur-<deployment ID>-roost.service`, the [`mur-roost`](#deploy-spawn) of a capsule that spawns, and its unit file. A deployment without one finds nothing here and prints nothing. Its binary and logs go with the files step |
 | Copy | copy | Copy the deployment's session records group, `/root/.murmur/records/root/mur-<id>/`, without each session's `home/` and `tmp/`, and the host's `record-seal.pub` to `~/.murmur/records/deployments/<deployment ID>/` on this machine. Skipped with `--discard-records`. The state directory and its door key are never copied |
 | Port forwarding | remove | Delete every copy of the DNAT rule deploy added for the port in `URL` (at most 16) |
 | `ufw` | remove | `ufw delete allow <port>/tcp`, when the ledger says this deployment added the rule. A deployment with no ledger entry (deployed by an older `mur`) has the rule deleted whenever `ufw` is installed |
@@ -3780,6 +3809,8 @@ nothing to do, such as an inactive `ufw`, prints nothing. The service line is on
 | `stopped mur-<deployment ID>.service on <host>` | Was running; stopped, and its unit file removed |
 | `removed the stopped service mur-<deployment ID>.service on <host>` | Was not running (it ended, or crash-looped to a stop); its unit file removed |
 | `mur-<deployment ID>.service was not running on <host>` | Neither ran nor had a unit file |
+
+For a capsule that spawns, the `mur-roost` line follows it: `stopped mur-<deployment ID>-roost.service on <host> (the deployment's mur-roost)`, or `removed the stopped service mur-<deployment ID>-roost.service on <host> (the deployment's mur-roost)`. A deployment with no `mur-roost` prints none.
 
 When every step changed its thing or found it gone, it removes the record, then the deployment's
 key and staging directories under `~/.murmur/`, and exits `0`. When a step could not check or

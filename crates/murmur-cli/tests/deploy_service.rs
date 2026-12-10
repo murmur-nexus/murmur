@@ -109,6 +109,36 @@ fn a_deployed_capsule_runs_in_its_own_service_and_stops_with_it() {
     assert_eq!(target.unit_property(&unit, "Delegate"), "yes");
     assert_eq!(target.unit_property(&unit, "Restart"), "on-failure");
     assert_eq!(target.unit_enabled_state(&unit), "enabled-runtime");
+    // A capsule that spawns nothing gets no mur-roost, and its store holds what the manifest
+    // names, nothing more.
+    let uploads = target.scp_destinations();
+    assert!(
+        uploads.iter().all(|path| !path.contains("mur-roost")),
+        "{uploads:?}"
+    );
+    let store = target.root().join(".murmur/artifacts");
+    let mut stored = Vec::new();
+    for scope in fs::read_dir(&store).unwrap().flatten() {
+        for name in fs::read_dir(scope.path()).unwrap().flatten() {
+            for version in fs::read_dir(name.path()).unwrap().flatten() {
+                stored.push(format!(
+                    "{}/{}@{}",
+                    scope.file_name().to_string_lossy(),
+                    name.file_name().to_string_lossy(),
+                    version.file_name().to_string_lossy()
+                ));
+            }
+        }
+    }
+    stored.sort();
+    assert_eq!(
+        stored,
+        [
+            "local/echo-skill@0.1.0",
+            "local/echo-tool@0.1.0",
+            "local/murmur-driver-anthropic@0.1.0"
+        ]
+    );
     for command in target.commands() {
         for word in ["nohup", "--user", "--scope"] {
             assert!(!command.contains(word), "{word} in {command}");
