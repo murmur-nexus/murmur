@@ -1738,9 +1738,14 @@ fn fix_parent(parent_path: &str) -> String {
 
 /// The fix for a system unit whose cgroup is not delegated, for the cgroup2 hierarchy at `mount`:
 /// a new transient unit with `Delegate=yes`.
+///
+/// Every `$` in the `sh -c` body must be doubled. `systemd-run` without `--scope` puts the command
+/// in the service's `ExecStart`, where systemd turns `$$` into `$` and `${NAME}` into the unit's
+/// value of `NAME`, so a single `$$` reaches `sh` as `$` instead of its pid. The `$` signs before
+/// the body stay single: the operator's shell expands them before `systemd-run` sees the line.
 #[cfg(target_os = "linux")]
 fn fix_system_unit(mount: &str) -> String {
-    let leaf = launcher_leaf_sh(mount, NAMED_CONTROLLERS);
+    let leaf = launcher_leaf_sh(mount, NAMED_CONTROLLERS).replace('$', "$$");
     format!(
         "run the launcher in a system unit with Delegate=yes as this user, moved into a leaf with \
          the controllers enabled for its children (see {URL_PARENT}):\n    sudo systemd-run \
@@ -2419,9 +2424,9 @@ mod tests {
              https://docs.murmur.nexus/reference/resource-limits/#delegated-parent):\n    sudo \
              systemd-run --uid=$(id -u) --gid=$(id -g) -p Delegate=yes -p LimitNOFILE=65536 \
              --wait --collect --pipe --setenv=HOME=$HOME --setenv=PATH=$PATH sh -c \
-             'U={mount}$(cut -d: -f3 /proc/self/cgroup); mkdir -p \"$U/launcher\" && echo $$ > \
-             \"$U/launcher/cgroup.procs\" && echo \"+memory +pids +cpu +io\" > \
-             \"$U/cgroup.subtree_control\" && exec \"$@\"' sh <launcher command>"
+             'U={mount}$$(cut -d: -f3 /proc/self/cgroup); mkdir -p \"$$U/launcher\" && echo $$$$ \
+             > \"$$U/launcher/cgroup.procs\" && echo \"+memory +pids +cpu +io\" > \
+             \"$$U/cgroup.subtree_control\" && exec \"$$@\"' sh <launcher command>"
         )
     }
 
@@ -2648,6 +2653,36 @@ mod tests {
                     .to_string(),
             ]
         );
+    }
+
+    /// After `systemd-run` in service mode turns each `$$` into `$`, the `sh -c` body of the
+    /// system-unit fix is the body the `--scope` burst command hands `sh`. Every run of `$` in the
+    /// printed body must be even, or part of it reaches `sh` undoubled.
+    #[test]
+    fn the_system_unit_fix_survives_systemd_runs_dollar_rewriting() {
+        fn sh_body(line: &str) -> &str {
+            let start = line.find("sh -c '").expect("an sh -c line") + "sh -c '".len();
+            let len = line[start..].find('\'').expect("a closing quote");
+            &line[start..start + len]
+        }
+        let fix = fix_system_unit("/sys/fs/cgroup");
+        let printed = sh_body(&fix);
+        let mut rewritten = String::new();
+        let mut rest = printed;
+        while let Some(at) = rest.find('$') {
+            rewritten.push_str(&rest[..at]);
+            let run = rest[at..].len() - rest[at..].trim_start_matches('$').len();
+            assert!(
+                run.is_multiple_of(2),
+                "a run of {run} `$` at byte {} of {printed:?}",
+                printed.len() - rest.len() + at
+            );
+            rewritten.push_str(&"$".repeat(run / 2));
+            rest = &rest[at + run..];
+        }
+        rewritten.push_str(rest);
+        let burst = burst_command_for("/sys/fs/cgroup", NAMED_CONTROLLERS);
+        assert_eq!(rewritten, sh_body(&burst));
     }
 
     /// A system unit's cause names what its own cgroup lacks and ends with the user-manager route:

@@ -1935,7 +1935,7 @@ the fix for the setup:
 
 | `<setup>` | `Fix:` when the host lines show no cause |
 |---|---|
-| `system unit (<name>)` | `Delegate=yes` on that unit: a drop-in for a named `.service` unit, a new `systemd-run -p Delegate=yes` unit for a transient `run-*` unit |
+| `system unit (<name>)` | `Delegate=yes` on that unit: a drop-in for a named `.service` unit, a new `systemd-run -p Delegate=yes` unit for a transient `run-*` unit, with every `$` in its `sh -c` body doubled because `systemd-run` turns `$$` into `$` |
 | `systemd user manager (user@<n>.service)` | ``the systemd user unit `mur` runs under needs `Delegate=yes` for memory, pids, cpu and io — see …`` |
 | Any other | `` `mur` needs a cgroup delegated to its uid with memory, pids, cpu and io: `Delegate=yes` on the systemd unit it runs in, or a session bus to a systemd user manager that delegates them — see … `` |
 
