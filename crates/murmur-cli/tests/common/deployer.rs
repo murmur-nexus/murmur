@@ -72,6 +72,18 @@ impl Deployer {
     /// [`Self::new`] with `extra` appended to the capsule's manifest: whole YAML lines, each
     /// ending in a newline, at the top level.
     pub fn with_manifest_lines(extra: &str) -> Self {
+        Self::build(extra, super::FIXTURE_DRIVER_MODELS, "")
+    }
+
+    /// [`Self::new`] with the driver's bundled `murmur.yaml` ending in `models_tail` (whole YAML
+    /// lines at the top level, such as a `models:` table) in place of the fixture's `models:`
+    /// table listing `test-model`. The capsule sets `inference.max_tokens: 4096`, so a table that
+    /// does not list `test-model` leaves it an output cap.
+    pub fn with_driver_models(models_tail: &str) -> Self {
+        Self::build("", models_tail, "  max_tokens: 4096\n")
+    }
+
+    fn build(extra: &str, models_tail: &str, inference_lines: &str) -> Self {
         let home = TempDir::new().unwrap();
         let project = TempDir::new().unwrap();
         let artifacts = TempDir::new().unwrap();
@@ -84,11 +96,12 @@ impl Deployer {
             .success();
 
         let zips = [
-            super::create_driver_artifact(
+            super::create_driver_artifact_with_auth(
                 artifacts.path(),
                 DRIVER,
                 VERSION,
                 &super::fixture_path("drivers/anthropic/driver/murmur-driver-anthropic.wasm"),
+                &format!("{}{models_tail}", super::FIXTURE_DRIVER_AUTH),
             ),
             super::create_tool_artifact(
                 artifacts.path(),
@@ -125,7 +138,7 @@ impl Deployer {
                  endpoint: {}\n      api_key: ${{GATEWAY_TEST_KEY}}\n  - name: {TOOL}\n    \
                  version: {VERSION}\n    runtime: tool\n  - name: {SKILL}\n    \
                  version: {VERSION}\n    runtime: skill\ninference:\n  transport: http\n  \
-                 model: test-model\n  driver:\n    artifact: {DRIVER}\n{extra}",
+                 model: test-model\n{inference_lines}  driver:\n    artifact: {DRIVER}\n{extra}",
                 upstream.endpoint
             ),
         )

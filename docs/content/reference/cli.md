@@ -1266,6 +1266,7 @@ For a `transport: http` capsule whose drivers are installed, a `Model limits:` b
 | `[mur doctor] warning[W-RUN-009]: …` on stderr | The text [`W-RUN-009`](diagnostics.md#w-run-009) prints at launch. Counted as a warning with a `Fix:` line naming `context.max_tokens`; the exit code stays `0` |
 | `✗ error[E-RUN-052]: …` | A choice with no output cap, or a driver with a malformed `models:` table. Adds a `Fix:` line and makes `mur doctor` exit `1` |
 | `✗ error[E-RUN-055]: …` | A choice, or the compaction call, left no input budget: [`E-RUN-055`](diagnostics.md#e-run-055). Adds a `Fix:` line and makes `mur doctor` exit `1` |
+| `✗ error[E-RUN-068]: …` | A choice's model, or `inference.compaction.model`, is one its driver does not serve: [`E-RUN-068`](diagnostics.md#e-run-068). Adds a `Fix:` line naming the field and makes `mur doctor` exit `1` |
 | `Model limits: not checked, driver <name> is not installed` | A choice's driver is missing; the checklist already names it |
 
 For a `transport: process` capsule, a `Process harness` block follows the model limits: whether the harness binary resolves, whether its version is one the process driver was tested against, and whether the driver reads it as logged in. See [Process harness](#doctor-process-harness).
@@ -1520,7 +1521,7 @@ lines: errors in print order, then warnings in print order. When `verdict` is `r
 | `roster` | [`Roster`](#doctor-roster): its `E-ROS-*` refusal and [`W-ROS-001`](diagnostics.md#w-ros-001) |
 | `preopens` | `Filesystem preopens`: [`E-CAP-002`](diagnostics.md#e-cap-002) |
 | `artifacts` | The checklist (`E-RUN-008`, `E-RUN-003`, [`E-REG-002`](diagnostics.md#e-reg-002), [`E-RUN-043`](diagnostics.md#e-run-043), [`E-RUN-061`](diagnostics.md#e-run-061), [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001), [`W-REG-004`](diagnostics.md#w-reg-004), [`W-REG-007`](diagnostics.md#w-reg-007)), `Declared needs` ([`E-RUN-062`](diagnostics.md#e-run-062), [`W-RUN-011`](diagnostics.md#w-run-011)) and `Pinned programs` ([`W-RUN-012`](diagnostics.md#w-run-012)) |
-| `model-limits` | `Model limits`: [`E-RUN-052`](diagnostics.md#e-run-052), [`E-RUN-054`](diagnostics.md#e-run-054), [`E-RUN-055`](diagnostics.md#e-run-055), [`W-RUN-009`](diagnostics.md#w-run-009) |
+| `model-limits` | `Model limits`: [`E-RUN-052`](diagnostics.md#e-run-052), [`E-RUN-054`](diagnostics.md#e-run-054), [`E-RUN-055`](diagnostics.md#e-run-055), [`E-RUN-068`](diagnostics.md#e-run-068), [`W-RUN-009`](diagnostics.md#w-run-009) |
 | `harness` | [`Process harness`](#doctor-process-harness) |
 | `resources` | [`W-RUN-010`](diagnostics.md#w-run-010) |
 | `wit-level` | [`WIT level`](#doctor-interface-versions): [`W-REG-003`](diagnostics.md#w-reg-003) |

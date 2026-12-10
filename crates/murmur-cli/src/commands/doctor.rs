@@ -1840,7 +1840,7 @@ fn check_formation(formation_dir: &Path) -> Result<(u32, Findings), CliError> {
 /// Each driver choice's output cap, context window, input ceiling and input budget under
 /// `transport: http`, and where each comes from, through the resolver `mur run` stages with:
 /// `W-RUN-009` in the words a launch prints, counted as a warning, and the `E-RUN-052`,
-/// `E-RUN-054` or `E-RUN-055` refusal as an error.
+/// `E-RUN-054`, `E-RUN-055` or `E-RUN-068` refusal as an error.
 /// `installed` is each installed artifact's declared name, `name@version` and bundled
 /// `murmur.yaml`; a choice whose driver is not installed is left to the missing line the
 /// checklist already printed.

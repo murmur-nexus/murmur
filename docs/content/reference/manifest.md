@@ -22,6 +22,7 @@ The manifest that ships inside a `.mur.zip`, read by `mur build` and `mur publis
 | `input_schema` | string (JSON) or map | no | A `runtime: tool` artifact's parameters, as a JSON Schema object. Offered to the model as the tool's input; every name in its top-level `required` must be present in a call's input or the call is refused before the tool runs. Default: an object with no properties, and no field required. `input` is an accepted older spelling. See [`input_schema`](#input-schema). |
 | `upstream_auth` | map | no | How the artifact's upstream takes its key: `header` and a `value` template with `{key}` exactly once. Read only when the capsule's entry for this artifact declares [`gateway:`](#artifact-gateway); absent or malformed then refuses the launch with [`E-RUN-025`](diagnostics.md#e-run-025). See [`upstream_auth:` block](#upstream-auth). |
 | `models` | map | no | `runtime: driver` only. Each model id the driver serves, with its `max_output_tokens`, `context_window` and optionally `max_input_tokens` and `vision`. Default: empty. A capsule on the driver takes its output cap, context window and input ceiling from here. See [`models:` block](#driver-models). |
+| `serves_only_listed_models` | boolean | no | `runtime: driver` only. `true` says the driver refuses every model its `models:` table does not list: a capsule on any other model is refused at launch with [`E-RUN-068`](diagnostics.md#e-run-068). Default: `false`. `true` needs a non-empty `models:` table. See [`models:` block](#driver-models). |
 | `provider_tool` | map | no | `runtime: tool` only. Says the tool is one the model's provider defines itself: `kind: computer` with `display_width` and `display_height`. Default: absent, an ordinary tool. A capsule that declares such a tool must run `sealed`. See [`provider_tool:` block](#provider-tool). |
 | `programs` | map | no | `runtime: tool` only. What each host program the tool runs needs from the host, named portably: by soname, by file name beside a declared library, relative to the program's folder, by system location or by `/etc` name, never by host path, and optionally a pinned download of the program per platform. Default: absent, no needs and no downloads. A capsule gets a program's needs and its pinned copy only when it pins the tool with an `operator` lock origin and grants the program in `capabilities.shell.allow`. See [`programs:` block](#artifact-programs). |
 
@@ -101,13 +102,16 @@ models:
 | `models.<id>.context_window` | integer | yes | The model's context window in tokens. `1` to `4294967295` |
 | `models.<id>.max_input_tokens` | integer | no | The most input tokens the provider accepts in one request for the model. `1` to `4294967295`, and at most `context_window`. With it, every call's [input budget](#inference-max-tokens) is at most this number |
 | `models.<id>.vision` | boolean | no | Whether the model reads images. Absent means unknown, and nothing is refused for it. `false` refuses a `transport: http` capsule that declares a [computer tool](#provider-tool) and runs this model on any driver choice, with [`E-RUN-057`](diagnostics.md#e-run-057) |
+| `serves_only_listed_models` | boolean | no | A top-level key beside `models:`. `true` says the driver serves only the models its table lists. Default: `false`, under which an unlisted model has no declared limits but is still served. `true` needs `runtime: driver` and a non-empty `models:` table |
 
 | Case | Result |
 |---|---|
 | `models:` malformed — a `max_input_tokens` above its `context_window` included — or declared on an artifact whose `runtime` is not `driver` | `mur build` refuses with [`E-BLD-005`](diagnostics.md#e-bld-005), naming the field |
 | A packed `murmur.yaml` whose `models:` is malformed | `mur install` and `mur publish` refuse with [`E-REG-011`](diagnostics.md#e-reg-011), naming `name@version` and the field, and write nothing to the store or `murmur.lock` |
 | A stored driver whose `models:` is malformed | `mur run` refuses with [`E-RUN-052`](diagnostics.md#e-run-052), naming the driver and the field |
-| The table lists no entry for a choice's model | The capsule's own `inference.max_tokens` and `context.max_tokens` apply; see [Output cap](#inference-max-tokens) |
+| `serves_only_listed_models` malformed: not a boolean, or `true` on an artifact whose `runtime` is not `driver` or with `models:` absent or empty | `mur build` refuses with [`E-BLD-005`](diagnostics.md#e-bld-005); `mur install` and `mur publish` with [`E-REG-011`](diagnostics.md#e-reg-011); a stored driver refuses the launch with [`E-RUN-052`](diagnostics.md#e-run-052) |
+| The table lists no entry for a choice's model, and the driver does not declare `serves_only_listed_models: true` | The capsule's own `inference.max_tokens` and `context.max_tokens` apply; see [Output cap](#inference-max-tokens) |
+| The table lists no entry for `inference.model`, an alternate's `model` or a set `inference.compaction.model`, and the driver declares `serves_only_listed_models: true` | `mur run` refuses with [`E-RUN-068`](diagnostics.md#e-run-068), whatever `inference.max_tokens` and `context.max_tokens` say |
 
 ### `provider_tool:` block { #provider-tool }
 
@@ -2215,7 +2219,9 @@ output cap that call sends, whichever is smaller. Compaction's
 | A controller sets `inference.max_tokens` at or above any choice's window | Refused `422 no_input_budget` on the [control surface](control-surface.md#refusals); the cap in force is unchanged |
 
 A choice whose model the table does not list draws [`W-RUN-009`](diagnostics.md#w-run-009) once at
-launch, unless the manifest sets both keys. `session_start` records each choice's numbers, its input
+launch, unless the manifest sets both keys; on a driver that declares
+[`serves_only_listed_models: true`](#driver-models) it is refused with
+[`E-RUN-068`](diagnostics.md#e-run-068) instead. `session_start` records each choice's numbers, its input
 budget and where each came from in
 [`model_limits`](observability-schemas.md#session-trace-tracejsonl), every `inference` line records
 its call's `input_budget`, and [`mur doctor`](cli.md#mur-doctor) prints them.

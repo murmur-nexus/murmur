@@ -518,23 +518,91 @@ const MODEL_LIMITS_KEYS: [&str; 4] = [
     "vision",
 ];
 
+/// The top-level key under which a driver's own `murmur.yaml` says it refuses every model its
+/// `models:` table does not list. Without it, an unlisted model only has no declared limits.
+pub const SERVES_ONLY_LISTED_MODELS_KEY: &str = "serves_only_listed_models";
+
 /// Reads the top-level `models:` table from an artifact's bundled manifest text, keyed by the
-/// exact model id each entry names.
+/// exact model id each entry names, and checks [`SERVES_ONLY_LISTED_MODELS_KEY`] beside it.
 ///
 /// An absent key is an empty table. `Err` names the dotted field at fault: `models` that is not a
 /// mapping, declared on an artifact whose `runtime` is not `driver`, or holding a non-string or
 /// empty model id; an entry that is not a mapping, lacks a required key, holds a key other than
 /// `max_output_tokens`, `context_window`, `max_input_tokens` and `vision`, a limit that is not an
 /// integer in `1..=u32::MAX`, a `vision` that is not a boolean, or a `max_input_tokens` above its
-/// `context_window`.
+/// `context_window`; `serves_only_listed_models` that is not a boolean, or `true` on an artifact
+/// whose `runtime` is not `driver` or whose `models:` table is absent or empty.
 pub fn parse_model_limits(
     manifest_yaml: &str,
 ) -> Result<BTreeMap<String, ModelLimits>, ManifestError> {
-    const FIELD: &str = "models";
     let value = parse_manifest_value(manifest_yaml)?;
     let Some(root) = value.as_mapping() else {
         return Ok(BTreeMap::new());
     };
+    let table = model_limits_table(root)?;
+    serves_only_listed(root, &table)?;
+    Ok(table)
+}
+
+/// Whether a driver's bundled manifest text declares `serves_only_listed_models: true`: the
+/// driver refuses every model its `models:` table does not list. `false` when the key is absent.
+/// `Err` exactly where [`parse_model_limits`] refuses the same text.
+pub fn serves_only_listed_models(manifest_yaml: &str) -> Result<bool, ManifestError> {
+    let value = parse_manifest_value(manifest_yaml)?;
+    let Some(root) = value.as_mapping() else {
+        return Ok(false);
+    };
+    let table = model_limits_table(root)?;
+    serves_only_listed(root, &table)
+}
+
+/// The value of [`SERVES_ONLY_LISTED_MODELS_KEY`], checked against the artifact's `runtime` and
+/// its already-parsed `models:` table.
+fn serves_only_listed(
+    root: &serde_norway::Mapping,
+    table: &BTreeMap<String, ModelLimits>,
+) -> Result<bool, ManifestError> {
+    const FIELD: &str = SERVES_ONLY_LISTED_MODELS_KEY;
+    let only_listed = match root.get(Value::String(FIELD.to_string())) {
+        None => return Ok(false),
+        Some(Value::Bool(only_listed)) => *only_listed,
+        Some(other) => {
+            return Err(ManifestError::InvalidType {
+                field: FIELD.to_string(),
+                expected: "boolean".to_string(),
+                got: yaml_type_name(other),
+            })
+        }
+    };
+    if !only_listed {
+        return Ok(false);
+    }
+    let runtime = optional_string(root, "runtime").unwrap_or_default();
+    if runtime != "driver" {
+        return Err(ManifestError::InvalidValue {
+            field: FIELD.to_string(),
+            message: format!(
+                "is only valid on an artifact whose runtime is driver; this one is runtime: \
+                 {runtime}"
+            ),
+        });
+    }
+    if table.is_empty() {
+        return Err(ManifestError::InvalidValue {
+            field: FIELD.to_string(),
+            message: "is true but the models: table lists no model, so the driver would refuse \
+                      every model; list the models it serves under models:"
+                .to_string(),
+        });
+    }
+    Ok(true)
+}
+
+/// The `models:` table of an artifact manifest's top-level mapping; see [`parse_model_limits`].
+fn model_limits_table(
+    root: &serde_norway::Mapping,
+) -> Result<BTreeMap<String, ModelLimits>, ManifestError> {
+    const FIELD: &str = "models";
     let Some(block) = root.get(Value::String(FIELD.to_string())) else {
         return Ok(BTreeMap::new());
     };
@@ -980,10 +1048,21 @@ mod model_limits_tests {
         format!("name: drv\nversion: 0.1.0\nruntime: driver\n{models}")
     }
 
-    fn refusal(models: &str) -> String {
-        parse_model_limits(&driver(models))
+    /// `parse_model_limits`'s refusal of `yaml`, which `serves_only_listed_models` refuses too.
+    fn refused(yaml: &str) -> String {
+        let message = parse_model_limits(yaml)
             .expect_err("the table is refused")
-            .to_string()
+            .to_string();
+        assert_eq!(
+            serves_only_listed_models(yaml).map_err(|err| err.to_string()),
+            Err(message.clone()),
+            "{yaml:?}"
+        );
+        message
+    }
+
+    fn refusal(models: &str) -> String {
+        refused(&driver(models))
     }
 
     #[test]
@@ -1004,6 +1083,22 @@ mod model_limits_tests {
         );
         assert_eq!(table["GLM-5.3-2026"].context_window, u32::MAX);
         assert_eq!(table.get("glm-5"), None);
+
+        let listed = "models:\n  m:\n    max_output_tokens: 10\n    context_window: 20\n";
+        for (flag, only_listed) in [
+            ("", false),
+            ("serves_only_listed_models: false\n", false),
+            ("serves_only_listed_models: true\n", true),
+        ] {
+            let yaml = driver(&format!("{flag}{listed}"));
+            assert_eq!(parse_model_limits(&yaml).unwrap().len(), 1, "{flag:?}");
+            assert_eq!(
+                serves_only_listed_models(&yaml).unwrap(),
+                only_listed,
+                "{flag:?}"
+            );
+        }
+        assert!(!serves_only_listed_models(&driver("serves_only_listed_models: false\n")).unwrap());
     }
 
     #[test]
@@ -1095,6 +1190,23 @@ mod model_limits_tests {
                 "models:\n  \"\":\n    max_output_tokens: 10\n    context_window: 10\n",
                 "field 'models' has an empty model id",
             ),
+            (
+                "serves_only_listed_models: \"yes\"\nmodels:\n  m:\n    max_output_tokens: 10\n    \
+                 context_window: 10\n",
+                "field 'serves_only_listed_models' has invalid type (expected boolean, got string)",
+            ),
+            (
+                "serves_only_listed_models: 1\n",
+                "field 'serves_only_listed_models' has invalid type (expected boolean, got number)",
+            ),
+            (
+                "serves_only_listed_models: true\n",
+                "field 'serves_only_listed_models' is true but the models: table lists no model",
+            ),
+            (
+                "serves_only_listed_models: true\nmodels: {}\n",
+                "field 'serves_only_listed_models' is true but the models: table lists no model",
+            ),
         ] {
             let message = refusal(models);
             assert!(message.contains(expected), "{models:?}: {message}");
@@ -1136,16 +1248,25 @@ mod model_limits_tests {
 
     #[test]
     fn models_on_an_artifact_that_is_not_a_driver_is_refused() {
-        let message = parse_model_limits(
-            "name: t\nversion: 0.1.0\nruntime: tool\nmodels:\n  m:\n    max_output_tokens: 1\n    \
-             context_window: 1\n",
-        )
-        .expect_err("refused")
-        .to_string();
-        assert!(
-            message.contains("field 'models' is only valid on an artifact whose runtime is driver; this one is runtime: tool"),
-            "{message}"
-        );
+        for (key, block) in [
+            (
+                "models",
+                "models:\n  m:\n    max_output_tokens: 1\n    context_window: 1\n",
+            ),
+            (
+                "serves_only_listed_models",
+                "serves_only_listed_models: true\n",
+            ),
+        ] {
+            let message = refused(&format!("name: t\nversion: 0.1.0\nruntime: tool\n{block}"));
+            assert!(
+                message.contains(&format!(
+                    "field '{key}' is only valid on an artifact whose runtime is driver; this one \
+                     is runtime: tool"
+                )),
+                "{message}"
+            );
+        }
     }
 }
 

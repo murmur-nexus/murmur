@@ -177,6 +177,7 @@ section that explains it.
 | `E-RUN-065` | A guest worker died or stopped answering mid-task: the task failed and the session ended | [E-RUN-065](#e-run-065) |
 | `E-RUN-066` | A guest worker could not be started, or answered with the wrong protocol | [E-RUN-066](#e-run-066) |
 | `E-RUN-067` | `context.capsule_block.omit` names a trust notice the capsule still needs: it has an input that can carry untrusted content | [E-RUN-067](#e-run-067) |
+| `E-RUN-068` | `inference.model`, an `inference.alternates` entry's `model` or `inference.compaction.model` names a model its driver does not serve: the driver declares `serves_only_listed_models: true` and its `models:` table does not list the model | [E-RUN-068](#e-run-068) |
 | `E-TOP-001` | Tempo endpoint unreachable, or invalid `--window` format | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-002` | Tempo HTTP query failed (search or trace fetch) | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-003` | Tempo response JSON parse failure | [`mur topology`](cli.md#mur-topology) |
@@ -211,7 +212,7 @@ section that explains it.
 | `W-RUN-004` | A tool's `input_schema` is malformed where the required-field check reads it, so its calls run unchecked | [W-RUN-004](#w-run-004) |
 | `W-RUN-007` | A session carries a formation id but no lifeline, so it does not wind down when its formation ends | [W-RUN-007](#w-run-007) |
 | `W-RUN-008` | A formation member the roster lets call another reaches no member's door with its `capabilities.network.allow` | [W-RUN-008](#w-run-008) |
-| `W-RUN-009` | A driver choice's driver lists no limits for its model, so it runs on `inference.max_tokens` with no context window | [W-RUN-009](#w-run-009) |
+| `W-RUN-009` | A driver choice's driver lists no limits for its model and does not declare `serves_only_listed_models: true`, so it runs on `inference.max_tokens` with no context window | [W-RUN-009](#w-run-009) |
 | `W-RUN-010` | `capabilities.shell.allow` names `node` or `nodejs` and the address-space limit its commands run under is below 32 GiB | [W-RUN-010](#w-run-010) |
 | `W-RUN-011` | A tool the capsule pins declares a need for a program `shell.allow` grants, and this host cannot grant it | [W-RUN-011](#w-run-011) |
 | `W-RUN-012` | A tool the capsule pins pins a download of a program `shell.allow` grants, and nothing usable runs under that name, or the stored copy fails its checksum | [W-RUN-012](#w-run-012) |
@@ -689,6 +690,39 @@ key or flag that opens it. The full list of inputs is under
 
 **What to do:** take the notice out of `context.capsule_block.omit`, or remove every input the
 message names. Omitting only descriptive parts is never refused.
+
+### E-RUN-068 — the driver does not serve the model { #e-run-068 }
+
+A driver whose own `murmur.yaml` declares
+[`serves_only_listed_models: true`](manifest.md#driver-models) refuses every model its `models:`
+table does not list. A `transport: http` capsule that names such a model is refused at staging,
+before the session directory exists, before the door opens or a task is accepted, and before any
+request leaves:
+
+```text
+error[E-RUN-068]: inference.model names model 'gpt-5', which driver murmur/driver-openai@1.0.0 does not serve; it serves only the models its murmur.yaml lists: gpt-5.6-luna, gpt-6-luna
+  hint: set inference.model to one of the models the driver serves, or use a driver that serves 'gpt-5' — see https://docs.murmur.nexus/reference/diagnostics/#e-run-068
+```
+
+The message names the field, the model, the driver as `name@version`, and the models the driver
+serves, sorted. Each field is checked against its own driver:
+
+| Field | Checked against |
+|---|---|
+| `inference.model` | `inference.driver.artifact` |
+| `inference.alternates[<index>].model` | That alternate's `driver.artifact` |
+| `inference.compaction.model`, when set | `inference.driver.artifact`, which serves every compaction call |
+
+The model id is matched by exact string equality. The check runs before the output cap is looked
+up, so a choice refused here never draws [`W-RUN-009`](#w-run-009) or [`E-RUN-052`](#e-run-052),
+whatever `inference.max_tokens` and `context.max_tokens` say. A driver without the key, or with
+`false`, serves models its table does not list, and this code never fires for it.
+[`mur doctor`](cli.md#mur-doctor) reports the same refusal with a `Fix:` line, and
+[`mur deploy run`](cli.md#mur-deploy-run) of such a capsule fails with `E-DEPLOY-007`,
+quoting this line.
+
+**What to do:** set the field the message names to one of the models listed, or use a driver that
+serves the model.
 
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 
@@ -2728,7 +2762,7 @@ unchanged.
 
 ```text
 error[E-BLD-005]: murmur.yaml: field 'models.glm-5.3.max_output_tokens' must be an integer from 1 to 4294967295
-  hint: models: is a driver's table of model id to max_output_tokens and context_window, and optionally max_input_tokens (at most context_window), each an integer from 1 to 4294967295, and vision, a boolean; a driver shipped with a malformed table is refused at launch with E-RUN-052
+  hint: models: is a driver's table of model id to max_output_tokens and context_window, and optionally max_input_tokens (at most context_window), each an integer from 1 to 4294967295, and vision, a boolean; serves_only_listed_models is a boolean, true only on a driver whose models: table lists a model; a driver shipped with a malformed table is refused at launch with E-RUN-052
 ```
 
 `mur build` refuses before writing the `.mur.zip`, naming the field:
@@ -2744,6 +2778,9 @@ error[E-BLD-005]: murmur.yaml: field 'models.glm-5.3.max_output_tokens' must be 
 | A `max_input_tokens` above the entry's `context_window` | `models.<id>.max_input_tokens` |
 | A `vision` that is not a boolean | `models.<id>.vision` |
 | An entry holding any other key | `models.<id>.<key>` |
+| `serves_only_listed_models` that is not a boolean | `serves_only_listed_models` |
+| `serves_only_listed_models: true` on an artifact whose `runtime` is not `driver` | `serves_only_listed_models` |
+| `serves_only_listed_models: true` with `models:` absent or empty | `serves_only_listed_models` |
 
 The block's shape is in [`models:` block](manifest.md#driver-models).
 
@@ -3955,8 +3992,10 @@ in the same turn, naming `capabilities.network.allow`. Declare `localhost` in th
 [capsule-runtime] warning[W-RUN-009]: driver murmur/driver-openai@1.0.0 declares no limits for model 'gpt-5.6-luna' (driver choice 'primary'), so the session uses inference.max_tokens (16384) as its output cap and knows no context window: compaction does not run and no seed budget applies; set context.max_tokens to give it one (https://docs.murmur.nexus/reference/diagnostics/#w-run-009)
 ```
 
-The choice's driver has no [`models:`](manifest.md#driver-models) entry for its model, the
-manifest sets `inference.max_tokens`, and it sets no `context.max_tokens`. The launch goes ahead on
+The choice's driver has no [`models:`](manifest.md#driver-models) entry for its model and does
+not declare `serves_only_listed_models: true`, the manifest sets `inference.max_tokens`, and it sets
+no `context.max_tokens`. A driver that declares the key refuses the model instead, with
+[`E-RUN-068`](#e-run-068). The launch goes ahead on
 the manifest's output cap, and for that choice:
 
 | Without a context window | Effect |

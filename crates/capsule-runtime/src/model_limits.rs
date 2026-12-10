@@ -18,6 +18,11 @@
 //! choice whose model the table does not list draws `W-RUN-009` unless the manifest sets both
 //! keys.
 //!
+//! A driver whose `murmur.yaml` sets `serves_only_listed_models: true` refuses every model its
+//! table does not list, so a choice naming such a model is refused, `E-RUN-068`, before its
+//! output cap is looked up: it never draws `W-RUN-009` or `E-RUN-052`. The same holds for
+//! `inference.compaction.model` against the primary driver.
+//!
 //! Every inference call has one input budget, `min(input ceiling, context window − output cap)`
 //! with the cap the call sends ([`ResolvedModelLimits::input_budget_for`]). Compaction's
 //! threshold and the seed budget are fractions of it. With no window there is no budget: for
@@ -190,10 +195,28 @@ pub struct DriverManifest<'a> {
 }
 
 /// Why a launch is refused: `E-RUN-052`, `E-RUN-054` for
-/// [`ModelLimitsError::CompactionCapAboveCeiling`], or `E-RUN-055` for
-/// [`ModelLimitsError::NoInputBudget`] and [`ModelLimitsError::CompactionNoInputBudget`].
+/// [`ModelLimitsError::CompactionCapAboveCeiling`], `E-RUN-055` for
+/// [`ModelLimitsError::NoInputBudget`] and [`ModelLimitsError::CompactionNoInputBudget`], or
+/// `E-RUN-068` for [`ModelLimitsError::UnservedModel`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelLimitsError {
+    /// A manifest field names a model its driver declares, with `serves_only_listed_models:
+    /// true`, that it does not serve.
+    #[error(
+        "{field} names model '{model}', which driver {driver} does not serve; it serves only the \
+         models its murmur.yaml lists: {served_text}",
+        served_text = .served.join(", ")
+    )]
+    UnservedModel {
+        /// `inference.model`, `inference.alternates[<index>].model` or
+        /// `inference.compaction.model`.
+        field: String,
+        model: String,
+        /// The driver artifact as `name@version`.
+        driver: String,
+        /// The driver's `models:` table keys, sorted.
+        served: Vec<String>,
+    },
     /// A choice has no output cap: its driver's table does not list its model and the manifest
     /// sets no `inference.max_tokens`.
     #[error(
@@ -262,6 +285,10 @@ pub enum ModelLimitsError {
 ///
 /// `driver_manifest` takes a choice's driver as `inference` names it (its tool name) to that
 /// driver's label and bundled manifest. Each driver's table is parsed once.
+///
+/// A choice whose driver serves only its listed models and does not list the choice's model is
+/// refused with [`ModelLimitsError::UnservedModel`] before any other check on that choice; so is
+/// a set `inference.compaction.model` the primary driver does not serve, after every choice.
 pub fn resolve_model_limits<'a>(
     inference: &InferenceConfig,
     context: Option<&ContextConfig>,
@@ -275,34 +302,54 @@ pub fn resolve_model_limits<'a>(
         .as_ref()
         .map(|driver| driver.artifact.as_str())
         .unwrap_or_default();
-    let choices = std::iter::once((PRIMARY_DRIVER_CHOICE, primary_driver, &inference.model)).chain(
-        inference.alternates.iter().map(|alternate| {
-            (
-                alternate.name.as_str(),
-                alternate.driver.as_str(),
-                &alternate.model,
-            )
-        }),
+    let choices = std::iter::once((
+        PRIMARY_DRIVER_CHOICE,
+        "inference.model".to_string(),
+        primary_driver,
+        &inference.model,
+    ))
+    .chain(
+        inference
+            .alternates
+            .iter()
+            .enumerate()
+            .map(|(index, alternate)| {
+                (
+                    alternate.name.as_str(),
+                    format!("inference.alternates[{index}].model"),
+                    alternate.driver.as_str(),
+                    &alternate.model,
+                )
+            }),
     );
     let cap_override = inference.max_tokens;
     let window_override = context.and_then(|context| context.max_tokens);
     let mut tables: BTreeMap<&str, BTreeMap<String, ModelLimits>> = BTreeMap::new();
+    // The drivers that declare `serves_only_listed_models: true`.
+    let mut listed_only: BTreeMap<&str, bool> = BTreeMap::new();
     let mut resolved = Vec::new();
-    for (choice, driver, model) in choices {
+    for (choice, field, driver, model) in choices {
         let manifest = driver_manifest(driver);
-        let table =
-            match tables.get(driver) {
-                Some(table) => table,
-                None => {
-                    let table = murmur_artifact::parse_model_limits(manifest.manifest_yaml)
-                        .map_err(|err| ModelLimitsError::MalformedTable {
-                            driver: manifest.label.to_string(),
-                            reason: err.to_string(),
-                        })?;
-                    tables.entry(driver).or_insert(table)
-                }
-            };
+        let malformed = |err: murmur_artifact::ManifestError| ModelLimitsError::MalformedTable {
+            driver: manifest.label.to_string(),
+            reason: err.to_string(),
+        };
+        let table = match tables.get(driver) {
+            Some(table) => table,
+            None => {
+                let table = murmur_artifact::parse_model_limits(manifest.manifest_yaml)
+                    .map_err(malformed)?;
+                let only_listed =
+                    murmur_artifact::serves_only_listed_models(manifest.manifest_yaml)
+                        .map_err(malformed)?;
+                listed_only.insert(driver, only_listed);
+                tables.entry(driver).or_insert(table)
+            }
+        };
         let declared = table.get(model.as_str());
+        if declared.is_none() && listed_only.get(driver).copied().unwrap_or(false) {
+            return Err(unserved_model(field, model, manifest.label, table));
+        }
         let (max_output_tokens, max_output_tokens_source) = match (cap_override, declared) {
             (Some(cap), _) => (cap, LimitSource::Manifest),
             (None, Some(declared)) => (declared.max_output_tokens, LimitSource::Driver),
@@ -369,6 +416,24 @@ pub fn resolve_model_limits<'a>(
             vision: declared.and_then(|declared| declared.vision),
         });
     }
+    let compaction_model = inference
+        .compaction
+        .as_ref()
+        .and_then(|compaction| compaction.model.as_deref());
+    if let (Some(model), Some(table), Some(primary)) = (
+        compaction_model,
+        tables.get(primary_driver),
+        resolved.first(),
+    ) {
+        if !table.contains_key(model) && listed_only.get(primary_driver).copied().unwrap_or(false) {
+            return Err(unserved_model(
+                "inference.compaction.model".to_string(),
+                model,
+                &primary.driver,
+                table,
+            ));
+        }
+    }
     check_compaction_cap(inference, primary_driver, &tables, &resolved)?;
     check_compaction_budget(
         inference,
@@ -378,6 +443,22 @@ pub fn resolve_model_limits<'a>(
         &resolved,
     )?;
     Ok(resolved)
+}
+
+/// [`ModelLimitsError::UnservedModel`] for `field` naming `model`, which the driver labelled
+/// `driver` with `table` does not serve.
+fn unserved_model(
+    field: String,
+    model: &str,
+    driver: &str,
+    table: &BTreeMap<String, ModelLimits>,
+) -> ModelLimitsError {
+    ModelLimitsError::UnservedModel {
+        field,
+        model: model.to_string(),
+        driver: driver.to_string(),
+        served: table.keys().cloned().collect(),
+    }
 }
 
 /// Refuses an `inference.compaction.max_tokens` above the primary driver's ceiling for the
@@ -1091,6 +1172,128 @@ mod tests {
             ""
         ))
         .is_ok());
+    }
+
+    #[test]
+    fn a_driver_that_serves_only_listed_models_refuses_any_other() {
+        const FLAG: &str = "serves_only_listed_models: true\n";
+        let flagged = format!("{DRIVER}{FLAG}");
+        let flagged_bare = format!(
+            "{BARE_DRIVER}{FLAG}models:\n  y:\n    max_output_tokens: 10\n    context_window: 100\n"
+        );
+        let alternate = |model: &str| {
+            format!(
+                "  alternates:\n    - name: other\n      driver:\n        artifact: local/bare\n      \
+                 model: {model}\n"
+            )
+        };
+        let control = "control:\n  agent_settings: [inference.driver]\n";
+        let window = "context:\n  max_tokens: 9000\n";
+        let unserved = |field: &str, driver: &str, served: &[&str]| {
+            Err(ModelLimitsError::UnservedModel {
+                field: field.to_string(),
+                model: "x".to_string(),
+                driver: driver.to_string(),
+                served: served.iter().map(ToString::to_string).collect(),
+            })
+        };
+        let primary = unserved("inference.model", "local/drv@0.1.0", &["alt-m", "m"]);
+        // (row, primary model, inference lines, top-level lines, primary driver flagged, outcome:
+        // the count of choices that warn, or the refusal)
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            String,
+            String,
+            bool,
+            Result<usize, ModelLimitsError>,
+        );
+        let rows: [Row; 7] = [
+            (
+                "primary unlisted, both keys set",
+                "x",
+                "  max_tokens: 4096\n".to_string(),
+                window.to_string(),
+                true,
+                primary.clone(),
+            ),
+            (
+                "primary unlisted, no cap: before E-RUN-052",
+                "x",
+                String::new(),
+                String::new(),
+                true,
+                primary,
+            ),
+            (
+                "alternate unlisted on its own flagged driver",
+                "m",
+                alternate("x"),
+                control.to_string(),
+                false,
+                unserved("inference.alternates[0].model", "local/bare@0.2.0", &["y"]),
+            ),
+            (
+                "compaction model unlisted on the flagged primary driver",
+                "m",
+                "  compaction:\n    model: x\n".to_string(),
+                String::new(),
+                true,
+                unserved(
+                    "inference.compaction.model",
+                    "local/drv@0.1.0",
+                    &["alt-m", "m"],
+                ),
+            ),
+            (
+                "compaction model unlisted on an unflagged primary driver",
+                "m",
+                "  compaction:\n    model: x\n".to_string(),
+                String::new(),
+                false,
+                Ok(0),
+            ),
+            (
+                "flagged and every model listed",
+                "m",
+                format!("  compaction:\n    model: alt-m\n{}", alternate("y")),
+                control.to_string(),
+                true,
+                Ok(0),
+            ),
+            (
+                "unflagged, unlisted, with a cap",
+                "x",
+                "  max_tokens: 4096\n".to_string(),
+                String::new(),
+                false,
+                Ok(1),
+            ),
+        ];
+        for (row, model, extra, top, primary_flagged, outcome) in rows {
+            let manifest = manifest(model, &extra, &top);
+            let resolved = resolve_model_limits(
+                manifest.inference.as_ref().unwrap(),
+                manifest.context.as_ref(),
+                |driver| match driver {
+                    "local/bare" => DriverManifest {
+                        label: "local/bare@0.2.0",
+                        manifest_yaml: &flagged_bare,
+                    },
+                    _ => DriverManifest {
+                        label: "local/drv@0.1.0",
+                        manifest_yaml: if primary_flagged { &flagged } else { DRIVER },
+                    },
+                },
+            );
+            let warnings = resolved.map(|choices| {
+                choices
+                    .iter()
+                    .filter(|choice| choice.warning.is_some())
+                    .count()
+            });
+            assert_eq!(warnings, outcome, "{row}");
+        }
     }
 
     #[test]

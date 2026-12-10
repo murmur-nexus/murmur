@@ -123,6 +123,7 @@ pub const E_RUN_064: &str = "E-RUN-064"; // mur doctor: a transport: process cap
 pub const E_RUN_065: &str = "E-RUN-065"; // a guest worker died or stopped answering mid-task: the task failed and the session ended
 pub const E_RUN_066: &str = "E-RUN-066"; // a guest worker could not be started, or answered with the wrong protocol
 pub const E_RUN_067: &str = "E-RUN-067"; // context.capsule_block.omit names a trust notice the capsule still needs: it has an input path that can carry untrusted content
+pub const E_RUN_068: &str = "E-RUN-068"; // inference.model, an inference.alternates model or inference.compaction.model names a model its driver, declaring serves_only_listed_models: true, does not list
 
 // Capability enforcement
 pub const E_CAP_001: &str = "E-CAP-001"; // capabilities.network.allow entry could not be parsed
@@ -431,13 +432,22 @@ impl From<capsule_runtime::HomeUnusable> for CliError {
     }
 }
 
-/// `E-RUN-052`, or `E-RUN-054` for a compaction cap above its ceiling, for a launch staging
-/// refused and for the fix `mur doctor` reports.
+/// `E-RUN-052`, `E-RUN-054` for a compaction cap above its ceiling, `E-RUN-055` for no input
+/// budget, or `E-RUN-068` for a model the driver does not serve, for a launch staging refused and
+/// for the fix `mur doctor` reports.
 pub(crate) fn model_limits_error(
     error: &capsule_runtime::model_limits::ModelLimitsError,
 ) -> CliError {
     use capsule_runtime::model_limits::ModelLimitsError;
     let (code, hint) = match error {
+        ModelLimitsError::UnservedModel { field, model, .. } => (
+            E_RUN_068,
+            format!(
+                "set {field} to one of the models the driver serves, or use a driver that serves \
+                 '{model}' — see {}",
+                murmur_artifact::diagnostic_link("E-RUN-068")
+            ),
+        ),
         ModelLimitsError::NoOutputCap { .. } => (
             E_RUN_052,
             "set inference.max_tokens to the model's output cap, or use a release of the driver \
@@ -1519,8 +1529,10 @@ impl From<BuildError> for CliError {
                 error.to_string(),
                 "models: is a driver's table of model id to max_output_tokens and \
                  context_window, and optionally max_input_tokens (at most context_window), each \
-                 an integer from 1 to 4294967295, and vision, a boolean; a driver shipped with a \
-                 malformed table is refused at launch with E-RUN-052",
+                 an integer from 1 to 4294967295, and vision, a boolean; \
+                 serves_only_listed_models is a boolean, true only on a driver whose models: \
+                 table lists a model; a driver shipped with a malformed table is refused at \
+                 launch with E-RUN-052",
             ),
             error @ BuildError::ProviderTool(_) => CliError::with_hint(
                 E_BLD_006,
