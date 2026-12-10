@@ -15,14 +15,12 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
-    process::Output,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use assert_cmd::Command;
 use common::{
-    deployer::{real_mur, Deployer, STAYS_UP},
+    deployer::{mur_against as mur, real_mur, Deployer, STAYS_UP},
     deployments::{
         deploy_keys_dir, deploy_staging_dir, deployments_json_path, enable_deploy_beta,
         read_deployments, record, seed_deployment_dirs, write_records,
@@ -34,18 +32,6 @@ use tempfile::TempDir;
 
 /// `LIVENESS_PROBE_BOUND` in `deploy_ls.rs`.
 const PROBE_BOUND: Duration = Duration::from_secs(3);
-
-/// `mur <args>` with `HOME` at `home` and `PATH` reaching `target`'s shims.
-fn mur(home: &Path, target: &LoopbackTarget, args: &[&str]) -> Output {
-    Command::cargo_bin("mur")
-        .unwrap()
-        .env("HOME", home)
-        .env("PATH", target.path_env())
-        .args(args)
-        .timeout(Duration::from_secs(120))
-        .output()
-        .unwrap()
-}
 
 /// The `mur deploy ls` row naming `id`; fails the test when there is none.
 fn row<'a>(stdout: &'a str, id: &str) -> &'a str {
@@ -221,8 +207,8 @@ fn url_host(url: &str) -> &str {
 /// directory (which holds `.env`), the DNAT rule for its port added `dnat_copies` times, `ufw
 /// allow <port>/tcp`, and a record without `ssh_user` or `ssh_key` plus key and staging
 /// directories under `home`. With `unit_file` the unit comes from an enabled unit file and the
-/// deployment has its state directory, as deploy leaves one now; without, it is a transient unit,
-/// as deploy left one before it wrote unit files.
+/// deployment has its state directory, as deploy leaves one; without, it is a transient unit with
+/// neither, which destroy must take down too.
 struct Seeded {
     id: String,
     port: u16,

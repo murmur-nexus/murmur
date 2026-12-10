@@ -16,13 +16,13 @@ use crate::common;
 use std::{
     fs,
     net::{TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use common::{
-    deployer::{real_mur, Deployer, STAYS_UP},
+    deployer::{mur_against, real_mur, Deployer, STAYS_UP},
     loopback_target::{skip_without_user_manager, LoopbackTarget},
 };
 use tempfile::TempDir;
@@ -755,26 +755,12 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn sigkill(pid: u32) {
-    // SAFETY: `kill` takes no pointers; a pid that has exited meanwhile is ESRCH.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
+fn sigkill(target: &LoopbackTarget, pid: u32) {
+    let killed = target.ssh(&format!("kill -9 {pid}"));
+    assert!(killed.status.success(), "{killed:?}");
 }
 
-/// `mur <args>` on the deploying machine of `deployer`, reaching `target`.
-fn mur_on(deployer: &Deployer, target: &LoopbackTarget, args: &[&str]) -> std::process::Output {
-    assert_cmd::Command::cargo_bin("mur")
-        .unwrap()
-        .env("HOME", deployer.home.path())
-        .env("PATH", target.path_env())
-        .args(args)
-        .timeout(Duration::from_secs(120))
-        .output()
-        .unwrap()
-}
-
-/// S1, S2, S5, S6: a killed capsule is started again 2 s later and its door takes the token read
+/// A killed capsule is started again 2 s later and its door takes the token read
 /// at deploy time; after a reboot it is back on the same port, forwarded again, with the same
 /// token; the key lives in the root-only state directory and the token nowhere but the running
 /// record; `mur destroy` removes the unit file and both directories, so a reboot brings nothing
@@ -810,25 +796,22 @@ fn a_deployed_capsule_comes_back_with_its_token_until_it_is_destroyed() {
     let watcher = token_of("watcher");
     assert!(token.starts_with("mdt1.") && watcher.starts_with("mdt1."));
 
-    // ── S5: the key, root-only, outside the work folder ───────────────────────
+    // ── The key, root-only, outside the work folder ───────────────────────────
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&state), 0o700);
     let key_file = state.join("door.key");
     let key = fs::read(&key_file).unwrap();
     assert_eq!(key.len(), 32);
     assert_eq!(mode(&key_file), 0o600);
-    // SAFETY: `getuid` takes no arguments and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    assert_eq!(
-        std::os::unix::fs::MetadataExt::uid(&fs::metadata(&key_file).unwrap()),
-        uid
-    );
+    // Owned by the account the capsule runs as, which on this target is the one running the test.
+    let owner = |path: &Path| fs::metadata(path).unwrap().uid();
+    assert_eq!(owner(&key_file), owner(deployer.home.path()));
     assert!(files_holding(&dir, &key).is_empty());
 
-    // ── S1: SIGKILL, and the capsule is back with the same tokens ─────────────
+    // ── SIGKILL, and the capsule is back with the same tokens ─────────────────
     let killed = target.main_pid(&unit);
     assert!(killed > 0, "{unit} is not running");
-    sigkill(killed);
+    sigkill(&target, killed);
     wait_until(
         Duration::from_secs(60),
         "a new main process and an answering door",
@@ -844,7 +827,7 @@ fn a_deployed_capsule_comes_back_with_its_token_until_it_is_destroyed() {
     assert_eq!(token_of("watcher"), watcher);
     assert_eq!(door_status(&address, None), Some(401));
 
-    // ── S2: a reboot brings it back on its port, forwarded again ──────────────
+    // ── A reboot brings it back on its port, forwarded again ──────────────────
     let before_reboot = target.main_pid(&unit);
     target.simulate_reboot();
     assert!(
@@ -863,7 +846,7 @@ fn a_deployed_capsule_comes_back_with_its_token_until_it_is_destroyed() {
     deployer.serve_one_task_with_token(&deployed.url, seen + 1, Some(&token));
     assert_eq!(token_of("operator"), token);
 
-    // ── S5: the token is in the running records only, the key in its file only ─
+    // ── The token is in the running records only, the key in its file only ────
     let token_bytes = token.as_bytes();
     let running = target.root().join(".murmur/running");
     let holding = files_holding(target.path(), token_bytes);
@@ -891,8 +874,8 @@ fn a_deployed_capsule_comes_back_with_its_token_until_it_is_destroyed() {
     key_holders.extend(files_holding(deployer.home.path(), &key));
     assert_eq!(key_holders, std::slice::from_ref(&key_file));
 
-    // ── S6: destroy, then a reboot brings nothing back ────────────────────────
-    let out = mur_on(&deployer, &target, &["destroy", &id]);
+    // ── Destroy, then a reboot brings nothing back ────────────────────────────
+    let out = mur_against(deployer.home.path(), &target, &["destroy", &id]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -913,8 +896,9 @@ fn a_deployed_capsule_comes_back_with_its_token_until_it_is_destroyed() {
     );
 }
 
-/// S3: a capsule whose lifecycle ends it after one task exits 0 on its own: it is not restarted,
-/// its state directory remembers the end, and a reboot does not start it.
+/// A capsule whose lifecycle ends it after one task exits 0 on its own: it is not restarted, its
+/// state directory remembers the end, and a reboot does not start it. A stop mark a power cut left
+/// behind does not hide the end.
 #[test]
 fn a_deployed_capsule_that_ends_on_its_own_stays_ended() {
     const NAME: &str = "a_deployed_capsule_that_ends_on_its_own_stays_ended";
@@ -945,6 +929,19 @@ fn a_deployed_capsule_that_ends_on_its_own_stays_ended() {
     assert!(token.status.success(), "{token:?}");
     let token = String::from_utf8(token.stdout).unwrap().trim().to_string();
 
+    // A power cut between `ExecStop=` and `ExecStopPost=` leaves the stop mark on disk for the
+    // next boot to find.
+    target.stop_unit(&unit);
+    fs::write(state.join("stop-requested"), "").unwrap();
+    let started = target.ssh(&format!("systemctl start {unit}"));
+    assert!(started.status.success(), "{started:?}");
+    let address = deployed.url.trim_start_matches("http://");
+    wait_until(
+        Duration::from_secs(60),
+        "the door answering after the power cut",
+        || door_status(address, None).is_some(),
+    );
+
     deployer.serve_one_task_with_token(&deployed.url, 0, Some(&token));
     wait_until(
         Duration::from_secs(120),
@@ -960,11 +957,10 @@ fn a_deployed_capsule_that_ends_on_its_own_stays_ended() {
     assert_eq!(target.unit_property(&unit, "ActiveState"), "inactive");
     assert_eq!(target.unit_property(&unit, "ConditionResult"), "no");
     assert_eq!(target.unit_status_code(&unit), 3);
-    let address = deployed.url.trim_start_matches("http://");
     assert!(TcpStream::connect(address).is_err(), "{address} answers");
 }
 
-/// S4: a capsule that crashes at every start is restarted at most five times in five minutes,
+/// A capsule that crashes at every start is restarted at most five times in five minutes,
 /// then stays `failed`: `systemctl status` still shows it and `mur deploy ls` lists it as not
 /// answering.
 #[test]
@@ -996,7 +992,7 @@ fn a_deployed_capsule_that_keeps_crashing_stops_being_restarted() {
     fs::write(&trigger, "").unwrap();
     let pid = target.main_pid(&unit);
     assert!(pid > 0);
-    sigkill(pid);
+    sigkill(&target, pid);
     wait_until(
         Duration::from_secs(120),
         "the unit failing for good",
@@ -1026,7 +1022,7 @@ fn a_deployed_capsule_that_keeps_crashing_stops_being_restarted() {
     assert_eq!(target.unit_property(&unit, "LoadState"), "loaded");
     assert_eq!(target.unit_status_code(&unit), 3);
 
-    let ls = mur_on(&deployer, &target, &["deploy", "ls"]);
+    let ls = mur_against(deployer.home.path(), &target, &["deploy", "ls"]);
     let ls_out = String::from_utf8_lossy(&ls.stdout);
     let row = ls_out
         .lines()

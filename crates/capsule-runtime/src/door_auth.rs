@@ -635,6 +635,19 @@ mod tests {
             &|path| std::os::unix::fs::symlink(dir.path().join("door.key"), path).unwrap(),
             "symbolic link",
         );
+        // Refused at once: opening it must not wait for a writer.
+        unusable(
+            "fifo",
+            &|path| {
+                let made = std::process::Command::new("mkfifo")
+                    .args(["-m", "600"])
+                    .arg(path)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            },
+            "not a regular file",
+        );
 
         let unkeyed = DoorAuth::mint(&authentication()).unwrap();
         assert_ne!(

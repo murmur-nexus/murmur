@@ -294,8 +294,9 @@ on the VM shows it. The service runs until `mur destroy` removes it:
 | The capsule | What systemd does |
 |---|---|
 | Crashes, is killed with `kill -9`, or exits non-zero | Starts it again 2 s later, at most 5 times in 5 minutes |
+| Is stopped with `kill` or `mur stop` on the VM while a task runs | The same: the cancelled task makes it exit non-zero |
 | The VM reboots | Starts it at boot, on the same port, with the port forward applied again |
-| Ends on its own (its `lifecycle`), or is stopped with `kill` or `mur stop` on the VM | Leaves it ended, at boot too |
+| Ends on its own (its `lifecycle`), or is stopped with `kill` or `mur stop` on the VM while idle | Leaves it ended, at boot too |
 
 The `door:` line's token stays the same across every restart and reboot. The complete flow, the
 restart rules, its bounds and its error codes are in

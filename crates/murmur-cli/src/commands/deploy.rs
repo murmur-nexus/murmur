@@ -1794,7 +1794,8 @@ fn build_first_unit(deployment_id: &str, command: &CapsuleCommand<'_>) -> String
 /// | `StartLimitIntervalSec=`/`StartLimitBurst=` | At most [`START_LIMIT_BURST`] starts in [`START_LIMIT_INTERVAL_SEC`] s, then `failed` |
 /// | `ConditionPathExists=!<state dir>/ended` | A capsule that ended on purpose is not started again, at boot either |
 /// | `Restart=on-failure`, `RestartSec=` | A signal other than systemd's clean ones, or a non-zero exit, starts it again [`RESTART_SEC`] s later |
-/// | `ExecStartPre=-` | Re-applies `route_localnet` and the DNAT rule for `exposed_port` before every start, so a reboot does not leave the port closed |
+/// | `ExecStartPre=-/bin/rm` | Drops a `stop-requested` mark a power cut left behind, which would keep a later end from being recorded |
+/// | `ExecStartPre=-/bin/sh` | Re-applies `route_localnet` and the DNAT rule for `exposed_port` before every start, so a reboot does not leave the port closed |
 /// | `ExecStop=` | Marks a stop systemd asked for (`stop-requested`) while the main process runs |
 /// | `ExecStopPost=` | An `exit 0` without that mark writes `ended`; removes the mark |
 /// | `WantedBy=multi-user.target` | Started at boot once enabled |
@@ -1833,10 +1834,11 @@ fn build_unit(
          Environment=HOME=/root\nStandardOutput=append:{dir}/{CAPSULE_STDOUT}\n\
          StandardError=append:{dir}/{CAPSULE_STDERR}\n"
     ));
-    if let Some((_, port)) = durable {
+    if let Some((state, port)) = durable {
         let rule = dnat_rule(port);
         unit.push_str(&format!(
             "Restart=on-failure\nRestartSec={RESTART_SEC}\n\
+             ExecStartPre=-/bin/rm -f {state}/{STOP_REQUESTED_MARKER}\n\
              ExecStartPre=-/bin/sh -c 'sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null \
              && {{ iptables -t nat -C PREROUTING {rule} 2>/dev/null \
              || iptables -t nat -A PREROUTING {rule}; }}'\n"
@@ -4067,6 +4069,7 @@ mod tests {
                  StandardOutput=append:/root/mur-abc123/capsule.stdout\n\
                  StandardError=append:/root/mur-abc123/capsule.stderr\n\
                  Restart=on-failure\nRestartSec=2\n\
+                 ExecStartPre=-/bin/rm -f /root/mur-abc123-state/stop-requested\n\
                  ExecStartPre=-/bin/sh -c 'sysctl -w net.ipv4.conf.all.route_localnet=1 \
                  >/dev/null && {{ iptables -t nat -C PREROUTING {rule} 2>/dev/null \
                  || iptables -t nat -A PREROUTING {rule}; }}'\n\

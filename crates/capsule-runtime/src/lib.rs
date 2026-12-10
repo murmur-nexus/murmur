@@ -110,6 +110,7 @@ pub(crate) mod network_request;
 pub mod origin;
 pub(crate) mod otel;
 pub(crate) mod outgoing;
+pub(crate) mod owner_only_file;
 pub mod peer_handoff;
 pub(crate) mod peer_tasks;
 #[cfg(test)]

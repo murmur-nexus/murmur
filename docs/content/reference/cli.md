@@ -2335,7 +2335,8 @@ session: ses_019f01a940ce7761854e768ecbe3d399
 ```
 
 Every token is in the session's [running-capsule record](#running-capsule-records); read one with
-[`mur token`](#mur-token). A token is valid until the session ends. What each token reaches is in
+[`mur token`](#mur-token). A token is valid until the session ends, and, for a session started with
+`--door-key-file`, at every later launch that reads the same file. What each token reaches is in
 [Agent Card: Security](agent-card.md#tokens).
 
 <span id="mur-run-formation"></span>**Formation membership.** A session launched with
@@ -3550,6 +3551,7 @@ It has no restart property, so the checks of step 11 see exactly one start. Step
 | `[Unit]` | `StartLimitIntervalSec=300`, `StartLimitBurst=5` | At most 5 starts in 300 s; then the unit stays `failed` |
 | `[Unit]` | `ConditionPathExists=!/root/mur-<id>-state/ended` | A capsule that ended on purpose is not started again, not at boot either |
 | `[Service]` | `Restart=on-failure`, `RestartSec=2` | A capsule that crashes is started again 2 s later |
+| `[Service]` | `ExecStartPre=-/bin/rm -f /root/mur-<id>-state/stop-requested` | Before every start: removes a `stop-requested` marker left by a power cut |
 | `[Service]` | `ExecStartPre=-/bin/sh -c '…'` | Before every start: `sysctl -w net.ipv4.conf.all.route_localnet=1`, and the DNAT rule of step 12 unless `iptables -t nat -C` finds it, so the port is forwarded again after a reboot. A failure does not keep the capsule down; `systemctl status` shows it |
 | `[Service]` | `ExecStop=`, `ExecStopPost=` | Write the `stop-requested` and `ended` markers below |
 | `[Service]` | `ExecStart` | Also `--port <port>` when the OS assigned the port at the first start |
@@ -3569,14 +3571,14 @@ The unit file names paths only, never a token, a key or a `.env` value. `systemc
 
 A crashed capsule is back once `RestartSec` and its own startup have passed. After the fifth start in 300 s the unit stays `failed` until a person runs `systemctl reset-failed` and `systemctl start`, or redeploys; [`mur deploy ls`](#mur-deploy-ls) lists it as `not answering`. To simulate a crash, send `kill -9` to the unit's main process (`systemctl show -p MainPID --value mur-<deployment ID>.service`); a plain `kill` is a clean end. To start an ended capsule again, remove `/root/mur-<id>-state/ended` and run `systemctl start mur-<deployment ID>.service`, or redeploy with `--replace`.
 
-**The state directory** `/root/mur-<id>-state/`, mode `700`, owned by root, lies outside the capsule's work folder `/root/mur-<id>/`, so the capsule's own commands cannot read or forge what it holds:
+**The state directory** `/root/mur-<id>-state/`, mode `700`, owned by root, lies outside the capsule's work folder `/root/mur-<id>/`, so the commands of a capsule contained as [`scoped` or `sealed`](containment.md) cannot read or change what it holds:
 {: #deploy-state-dir }
 
 | File | Written by | Holds |
 |---|---|---|
 | `door.key` | The capsule's `mur run --door-key-file`, on its first start; mode `600` | The 32-byte key every door token is sealed with. Every start reads it, so the operator token and each declared credential's token stay the same across restarts and reboots. It never leaves the VM: deploy never reads, downloads or prints it |
 | `ended` | `ExecStopPost=`, after an exit `0` without `stop-requested` | Nothing; while it exists the unit is not started |
-| `stop-requested` | `ExecStop=`, when systemd stops the running capsule | Nothing; `ExecStopPost=` reads and removes it |
+| `stop-requested` | `ExecStop=`, when systemd stops the running capsule | Nothing; `ExecStopPost=` reads and removes it, and the next start removes one that a power cut left |
 
 A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to the last 20 lines of `capsule.stderr`, then cleans up as in [A failed or interrupted deploy](#deploy-failure); the rest of the file is removed with its directory:
 

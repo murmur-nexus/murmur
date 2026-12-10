@@ -9,9 +9,10 @@
 //!   and `/tmp/` into `T` and `/etc/systemd/system/` into the user manager's [`unit_dir`] in one
 //!   pass (a path already under `T`, such as one the target printed, is left alone), turns a unit
 //!   file's `Environment=HOME=/root` line into `HOME=T/root` plus a `PATH` that starts with
-//!   `T/noop-bin`, so a unit's own scripts reach the firewall stand-ins, and runs the result with `sh -c` in an environment of its own, as a real `ssh`
-//!   would: `HOME` is `T/root` for the `root` login and `T/home/<user>` (created) for any other,
-//!   `USER`, `LOGNAME` and `MUR_LOOPBACK_LOGIN` name the login, and `PATH` starts with
+//!   `T/noop-bin`, so a unit's own scripts reach the firewall stand-ins, and runs the result with
+//!   `sh -c` in an environment of its own, as a real `ssh` would: `HOME` is `T/root` for the
+//!   `root` login and `T/home/<user>` (created) for any other, `USER`, `LOGNAME` and
+//!   `MUR_LOOPBACK_LOGIN` name the login, and `PATH` starts with
 //!   `T/login-bin` (the `id` and `sudo` stand-ins) and `T/noop-bin` (stand-ins for `sysctl`,
 //!   `iptables` and `ufw`, so the host's firewall is never touched; each appends its name to
 //!   `T/noop.log`, one line per run, and [`LoopbackTarget::fail_on_target`] makes one fail).
@@ -28,7 +29,7 @@
 //!   to the real `id`.
 //! - `sudo` is the [`Sudo`] variant the target was made with: passwordless (logs its arguments to
 //!   `T/sudo.log`, NUL-separated arguments with each record ended by NUL and a newline, so an
-//!   argument may hold newlines), takes `-n`, `-H` and `--`, and runs the rest
+//!   argument may hold newlines, takes `-n`, `-H` and `--`, and runs the rest
 //!   as this user with `HOME=T/root` and the login `root`, in the environment `ssh` gave),
 //!   password-required (prints `sudo: a password is required`, exits 1) or absent (no `sudo` on the
 //!   target's `PATH`: each host `PATH` directory holding one is replaced by a copy of its links
