@@ -42,11 +42,10 @@ pub fn component(name: &str) -> PathBuf {
 /// unrunnable.
 ///
 /// **Only when it is absent.** `cargo build -p murmur-cli --bin mur` uplifts over
-/// `target/<profile>/mur`, the one path every suite in the workspace reads, and it carries no
-/// Cargo features. A workspace run has already put a binary there built with whatever features
-/// that run asked for — `--features beta-all` on CI — so building
-/// unconditionally would replace it with a featureless one, and every suite ordered after this
-/// crate would find a `mur` whose gated subcommands had gone.
+/// `target/<profile>/mur`, the one path every suite in the workspace reads, and it has only the
+/// default Cargo features. A workspace run has already put a binary there built with whatever
+/// features that run asked for, so building unconditionally would drop any non-default one
+/// (`race-windows`, `escape-probe`) from the `mur` every suite ordered after this crate runs.
 ///
 /// [`MUR_BINARY_ENV`] overrides it, for a harness that has already built one.
 pub fn mur_binary() -> &'static Path {
@@ -78,7 +77,7 @@ pub fn mur_binary() -> &'static Path {
 /// build-dir layout cargo 1.100 uses for a fresh target folder,
 /// `target/<profile>/build/<package>/<hash>/out/<test binary>`. Taking a fixed number of parents
 /// lands inside `build/` under the second; nothing is there, so `mur_binary` would rebuild `mur`
-/// without features over the one every other suite reads.
+/// with the default features only, over the one every other suite reads.
 fn profile_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary has a path");
     exe.ancestors()

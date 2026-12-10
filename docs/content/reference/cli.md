@@ -495,9 +495,9 @@ None of the steps changes a generated file.
 
 !!! warning "Beta feature"
 
-    This form runs only after `mur beta enable mur-new`, in a `mur` that includes the `mur-new`
-    feature: every release after 0.14.0, `cargo install murmur-cli` and `cargo build` do. Otherwise
-    it exits 1 and [says which of the two is missing](#beta-refusals).
+    This form runs only after `mur beta enable mur-new`, in a
+    [`mur` that includes the feature](#mur-beta). Otherwise it exits 1 and
+    [says which of the two is missing](#beta-refusals).
 
 Generate a ready-to-refine `murmur.yaml` in the current directory from a plain-language task description. `mur new` cold-boots a short-lived generator capsule backed by the configured inference provider, which searches an artifact index and produces a manifest tailored to the task.
 
@@ -5766,7 +5766,7 @@ includes it:
 
 | Your `mur` | Beta features it includes |
 |---|---|
-| A release after 0.14.0, `cargo install murmur-cli`, or `cargo build` in a checkout | Every one; `mur beta enable <feature>` is all it takes |
+| A release after 0.14.0, from the [install script](../getting-started/install.md) or `cargo install murmur-cli`; or a `cargo build` in a checkout | Every one; `mur beta enable <feature>` is all it takes |
 | Built with `--no-default-features`, or a release up to 0.14.0 | None |
 
 [`mur beta list`](#mur-beta-list) shows which yours includes.

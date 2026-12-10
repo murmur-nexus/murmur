@@ -67,7 +67,7 @@ fail() {
 run beta list
 [ "$code" -eq 0 ] || fail a "beta list" "exited $code, not 0"
 for name in mur-new mur-deploy mur-topology; do
-    line=$(grep -E "^[[:space:]]*$name[[:space:]]" "$stdout" || true)
+    line=$(grep -E "^[[:space:]]*${name}[[:space:]]" "$stdout" || true)
     [ -n "$line" ] || fail a "beta list" "lists no $name row"
     case "$line" in
     *"built in"*) ;;

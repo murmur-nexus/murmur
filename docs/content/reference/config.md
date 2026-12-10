@@ -382,10 +382,9 @@ beta:
 |---|---|---|
 | `enabled` | array of strings | Feature names opted into: `mur-new`, `mur-deploy`, `mur-topology`. An absent `beta:` section is equivalent to `enabled: []` |
 
-Every `mur` release after 0.14.0, `cargo install murmur-cli` and `cargo build` include every beta
-feature. A build made with `--no-default-features`, or a release up to 0.14.0, includes none, and
-a name saved here has no effect in it. [`mur beta list`](cli.md#mur-beta) shows which ones yours
-includes.
+A name saved here has no effect in a `mur` that does not include the feature.
+[`mur beta`](cli.md#mur-beta) says which builds include them, and
+[`mur beta list`](cli.md#mur-beta-list) shows which ones yours does.
 
 ### `host_paths:` section { #host-paths }
 

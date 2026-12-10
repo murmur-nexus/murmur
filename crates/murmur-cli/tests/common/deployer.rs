@@ -1,8 +1,8 @@
 //! The deploying machine for `mur deploy run` tests against a
 //! [`LoopbackTarget`](super::loopback_target::LoopbackTarget): a `HOME` where
-//! `mur beta enable mur-deploy` turned the beta flag on, as a new user does, and an agent capsule
-//! whose anthropic driver reaches an in-test upstream, with one WASM tool and one skill, installed
-//! in its global store without precompiling.
+//! `mur beta enable mur-deploy` turned the beta flag on, and an agent capsule whose anthropic
+//! driver reaches an in-test upstream, with one WASM tool and one skill, installed in its global
+//! store without precompiling.
 
 use std::{
     fs,
