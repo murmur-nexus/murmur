@@ -22,7 +22,7 @@ use std::{
 
 use assert_cmd::Command;
 use common::{
-    deployer::{real_mur, Deployer},
+    deployer::{real_mur, Deployer, STAYS_UP},
     deployments::{
         deploy_keys_dir, deploy_staging_dir, deployments_json_path, enable_deploy_beta,
         read_deployments, record, seed_deployment_dirs, write_records,
@@ -34,8 +34,6 @@ use tempfile::TempDir;
 
 /// `LIVENESS_PROBE_BOUND` in `deploy_ls.rs`.
 const PROBE_BOUND: Duration = Duration::from_secs(3);
-
-const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
 
 /// `mur <args>` with `HOME` at `home` and `PATH` reaching `target`'s shims.
 fn mur(home: &Path, target: &LoopbackTarget, args: &[&str]) -> Output {

@@ -28,6 +28,9 @@ pub const SKILL: &str = "local/echo-skill";
 pub const VERSION: &str = "0.1.0";
 pub const KEY: &str = "sk-loopback-deploy";
 pub const CEILING_ENV: &str = "MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES";
+/// Manifest lines for a capsule that takes tasks until it is stopped, so a deployed one stays up
+/// between tasks.
+pub const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
 
 const END_TURN: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
 

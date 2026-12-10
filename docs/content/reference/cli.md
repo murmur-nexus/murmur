@@ -3402,7 +3402,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--json` | off | Print one JSON object on stdout and draw no progress |
 | `--replace` | off | Tear down every deployment `~/.murmur/deployments.json` holds for `--host` first, as [`mur destroy`](#mur-destroy) does, logging in with this deploy's `--ssh-user` and `--ssh-key`. Without it, a deploy to such a host is refused with `E-DEPLOY-012` |
 | `--allow-exit` | off | The capsule is meant to end on its own: skip the [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) lifecycle warning |
-| `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (`http://<host>:<port>`), `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
+| `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (`http://<host>:<port>`), `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. It gets no input, so it cannot prompt. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
 
 **Output.** On success, standard output says where the capsule is, in one of three forms. On
 failure it carries nothing; the `error[…]` line goes to stderr. Warnings, `W-SEC-032` among them,

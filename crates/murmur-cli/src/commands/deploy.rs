@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use capsule_runtime::formation_launch::{caught_signal, signal_name};
+use capsule_runtime::formation_launch::{caught_signal, signal_group, signal_name};
 use capsule_runtime::precompile::Precompiled;
 use chrono::Utc;
 use clap::Subcommand;
@@ -2056,6 +2056,9 @@ enum CheckEnd {
 /// [`REACH_BOUND`] from the first probe; each probe is bounded by [`LIVENESS_PROBE_BOUND`] and
 /// cut to the time left. Returns what the last probe found when none answered. Stops early on a
 /// caught signal, which the caller turns into `E-DEPLOY-014`.
+///
+/// No probe starts with less than [`REACH_RETRY_PAUSE`] left: one cut that short times out and
+/// reads as [`Liveness::Unreachable`] against a host that refuses the connection.
 fn probe_reach(url: &str) -> Result<(), Liveness> {
     let end = Instant::now() + REACH_BOUND;
     loop {
@@ -2068,7 +2071,9 @@ fn probe_reach(url: &str) -> Result<(), Liveness> {
         if let Some(pause) = next.checked_duration_since(Instant::now()) {
             std::thread::sleep(pause);
         }
-        if Instant::now() >= end || caught_signal().is_some() {
+        if end.saturating_duration_since(Instant::now()) < REACH_RETRY_PAUSE
+            || caught_signal().is_some()
+        {
             return Err(seen);
         }
     }
@@ -2123,14 +2128,10 @@ fn run_reach_check(
         });
     }
 
+    // Signalled before it is reaped, so the child's pid, which is the group's id, cannot have
+    // been reused.
     let kill_group = |child: &mut std::process::Child| {
-        if let Ok(pgid) = i32::try_from(child.id()) {
-            // SAFETY: `kill` takes no pointers. The child is not reaped yet, so its pid, which is
-            // the group's id, cannot have been reused.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
+        signal_group(i64::from(child.id()), libc::SIGKILL);
         child.wait()
     };
     let deadline = Instant::now() + REACH_CHECK_TIMEOUT;

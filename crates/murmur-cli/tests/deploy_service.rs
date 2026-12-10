@@ -18,7 +18,7 @@ use std::{
 };
 
 use common::{
-    deployer::{real_mur, Deployer},
+    deployer::{real_mur, Deployer, STAYS_UP},
     loopback_target::{skip_without_user_manager, LoopbackTarget},
 };
 use tempfile::TempDir;
@@ -328,9 +328,6 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         target.await_no_processes(Duration::from_secs(10));
     }
 }
-
-/// A capsule that takes tasks until it is stopped, so a deployed one stays up between tasks.
-const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
 
 /// A deploy succeeds only once the capsule answers at the URL it reports, probed from this machine
 /// or checked by `--reach-check`. `--host 127.0.0.2` stands for a port a cloud firewall drops: the
