@@ -7,8 +7,8 @@
 
 `mur deploy run` logs in to a Linux VM you have already created, installs `mur` and your capsule
 on it, and starts the capsule as a service that keeps running after you log out. The capsule
-answers A2A requests on a port you choose, and only from callers that present a token read on the
-VM. You create, firewall and delete the VM through your cloud provider: `mur deploy` never
+answers A2A requests on a port you choose (its *door*), and only from callers that present a token
+read on the VM. You create, firewall and delete the VM through your cloud provider: `mur deploy` never
 provisions or terminates a VM.
 
 The relevant manifest options are:
@@ -29,6 +29,7 @@ The relevant manifest options are:
 
 - An account with a cloud provider, and an SSH key pair whose public key you can add to a new VM
 - An Anthropic API key
+- `curl` and `jq` on your machine
 
 ---
 
@@ -42,9 +43,15 @@ does:
 mur beta list
 ```
 
-The `mur-deploy` row's second column reads `built in`. If it reads `not built`, your `mur` is a
-release up to 0.14.0 or was built with `--no-default-features`: install a newer release, or rebuild
-without that flag. See [`mur beta`](../reference/cli.md#mur-beta).
+The `mur-deploy` row's second column reads `built in`. Anything else means your `mur` cannot
+deploy:
+
+| `mur beta list` shows | Your `mur` | Do this |
+|---|---|---|
+| `not built` in the `mur-deploy` row | Was built with `--no-default-features` | Rebuild without that flag |
+| `This build has no beta features.` | Is a release up to 0.14.0 | Install a newer release |
+
+See [`mur beta`](../reference/cli.md#mur-beta).
 
 Enable the feature:
 
@@ -178,6 +185,8 @@ mur deploy run \
 ```
 
 On a VM that logs in as `root`, leave out `--ssh-user`. `--manifest` defaults to `./murmur.yaml`.
+If your SSH agent does not hold the VM's key, add `--ssh-key <path>` here, and `-i <path>` to the
+`ssh` command in Step 7.
 
 In a terminal, each step is ticked off as it finishes, then the summary box and a `door:` line
 appear:
@@ -488,6 +497,7 @@ Pass each secret the manifest reads with `--env KEY=VALUE`, once per variable:
 mur deploy run \
   --host 203.0.113.10 \
   --port 8080 \
+  --ssh-user ubuntu \
   --env ANTHROPIC_API_KEY=sk-ant-... \
   --env DATABASE_URL=postgres://user:pass@host/db
 ```
@@ -495,7 +505,7 @@ mur deploy run \
 Or name a file of `KEY=VALUE` lines with `--env-file`:
 
 ```bash
-mur deploy run --host 203.0.113.10 --port 8080 --env-file ./secrets.env
+mur deploy run --host 203.0.113.10 --port 8080 --ssh-user ubuntu --env-file ./secrets.env
 ```
 
 | Given | Variables used |
@@ -505,9 +515,9 @@ mur deploy run --host 203.0.113.10 --port 8080 --env-file ./secrets.env
 | Neither | The `.env` file beside the manifest, when there is one |
 
 Deploy checks every `--env` entry before it connects: an entry with no `=` or an empty key fails
-with `E-DEPLOY-001`. The variables travel to the VM as `/root/mur-<id>/.env`, mode `600`, never on
-a command line, and the capsule's service reads them from there. In the manifest, write each one as
-`${NAME}`, as Step 2 does with `${ANTHROPIC_API_KEY}`.
+with `E-DEPLOY-001`. On the VM the variables are stored in `/root/mur-<id>/.env`, mode `600`, and
+the capsule's service reads them from there. In the manifest, write each one as `${NAME}`, as Step 2
+does with `${ANTHROPIC_API_KEY}`.
 
 ---
 
@@ -528,6 +538,7 @@ Pass a Linux x86_64 `mur` you built yourself with `--mur-binary`:
 mur deploy run \
   --host 203.0.113.10 \
   --port 8080 \
+  --ssh-user ubuntu \
   --env ANTHROPIC_API_KEY=sk-ant-... \
   --mur-binary ./target/x86_64-unknown-linux-musl/release/mur
 ```
@@ -554,9 +565,9 @@ deploy:
 ```
 
 Deploy downloads that release and caches it in `~/.murmur/bin/`. `mur run` reads nothing in
-`deploy:`, so the pin has no effect on local runs. Pin a release that has `mur precompile`: with an
-older one, deploy prints [`W-DEPLOY-001`](../reference/diagnostics.md#w-deploy-001) and the
-capsule compiles its artifacts on its first launch.
+`deploy:`, so the pin has no effect on local runs. Pin a release after 0.14.0: an older `mur` does
+not accept `mur run --port`, so a deploy given `--port` is refused with `E-DEPLOY-011` and nothing
+starts.
 
 ---
 
