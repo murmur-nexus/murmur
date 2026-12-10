@@ -37,7 +37,7 @@
 //! disagree on a number or on the warning's text. `transport: process` resolves nothing: the
 //! harness owns its model and its output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use murmur_artifact::{
     ContextConfig, InferenceConfig, ModelLimits, PRIMARY_DRIVER_CHOICE, W_RUN_009,
@@ -326,7 +326,7 @@ pub fn resolve_model_limits<'a>(
     let window_override = context.and_then(|context| context.max_tokens);
     let mut tables: BTreeMap<&str, BTreeMap<String, ModelLimits>> = BTreeMap::new();
     // The drivers that declare `serves_only_listed_models: true`.
-    let mut listed_only: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut listed_only: BTreeSet<&str> = BTreeSet::new();
     let mut resolved = Vec::new();
     for (choice, field, driver, model) in choices {
         let manifest = driver_manifest(driver);
@@ -339,15 +339,16 @@ pub fn resolve_model_limits<'a>(
             None => {
                 let table = murmur_artifact::parse_model_limits(manifest.manifest_yaml)
                     .map_err(malformed)?;
-                let only_listed =
-                    murmur_artifact::serves_only_listed_models(manifest.manifest_yaml)
-                        .map_err(malformed)?;
-                listed_only.insert(driver, only_listed);
+                if murmur_artifact::serves_only_listed_models(manifest.manifest_yaml)
+                    .map_err(malformed)?
+                {
+                    listed_only.insert(driver);
+                }
                 tables.entry(driver).or_insert(table)
             }
         };
         let declared = table.get(model.as_str());
-        if declared.is_none() && listed_only.get(driver).copied().unwrap_or(false) {
+        if declared.is_none() && listed_only.contains(driver) {
             return Err(unserved_model(field, model, manifest.label, table));
         }
         let (max_output_tokens, max_output_tokens_source) = match (cap_override, declared) {
@@ -425,7 +426,7 @@ pub fn resolve_model_limits<'a>(
         tables.get(primary_driver),
         resolved.first(),
     ) {
-        if !table.contains_key(model) && listed_only.get(primary_driver).copied().unwrap_or(false) {
+        if !table.contains_key(model) && listed_only.contains(primary_driver) {
             return Err(unserved_model(
                 "inference.compaction.model".to_string(),
                 model,
@@ -1197,7 +1198,6 @@ mod tests {
                 served: served.iter().map(ToString::to_string).collect(),
             })
         };
-        let primary = unserved("inference.model", "local/drv@0.1.0", &["alt-m", "m"]);
         // (row, primary model, inference lines, top-level lines, primary driver flagged, outcome:
         // the count of choices that warn, or the refusal)
         type Row<'a> = (
@@ -1208,22 +1208,14 @@ mod tests {
             bool,
             Result<usize, ModelLimitsError>,
         );
-        let rows: [Row; 7] = [
+        let rows: [Row; 6] = [
             (
                 "primary unlisted, both keys set",
                 "x",
                 "  max_tokens: 4096\n".to_string(),
                 window.to_string(),
                 true,
-                primary.clone(),
-            ),
-            (
-                "primary unlisted, no cap: before E-RUN-052",
-                "x",
-                String::new(),
-                String::new(),
-                true,
-                primary,
+                unserved("inference.model", "local/drv@0.1.0", &["alt-m", "m"]),
             ),
             (
                 "alternate unlisted on its own flagged driver",

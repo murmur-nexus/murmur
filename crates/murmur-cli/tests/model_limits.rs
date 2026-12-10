@@ -431,44 +431,22 @@ fn unknown_model_without_cap_is_refused() {
     }
 }
 
-/// Whether any `trace.jsonl` exists under `dir`: a session that started has written one.
-fn holds_a_trace(dir: &std::path::Path) -> bool {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                holds_a_trace(&path)
-            } else {
-                path.file_name().is_some_and(|name| name == "trace.jsonl")
-            }
-        })
-}
-
 /// A driver declaring `serves_only_listed_models: true` refuses a capsule on a model its table
 /// does not list, whatever `inference.max_tokens` and `context.max_tokens` say, before any session
-/// starts or request leaves; a listed model starts as today.
+/// starts or request leaves; a listed model starts.
 #[test]
 fn unserved_model_is_refused_at_launch() {
     const FLAG: &str = "serves_only_listed_models: true\n";
     for (row, table, inference_extra, top_extra, refused) in [
         (
-            "S1 unlisted, both keys set",
+            "unlisted, both keys set",
             OTHER_TABLE,
             "  max_tokens: 4096\n",
             "context:\n  max_tokens: 9000\n",
             true,
         ),
-        ("S2a listed", TABLE, "", "", false),
-        (
-            "S3 unlisted, no cap: not E-RUN-052",
-            OTHER_TABLE,
-            "",
-            "",
-            true,
-        ),
+        ("listed", TABLE, "", "", false),
+        ("unlisted, no cap: not E-RUN-052", OTHER_TABLE, "", "", true),
     ] {
         let home = home_with_driver(&format!("{FLAG}{table}"));
         let server = common::ScriptedServer::start(script(0));
@@ -501,8 +479,7 @@ fn unserved_model_is_refused_at_launch() {
             "{context}"
         );
         assert!(server.requests().is_empty(), "{context}");
-        assert!(!holds_a_trace(home.path()), "{context}");
-        assert!(!holds_a_trace(project.dir.path()), "{context}");
+        assert!(!common::records_root(home.path()).exists(), "{context}");
     }
 }
 

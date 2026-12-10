@@ -80,8 +80,7 @@ pub use manifest::{
     parse_provider_tool, parse_upstream_auth, refuse_native_payload, refuse_native_tool,
     refuse_retired_auth_block, serves_only_listed_models, Manifest, ManifestError, ModelLimits,
     ProviderTool, ProviderToolKind, UpstreamAuth, PROVIDER_TOOL_KEY, REGISTRY_BLOCK_HINT,
-    REGISTRY_BLOCK_KEY, REGISTRY_BLOCK_MESSAGE, RETIRED_AUTH_BLOCK, SERVES_ONLY_LISTED_MODELS_KEY,
-    UPSTREAM_AUTH_KEY_PLACEHOLDER,
+    REGISTRY_BLOCK_KEY, REGISTRY_BLOCK_MESSAGE, RETIRED_AUTH_BLOCK, UPSTREAM_AUTH_KEY_PLACEHOLDER,
 };
 pub use manifest_path::{resolve_manifest_path, MANIFEST_FILENAME};
 pub use payload_shape::{

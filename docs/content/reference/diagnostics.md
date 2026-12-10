@@ -96,7 +96,7 @@ section that explains it.
 | `E-REG-007` | An artifact name on the command line is not `<scope>/<name>`, or a `github:` owner claims a reserved scope | [E-REG-007](#e-reg-007) |
 | `E-REG-009` | A source's index lists a scope the source does not own | [E-REG-009](#e-reg-009) |
 | `E-REG-010` | A scope's GitHub owner id is not the one recorded for it in `murmur.lock`, in the stored payload, or compiled in for `murmur` | [E-REG-010](#e-reg-010) |
-| `E-REG-011` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` ships a malformed `models:` table | [E-REG-011](#e-reg-011) |
+| `E-REG-011` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` ships a malformed `models:` table or `serves_only_listed_models` key | [E-REG-011](#e-reg-011) |
 | `E-REG-012` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` declares `implementation: native` or `execution: native` | [E-REG-012](#e-reg-012) |
 | `E-REG-013` | `mur install` could not fetch a program download a tool pins: a transport failure, a non-2xx status, or more than 2 GiB | [E-REG-013](#e-reg-013) |
 | `E-REG-014` | A program download a tool pins does not hash to the sha256 the tool pins; nothing was stored | [E-REG-014](#e-reg-014) |
@@ -695,7 +695,7 @@ message names. Omitting only descriptive parts is never refused.
 
 A driver whose own `murmur.yaml` declares
 [`serves_only_listed_models: true`](manifest.md#driver-models) refuses every model its `models:`
-table does not list. A `transport: http` capsule that names such a model is refused at staging,
+table does not list. A `transport: http` capsule that names such a model is refused at launch,
 before the session directory exists, before the door opens or a task is accepted, and before any
 request leaves:
 
@@ -716,7 +716,8 @@ serves, sorted. Each field is checked against its own driver:
 The model id is matched by exact string equality. The check runs before the output cap is looked
 up, so a choice refused here never draws [`W-RUN-009`](#w-run-009) or [`E-RUN-052`](#e-run-052),
 whatever `inference.max_tokens` and `context.max_tokens` say. A driver without the key, or with
-`false`, serves models its table does not list, and this code never fires for it.
+`false`, never draws this code: `mur` treats a model its table does not list as one with no
+declared limits.
 [`mur doctor`](cli.md#mur-doctor) reports the same refusal with a `Fix:` line, and
 [`mur deploy run`](cli.md#mur-deploy-run) of such a capsule fails with `E-DEPLOY-007`,
 quoting this line.
@@ -1808,8 +1809,8 @@ exact string equality, so a dated id and its alias are separate entries. Set `in
 in the capsule's manifest, or install a release of the driver that lists the model.
 [`mur doctor`](cli.md#mur-doctor) reports the same condition as a fix.
 
-A driver whose own `models:` table is malformed refuses the launch under the same code, naming the
-driver and the field. An entry's `max_input_tokens` above its `context_window` is one such table:
+A driver whose own `models:` table or `serves_only_listed_models` key is malformed refuses the
+launch under the same code, naming the driver and the field. An entry's `max_input_tokens` above its `context_window` is one such table:
 
 ```text
 error[E-RUN-052]: driver local/driver-glm@0.1.0 ships a malformed models: table: murmur.yaml: field 'models.glm-5.3.max_output_tokens' must be an integer from 1 to 4294967295
@@ -3420,8 +3421,8 @@ To trust the new owner, delete the scope's entries from `murmur.lock` and instal
 
 `mur install` — from a file, GitHub, the global store or a manifest's dependencies — and
 `mur publish` read the payload's packed `murmur.yaml` before anything is stored. A
-[`models:`](manifest.md#driver-models) table [`E-BLD-005`](#e-bld-005) would refuse is refused here
-too, and neither the store nor `murmur.lock` is written:
+[`models:`](manifest.md#driver-models) table or `serves_only_listed_models` key
+[`E-BLD-005`](#e-bld-005) would refuse is refused here too, and neither the store nor `murmur.lock` is written:
 
 ```text
 error[E-REG-011]: local/murmur-driver-anthropic@0.1.0 cannot be stored: its murmur.yaml ships a malformed models: table: murmur.yaml: field 'models.test-model.max_input_tokens' is 1050001, above this entry's context_window of 1050000; an input ceiling is at most the window

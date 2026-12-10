@@ -520,10 +520,10 @@ const MODEL_LIMITS_KEYS: [&str; 4] = [
 
 /// The top-level key under which a driver's own `murmur.yaml` says it refuses every model its
 /// `models:` table does not list. Without it, an unlisted model only has no declared limits.
-pub const SERVES_ONLY_LISTED_MODELS_KEY: &str = "serves_only_listed_models";
+const SERVES_ONLY_LISTED_MODELS_KEY: &str = "serves_only_listed_models";
 
 /// Reads the top-level `models:` table from an artifact's bundled manifest text, keyed by the
-/// exact model id each entry names, and checks [`SERVES_ONLY_LISTED_MODELS_KEY`] beside it.
+/// exact model id each entry names, and checks `serves_only_listed_models` beside it.
 ///
 /// An absent key is an empty table. `Err` names the dotted field at fault: `models` that is not a
 /// mapping, declared on an artifact whose `runtime` is not `driver`, or holding a non-string or
@@ -556,7 +556,7 @@ pub fn serves_only_listed_models(manifest_yaml: &str) -> Result<bool, ManifestEr
     serves_only_listed(root, &table)
 }
 
-/// The value of [`SERVES_ONLY_LISTED_MODELS_KEY`], checked against the artifact's `runtime` and
+/// The value of `serves_only_listed_models`, checked against the artifact's `runtime` and
 /// its already-parsed `models:` table.
 fn serves_only_listed(
     root: &serde_norway::Mapping,

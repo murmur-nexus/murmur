@@ -102,7 +102,7 @@ models:
 | `models.<id>.context_window` | integer | yes | The model's context window in tokens. `1` to `4294967295` |
 | `models.<id>.max_input_tokens` | integer | no | The most input tokens the provider accepts in one request for the model. `1` to `4294967295`, and at most `context_window`. With it, every call's [input budget](#inference-max-tokens) is at most this number |
 | `models.<id>.vision` | boolean | no | Whether the model reads images. Absent means unknown, and nothing is refused for it. `false` refuses a `transport: http` capsule that declares a [computer tool](#provider-tool) and runs this model on any driver choice, with [`E-RUN-057`](diagnostics.md#e-run-057) |
-| `serves_only_listed_models` | boolean | no | A top-level key beside `models:`. `true` says the driver serves only the models its table lists. Default: `false`, under which an unlisted model has no declared limits but is still served. `true` needs `runtime: driver` and a non-empty `models:` table |
+| `serves_only_listed_models` | boolean | no | A top-level key beside `models:`. `true` says the driver serves only the models its table lists. Default: `false`, under which a capsule on an unlisted model launches with no declared limits for it. `true` needs `runtime: driver` and a non-empty `models:` table |
 
 | Case | Result |
 |---|---|
