@@ -3473,7 +3473,7 @@ for people.
 
     - a regular file, not a symlink
     - owned by root, mode `755`
-    - of the same SHA-256 as the binary `--mur-binary` or `--deploy-platform` resolved
+    - of the same SHA-256 as the binary this deploy uses: `--mur-binary`, or the [downloaded release](#deploy-mur-binary)
 
     A deploy that keeps it says so: on a terminal its progress line reads `↑ mur binary  unchanged, not uploaded`; otherwise one stderr line names the host, `/usr/local/bin/mur` and the first 12 hex characters of the SHA-256. A VM without `sha256sum`, or a check that fails, gets the upload. To force an upload, change or remove `/usr/local/bin/mur` on the VM
 7. Install the upload as root: the binary at `/usr/local/bin/mur` when it was uploaded, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. Create the deployment's [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, mode `700`. A kept binary is checked against its SHA-256 once more first; when it changed since step 6, the deploy fails with `E-DEPLOY-003` and nothing is placed

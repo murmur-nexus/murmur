@@ -281,8 +281,8 @@ One host holds one deployment. A second `mur deploy run` to the same `--host` is
    its `.env` (mode `600`) in `/root/mur-<id>/`, the artifacts in `/root/.murmur/artifacts/`.
    `mur` is uploaded and installed only when `/usr/local/bin/mur` on the VM is not already the same
    file: a regular, root-owned file of mode `755` with the same SHA-256. A deploy that keeps it
-   says `mur binary  unchanged, not uploaded`, or prints one stderr line naming the file when its
-   output is not a terminal
+   says `mur binary  unchanged, not uploaded` on a terminal, and prints one line on stderr when
+   stderr is not a terminal or under `--json`
 4. Compiles the artifacts with the VM's `mur`
 5. Starts the capsule as the systemd service `mur-<deployment ID>.service`, and waits until it
    answers on its port

@@ -1769,8 +1769,7 @@ fn build_binary_probe() -> String {
 fn read_binary_probe(stdout: &str) -> Option<String> {
     let line = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
     let hex = line.trim().strip_prefix("mur-sha256 ")?;
-    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .then(|| hex.to_string())
+    murmur_artifact::is_sha256_hex(hex).then(|| hex.to_string())
 }
 
 /// What the capsule's `mur run` is given in its unit's `ExecStart=`.
@@ -3227,7 +3226,7 @@ pub(crate) fn run_deploy(
                     style("✓").green().bold()
                 ),
             );
-            // Bar text is drawn only on a terminal; a pipe or a log gets the same news as a line.
+            // Bar text is drawn only on a terminal; a pipe, a log or `--json` needs its own line.
             if multi.is_hidden() {
                 multi.suspend(|| {
                     capsule_runtime::report_eprintln!(
