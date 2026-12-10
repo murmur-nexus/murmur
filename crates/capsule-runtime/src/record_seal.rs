@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ use murmur_artifact::TraceSync;
 use ring::signature::{Ed25519KeyPair, KeyPair as _, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 
+use crate::owner_only_file::{self, Unusable};
 use crate::workdir_fs::{WorkdirRoot, DEFAULT_FILE_MODE};
 
 // ── Names and formats ─────────────────────────────────────────────────────────
@@ -46,8 +47,6 @@ pub const PRIVATE_KEY_FILE: &str = "record-seal.key";
 pub const PUBLIC_KEY_FILE: &str = "record-seal.pub";
 /// Mode of `~/.murmur/keys`.
 pub const KEYS_DIR_MODE: u32 = 0o700;
-/// Mode of [`PRIVATE_KEY_FILE`]; a key file with any group or other bit is refused.
-pub const PRIVATE_KEY_MODE: u32 = 0o600;
 /// Mode of [`PUBLIC_KEY_FILE`].
 pub const PUBLIC_KEY_MODE: u32 = 0o644;
 
@@ -289,7 +288,7 @@ impl HostKey {
         let private = dir.join(PRIVATE_KEY_FILE);
         let mut seed = match read_seed(&private)? {
             Some(seed) => seed,
-            None => create_seed(&dir, &private)?,
+            None => create_seed(&private)?,
         };
         let pair = Ed25519KeyPair::from_seed_unchecked(&seed);
         crate::mac_token::zeroize(&mut seed);
@@ -340,38 +339,27 @@ fn mode_bits(path: &Path) -> Option<u32> {
 /// The seed in `path`, `None` when there is no file, `Err` for a file that may not be used.
 fn read_seed(path: &Path) -> Result<Option<[u8; 32]>, String> {
     let located = |reason: String| format!("{}: {reason}", path.display());
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+    let file = match owner_only_file::open(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(Unusable::SymbolicLink) => {
             return Err(located(
                 "is a symbolic link; the record-seal key must be a regular file".into(),
             ));
         }
-        Err(error) => return Err(located(error.to_string())),
+        Err(Unusable::NotRegular) => return Err(located("is not a regular file".into())),
+        Err(Unusable::ForeignOwner { owner, .. }) => {
+            return Err(located(format!(
+                "is owned by uid {owner}, not by this user"
+            )));
+        }
+        Err(Unusable::OpenMode(mode)) => {
+            return Err(located(format!(
+                "has mode {mode:04o}; the record-seal key must be 0600, readable by its owner alone"
+            )));
+        }
+        Err(Unusable::Io(error)) => return Err(located(error.to_string())),
     };
-    let meta = file
-        .metadata()
-        .map_err(|error| located(error.to_string()))?;
-    if !meta.is_file() {
-        return Err(located("is not a regular file".into()));
-    }
-    if meta.uid() != crate::murmur_home::current_euid() {
-        return Err(located(format!(
-            "is owned by uid {}, not by this user",
-            meta.uid()
-        )));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(located(format!(
-            "has mode {mode:04o}; the record-seal key must be 0600, readable by its owner alone"
-        )));
-    }
     let mut text = Vec::with_capacity(70);
     file.take(256)
         .read_to_end(&mut text)
@@ -390,50 +378,25 @@ fn read_seed(path: &Path) -> Result<Option<[u8; 32]>, String> {
     Ok(Some(seed))
 }
 
-/// A fresh seed written to a temporary name and linked into place without replacing an existing
-/// file. A launch that loses the race reads the winner's key.
-fn create_seed(dir: &Path, private: &Path) -> Result<[u8; 32], String> {
-    let located = |path: &Path, reason: String| format!("{}: {reason}", path.display());
+/// A fresh seed, written without replacing an existing file. A launch that loses the race reads
+/// the winner's key.
+fn create_seed(private: &Path) -> Result<[u8; 32], String> {
+    let located = |reason: String| format!("{}: {reason}", private.display());
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed)
         .map_err(|error| format!("failed to generate the record-seal key: {error}"))?;
-    let mut nonce = [0u8; 8];
-    let _ = getrandom::fill(&mut nonce);
-    let temp = dir.join(format!(
-        ".{PRIVATE_KEY_FILE}.{}.{}",
-        std::process::id(),
-        hex(&nonce)
-    ));
     let mut text = format!("{}\n", hex(&seed)).into_bytes();
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(PRIVATE_KEY_MODE)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temp)
-        .and_then(|mut file| {
-            file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_KEY_MODE))?;
-            file.write_all(&text)?;
-            file.sync_all()
-        });
+    let created = owner_only_file::create(private, &text);
     crate::mac_token::zeroize(&mut text);
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&temp);
-        crate::mac_token::zeroize(&mut seed);
-        return Err(located(&temp, error.to_string()));
-    }
-    let linked = std::fs::hard_link(&temp, private);
-    let _ = std::fs::remove_file(&temp);
-    match linked {
-        Ok(()) => Ok(seed),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+    match created {
+        Ok(true) => Ok(seed),
+        Ok(false) => {
             crate::mac_token::zeroize(&mut seed);
-            read_seed(private)?
-                .ok_or_else(|| located(private, "vanished after its creation".into()))
+            read_seed(private)?.ok_or_else(|| located("vanished after its creation".into()))
         }
         Err(error) => {
             crate::mac_token::zeroize(&mut seed);
-            Err(located(private, error.to_string()))
+            Err(located(error.to_string()))
         }
     }
 }

@@ -532,6 +532,14 @@ enum Commands {
         #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
 
+        /// Read the door key from this file, and create it there (mode 0600, 32 random bytes) when
+        /// nothing is at the path, so every launch with it mints the same door tokens. An existing
+        /// file must be a regular 32-byte file owned by this user with no group or other access;
+        /// anything else fails the launch with E-IO-003. Its directory is not created. Ignored for
+        /// a capsule that declares no network.authentication.
+        #[arg(long, value_name = "PATH")]
+        door_key_file: Option<PathBuf>,
+
         /// Skip auto-loading the workspace-root .env file for this invocation.
         /// Recommended default for CI/CD pipelines: inject secrets as scoped
         /// environment variables from a vault or secrets manager instead.
@@ -983,6 +991,7 @@ fn main() {
             verbose,
             bind,
             port,
+            door_key_file,
             no_env_file,
             containment,
             unconfined,
@@ -1014,6 +1023,7 @@ fn main() {
             verbose,
             &bind,
             port,
+            door_key_file.as_deref(),
             no_env_file,
             containment.as_deref(),
             stance::StanceFlags {

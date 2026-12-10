@@ -230,7 +230,7 @@ appear:
   │  time        8s                                    │
   └────────────────────────────────────────────────────┘
 
-door: bearer — read a token on the target: ssh ubuntu@203.0.113.10 sudo -H /usr/local/bin/mur token ses_01a25d5c46447271b611f284b90c2660
+door: bearer — read a token on the target: ssh ubuntu@203.0.113.10 sudo -H /usr/local/bin/mur token
 ```
 
 | Line | Meaning |
@@ -257,7 +257,7 @@ Piped, as in `mur deploy run … | cat` or in CI, stdout is:
 url:        http://203.0.113.10:8080
 port:       8080
 deployment: dep_01a25d5bfd347752b501143abf72c6e2
-door: bearer — read a token on the target: ssh ubuntu@203.0.113.10 sudo -H /usr/local/bin/mur token ses_01a25d5c0c7977109a66599f364ec33e
+door: bearer — read a token on the target: ssh ubuntu@203.0.113.10 sudo -H /usr/local/bin/mur token
 ```
 
 For scripts, `--json` prints one JSON object instead; see
@@ -289,8 +289,17 @@ One host holds one deployment. A second `mur deploy run` to the same `--host` is
 
 `<id>` is the last six hex characters of the deployment ID. The service belongs to no login, so the
 capsule keeps running after every SSH connection ends; `systemctl status mur-<deployment ID>.service`
-on the VM shows it. It is a transient service: after the VM reboots it is gone, and deploying again
-with `--replace` brings the capsule back. The complete flow, its bounds and its error codes are in
+on the VM shows it. The service runs until `mur destroy` removes it:
+
+| The capsule | What systemd does |
+|---|---|
+| Crashes, is killed with `kill -9`, or exits non-zero | Starts it again 2 s later, at most 5 times in 5 minutes |
+| Is stopped with `kill` or `mur stop` on the VM while a task runs | The same: the cancelled task makes it exit non-zero |
+| The VM reboots | Starts it at boot, on the same port, with the port forward applied again |
+| Ends on its own (its `lifecycle`), or is stopped with `kill` or `mur stop` on the VM while idle | Leaves it ended, at boot too |
+
+The `door:` line's token stays the same across every restart and reboot. The complete flow, the
+restart rules, its bounds and its error codes are in
 [`mur deploy run`](../reference/cli.md#mur-deploy-run), and every flag is listed there.
 
 ---
@@ -338,12 +347,12 @@ Read a token by running, from your machine, the command the `door:` line printed
 `--credential client` added:
 
 ```bash
-TOKEN=$(ssh ubuntu@203.0.113.10 sudo -H /usr/local/bin/mur token ses_01a25d5c46447271b611f284b90c2660 --credential client)
+TOKEN=$(ssh ubuntu@203.0.113.10 sudo -H /usr/local/bin/mur token --credential client)
 ```
 
 [`mur token`](../reference/cli.md#mur-token) prints exactly one token. Without `--credential` it
 prints the `operator` token. On a VM that logs in as `root`, the `door:` line's command has no
-`sudo -H`. A token is valid until the session ends, so every deploy mints new ones.
+`sudo -H`. Every deploy mints new tokens; a restart or a reboot of the capsule keeps them.
 
 Send a message with the token:
 
@@ -606,12 +615,12 @@ starts.
 | Manifest | `lifecycle` `queue` + `sleep` keeps the capsule up (else `W-DEPLOY-003`); `network.authentication` makes the door ask for a token (else `W-SEC-032`) |
 | Command | `mur deploy run --host <ip> --port <port> [--ssh-user ubuntu] --env KEY=VALUE` |
 | Output | Progress on stderr in a terminal; on stdout the box, or three plain lines when piped, then the `door:` line; `--json` for scripts |
-| Service | `mur-<deployment ID>.service` under the VM's systemd, files in `/root/mur-<id>/`; survives logout, not a reboot |
-| Token | Read on the VM with the `door:` line's `ssh … /usr/local/bin/mur token <session>` command; sent as `Authorization: Bearer <token>`; no token, `401` |
+| Service | `mur-<deployment ID>.service` under the VM's systemd, files in `/root/mur-<id>/`; restarted 2 s after a crash, started at boot, left ended when the capsule ends on its own |
+| Token | Read on the VM with the `door:` line's `ssh … /usr/local/bin/mur token` command; the same after every restart and reboot; sent as `Authorization: Bearer <token>`; no token, `401` |
 | Agent card | `/.well-known/agent-card.json` answers without a token and advertises the bearer scheme |
 | Failed deploy | A deploy that fails, or is stopped with Ctrl-C, removes its files and `.env` from the VM and records nothing; see [A failed or interrupted deploy](../reference/cli.md#deploy-failure) |
 | One host, one deployment | A second deploy to a host is refused with `E-DEPLOY-012`; `--replace` tears the first down |
 | List | `mur deploy ls` asks each door now: `running`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
-| Tear down | `mur destroy <id>` stops the service and removes the port forward, the `ufw` rule and `/root/mur-<id>/`, then the record; keeps `/usr/local/bin/mur` and `/root/.murmur/`; a failed step keeps the record (`E-DEPLOY-013`) |
+| Tear down | `mur destroy <id>` stops the service and removes its unit file, the port forward, the `ufw` rule, `/root/mur-<id>/` and `/root/mur-<id>-state/`, then the record; keeps `/usr/local/bin/mur` and `/root/.murmur/`; a failed step keeps the record (`E-DEPLOY-013`) |
 | VM deletion | In your provider's console, with the firewall rules |
 | Development builds | A `-dev` `mur` has no release to install: pass `--mur-binary`, or `E-DEPLOY-006` |

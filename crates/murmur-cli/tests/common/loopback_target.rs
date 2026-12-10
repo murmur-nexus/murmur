@@ -6,10 +6,13 @@
 //!
 //! - `ssh` drops every option, keeps the login of the `user@host` word, appends the command it was
 //!   given to `T/commands.log` as one NUL-terminated record, rewrites `/root/`, `/usr/local/bin`
-//!   and `/tmp/` into `T` in one pass (a path already under `T`, such as one the target printed, is
-//!   left alone), and runs the result with `sh -c` in an environment of its own, as a real `ssh`
-//!   would: `HOME` is `T/root` for the `root` login and `T/home/<user>` (created) for any other,
-//!   `USER`, `LOGNAME` and `MUR_LOOPBACK_LOGIN` name the login, and `PATH` starts with
+//!   and `/tmp/` into `T` and `/etc/systemd/system/` into the user manager's [`unit_dir`] in one
+//!   pass (a path already under `T`, such as one the target printed, is left alone), turns a unit
+//!   file's `Environment=HOME=/root` line into `HOME=T/root` plus a `PATH` that starts with
+//!   `T/noop-bin`, so a unit's own scripts reach the firewall stand-ins, and runs the result with
+//!   `sh -c` in an environment of its own, as a real `ssh` would: `HOME` is `T/root` for the
+//!   `root` login and `T/home/<user>` (created) for any other, `USER`, `LOGNAME` and
+//!   `MUR_LOOPBACK_LOGIN` name the login, and `PATH` starts with
 //!   `T/login-bin` (the `id` and `sudo` stand-ins) and `T/noop-bin` (stand-ins for `sysctl`,
 //!   `iptables` and `ufw`, so the host's firewall is never touched; each appends its name to
 //!   `T/noop.log`, one line per run, and [`LoopbackTarget::fail_on_target`] makes one fail).
@@ -25,14 +28,16 @@
 //! - `id -u` answers `0` for the `root` login, which the test process is not; anything else goes
 //!   to the real `id`.
 //! - `sudo` is the [`Sudo`] variant the target was made with: passwordless (logs its arguments to
-//!   `T/sudo.log`, one NUL-separated record per line, takes `-n`, `-H` and `--`, and runs the rest
+//!   `T/sudo.log`, NUL-separated arguments with each record ended by NUL and a newline, so an
+//!   argument may hold newlines, takes `-n`, `-H` and `--`, and runs the rest
 //!   as this user with `HOME=T/root` and the login `root`, in the environment `ssh` gave),
 //!   password-required (prints `sudo: a password is required`, exits 1) or absent (no `sudo` on the
 //!   target's `PATH`: each host `PATH` directory holding one is replaced by a copy of its links
 //!   without it). A real `sudo` granting root needs root, so none is exercised.
-//! - Before the start script's `mur run --manifest` (not the `mur run --contained-launch --help`
-//!   probe sent ahead of it) it writes a listing of `T/root/.murmur/compiled` to
-//!   `T/compiled-before-start.txt` and appends `start <ns>` to `T/timings.log`; around a
+//! - Before a command that starts a unit (`systemctl start mur-…`, which follows the first unit
+//!   file's write; not the final unit file's write, which also names `mur run --manifest`) it
+//!   writes a listing of `T/root/.murmur/compiled` to `T/compiled-before-start.txt` and appends
+//!   `start <ns>` to `T/timings.log`; around a
 //!   `mur precompile` command it appends `precompile <start ns> <end ns>`. Times are
 //!   `CLOCK_REALTIME` nanoseconds (`date +%s%N`), the only sub-millisecond clock a shell has, so
 //!   compare them with [`now_ns`].
@@ -48,12 +53,15 @@
 //!   NUL-terminated, one invocation per line), then runs the real `systemd-run` with `--user` and
 //!   `--setenv=PATH=<the target's PATH>` added, every `--uid=`/`--gid=` dropped and
 //!   `--setenv=HOME=…` replaced by `--setenv=HOME=T/root`.
-//! - `systemctl` runs the real `systemctl --user` with its arguments.
+//! - `systemctl` appends its argument list to `T/systemctl.log` (the same record format) and runs
+//!   the real `systemctl --user` with its arguments, adding `--runtime` to `enable` and `disable`
+//!   so nothing lands in this user's `~/.config/systemd/user`.
 //!
 //! Both export `XDG_RUNTIME_DIR` (this process's, or `/run/user/<uid>`), which the `ssh` shim's
-//! clean environment drops. [`LoopbackTarget::units`] lists the units started, and dropping the
-//! target stops each of them before it kills what is left. A test that starts a capsule through the
-//! stand-in calls [`skip_without_user_manager`] first.
+//! clean environment drops. [`LoopbackTarget::units`] lists the units this target started or
+//! enabled, [`LoopbackTarget::simulate_reboot`] stops and starts them as a reboot does, and
+//! dropping the target stops, disables and removes each of them before it kills what is left. A
+//! test that starts a capsule through the stand-ins calls [`skip_without_user_manager`] first.
 
 use std::{
     fs,
@@ -100,15 +108,18 @@ else
   mkdir -p "$home"
 fi
 remote=$(printf '%s\n' "$cmd" | sed -e "s#$T/#@@MUR_T@@#g" \
+  -e 's#^Environment=HOME=/root$#Environment=HOME=@@MUR_HOME@@\nEnvironment=PATH=@@MUR_PATH@@#' \
+  -e 's#/etc/systemd/system/#@@MUR_UNITS@@#g' \
   -e 's#/root/#@@MUR_ROOT@@#g' -e 's#/usr/local/bin#@@MUR_BIN@@#g' -e 's#/tmp/#@@MUR_TMP@@#g' \
   -e "s#@@MUR_ROOT@@#$T/root/#g" -e "s#@@MUR_BIN@@#$T/usr/local/bin#g" \
-  -e "s#@@MUR_TMP@@#$T/tmp/#g" -e "s#@@MUR_T@@#$T/#g")
+  -e "s#@@MUR_TMP@@#$T/tmp/#g" -e "s#@@MUR_UNITS@@#@UNITS@/#g" -e "s#@@MUR_HOME@@#$T/root#g" \
+  -e "s#@@MUR_PATH@@#$T/noop-bin:@TARGET_PATH@#g" -e "s#@@MUR_T@@#$T/#g")
 run() {
   env -i HOME="$home" USER="$login" LOGNAME="$login" MUR_LOOPBACK_LOGIN="$login" \
     PATH="$T/login-bin:$T/noop-bin:@TARGET_PATH@" LANG=C.UTF-8 sh -c "$remote"
 }
 case "$cmd" in
-  *"bin/mur run --manifest "*)
+  *"systemctl start mur-"*)
     "$T/list-compiled" "$T" > "$T/compiled-before-start.txt"
     echo "start $(date +%s%N)" >> "$T/timings.log"
     run
@@ -274,7 +285,13 @@ exec @SYSTEMD_RUN@ "$@"
 "#;
 
 const SYSTEMCTL: &str = r#"#!/bin/sh
+T=@T@
+printf '%s\0' "$@" >> "$T/systemctl.log"
+printf '\n' >> "$T/systemctl.log"
 export XDG_RUNTIME_DIR=@XDG@
+case "$1" in
+  enable|disable) exec @SYSTEMCTL@ --user --runtime "$@" ;;
+esac
 exec @SYSTEMCTL@ --user "$@"
 "#;
 
@@ -284,6 +301,12 @@ fn runtime_dir() -> String {
         // SAFETY: `getuid` takes no arguments and cannot fail.
         format!("/run/user/{}", unsafe { libc::getuid() })
     })
+}
+
+/// The user manager's runtime unit directory, `$XDG_RUNTIME_DIR/systemd/user`, where the `ssh`
+/// shim puts the unit files a deploy writes to `/etc/systemd/system`.
+pub fn unit_dir() -> PathBuf {
+    Path::new(&runtime_dir()).join("systemd/user")
 }
 
 /// The absolute path of `program` on this process's `PATH`, or `program` itself when none is.
@@ -385,6 +408,7 @@ impl LoopbackTarget {
         write_executable(
             &t.join("noop-bin/systemctl"),
             &SYSTEMCTL
+                .replace("@T@", &quoted)
                 .replace("@XDG@", &xdg)
                 .replace("@SYSTEMCTL@", &format!("'{}'", on_path("systemctl"))),
         );
@@ -393,9 +417,21 @@ impl LoopbackTarget {
         } else {
             host_path.clone()
         };
+        let units = unit_dir();
+        fs::create_dir_all(&units).unwrap();
+        assert!(
+            units
+                .to_str()
+                .unwrap()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)),
+            "{} needs quoting the shims do not do",
+            units.display()
+        );
         write_executable(
             &t.join("shim/ssh"),
             &SSH.replace("@T@", &quoted)
+                .replace("@UNITS@", units.to_str().unwrap())
                 .replace("@TARGET_PATH@", &target_path),
         );
         write_executable(
@@ -636,14 +672,80 @@ impl LoopbackTarget {
         records(&self.path().join("systemd-run.log"))
     }
 
-    /// The units the target's `systemd-run` was asked to start, by their `--unit=` names.
+    /// The argument list of every `systemctl` the target ran, in order.
+    pub fn systemctl_runs(&self) -> Vec<Vec<String>> {
+        records(&self.path().join("systemctl.log"))
+    }
+
+    /// The units this target started or enabled, once each, in the order it first named them: the
+    /// `--unit=` of each `systemd-run`, and each unit of a `systemctl start` or `enable`.
     pub fn units(&self) -> Vec<String> {
-        self.systemd_runs()
-            .iter()
-            .flatten()
-            .filter_map(|arg| arg.strip_prefix("--unit="))
-            .map(str::to_string)
-            .collect()
+        let transient = self.systemd_runs().into_iter().flat_map(|run| {
+            run.into_iter()
+                .filter_map(|arg| arg.strip_prefix("--unit=").map(str::to_string))
+                .collect::<Vec<_>>()
+        });
+        let started = self.systemctl_runs().into_iter().flat_map(|run| {
+            let verb = run.first().cloned().unwrap_or_default();
+            run.into_iter()
+                .skip(1)
+                .filter(move |_| verb == "start" || verb == "enable")
+                .filter(|arg| arg.ends_with(".service") && !arg.starts_with('-'))
+                .collect::<Vec<_>>()
+        });
+        let mut units: Vec<String> = Vec::new();
+        for unit in transient.chain(started) {
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
+        }
+        units
+    }
+
+    /// Where the unit file a deploy writes for `unit` lands on this target.
+    pub fn unit_file(&self, unit: &str) -> PathBuf {
+        unit_dir().join(unit)
+    }
+
+    /// `systemctl --user is-enabled <unit>`'s answer, such as `enabled-runtime` or `not-found`.
+    pub fn unit_enabled_state(&self, unit: &str) -> String {
+        let output = user_systemctl()
+            .args(["is-enabled", unit])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// `systemctl --user status <unit>`'s exit code: 0 running, 3 not running, 4 no such unit.
+    pub fn unit_status_code(&self, unit: &str) -> i32 {
+        user_systemctl()
+            .args(["status", "--no-pager", unit])
+            .output()
+            .unwrap()
+            .status
+            .code()
+            .unwrap_or(-1)
+    }
+
+    /// What a reboot does to this target's units, and to nothing else on the shared user manager:
+    /// each is stopped through the manager, as a shutdown stops it; the `iptables` rules, which do
+    /// not survive a reboot, are emptied; then each unit `is-enabled` reports `enabled` or
+    /// `enabled-runtime` is started, as the boot starts `multi-user.target`'s wants.
+    pub fn simulate_reboot(&self) {
+        let units = self.units();
+        for unit in &units {
+            let _ = user_systemctl().args(["stop", unit]).output();
+        }
+        let _ = fs::write(self.path().join("iptables.rules"), "");
+        for unit in &units {
+            let _ = user_systemctl().args(["reset-failed", unit]).output();
+            if matches!(
+                self.unit_enabled_state(unit).as_str(),
+                "enabled" | "enabled-runtime"
+            ) {
+                let _ = user_systemctl().args(["start", unit]).output();
+            }
+        }
     }
 
     /// The value of `property` of `unit` in the user manager, as `systemctl show --value` prints it.
@@ -751,8 +853,20 @@ impl LoopbackTarget {
 impl Drop for LoopbackTarget {
     fn drop(&mut self) {
         // No assertion: a panic here while a failing test unwinds would abort the whole binary.
-        for unit in self.units() {
-            self.stop_unit(&unit);
+        let units = self.units();
+        for unit in &units {
+            self.stop_unit(unit);
+            let _ = user_systemctl()
+                .args(["--runtime", "disable", unit])
+                .output();
+            let _ = fs::remove_file(self.unit_file(unit));
+            let _ = fs::remove_file(unit_dir().join(format!(".{unit}.new")));
+        }
+        if !units.is_empty() {
+            let _ = user_systemctl().arg("daemon-reload").output();
+            for unit in &units {
+                let _ = user_systemctl().args(["reset-failed", unit]).output();
+            }
         }
         self.kill_all();
     }
@@ -768,11 +882,18 @@ fn lines_of(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The records of a log the stand-ins write: one per line, each a list of NUL-terminated fields.
+/// The records of a log the stand-ins write, each a list of NUL-terminated fields followed by a
+/// newline. A field may hold newlines, as a unit file's text does.
 fn records(log: &Path) -> Vec<Vec<String>> {
-    fs::read(log)
-        .unwrap_or_default()
-        .split(|&b| b == b'\n')
+    let log = fs::read(log).unwrap_or_default();
+    let mut records = Vec::new();
+    let mut rest = &log[..];
+    while let Some(at) = rest.windows(2).position(|pair| pair == b"\0\n") {
+        records.push(&rest[..at]);
+        rest = &rest[at + 2..];
+    }
+    records
+        .into_iter()
         .filter(|record| !record.is_empty())
         .map(|record| {
             record

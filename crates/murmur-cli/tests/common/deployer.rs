@@ -32,6 +32,18 @@ pub const CEILING_ENV: &str = "MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES";
 /// between tasks.
 pub const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
 
+/// `mur <args>` with `HOME` at `home` and `PATH` reaching `target`'s shims.
+pub fn mur_against(home: &Path, target: &LoopbackTarget, args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", home)
+        .env("PATH", target.path_env())
+        .args(args)
+        .timeout(Duration::from_secs(120))
+        .output()
+        .unwrap()
+}
+
 const END_TURN: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
 
 /// The deploying machine: a `HOME` where `mur beta enable mur-deploy` enabled the feature, with

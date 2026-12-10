@@ -2,11 +2,17 @@
 //! launch, the check every gated request passes, and the refusals it answers with.
 //!
 //! **A token is a pure bearer token.** It is a [`crate::mac_token`] token of the family
-//! [`DOOR_TOKEN_TAG`], sealed with a [`MintKey`] generated in memory for one session and bound to
-//! nothing, so holding it is the whole of what a caller must do. That is what lets a standard A2A
-//! client given a token call the door. Its payload is `{"credential": "<name>", "scopes": [...]}`.
-//! The key is never written anywhere, so a token dies with the session that minted it and a
-//! restart mints new ones. There is no revocation list: dropping the key revokes every token.
+//! [`DOOR_TOKEN_TAG`], sealed with one session's [`MintKey`] and bound to nothing, so holding it is
+//! the whole of what a caller must do. That is what lets a standard A2A client given a token call
+//! the door. Its payload is `{"credential": "<name>", "scopes": [...]}`, and sealing is
+//! deterministic, so one key always mints the same token per credential.
+//!
+//! **The key's lifetime is the tokens' lifetime.** A session's key is generated in memory and
+//! never written anywhere, so its tokens die with it and a restart mints new ones — unless the
+//! session was started with `mur run --door-key-file <path>`: then [`MintKey::load_or_create`]
+//! reads the key from that file (creating it on the first launch), the file is the only place the
+//! key is written, and every launch with the same file mints the same tokens. There is no
+//! revocation list: dropping the key, or removing its file, revokes every token.
 //!
 //! **The operator token always exists.** It holds every scope in [`DOOR_SCOPES`]. Each credential
 //! the manifest declares mints one more token, carrying exactly that credential's scopes, so a
@@ -135,12 +141,17 @@ impl std::fmt::Debug for DoorAuth {
 }
 
 impl DoorAuth {
-    /// Generates this session's key and mints the operator token, holding every scope in
-    /// [`DOOR_SCOPES`], and one token per declared credential with exactly its scopes.
+    /// Generates this session's key and mints its tokens with it, as [`Self::with_key`] does.
     ///
     /// The `Err` is the operating system refusing randomness, and carries no key material.
     pub fn mint(authentication: &NetworkAuthentication) -> Result<Self, String> {
-        let key = MintKey::generate()?;
+        Ok(Self::with_key(MintKey::generate()?, authentication))
+    }
+
+    /// Mints, with `key`, the operator token, holding every scope in [`DOOR_SCOPES`], and one
+    /// token per declared credential with exactly its scopes. The same key and declaration always
+    /// give the same tokens. `key` becomes this session's one door key.
+    pub fn with_key(key: MintKey, authentication: &NetworkAuthentication) -> Self {
         let operator_scopes: Vec<String> = DOOR_SCOPES.iter().map(|s| s.to_string()).collect();
         let mut tokens = vec![(
             OPERATOR_CREDENTIAL.to_string(),
@@ -152,11 +163,11 @@ impl DoorAuth {
                 seal(&key, &credential.name, &credential.scopes),
             ));
         }
-        Ok(Self {
+        Self {
             key,
             tokens,
             formation: None,
-        })
+        }
     }
 
     /// This door, also taking formation tokens issued to the member `verifier` names.
@@ -562,6 +573,88 @@ mod tests {
         for (_, token) in auth.tokens() {
             assert!(token.expose().starts_with("mdt1."), "{}", token.expose());
         }
+    }
+
+    /// A key file mints the same tokens at every launch, and they verify at each other; a file
+    /// that cannot hold the key is refused naming why; without a file every launch mints anew.
+    #[test]
+    fn door_auth_from_a_key_file_mints_the_same_tokens_at_every_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("door.key");
+        let launch =
+            || DoorAuth::with_key(MintKey::load_or_create(&path).unwrap(), &authentication());
+
+        let first = launch();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.len(), 32);
+        let second = launch();
+        assert_eq!(first.tokens(), second.tokens());
+        for (name, token) in first.tokens() {
+            assert_eq!(second.verify(&[&header(token)]).unwrap().credential(), name);
+        }
+        for (_, token) in second.tokens() {
+            assert!(first.verify(&[&header(token)]).is_ok());
+        }
+
+        let unusable = |row: &str, setup: &dyn Fn(&std::path::Path), reason: &str| {
+            let path = dir.path().join(row);
+            setup(&path);
+            let refusal = MintKey::load_or_create(&path).unwrap_err();
+            assert!(refusal.reason.contains(reason), "{row}: {refusal:?}");
+            let named = format!("{}{}", refusal.reason, refusal.fix);
+            assert!(
+                named.contains(&path.display().to_string()),
+                "{row}: {refusal:?}"
+            );
+        };
+        unusable(
+            "group-readable",
+            &|path| {
+                std::fs::write(path, [7u8; 32]).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            },
+            "0644",
+        );
+        unusable(
+            "short",
+            &|path| {
+                std::fs::write(path, [7u8; 31]).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            },
+            "31 bytes",
+        );
+        unusable(
+            "directory",
+            &|path| std::fs::create_dir(path).unwrap(),
+            "not a regular file",
+        );
+        unusable(
+            "symlink",
+            &|path| std::os::unix::fs::symlink(dir.path().join("door.key"), path).unwrap(),
+            "symbolic link",
+        );
+        // Refused at once: opening it must not wait for a writer.
+        unusable(
+            "fifo",
+            &|path| {
+                let made = std::process::Command::new("mkfifo")
+                    .args(["-m", "600"])
+                    .arg(path)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            },
+            "not a regular file",
+        );
+
+        let unkeyed = DoorAuth::mint(&authentication()).unwrap();
+        assert_ne!(
+            unkeyed.tokens(),
+            DoorAuth::mint(&authentication()).unwrap().tokens()
+        );
+        assert!(unkeyed.verify(&[&header(first.operator_token())]).is_err());
     }
 
     #[test]

@@ -197,6 +197,7 @@ section that explains it.
 | `W-DEPLOY-002` | A deploy's target runs under a different `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` from the deploying machine | [W-DEPLOY-002](#w-deploy-002) |
 | `W-DEPLOY-003` | The deployed capsule's lifecycle ends it on its own: it ends after a task, or when no task arrives in its idle window | [W-DEPLOY-003](#w-deploy-003) |
 | `W-DEPLOY-004` | `ufw allow <port>/tcp` failed on a deploy's target; the deploy succeeded | [W-DEPLOY-004](#w-deploy-004) |
+| `W-DEPLOY-005` | The target's `mur` cannot keep the capsule's port or door tokens across a restart; the deploy succeeded | [W-DEPLOY-005](#w-deploy-005) |
 | `W-REG-002` | A capsule in the spawn closure could not be inspected | [W-REG-002](#w-reg-002) |
 | `W-REG-003` | An installed artifact does not fit the WIT level this `mur` serves | [W-REG-003](#w-reg-003) |
 | `W-REG-004` | A declared artifact's `murmur.lock` pin came from a capsule's runtime pull | [W-REG-004](#w-reg-004) |
@@ -2921,6 +2922,7 @@ capsule starts.
 | [`W-DEPLOY-001`](#w-deploy-001), [`W-DEPLOY-002`](#w-deploy-002) | After the target has been asked to compile the uploaded artifacts; see [Precompile on the target](cli.md#deploy-precompile) |
 | [`W-DEPLOY-003`](#w-deploy-003) | After the manifest is read, before the deploy connects to the target |
 | [`W-DEPLOY-004`](#w-deploy-004) | While the capsule's port is opened on the target, when `ufw` fails |
+| [`W-DEPLOY-005`](#w-deploy-005) | Before the capsule starts, when the target's `mur run` does not take `--port` (for a port the OS assigns) or `--door-key-file` (for an authenticated capsule); printed with the deploy's other warnings once it succeeded, once per missing flag |
 
 ### W-DEPLOY-001 — the target did not precompile { #w-deploy-001 }
 
@@ -2984,6 +2986,23 @@ warning[W-DEPLOY-004]: ufw did not open port 9000 on 1.2.3.4: ERROR: Could not l
 
 The capsule is running and recorded, and the deploy exits `0`. A target without `ufw` installed
 skips the step and prints nothing. See the port steps of [`mur deploy run`](cli.md#mur-deploy-run).
+
+### W-DEPLOY-005 — the target's mur cannot keep the port or the tokens { #w-deploy-005 }
+
+```text
+warning[W-DEPLOY-005]: the target's mur (--mur-binary ./mur-0.13) does not accept `mur run --door-key-file`, so the capsule's door tokens are not kept across a restart: after a crash or a reboot it mints new ones and every token read before stops working; pass a --mur-binary whose `mur run` takes --door-key-file
+```
+
+The warning names the target's `mur`: its `--mur-binary` path, or the downloaded release and
+platform.
+
+| Cause | What changes at a restart or a reboot | Fix |
+|---|---|---|
+| The OS assigns the capsule's port (no `--port`, no [`network.internal_port`](manifest.md#field-network)), and the target's `mur run` takes no `--port` | The capsule binds a new port, which the port forwarding does not reach | Pass a `--mur-binary` whose `mur run` takes `--port`, or deploy with `--port` or `network.internal_port` |
+| The manifest declares [`network.authentication`](manifest.md#field-network-authentication), and the target's `mur run` takes no `--door-key-file` | The capsule mints new door tokens; every token read before is refused | Pass a `--mur-binary` whose `mur run` takes `--door-key-file` |
+
+The capsule is running and recorded, and the deploy exits `0`; its service leaves the flag out. See
+[The capsule's service](cli.md#deploy-service).
 
 ---
 

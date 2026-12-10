@@ -564,6 +564,10 @@ pub struct StageRequest {
     /// The manifest's `network.authentication` block. `None` is a public door, which answers every
     /// caller that reaches the port; `Some` makes staging mint this session's door key and tokens.
     pub door_authentication: Option<murmur_artifact::NetworkAuthentication>,
+    /// `mur run --door-key-file`: the file the door key is read from, and created in on the first
+    /// launch, so every launch with it mints the same tokens. Read only when
+    /// [`Self::door_authentication`] is `Some`; `None` generates a key in memory for this session.
+    pub door_key_file: Option<PathBuf>,
     /// The approval a delegated child was handed by its parent, presented once at registration.
     ///
     /// `None` for every top-level launch, which the daemon admits against its own `--spawn-allow`

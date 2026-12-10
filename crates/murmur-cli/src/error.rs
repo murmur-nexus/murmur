@@ -546,6 +546,16 @@ impl From<RuntimeError> for CliError {
                 "raise capabilities.resources.workdir_max_bytes in murmur.yaml if the capsule \
                  legitimately writes this much, or find what is filling the workdir",
             ),
+            RuntimeError::DoorKeyFile { path, reason, fix } => CliError::with_hint(
+                E_IO_003,
+                RuntimeError::DoorKeyFile {
+                    path,
+                    reason,
+                    fix: String::new(),
+                }
+                .to_string(),
+                fix,
+            ),
             RuntimeError::ArtifactNotFound { name, version } => CliError::with_hint(
                 E_REG_001,
                 format!("artifact {name}@{version} is not in the store"),

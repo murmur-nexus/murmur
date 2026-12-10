@@ -2767,6 +2767,17 @@ pub fn stage_session(
     mut request: StageRequest,
 ) -> Result<StagedSession, RuntimeError> {
     validate_capability_policy(&request.capability_policy)?;
+    // Before anything is staged: a key file that cannot hold the door key refuses the launch here.
+    let door_key = match (&request.door_authentication, &request.door_key_file) {
+        (Some(_), Some(path)) => Some(crate::mac_token::MintKey::load_or_create(path).map_err(
+            |refusal| RuntimeError::DoorKeyFile {
+                path: path.clone(),
+                reason: refusal.reason,
+                fix: refusal.fix,
+            },
+        )?),
+        _ => None,
+    };
     // Before the first record is written: every credential the session can know about joins the
     // process-wide mask, so no record, log or printed line holds one.
     if let Some(path) = request.credentials_file.as_deref() {
@@ -3651,13 +3662,17 @@ pub fn stage_session(
         .as_ref()
         .filter(|_| request.inference.is_some())
         .map(|control| Arc::new(crate::control_plane::InjectedSecrets::new(&control.secrets)));
-    // Minted at staging so the launcher can hand the tokens out before the door opens. The key is
-    // generated here for this session alone and is never written. A formation member's door also
-    // takes the formation tokens issued to it, checked against the key its launcher handed it.
+    // Minted at staging so the launcher can hand the tokens out before the door opens, with the
+    // key read from `--door-key-file` or, without one, generated here for this session alone and
+    // never written. A formation member's door also takes the formation tokens issued to it,
+    // checked against the key its launcher handed it.
     let door_auth = request
         .door_authentication
         .as_ref()
-        .map(crate::door_auth::DoorAuth::mint)
+        .map(|authentication| match door_key {
+            Some(key) => Ok(crate::door_auth::DoorAuth::with_key(key, authentication)),
+            None => crate::door_auth::DoorAuth::mint(authentication),
+        })
         .transpose()
         .map_err(RuntimeError::Runtime)?
         .map(|auth| match &request.formation_member {
@@ -19311,6 +19326,7 @@ inference:
             exports: None,
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,
@@ -19420,6 +19436,7 @@ inference:
             exports: None,
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,
@@ -19515,6 +19532,7 @@ inference:
             exports: None,
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,
@@ -19609,6 +19627,7 @@ inference:
             exports: None,
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,
@@ -19821,6 +19840,7 @@ inference:
             exports: None,
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,
@@ -19940,6 +19960,7 @@ inference:
             exports: None,
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,

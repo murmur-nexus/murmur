@@ -104,6 +104,16 @@ pub enum RuntimeError {
     #[error("failed to compile capsule component: {0}")]
     CapsuleCompile(String),
 
+    /// `mur run --door-key-file` named a file that cannot hold this session's door key: see
+    /// [`crate::mac_token::MintKey::load_or_create`]. Nothing was staged. `mur` renders it as
+    /// `E-IO-003`, with `fix` as its hint.
+    #[error("cannot use the door key file {path}: {reason}")]
+    DoorKeyFile {
+        path: std::path::PathBuf,
+        reason: String,
+        fix: String,
+    },
+
     #[error("failed to create workdir at {path}: {source}")]
     CreateWorkdir {
         path: String,
