@@ -648,6 +648,7 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
         "provider",
         "tar fails",
         "ssh refused on the copy",
+        "realpath fails",
     ] {
         let home = TempDir::new().unwrap();
         enable_deploy_beta(home.path());
@@ -659,13 +660,22 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
             2,
             false,
         );
-        let leftovers = matches!(row, "tar fails" | "ssh refused on the copy").then(|| {
+        let leftovers = matches!(
+            row,
+            "tar fails" | "ssh refused on the copy" | "realpath fails"
+        )
+        .then(|| {
             seed_host_markers(&target);
             let leftovers = seed_ledger_and_records(&target, &seeded);
             // This deployment added no `ufw` rule: the one on the host is the operator's.
             fs::remove_file(leftovers.ledger_entry.join("ufw-port")).unwrap();
             leftovers
         });
+        // Another deployment's records, which no teardown of this one may reach.
+        let others_trace =
+            records_group(&target, &target.root().join("mur-4d5e6f")).join("ses_other/trace.jsonl");
+        fs::create_dir_all(others_trace.parent().unwrap()).unwrap();
+        fs::write(&others_trace, "{}\n").unwrap();
         let rules_before = target.iptables_rules();
         let commands_before = target.commands().len();
         let mut args = vec!["destroy", seeded.id.as_str()];
@@ -690,6 +700,7 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
             }
             "tar fails" => target.fail_on_target("tar", SENTINEL),
             "ssh refused on the copy" => target.refuse_ssh_for("exec tar -cf -"),
+            "realpath fails" => target.fail_on_target("realpath", SENTINEL),
             other => unreachable!("{other}"),
         }
 
@@ -819,6 +830,18 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
                     "{row}: the retry removed the operator's ufw rule"
                 );
                 assert!(read_deployments(home.path()).is_empty(), "{row}");
+            }
+            // Without the deployment's own records group there is nothing safe to copy or
+            // remove.
+            "realpath fails" => {
+                let leftovers = leftovers.as_ref().unwrap();
+                assert!(!out.status.success(), "{row}");
+                assert!(stderr.contains("E-DEPLOY-013"), "{row}: {stderr}");
+                assert!(stderr.contains(SENTINEL), "{row}: {stderr}");
+                assert!(others_trace.exists(), "{row}");
+                assert!(leftovers.group.exists(), "{row}");
+                assert!(!local_copy(home.path(), &seeded.id).exists(), "{row}");
+                kept();
             }
             // The host stopped answering after the stop: nothing more is sent, nothing removed.
             "ssh refused on the copy" => {

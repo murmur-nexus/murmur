@@ -11,10 +11,10 @@
 //!    `mur trace show` and `mur trace verify --public-key` work once the host is gone. Skipped
 //!    with `--discard-records`, and when the stop failed.
 //! 3. [`build_remove_script`] removes the port forwarding, the `ufw` rule the deployment added, its
-//!    directory, its state directory (which holds its door key) and its [`HOST_LEDGER`] entry, the running-session records its sessions left, its
-//!    records group, and, when no other deployment is on the host, what the ledger says deploy
-//!    created there: `/usr/local/bin/mur`, `/root/.murmur/`, the earlier `route_localnet` value,
-//!    and the ledger itself.
+//!    directory, its state directory (which holds its door key) and its [`HOST_LEDGER`] entry, the
+//!    running-session records its sessions left, its records group, and, when no other deployment
+//!    is on the host, what the ledger says deploy created there: `/usr/local/bin/mur`,
+//!    `/root/.murmur/`, the earlier `route_localnet` value, and the ledger itself.
 //!
 //! Nothing is deleted before the copy has landed, and only when every step changed its thing or
 //! found it already gone is the record removed.
@@ -226,10 +226,15 @@ impl Teardown {
 /// `one`: prints its argument on one line, newlines turned to spaces.
 const ONE: &str = "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ";
 
-/// The records group of the deployment directory `$d`, derived on the host, never sent as a
-/// literal: `/root/.murmur/records` followed by `$d` made absolute and canonical, as the runtime
-/// files a session's records.
-const GROUP: &str = "g=\"/root/.murmur/records$(realpath -m \"$d\")\"; ";
+/// Sets `$g` to the records group of the deployment directory `$d`, derived on the host, never
+/// sent as a literal: `/root/.murmur/records` followed by `$d` made absolute and canonical, as the
+/// runtime files a session's records.
+///
+/// A `realpath` that fails or prints nothing must end the script: `$g` would otherwise be
+/// `/root/.murmur/records` itself, every deployment's records.
+const GROUP: &str = "rd=$(realpath -m \"$d\") && [ -n \"$rd\" ] \
+                     || { echo \"cannot resolve $d with realpath\" >&2; exit 1; }; \
+                     g=\"/root/.murmur/records$rd\"; ";
 
 /// The script, run as root on the host, that stops the deployment's service `unit` and removes
 /// its unit file. Prints one `service=` line and always exits 0:
@@ -286,8 +291,8 @@ pub(crate) fn build_copy_command(dir: &str) -> String {
 /// What [`build_remove_script`] is asked to do beyond the steps it always sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RemovePlan {
-    /// The service stopped (or was not running, its unit file removed). When false, `sessions`, `records` and `shared`
-    /// print `failed <unit> is still running` and change nothing.
+    /// The service stopped (or was not running, its unit file removed). When false, `sessions`,
+    /// `records` and `shared` print `failed <unit> is still running` and change nothing.
     pub stopped: bool,
     /// The records group may go: its copy landed, found nothing, or was declined. When false,
     /// `records` prints `failed the records were not copied`.
@@ -297,8 +302,9 @@ pub(crate) struct RemovePlan {
 }
 
 /// The script, run as root on the host, that removes what the deployment `deployment_id` put on
-/// it after its service stopped and its records were copied. It always exits 0 and prints one
-/// `<key>=<status>` line per step, each on one line, in this order:
+/// it after its service stopped and its records were copied. It exits 0 and prints one
+/// `<key>=<status>` line per step, each on one line, in this order (only a [`GROUP`] that cannot
+/// be resolved exits 1, before any step):
 ///
 /// 1. `forward=`: while `iptables -C` finds the DNAT rule for `port`, `-D` it, at most
 ///    [`MAX_FORWARD_DELETES`] times → `removed <n>`, `absent`, or `failed <text>` (a `-D` failed,
@@ -324,11 +330,11 @@ pub(crate) struct RemovePlan {
 ///    <text>`.
 /// 6. `shared=` (only with [`RemovePlan::shared`]): `failed held back: <step> did not finish`
 ///    when an earlier step failed. Else, when another deployment is on the host (a
-///    `/root/mur-<six lowercase hex>` directory, so never a `-state` one, or a `<ledger>/dep_*` entry other than this
-///    one's) → `kept <their paths>`; no ledger → `none`; otherwise removes [`REMOTE_MUR`] when
-///    the ledger's `host/mur` is there, `/root/.murmur` when `host/murmur-home` is, sets
-///    `route_localnet` back to the value in `host/route_localnet`, then removes the ledger →
-///    `removed <items>` or `failed <what was removed; what failed>`.
+///    `/root/mur-<six lowercase hex>` directory, so never a `-state` one, or a `<ledger>/dep_*`
+///    entry other than this one's) → `kept <their paths>`; no ledger → `none`; otherwise removes
+///    [`REMOTE_MUR`] when the ledger's `host/mur` is there, `/root/.murmur` when
+///    `host/murmur-home` is, sets `route_localnet` back to the value in `host/route_localnet`,
+///    then removes the ledger → `removed <items>` or `failed <what was removed; what failed>`.
 ///
 /// The deployment's ledger entry is removed only when no step failed. While it stays, a retry
 /// leaves a `ufw` rule the deployment did not add, and no other deployment's teardown takes the
@@ -1283,7 +1289,9 @@ mod tests {
         assert_eq!(
             build_copy_command(&remote_deploy_dir(ID)),
             concat!(
-                "d='/root/mur-c0ffee'; g=\"/root/.murmur/records$(realpath -m \"$d\")\"; ",
+                "d='/root/mur-c0ffee'; rd=$(realpath -m \"$d\") && [ -n \"$rd\" ] ",
+                "|| { echo \"cannot resolve $d with realpath\" >&2; exit 1; }; ",
+                "g=\"/root/.murmur/records$rd\"; ",
                 "[ -d \"$g\" ] || exit 3; ",
                 "set --; [ -f /root/.murmur/keys/record-seal.pub ] ",
                 "&& set -- -C /root/.murmur/keys record-seal.pub; ",
@@ -1301,7 +1309,9 @@ mod tests {
             concat!(
                 "u='mur-dep_0193ab00000000000000000000c0ffee.service'; d='/root/mur-c0ffee'; ",
                 "sd='/root/mur-c0ffee-state'; L='/root/.murmur-deploy'; e=\"$L\"/'dep_0193ab00000000000000000000c0ffee'; ",
-                "g=\"/root/.murmur/records$(realpath -m \"$d\")\"; ",
+                "rd=$(realpath -m \"$d\") && [ -n \"$rd\" ] ",
+                "|| { echo \"cannot resolve $d with realpath\" >&2; exit 1; }; ",
+                "g=\"/root/.murmur/records$rd\"; ",
                 "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; h=; ",
                 // forward
                 "if command -v iptables >/dev/null 2>&1; then n=0; f=; ",
