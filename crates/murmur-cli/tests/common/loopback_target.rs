@@ -16,15 +16,20 @@
 //!   `T/login-bin` (the `id` and `sudo` stand-ins) and `T/noop-bin` (stand-ins for `sysctl`,
 //!   `iptables` and `ufw`, so the host's firewall is never touched; each appends its name to
 //!   `T/noop.log`, one line per run, and [`LoopbackTarget::fail_on_target`] makes one fail).
-//!   `sysctl` does nothing. `iptables` keeps the rules it is given: `-t <table> -A|-C|-D <chain>
-//!   <rule…>` appends, checks or deletes (one copy) the line `<table> <chain> <rule…>` in
-//!   `T/iptables.rules`, `-C`/`-D` of a missing rule printing iptables' `Bad rule` and exiting 1;
-//!   anything else exits 0. `ufw` keeps `T/ufw.rules`: `allow <rule>` adds a line, `delete allow
-//!   <rule>` removes it or prints `Could not delete non-existent rule`, exiting 0 either way.
-//!   [`LoopbackTarget::fail_verb_on_target`] makes one verb of either fail. Nothing else of the
-//!   deploying process's environment reaches the target.
+//!   `sysctl` keeps one file per key under `T/sysctl/`: `-w <key>=<value>` writes it, `-n <key>`
+//!   prints it (`0` for a key never written). `iptables` keeps the rules it is given: `-t <table>
+//!   -A|-C|-D <chain> <rule…>` appends, checks or deletes (one copy) the line `<table> <chain>
+//!   <rule…>` in `T/iptables.rules`, `-C`/`-D` of a missing rule printing iptables' `Bad rule` and
+//!   exiting 1; anything else exits 0. `ufw` keeps `T/ufw.rules`: `allow <rule>` adds a line (or
+//!   prints `Skipping adding existing rule`), `delete allow <rule>` removes it or prints `Could not
+//!   delete non-existent rule`, exiting 0 either way; `status` prints `Status: active`, or `Status:
+//!   inactive` after [`LoopbackTarget::set_ufw_inactive`]. [`LoopbackTarget::fail_verb_on_target`]
+//!   makes one verb of either fail. Nothing else of the deploying process's environment reaches
+//!   the target. [`LoopbackTarget::host_state`] lists what a deployment can leave on the target.
 //! - [`LoopbackTarget::refuse_ssh`] makes the `ssh` shim exit 255 with `ssh: connect to host
 //!   127.0.0.1 port 22: Connection refused`, logging and running nothing.
+//!   [`LoopbackTarget::refuse_ssh_for`] does the same for each command holding a given text, after
+//!   logging it.
 //! - `id -u` answers `0` for the `root` login, which the test process is not; anything else goes
 //!   to the real `id`.
 //! - `sudo` is the [`Sudo`] variant the target was made with: passwordless (logs its arguments to
@@ -101,6 +106,12 @@ login="${1%@*}"
 shift
 cmd="$*"
 printf '%s\0' "$cmd" >> "$T/commands.log"
+if [ -f "$T/ssh-refuses-for" ]; then
+  case "$cmd" in *"$(cat "$T/ssh-refuses-for")"*)
+    echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2
+    exit 255 ;;
+  esac
+fi
 if [ "$login" = root ]; then
   home="$T/root"
 else
@@ -160,10 +171,7 @@ esac
 exec cp $recursive "$source" "$local"
 "#;
 
-/// A firewall tool stand-in: logs `@NAME@` to `T/noop.log`, then succeeds.
-const NOOP: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\nexit 0\n";
-
-/// [`NOOP`] that fails: logs, prints `@LINE@` to stderr and exits 1.
+/// A stand-in that fails: logs `@NAME@` to `T/noop.log`, prints `@LINE@` to stderr and exits 1.
 const FAILING: &str = "#!/bin/sh\necho @NAME@ >> @T@/noop.log\necho @LINE@ >&2\nexit 1\n";
 
 /// The stateful `iptables` stand-in. A verb with a file `T/fail/iptables.<verb>` prints that file
@@ -208,6 +216,8 @@ case "$verb" in
   allow)
     if grep -qxF -- "$*" "$rules"; then echo "Skipping adding existing rule"
     else printf '%s\n' "$*" >> "$rules"; echo "Rule added"; fi ;;
+  status)
+    if [ -f "$T/ufw-inactive" ]; then echo "Status: inactive"; else echo "Status: active"; fi ;;
   delete)
     [ "$1" = allow ] && shift
     if grep -qxF -- "$*" "$rules"; then
@@ -217,6 +227,19 @@ case "$verb" in
     else
       echo "Could not delete non-existent rule"
     fi ;;
+esac
+exit 0
+"#;
+
+/// The stateful `sysctl` stand-in: `-w <key>=<value>` writes `T/sysctl/<key>`, `-n <key>` prints
+/// it, `0` for a key never written.
+const SYSCTL: &str = r#"#!/bin/sh
+T=@T@
+echo sysctl >> "$T/noop.log"
+mkdir -p "$T/sysctl"
+case "$1" in
+  -w) key=${2%%=*}; value=${2#*=}; printf '%s\n' "$value" > "$T/sysctl/$key"; echo "$key = $value" ;;
+  -n) if [ -f "$T/sysctl/$2" ]; then cat "$T/sysctl/$2"; else echo 0; fi ;;
 esac
 exit 0
 "#;
@@ -450,10 +473,7 @@ impl LoopbackTarget {
         }
         write_executable(&t.join("shim/scp"), &SCP.replace("@T@", &quoted));
         write_executable(&t.join("list-compiled"), LIST_COMPILED);
-        write_executable(
-            &t.join("noop-bin/sysctl"),
-            &NOOP.replace("@NAME@", "sysctl").replace("@T@", &quoted),
-        );
+        write_executable(&t.join("noop-bin/sysctl"), &SYSCTL.replace("@T@", &quoted));
         write_executable(
             &t.join("noop-bin/iptables"),
             &IPTABLES.replace("@T@", &quoted),
@@ -499,10 +519,116 @@ impl LoopbackTarget {
         lines_of(&self.path().join("ufw.rules"))
     }
 
+    /// Makes the `ufw` stand-in's `status` answer `Status: inactive`, as an installed `ufw` that
+    /// was never enabled does.
+    pub fn set_ufw_inactive(&self) {
+        fs::write(self.path().join("ufw-inactive"), "").unwrap();
+    }
+
+    /// The value the `sysctl` stand-in holds for `key`; `0` for a key never written.
+    pub fn sysctl(&self, key: &str) -> String {
+        fs::read_to_string(self.path().join("sysctl").join(key))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_else(|_| "0".to_string())
+    }
+
+    /// What a deployment can leave on the target, sorted: every path under `T/root` and
+    /// `T/usr/local/bin` with its type and mode (`<path> <type> <mode>`, the path relative to `T`),
+    /// each line of `T/iptables.rules` and `T/ufw.rules`, `sysctl <key>=<value>` for
+    /// `net.ipv4.conf.all.route_localnet` and every other key the `sysctl` stand-in holds, every
+    /// `mur-*` unit this target started that the user manager still has loaded, and the unit file
+    /// ([`Self::unit_file`]) and each `*.wants/` link of every unit this target started. Only this
+    /// target's units are listed: the unit folder is the real user manager's.
+    pub fn host_state(&self) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt;
+        let t = self.path();
+        let mut state = Vec::new();
+        let mut pending = vec![t.join("root"), t.join("usr/local/bin")];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let kind = if meta.is_dir() {
+                    pending.push(path.clone());
+                    "dir"
+                } else if meta.is_file() {
+                    "file"
+                } else if meta.file_type().is_symlink() {
+                    "link"
+                } else {
+                    "other"
+                };
+                state.push(format!(
+                    "{} {kind} {:o}",
+                    path.strip_prefix(t).unwrap().display(),
+                    meta.mode() & 0o7777
+                ));
+            }
+        }
+        state.extend(
+            self.iptables_rules()
+                .into_iter()
+                .map(|r| format!("iptables {r}")),
+        );
+        state.extend(self.ufw_rules().into_iter().map(|r| format!("ufw {r}")));
+        let mut keys = vec!["net.ipv4.conf.all.route_localnet".to_string()];
+        for entry in fs::read_dir(t.join("sysctl"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            keys.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        keys.sort();
+        keys.dedup();
+        state.extend(
+            keys.iter()
+                .map(|key| format!("sysctl {key}={}", self.sysctl(key))),
+        );
+        let started = self.units();
+        let listed = user_systemctl()
+            .args(["list-units", "--all", "--plain", "--no-legend", "mur-*"])
+            .output()
+            .unwrap();
+        state.extend(
+            String::from_utf8_lossy(&listed.stdout)
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .filter(|unit| started.iter().any(|s| s == unit))
+                .map(|unit| format!("unit {unit}")),
+        );
+        let wants: Vec<PathBuf> = fs::read_dir(unit_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|x| x == "wants"))
+            .collect();
+        for unit in &started {
+            if fs::symlink_metadata(self.unit_file(unit)).is_ok() {
+                state.push(format!("unit-file {unit}"));
+            }
+            for dir in &wants {
+                if fs::symlink_metadata(dir.join(unit)).is_ok() {
+                    let name = dir.file_name().unwrap().to_string_lossy();
+                    state.push(format!("unit-link {name}/{unit}"));
+                }
+            }
+        }
+        state.sort();
+        state
+    }
+
     /// Makes every later `ssh` to the target fail as a refused connection does: exit 255 with
     /// `ssh: connect to host 127.0.0.1 port 22: Connection refused`, logging and running nothing.
     pub fn refuse_ssh(&self) {
         fs::write(self.path().join("ssh-refuses"), "").unwrap();
+    }
+
+    /// Makes every later `ssh` whose command holds `fragment` fail as [`Self::refuse_ssh`] does,
+    /// after logging the command; other commands run as before.
+    pub fn refuse_ssh_for(&self, fragment: &str) {
+        fs::write(self.path().join("ssh-refuses-for"), fragment).unwrap();
     }
 
     /// Makes the target's `program` (`sysctl`, `iptables`, `ufw` or `systemctl`) print

@@ -3402,7 +3402,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--no-precompile` | off | Skip compiling the uploaded WASM artifacts on the target; they compile on the capsule's first launch instead |
 | `--port` | the manifest's [`network.internal_port`](manifest.md#field-network), else one the OS assigns | Port the capsule is published on, 1–65535, passed to the target's `mur run` as `--port`. Set it to open the cloud firewall before deploying. The port is printed either way |
 | `--json` | off | Print one JSON object on stdout and draw no progress |
-| `--replace` | off | Tear down every deployment `~/.murmur/deployments.json` holds for `--host` first, as [`mur destroy`](#mur-destroy) does, logging in with this deploy's `--ssh-user` and `--ssh-key`. Without it, a deploy to such a host is refused with `E-DEPLOY-012` |
+| `--replace` | off | Tear down every deployment `~/.murmur/deployments.json` holds for `--host` first, as [`mur destroy`](#mur-destroy) does (records copied to this machine first), logging in with this deploy's `--ssh-user` and `--ssh-key`, but keep `/usr/local/bin/mur`, `/root/.murmur/` and `route_localnet` for the deploy that follows. Without it, a deploy to such a host is refused with `E-DEPLOY-012` |
 | `--allow-exit` | off | The capsule is meant to end on its own: skip the [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) lifecycle warning |
 | `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (`http://<host>:<port>`), `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. It gets no input, so it cannot prompt. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
 
@@ -3465,7 +3465,7 @@ for people.
 **Deployment flow:**
 
 1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. The match is on the literal `--host` string, so a hostname and its IP address are different hosts here. Then check the manifest's [`lifecycle`](manifest.md#idle-timeout): when it ends the capsule on its own — every combination but `task_acceptance: queue` with `after_task: sleep` — print [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) on stderr, unless `--allow-exit` is given; the deploy continues
-2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. With `--replace`, then tear down each deployment on the host as [`mur destroy`](#mur-destroy) does, printing the same lines (on stderr under `--json`); a step that fails stops the deploy with `E-DEPLOY-013` before anything is uploaded
+2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. With `--replace`, then tear down each deployment on the host as [`mur destroy`](#mur-destroy) does, without its shared step, printing the same lines (on stderr under `--json`); a step that fails, a records copy included, stops the deploy with `E-DEPLOY-013` before anything is uploaded
 3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
 5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemctl` is on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
@@ -3476,7 +3476,7 @@ for people.
     - of the same SHA-256 as the binary this deploy uses: `--mur-binary`, or the [downloaded release](#deploy-mur-binary)
 
     A deploy that keeps it says so: on a terminal its progress line reads `↑ mur binary  unchanged, not uploaded`; otherwise one stderr line names the host, `/usr/local/bin/mur` and the first 12 hex characters of the SHA-256. A VM without `sha256sum`, or a check that fails, gets the upload. To force an upload, change or remove `/usr/local/bin/mur` on the VM
-7. Install the upload as root: the binary at `/usr/local/bin/mur` when it was uploaded, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. Create the deployment's [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, mode `700`. A kept binary is checked against its SHA-256 once more first; when it changed since step 6, the deploy fails with `E-DEPLOY-003` and nothing is placed
+7. Install the upload as root: the binary at `/usr/local/bin/mur` when it was uploaded, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. Create the deployment's [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, mode `700`. First, before anything is created, deploy notes in the [host ledger](#deploy-host-ledger) what it is about to create. A kept binary is then checked against its SHA-256 once more; when it changed since step 6, the deploy fails with `E-DEPLOY-003` and nothing is placed
 8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any; they travel as a file, never on a command line
 9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
 10. Ask the VM's `mur` whether `mur run` takes the flags the capsule's service needs (`mur run <flag> --help`), then write the service's first unit file and start it, as [The capsule's service](#deploy-service) describes:
@@ -3498,9 +3498,9 @@ for people.
 
     | Step | Command on the VM | When it fails |
     |---|---|---|
-    | `route_localnet` | `sysctl -w net.ipv4.conf.all.route_localnet=1` | `E-DEPLOY-010`; no later step runs |
+    | `route_localnet` | `sysctl -w net.ipv4.conf.all.route_localnet=1`; an earlier value other than `1` is noted in the host ledger first | `E-DEPLOY-010`; no later step runs |
     | `iptables` | `iptables -t nat -A PREROUTING -p tcp --dport <port> -j DNAT --to-destination 127.0.0.1:<port>`, only when `iptables -t nat -C` finds no identical rule, so a redeploy on one port adds none | `E-DEPLOY-010`; no later step runs |
-    | `ufw` | `ufw allow <port>/tcp`; skipped without a word when `ufw` is not installed | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004); the deploy continues, since a VM whose `ufw` is inactive still forwards the port |
+    | `ufw` | `ufw allow <port>/tcp`, only when `ufw status` says `Status: active`; a rule ufw reports as existing is left as it is. Skipped without a word when `ufw` is not installed or not active. A rule this deploy added is noted in the host ledger | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004); the deploy continues |
 
     `E-DEPLOY-010` names the step, quotes its error, and gives the command to run on the VM to see why
 13. Rewrite the unit file into its final form, reload the system manager and `systemctl enable` the unit, so the capsule is restarted after a crash and started at boot. When the OS assigned the port, the final `ExecStart` passes it as `--port <port>`, so every later start binds the same one. The running capsule is not restarted. A command that fails stops the deploy with `E-DEPLOY-003`, as in [A failed or interrupted deploy](#deploy-failure)
@@ -3603,8 +3603,9 @@ From step 6 on, a deploy that fails, or is interrupted by `SIGINT` (Ctrl-C), `SI
 | Failed or interrupted | Removed from the VM |
 |---|---|
 | Steps 6 and 7, before the install | `~/.mur-deploy-<random>`, which holds a copy of the `.env` |
-| From step 7 on | `/root/mur-<id>/` with its `.env` and the [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, as the files step of [`mur destroy`](#mur-destroy) does; the unit, stopped, and its unit file, once step 10 started it |
-| From step 12's `iptables` step on | Also the port forwarding rule and the `ufw` rule, as `mur destroy` removes them |
+| From step 7 on | Everything the [`mur destroy`](#mur-destroy) steps remove: `/root/mur-<id>/` with its `.env`, the [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, the deployment's ledger entry, and, when no other deployment is on the VM, what the ledger says deploy created there; the unit, stopped, and its unit file, once step 10 started it |
+| From step 10 on | Also the capsule's session records, copied first to `~/.murmur/records/deployments/<deployment ID>/` on this machine |
+| From step 12's `iptables` step on | Also the port forwarding rule and the `ufw` rule this deploy added, as `mur destroy` removes them |
 
 When the VM cannot be reached for the cleanup, each line names what is left there and the command that removes it, such as `ssh <user>@<host> sudo rm -rf /root/mur-<id> /root/mur-<id>-state` or `ssh <user>@<host> sudo systemctl stop mur-<deployment ID>.service` (no `sudo` for a root login).
 
@@ -3675,7 +3676,7 @@ mur deploy run \
 |---|---|
 | [`W-DEPLOY-001`](diagnostics.md#w-deploy-001) | The VM compiled none, or not all, of the uploaded artifacts |
 | [`W-DEPLOY-002`](diagnostics.md#w-deploy-002) | The VM's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` differs from this machine's |
-| [`W-DEPLOY-004`](diagnostics.md#w-deploy-004) | `ufw allow <port>/tcp` failed on the VM |
+| [`W-DEPLOY-004`](diagnostics.md#w-deploy-004) | `ufw status` or `ufw allow <port>/tcp` failed on the VM |
 | [`W-DEPLOY-005`](diagnostics.md#w-deploy-005) | The VM's `mur run` takes no `--port` (for a port the OS assigns) or no `--door-key-file` (for an authenticated capsule), so a restart may move the port or change the door tokens |
 
 ### Getting the `mur` binary { #deploy-mur-binary }
@@ -3740,7 +3741,7 @@ dep_01954a3c0d1e2f3a4b5c6d7e8f9a0b1c    manual                      not answerin
 Take a deployment down on its host, then remove its record from `~/.murmur/deployments.json`.
 
 ```bash
-mur destroy <deployment_id> [--ssh-user <user>] [--ssh-key <path>] [--forget]
+mur destroy <deployment_id> [--ssh-user <user>] [--ssh-key <path>] [--forget] [--discard-records]
 ```
 
 | Argument or flag | Default | Description |
@@ -3749,22 +3750,29 @@ mur destroy <deployment_id> [--ssh-user <user>] [--ssh-key <path>] [--forget]
 | `--ssh-user` | the record's `ssh_user`, else `root` | SSH login user on the host. A user other than `root` runs the teardown through `sudo -n` |
 | `--ssh-key` | the record's `ssh_key`, else the SSH agent and default keys | Path to the SSH private key |
 | `--forget` | off | Remove the record and the local key and staging directories even when something on the host could not be changed, or the VM was not terminated |
+| `--discard-records` | off | Remove the deployment's session records from the host without copying them to this machine |
 
-**A manual deployment** (every one `mur deploy run` records) is taken down in one SSH command, as
-root:
+**A manual deployment** (every one `mur deploy run` records) is taken down in three SSH commands,
+as root: stop, copy, remove. Nothing is deleted before the copy has landed.
 
-| Step | On the host |
-|---|---|
-| Service | Stop `mur-<deployment ID>.service` when it is running, which ends every capsule process; then, when `/etc/systemd/system/mur-<deployment ID>.service` exists, `systemctl disable` it, remove the file and reload the system manager, so nothing starts it at the next boot |
-| Port forwarding | Delete every copy of the DNAT rule deploy added for the port in `URL` (at most 16) |
-| `ufw` | `ufw delete allow <port>/tcp`, when `ufw` is installed |
-| Files | Remove `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), which holds the capsule's files and its `.env`, and the [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, which holds its door key |
+| Step | Command | On the host |
+|---|---|---|
+| Service | stop | Stop `mur-<deployment ID>.service` when it is running, which ends every capsule process; then, when `/etc/systemd/system/mur-<deployment ID>.service` exists, `systemctl disable` it, remove the file and reload the system manager, so nothing starts it at the next boot. When this step fails, the copy is skipped and the sessions, records and shared steps change nothing |
+| Copy | copy | Copy the deployment's session records group, `/root/.murmur/records/root/mur-<id>/`, without each session's `home/` and `tmp/`, and the host's `record-seal.pub` to `~/.murmur/records/deployments/<deployment ID>/` on this machine. Skipped with `--discard-records`. The state directory and its door key are never copied |
+| Port forwarding | remove | Delete every copy of the DNAT rule deploy added for the port in `URL` (at most 16) |
+| `ufw` | remove | `ufw delete allow <port>/tcp`, when the ledger says this deployment added the rule. A deployment with no ledger entry (deployed by an older `mur`) has the rule deleted whenever `ufw` is installed |
+| Files | remove | Remove `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), which holds the capsule's files and its `.env`, and the [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, which holds its door key. The deployment's [ledger](#deploy-host-ledger) entry goes too, once every step has succeeded |
+| Sessions | remove | Remove the running-session records, control tokens and runtime folders under `/root/.murmur/` that the deployment's sessions left, as a killed capsule leaves them |
+| Records | remove | Remove the records group, only once the copy landed, found nothing, or `--discard-records` was given |
+| Shared | remove | When another deployment is on the host (a `/root/mur-<six hex>` directory or a ledger entry), keep everything and say so. Otherwise remove what the ledger says deploy created: `/usr/local/bin/mur`, `/root/.murmur/`, the earlier `route_localnet` value, then the ledger. Held back while an earlier step failed |
 
-Shared state stays and is not reported: `/usr/local/bin/mur`, `/root/.murmur/` and the host-wide
-`net.ipv4.conf.all.route_localnet` sysctl, which other deployments may need.
+The local copy is readable as any session is: [`mur trace show <session ID>`](#mur-trace) finds it
+from any directory, and `mur trace verify <session ID> --public-key ~/.murmur/records/deployments/<deployment
+ID>/record-seal.pub` checks its seals. It holds no `.env`, private key, running-session record or
+control token; folders are `0700` and files `0600`, and anything but a file or a folder is dropped.
 
-Destroy prints one line per thing it changed and one per thing that was already gone. The service
-line is one of:
+Destroy prints one line per thing it changed and one per thing that was already gone; a step with
+nothing to do, such as an inactive `ufw`, prints nothing. The service line is one of:
 
 | Line | The service |
 |---|---|
@@ -3772,12 +3780,12 @@ line is one of:
 | `removed the stopped service mur-<deployment ID>.service on <host>` | Was not running (it ended, or crash-looped to a stop); its unit file removed |
 | `mur-<deployment ID>.service was not running on <host>` | Neither ran nor had a unit file |
 
-When every
-step changed its thing or found it gone, it removes the record, then the deployment's key and
-staging directories under `~/.murmur/`, and exits `0`. When a step could not check or change its
-thing, or the host could not be reached, it fails with `E-DEPLOY-013`, naming each such step with
-the reason, and keeps the record so a second `mur destroy` can finish the job. With `--forget` it
-removes the record anyway, says the host was not fully cleaned, and exits `0`.
+When every step changed its thing or found it gone, it removes the record, then the deployment's
+key and staging directories under `~/.murmur/`, and exits `0`. When a step could not check or
+change its thing, the records could not be copied, or the host could not be reached, it fails with
+`E-DEPLOY-013`, naming each such step with the reason, and keeps the record so a second
+`mur destroy` can finish the job. With `--forget` it removes the record anyway, says the host was
+not fully cleaned, and exits `0`.
 
 **A provider deployment** (a record whose `provider` is not `manual`): `mur` has no client for any
 provider, so destroy sends nothing and does not terminate the VM. It fails with `E-DEPLOY-013`,
@@ -3789,9 +3797,15 @@ naming the provider and `provider_vm_id` to delete in the provider's console, an
 ```text
 $ mur destroy dep_01954a3b
 stopped mur-dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b.service on 1.2.3.4
+copied the records of 1 session to /home/me/.murmur/records/deployments/dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
 removed 1 port forwarding rule for port 9000
 removed the ufw rule allowing 9000/tcp
 removed /root/mur-5f6a7b and /root/mur-5f6a7b-state on 1.2.3.4 (the deployment's files, .env and door key)
+removed /root/.murmur/records/root/mur-5f6a7b on 1.2.3.4 (the deployment's session records)
+removed /usr/local/bin/mur on 1.2.3.4
+removed /root/.murmur on 1.2.3.4 (installed artifacts, compiled forms, the record-seal key)
+set net.ipv4.conf.all.route_localnet back to 0 on 1.2.3.4
+removed /root/.murmur-deploy on 1.2.3.4 (deploy's notes on what it created)
 removed record dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
 ```
 
@@ -3800,7 +3814,29 @@ removed record dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
 | Code | Meaning |
 |---|---|
 | `E-IO-003` | No record matches the ID, or a prefix matches more than one |
-| `E-DEPLOY-013` | A step could not change its thing on the host, the host could not be reached, or the deployment's provider has no client in this build; the record was kept |
+| `E-DEPLOY-013` | A step could not change its thing on the host, the host could not be reached, the deployment's records could not be copied to this machine, or the deployment's provider has no client in this build; the record was kept |
+
+### The host ledger { #deploy-host-ledger }
+
+Deploy notes on the host what it created, in `/root/.murmur-deploy/` (mode `0700`), so destroy
+removes that and nothing that was there before:
+
+| Path | Written | Means |
+|---|---|---|
+| `<deployment ID>/` | By step 7 of every deploy | The deployment is on the host. It stays until a destroy of it succeeds at every step |
+| `<deployment ID>/ufw-port` | When the deploy added `ufw allow <port>/tcp` | The `ufw` rule is this deployment's |
+| `host/mur` | When `/usr/local/bin/mur` was absent | The last deployment out removes it |
+| `host/murmur-home` | When `/root/.murmur/` was absent | The last deployment out removes it |
+| `host/route_localnet` | When `route_localnet` was not `1` | The value it is set back to |
+
+Each `host/` marker is written once, by the first deploy that finds its thing absent. What stays on
+the host after the last destroy:
+
+| Host | Stays |
+|---|---|
+| First deployed by a `mur` without the ledger | `/usr/local/bin/mur`, `/root/.murmur/` and `route_localnet` |
+| With a `/root/.murmur/` from before the first deploy | `/root/.murmur/`, with what deploy added to it |
+| With a `ufw` rule for the port from before the deploy | That rule |
 
 ---
 

@@ -102,9 +102,9 @@ fn assert_forms_of_tool_and_driver(target: &LoopbackTarget, listing: &str) {
 }
 
 /// `commands` with the target's own path `t` (in the staging directory it printed), the deploy's
-/// `/root/mur-<6 hex>`, its unit's `mur-dep_<32 hex>`, the unit file's `Description=` id, its
-/// staging directory's `.mur-deploy-<10 random>` and the capsule port of `url` replaced by
-/// placeholders.
+/// `/root/mur-<6 hex>`, its deployment ID's `dep_<32 hex>` (in its unit's name, the unit file's
+/// `Description=` and its ledger entry), its staging directory's `.mur-deploy-<10 random>` and the
+/// capsule port of `url` replaced by placeholders.
 fn normalised(commands: &[String], url: &str, t: &Path) -> Vec<String> {
     let t = t.display().to_string();
     let port = url.rsplit(':').next().unwrap();
@@ -127,8 +127,7 @@ fn normalised(commands: &[String], url: &str, t: &Path) -> Vec<String> {
             let out = placeholder(&out, "/root/mur-", 6);
             let out = placeholder(&out, ".mur-deploy-", 10);
             let out = placeholder(&out, "/usr/local/bin/.mur-", 6);
-            let out = placeholder(&out, "capsule dep_", 32);
-            placeholder(&out, "mur-dep_", 32).replace(port, "<port>")
+            placeholder(&out, "dep_", 32).replace(port, "<port>")
         })
         .collect()
 }
@@ -148,7 +147,8 @@ fn position(commands: &[String], what: &str, matches: impl Fn(&str) -> bool) -> 
 
 /// The command that places the staged uploads, the deploy's `.env` among them.
 fn is_place(command: &str) -> bool {
-    command.starts_with("set -e; mkdir -p -m 0755 /usr/local/bin; ")
+    command.starts_with("set -e; mkdir -p -m 0700 /root/.murmur-deploy ")
+        && command.contains("mkdir -p -m 0755 /usr/local/bin; ")
         && command.contains("/.env; fi; ")
 }
 

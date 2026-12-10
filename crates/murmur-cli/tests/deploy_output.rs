@@ -267,10 +267,17 @@ fn a_port_the_target_cannot_open_fails_and_a_ufw_that_cannot_warns() {
         ("sysctl", "route_localnet"),
         ("iptables", "iptables"),
         ("ufw", "ufw"),
+        ("ufw", "inactive"),
     ] {
         let target = LoopbackTarget::new();
         let sentinel = format!("sentinel: {program} refused");
-        target.fail_on_target(program, &sentinel);
+        if step == "inactive" {
+            // The ufw row's deployment is recorded on this same host address.
+            deployer.forget_records();
+            target.set_ufw_inactive();
+        } else {
+            target.fail_on_target(program, &sentinel);
+        }
         let port = free_port().to_string();
         let records_before = deployer.records().len();
         let output = deployer
@@ -288,6 +295,22 @@ fn a_port_the_target_cannot_open_fails_and_a_ufw_that_cannot_warns() {
             "{program}: the stand-in never ran: {:?}\n{stderr}",
             target.firewall_runs()
         );
+        // An inactive ufw filters nothing: no rule is added, nothing warns, nothing is noted for
+        // destroy to remove.
+        if step == "inactive" {
+            assert!(output.status.success(), "{step}: {stderr}");
+            assert!(!stderr.contains("W-DEPLOY-004"), "{step}: {stderr}");
+            assert!(target.ufw_rules().is_empty(), "{:?}", target.ufw_rules());
+            let ids = record_ids(&deployer);
+            let entry = target
+                .root()
+                .join(".murmur-deploy")
+                .join(&ids[ids.len() - 1]);
+            assert!(entry.is_dir(), "no ledger entry {}", entry.display());
+            assert!(!entry.join("ufw-port").exists(), "{step}");
+            target.stop_capsules();
+            continue;
+        }
         if program == "ufw" {
             assert!(output.status.success(), "{program}: {stderr}");
             let warning = stderr

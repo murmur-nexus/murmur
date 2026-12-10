@@ -317,10 +317,10 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             "{row}: {:?}",
             deployer.records()
         );
-        for command in target.commands() {
-            for tool in ["iptables", "sysctl", "ufw"] {
-                assert!(!command.contains(tool), "{row}: {command}");
-            }
+        // The port was never opened, so no firewall tool ran, the cleanup's included.
+        let runs = target.firewall_runs();
+        for tool in ["iptables", "sysctl", "ufw"] {
+            assert!(!runs.iter().any(|run| run == tool), "{row}: {runs:?}");
         }
         let units = target.units();
         assert_eq!(units.len(), 1, "{row}: {units:?}");
@@ -482,7 +482,7 @@ fn a_failed_deploy_that_cannot_clean_up_names_what_it_left() {
         wrapper.path(),
         "ssh",
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n  *'echo files='*)\n    \
+            "#!/bin/sh\ncase \"$*\" in\n  *'echo \"files='*)\n    \
              echo 'ssh: connect to host 127.0.0.1 port 22: Connection refused' >&2\n    \
              exit 255 ;;\nesac\nexec '{}' \"$@\"\n",
             target.path().join("shim/ssh").display()

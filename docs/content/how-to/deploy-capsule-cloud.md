@@ -168,7 +168,7 @@ decides who may use the capsule; the firewall decides who may reach it.
 
 Do this before deploying, and always pass `--port`: a port the OS picks is known only once the
 capsule starts, too late to open it. The firewall on the VM itself is handled by deploy: it runs
-`ufw allow 8080/tcp` there when `ufw` is installed, and `mur destroy` removes that rule. The cloud
+`ufw allow 8080/tcp` there when `ufw` is active, and `mur destroy` removes that rule. The cloud
 firewall is outside the VM, where deploy cannot reach.
 
 Deploy checks the result: once the port is open, it fetches the agent card at
@@ -286,7 +286,8 @@ One host holds one deployment. A second `mur deploy run` to the same `--host` is
 4. Compiles the artifacts with the VM's `mur`
 5. Starts the capsule as the systemd service `mur-<deployment ID>.service`, and waits until it
    answers on its port
-6. Opens the port: a port forward from the VM's public address, and `ufw allow <port>/tcp`
+6. Opens the port: a port forward from the VM's public address, and `ufw allow <port>/tcp` when
+   `ufw` is active
 7. Checks that the capsule answers at its URL from your machine, or runs `--reach-check`; when the
    check fails, the deploy fails with `E-DEPLOY-015` and removes what it put on the VM
 8. Records the deployment in `~/.murmur/deployments.json`
@@ -481,26 +482,44 @@ mur destroy dep_01a25d5c36e47d2090b063db7ba53267
 
 ```text
 stopped mur-dep_01a25d5c36e47d2090b063db7ba53267.service on 203.0.113.10
+copied the records of 1 session to /home/me/.murmur/records/deployments/dep_01a25d5c36e47d2090b063db7ba53267
 removed 1 port forwarding rule for port 8080
 removed the ufw rule allowing 8080/tcp
-removed /root/mur-a53267 on 203.0.113.10 (the deployment's files and .env)
+removed /root/mur-a53267 and /root/mur-a53267-state on 203.0.113.10 (the deployment's files, .env and door key)
+removed /root/.murmur/records/root/mur-a53267 on 203.0.113.10 (the deployment's session records)
+removed /usr/local/bin/mur on 203.0.113.10
+removed /root/.murmur on 203.0.113.10 (installed artifacts, compiled forms, the record-seal key)
+set net.ipv4.conf.all.route_localnet back to 0 on 203.0.113.10
+removed /root/.murmur-deploy on 203.0.113.10 (deploy's notes on what it created)
 removed record dep_01a25d5c36e47d2090b063db7ba53267
 ```
 
 A unique prefix of the ID is enough. `mur destroy` logs in as the deployment's `--ssh-user` and, as
 root:
 
-1. Stops the capsule's service, which ends every capsule process
-2. Deletes the port forwarding rule for the port
-3. Runs `ufw delete allow <port>/tcp`, when `ufw` is installed
-4. Removes `/root/mur-<id>/`, which holds the capsule's files and its `.env`
+1. Stops the capsule's service, which ends every capsule process, and removes its unit file, so
+   nothing starts it at the next boot
+2. Copies the capsule's session records to `~/.murmur/records/deployments/<deployment ID>/` on your
+   machine, with the VM's record-seal public key; `--discard-records` skips the copy
+3. Deletes the port forwarding rule for the port
+4. Runs `ufw delete allow <port>/tcp`, when deploy added that rule
+5. Removes `/root/mur-<id>/`, which holds the capsule's files and its `.env`, the state directory
+   `/root/mur-<id>-state/`, which holds its door key, and the capsule's session records
+6. When no other deployment is on the VM, removes what deploy installed there: `/usr/local/bin/mur`,
+   `/root/.murmur/`, and the `net.ipv4.conf.all.route_localnet` setting, set back to its earlier
+   value
 
-It then removes the record from `~/.murmur/deployments.json`. It keeps `/usr/local/bin/mur`,
-`/root/.murmur/` and the `net.ipv4.conf.all.route_localnet` setting, which another deployment on the
-VM may need.
+It then removes the record from `~/.murmur/deployments.json`. The copied records stay readable after
+the VM is gone:
 
-When a step fails, or the VM cannot be reached, `mur destroy` fails with `E-DEPLOY-013`, says which
-step and why, and keeps the record. Run it again once the cause is fixed, or add `--forget` to
+```bash
+mur trace show <session ID>
+mur trace verify <session ID> --public-key ~/.murmur/records/deployments/<deployment ID>/record-seal.pub
+```
+
+When a step fails, the records cannot be copied, or the VM cannot be reached, `mur destroy` fails with
+`E-DEPLOY-013`, says which step and why, and keeps the record; records that were not copied stay on
+the VM. Run it again once the cause is fixed, or add `--forget` to
 remove the record anyway. See [`mur destroy`](../reference/cli.md#mur-destroy).
 
 The VM keeps running, and the cloud firewall rules of Step 4 stay: delete both in your provider's
@@ -625,6 +644,6 @@ starts.
 | Failed deploy | A deploy that fails, or is stopped with Ctrl-C, removes its files and `.env` from the VM and records nothing; see [A failed or interrupted deploy](../reference/cli.md#deploy-failure) |
 | One host, one deployment | A second deploy to a host is refused with `E-DEPLOY-012`; `--replace` tears the first down |
 | List | `mur deploy ls` asks each door now: `running`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
-| Tear down | `mur destroy <id>` stops the service and removes its unit file, the port forward, the `ufw` rule, `/root/mur-<id>/` and `/root/mur-<id>-state/`, then the record; keeps `/usr/local/bin/mur` and `/root/.murmur/`; a failed step keeps the record (`E-DEPLOY-013`) |
+| Tear down | `mur destroy <id>` stops the service and removes its unit file, copies the session records to `~/.murmur/records/deployments/<id>/`, removes the port forward, the `ufw` rule, `/root/mur-<id>/`, `/root/mur-<id>-state/` and the records, and, as the last deployment on the VM, `/usr/local/bin/mur` and `/root/.murmur/`; then the record. A failed step keeps the record (`E-DEPLOY-013`) |
 | VM deletion | In your provider's console, with the firewall rules |
 | Development builds | A `-dev` `mur` has no release to install: pass `--mur-binary`, or `E-DEPLOY-006` |

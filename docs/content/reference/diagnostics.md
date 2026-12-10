@@ -59,7 +59,7 @@ section that explains it.
 | `E-DEPLOY-010` | Opening the deployed capsule's port failed at the `route_localnet` or `iptables` step, so its URL cannot be reached; its unit was stopped, the deploy's files and `.env` were removed from the host, and nothing was recorded | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-011` | `mur deploy run --port` was given, but the target's `mur` does not accept `mur run --port`; nothing was started | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-012` | `mur deploy run --host` named a host `~/.murmur/deployments.json` already holds a deployment on, and `--replace` was not given; the message names each deployment's ID and URL, and nothing was sent to the host | [`mur deploy run`](cli.md#mur-deploy-run) |
-| `E-DEPLOY-013` | `mur destroy` (or `mur deploy run --replace`) could not take everything of a deployment down: a teardown step failed on the host, the host could not be reached, or the deployment's provider has no client in this build, so its VM was not terminated; the record was kept | [`mur destroy`](cli.md#mur-destroy) |
+| `E-DEPLOY-013` | `mur destroy` (or `mur deploy run --replace`) could not take everything of a deployment down: a teardown step failed on the host, the host could not be reached, its records could not be copied to this machine, or the deployment's provider has no client in this build, so its VM was not terminated; the record was kept | [`mur destroy`](cli.md#mur-destroy) |
 | `E-DEPLOY-014` | `mur deploy run` was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the host; it removed what it had put there, or names what it could not with the command that removes it, and recorded nothing | [A failed or interrupted deploy](cli.md#deploy-failure) |
 | `E-DEPLOY-015` | The deployed capsule runs on the host and its door answered there, but it did not answer at the URL `mur deploy run` reports: probed from this machine for 15 s, or the `--reach-check` command exited non-zero or ran past 60 s. The message names the URL and port, what the check saw, and the fix: open the TCP port to this machine in the cloud firewall or security group (or a host firewall, or the network between), or deploy with `--port` to a port that is open. Its unit was stopped, its port's rules and the deploy's files and `.env` were removed from the host, and nothing was recorded | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-EVAL-001` | Eval file parse error (malformed JSON, unknown `record_type`, missing required field); message includes `:line:` number | [`eval.jsonl` schema](observability-schemas.md#structured-evaluation-evaljsonl) |
@@ -196,7 +196,7 @@ section that explains it.
 | `W-DEPLOY-001` | A deploy's target compiled none, or not all, of the uploaded artifacts; those compile on the capsule's first launch | [W-DEPLOY-001](#w-deploy-001) |
 | `W-DEPLOY-002` | A deploy's target runs under a different `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` from the deploying machine | [W-DEPLOY-002](#w-deploy-002) |
 | `W-DEPLOY-003` | The deployed capsule's lifecycle ends it on its own: it ends after a task, or when no task arrives in its idle window | [W-DEPLOY-003](#w-deploy-003) |
-| `W-DEPLOY-004` | `ufw allow <port>/tcp` failed on a deploy's target; the deploy succeeded | [W-DEPLOY-004](#w-deploy-004) |
+| `W-DEPLOY-004` | `ufw status` or `ufw allow <port>/tcp` failed on a deploy's target; the deploy succeeded | [W-DEPLOY-004](#w-deploy-004) |
 | `W-DEPLOY-005` | The target's `mur` cannot keep the capsule's port or door tokens across a restart; the deploy succeeded | [W-DEPLOY-005](#w-deploy-005) |
 | `W-REG-002` | A capsule in the spawn closure could not be inspected | [W-REG-002](#w-reg-002) |
 | `W-REG-003` | An installed artifact does not fit the WIT level this `mur` serves | [W-REG-003](#w-reg-003) |
@@ -2982,10 +2982,10 @@ warning[W-DEPLOY-004]: ufw did not open port 9000 on 1.2.3.4: ERROR: Could not l
 
 | Cause | Fix |
 |---|---|
-| `ufw allow <port>/tcp` exited non-zero on the target; the warning quotes its first line | Run `ufw allow <port>/tcp` on the target as root. A target whose `ufw` is inactive forwards the port without it |
+| `ufw status` or `ufw allow <port>/tcp` exited non-zero on the target; the warning quotes its first line | Run `ufw allow <port>/tcp` on the target as root. A target whose `ufw` is inactive forwards the port without it |
 
-The capsule is running and recorded, and the deploy exits `0`. A target without `ufw` installed
-skips the step and prints nothing. See the port steps of [`mur deploy run`](cli.md#mur-deploy-run).
+The capsule is running and recorded, and the deploy exits `0`. A target whose `ufw` is not
+installed or not active skips the step and prints nothing. See the port steps of [`mur deploy run`](cli.md#mur-deploy-run).
 
 ### W-DEPLOY-005 — the target's mur cannot keep the port or the tokens { #w-deploy-005 }
 
