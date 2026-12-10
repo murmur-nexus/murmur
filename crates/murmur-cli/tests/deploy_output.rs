@@ -141,10 +141,15 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
         exposures[0]
     );
     deployer.serve_one_task(&url, 0);
+    target.stop_capsules();
 
-    // ── the same port again: the capsule cannot bind it ──────────────────────
-    // The first capsule stays up, so its record is forgotten: this machine would refuse the host.
+    // ── a port something else holds: the capsule cannot bind it ──────────────
+    // A fresh target: the first one holds a deployment, which refuses every other deploy there.
+    // The failed deploy cleans up after itself, so it leaves nothing that refuses the next one.
     deployer.forget_records();
+    let target = LoopbackTarget::new();
+    let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = holder.local_addr().unwrap().port();
     let output = deployer
         .deploy_command(
             &target.path_env(),
@@ -162,9 +167,16 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
         record_ids(&deployer).is_empty(),
         "the failed deploy was recorded"
     );
-    deployer.serve_one_task(&url, 1);
+    let entries: Vec<String> = fs::read_dir(target.root().join(".murmur-deploy"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("dep_"))
+        .collect();
+    assert!(entries.is_empty(), "the failed deploy left {entries:?}");
 
-    // ── --json, no --port: one JSON line ─────────────────────────────────────
+    // ── --json, no --port, on that target: one JSON line ─────────────────────
     let deployed = deployer.deploy(&target, &real_mur(), &["--json"], None);
     let ids = record_ids(&deployer);
     assert_eq!(ids.len(), 1);
@@ -184,30 +196,32 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
     assert_eq!(object["deployment_id"], ids[0].as_str());
     assert_eq!(object["host"], "127.0.0.1");
     let json_port = object["port"].as_u64().expect("port is a number");
-    // The first capsule still holds `port`: this deploy's own capsule bound another, and the
-    // deploy read that one's startup line, not the first capsule's.
+    // The listener still holds `port`: this deploy's own capsule bound another.
     assert_ne!(json_port, u64::from(port), "{line}");
+    drop(holder);
     assert_eq!(object["url"], format!("http://127.0.0.1:{json_port}"));
     assert_eq!(object["url"], deployer.last_url().as_str());
+    // One start for the failed deploy, one for this one; only this one passed every check.
     let starts = unit_writes(&target, "start");
-    assert_eq!(starts.len(), 3, "{starts:#?}");
-    assert!(!starts[2].contains("--port"), "{}", starts[2]);
+    assert_eq!(starts.len(), 2, "{starts:#?}");
+    assert!(!starts[1].contains("--port"), "{}", starts[1]);
     // The OS assigned this capsule's port: the final unit pins it for every later start.
     let enables = unit_writes(&target, "enable");
-    assert_eq!(enables.len(), 2, "{enables:#?}");
+    assert_eq!(enables.len(), 1, "{enables:#?}");
     assert!(
-        enables[1].contains(&format!(" --port {json_port}'")),
+        enables[0].contains(&format!(" --port {json_port}'")),
         "{}",
-        enables[1]
+        enables[0]
     );
+    target.stop_capsules();
 
     // ── stdout a terminal: the box ───────────────────────────────────────────
     let Some(script) = capsule_runtime::find_on_path("script") else {
         eprintln!("[SKIP-HOST] {NAME}: no `script` on PATH for the terminal part");
-        target.stop_capsules();
         return;
     };
     deployer.forget_records();
+    let target = LoopbackTarget::new();
     let process = deployer.deploy_process(&target.path_env(), &real_mur(), &[]);
     let command_line = std::iter::once(process.get_program())
         .chain(process.get_args())

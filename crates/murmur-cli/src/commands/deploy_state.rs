@@ -160,7 +160,9 @@ pub(crate) fn find_deployment(id_or_prefix: &str) -> Result<Option<DeploymentRec
 }
 
 /// Every record whose `ip` is exactly `host`, in file order, whatever its provider or stored
-/// status. A hostname and the address it resolves to are different hosts here.
+/// status. This is deploy's local, literal pre-check, made before anything is sent: a hostname and
+/// the address it resolves to are different hosts here. Which deployments a host holds, whatever
+/// name reaches it, the host itself answers (`deploy.rs`, `build_host_deployments_probe`).
 #[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn deployments_on_host(host: &str) -> Result<Vec<DeploymentRecord>, CliError> {
     Ok(load_deployments()?

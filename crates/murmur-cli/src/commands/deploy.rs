@@ -26,10 +26,12 @@ use crate::{
 };
 
 use super::deploy_ls::{probe_door, Liveness, LIVENESS_PROBE_BOUND};
-use super::deploy_state::{append_deployment, deployments_on_host, DeploymentRecord};
+use super::deploy_state::{
+    append_deployment, deployments_on_host, load_deployments, record_port, DeploymentRecord,
+};
 use super::destroy::{
-    clip, remote_records_group, step_lines, tear_down_on, Login, Outcome, Subject, Teardown,
-    TeardownPlan, TeardownStep,
+    clip, deployments_to_replace, remote_records_group, replace_deployments, step_lines,
+    tear_down_on, Login, Outcome, Subject, Teardown, TeardownPlan, TeardownStep,
 };
 use super::precompile::PrecompileReport;
 
@@ -54,8 +56,9 @@ const E_DEPLOY_009: &str = "E-DEPLOY-009";
 const E_DEPLOY_010: &str = "E-DEPLOY-010";
 /// The deploy was given `--port`, but the target's `mur` does not accept `mur run --port`.
 const E_DEPLOY_011: &str = "E-DEPLOY-011";
-/// `deployments.json` already holds a deployment on `--host`, and the deploy was not given
-/// `--replace`; nothing was sent to the host.
+/// The deploy was not given `--replace`, and `deployments.json` holds a deployment on the literal
+/// `--host` (nothing was sent to the host), or the host itself holds one, whatever name `--host`
+/// reached it by ([`build_host_deployments_probe`]; nothing on the host was changed).
 const E_DEPLOY_012: &str = "E-DEPLOY-012";
 /// The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the
 /// host; it removed what it had put there, or names what it could not, and recorded nothing.
@@ -228,9 +231,10 @@ pub(crate) enum DeployCommand {
         #[arg(long)]
         json: bool,
 
-        /// Tear down this machine's deployments on --host first, as `mur destroy` does (with this
-        /// deploy's --ssh-user and --ssh-key). Without it, a deploy to a host that already has one
-        /// is refused (E-DEPLOY-012).
+        /// Tear down every deployment the host holds, and this machine's records for --host, first,
+        /// as `mur destroy` does (with this deploy's --ssh-user and --ssh-key), whatever --host
+        /// either deploy used. Without it, a deploy to a host that already holds one is refused
+        /// (E-DEPLOY-012).
         #[arg(long)]
         replace: bool,
 
@@ -828,7 +832,7 @@ impl Elevation {
     }
 
     /// What a person types before a root command on the target: nothing, or `sudo `.
-    fn person_prefix(self) -> &'static str {
+    pub(crate) fn person_prefix(self) -> &'static str {
         match self {
             Elevation::None => "",
             Elevation::Sudo => "sudo ",
@@ -2053,6 +2057,241 @@ fn read_binary_probe(stdout: &str) -> Option<String> {
     murmur_artifact::is_sha256_hex(hex).then(|| hex.to_string())
 }
 
+/// The file in a deployment's [`HOST_LEDGER`] entry that says its deploy succeeded: the
+/// deployment's [`Deployed`] object, written by [`build_host_marker_command`] as the deploy's last
+/// command on the host.
+const HOST_MARKER_FILE: &str = "deployment.json";
+/// The last line of [`build_host_deployments_probe`]'s answer; an answer without it is unknown.
+const HOST_DEPLOYMENTS_END: &str = "mur-deployments-listed";
+/// How many characters of an unreadable probe answer `E-DEPLOY-003` quotes.
+const PROBE_ANSWER_CHARS: usize = 600;
+
+/// The read-only command, run as root, that lists the deployments the target holds, whatever name
+/// a deploy reached it by. It reads root-written things only, never a file in a capsule's work
+/// folder ([`remote_deploy_dir`]), whose files the capsule's own commands can forge. It always
+/// exits 0 and prints, in this order, one line per finding, then [`HOST_DEPLOYMENTS_END`]:
+///
+/// - `unit <unit> <ActiveState>` for every loaded `mur-dep_*.service` whose `WorkingDirectory`, as
+///   systemd answers it, is a `/root/mur-*` directory;
+/// - `unit-file <unit>` for every regular file, not a symlink, `mur-dep_*.service` in
+///   [`UNIT_DIR`] that holds a `WorkingDirectory=/root/mur-` line;
+/// - for every directory, not a symlink, `dep_*` in [`HOST_LEDGER`]: `entry <name>`, then
+///   `ufw-port <name> <first line>` when its `ufw-port` is a regular file, not a symlink, and
+///   `marker <name> <contents>` when its [`HOST_MARKER_FILE`] is one, its newlines turned to
+///   spaces.
+///
+/// Every deploy creates its ledger entry first ([`build_place_command`]) and every teardown
+/// removes it last; unit files and units also find a deployment made by a `mur` that kept no
+/// ledger. When `systemctl` cannot list the units, it prints no [`HOST_DEPLOYMENTS_END`]: an empty
+/// listing would let a second deployment onto a host that holds one.
+///
+/// Read by [`read_host_deployments_probe`].
+fn build_host_deployments_probe() -> String {
+    format!(
+        "units=$(systemctl list-units --all --plain --no-legend --type=service \
+         'mur-dep_*.service') || exit 0; \
+         for u in $(printf '%s\\n' \"$units\" \
+         | awk '{{ for (i = 1; i <= NF; i++) if ($i ~ /^mur-dep_.*[.]service$/) {{ print $i; break }} }}'); do \
+         wd=$(systemctl show -p WorkingDirectory --value \"$u\" 2>/dev/null); \
+         case \"$wd\" in /root/mur-*) \
+         st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); \
+         printf 'unit %s %s\\n' \"$u\" \"${{st:-unknown}}\" ;; esac; done; \
+         for f in {UNIT_DIR}/mur-dep_*.service; do \
+         [ -f \"$f\" ] && [ ! -L \"$f\" ] && grep -q '^WorkingDirectory=/root/mur-' \"$f\" \
+         && printf 'unit-file %s\\n' \"${{f##*/}}\"; done; \
+         for e in {HOST_LEDGER}/dep_*; do [ -d \"$e\" ] && [ ! -L \"$e\" ] || continue; \
+         n=${{e##*/}}; printf 'entry %s\\n' \"$n\"; \
+         [ -f \"$e/ufw-port\" ] && [ ! -L \"$e/ufw-port\" ] \
+         && printf 'ufw-port %s %s\\n' \"$n\" \"$(head -n 1 \"$e/ufw-port\")\"; \
+         [ -f \"$e/{HOST_MARKER_FILE}\" ] && [ ! -L \"$e/{HOST_MARKER_FILE}\" ] \
+         && printf 'marker %s %s\\n' \"$n\" \"$(tr '\\n' ' ' < \"$e/{HOST_MARKER_FILE}\")\"; \
+         done; echo {HOST_DEPLOYMENTS_END}"
+    )
+}
+
+/// One deployment the target holds, as [`read_host_deployments_probe`] merged it from its units,
+/// unit files and [`HOST_LEDGER`] entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostDeployment {
+    pub deployment_id: String,
+    /// Its capsule unit `mur-<id>.service` is loaded with an `ActiveState` of `active`,
+    /// `activating`, `reloading` or `deactivating`.
+    pub running: bool,
+    /// The port its marker names, else the port of its ledger entry's `ufw-port`; `None` when
+    /// neither is there.
+    pub port: Option<u16>,
+    /// The `--host` the deploy that made it was given, from its marker.
+    pub deployed_as: Option<String>,
+    /// Its ledger entry holds a marker: its deploy succeeded. False for an entry left by a deploy
+    /// that did not finish, and for a deployment found by its units alone.
+    pub finished: bool,
+    /// It has a [`HOST_LEDGER`] entry. A deployment found by its units alone was made by a `mur`
+    /// that kept no ledger.
+    pub in_ledger: bool,
+}
+
+/// What [`read_host_deployments_probe`] reads from a [`HOST_MARKER_FILE`].
+#[derive(serde::Deserialize)]
+struct HostMarker {
+    deployment_id: String,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+/// Whether `id` is a deployment id as deploy makes them: `dep_` and 32 lowercase hex characters.
+fn is_deployment_id(id: &str) -> bool {
+    id.strip_prefix("dep_").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// The deployment id a `mur-<id>.service` or `mur-<id>-roost.service` unit belongs to.
+fn unit_deployment_id(unit: &str) -> Option<&str> {
+    let name = unit.strip_prefix("mur-")?.strip_suffix(".service")?;
+    let id = name.strip_suffix("-roost").unwrap_or(name);
+    is_deployment_id(id).then_some(id)
+}
+
+/// The deployments [`build_host_deployments_probe`]'s stdout lists, merged by deployment id in the
+/// order first seen. `None` when the last non-empty line is not [`HOST_DEPLOYMENTS_END`] (an empty
+/// answer, a dropped connection): whether the host holds a deployment is then unknown. Lines of no
+/// known kind, names that are no deployment id, and a marker naming another id than its entry are
+/// skipped.
+fn read_host_deployments_probe(stdout: &str) -> Option<Vec<HostDeployment>> {
+    let mut lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.pop()?.trim() != HOST_DEPLOYMENTS_END {
+        return None;
+    }
+    let mut found: Vec<HostDeployment> = Vec::new();
+    let mut ufw_ports: Vec<(String, u16)> = Vec::new();
+    fn entry<'a>(found: &'a mut Vec<HostDeployment>, id: &str) -> &'a mut HostDeployment {
+        let at = match found.iter().position(|d| d.deployment_id == id) {
+            Some(at) => at,
+            None => {
+                found.push(HostDeployment {
+                    deployment_id: id.to_string(),
+                    running: false,
+                    port: None,
+                    deployed_as: None,
+                    finished: false,
+                    in_ledger: false,
+                });
+                found.len() - 1
+            }
+        };
+        &mut found[at]
+    }
+    let port = |text: &str| text.trim().parse::<u16>().ok().filter(|&port| port != 0);
+    for line in lines {
+        let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match kind {
+            "unit" => {
+                let mut fields = rest.split_whitespace();
+                let (Some(unit), Some(state)) = (fields.next(), fields.next()) else {
+                    continue;
+                };
+                let Some(id) = unit_deployment_id(unit) else {
+                    continue;
+                };
+                let capsule = unit == deploy_unit_name(id);
+                entry(&mut found, id).running |= capsule
+                    && matches!(
+                        state,
+                        "active" | "activating" | "reloading" | "deactivating"
+                    );
+            }
+            "unit-file" => {
+                if let Some(id) = unit_deployment_id(rest.trim()) {
+                    entry(&mut found, id);
+                }
+            }
+            "entry" => {
+                let id = rest.trim();
+                if is_deployment_id(id) {
+                    entry(&mut found, id).in_ledger = true;
+                }
+            }
+            "ufw-port" => {
+                let (id, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                if let (true, Some(port)) = (is_deployment_id(id), port(text)) {
+                    entry(&mut found, id).in_ledger = true;
+                    ufw_ports.push((id.to_string(), port));
+                }
+            }
+            "marker" => {
+                let (id, contents) = rest.split_once(' ').unwrap_or((rest, ""));
+                let Ok(marker) = serde_json::from_str::<HostMarker>(contents.trim()) else {
+                    continue;
+                };
+                if !is_deployment_id(id) || marker.deployment_id != id {
+                    continue;
+                }
+                let deployment = entry(&mut found, id);
+                deployment.in_ledger = true;
+                deployment.finished = true;
+                deployment.port = marker.port.filter(|&port| port != 0);
+                deployment.deployed_as = marker.host;
+            }
+            _ => {}
+        }
+    }
+    for deployment in &mut found {
+        if deployment.port.is_none() {
+            deployment.port = ufw_ports
+                .iter()
+                .find(|(id, _)| *id == deployment.deployment_id)
+                .map(|&(_, port)| port);
+        }
+    }
+    Some(found)
+}
+
+/// The `E-DEPLOY-003` of a host probe whose answer had no [`HOST_DEPLOYMENTS_END`]: what the host
+/// printed, on stdout then stderr.
+fn unknown_host_deployments_message(host: &str, stdout: &str, stderr: &str) -> String {
+    let printed: Vec<&str> = stdout
+        .lines()
+        .chain(without_ssh_noise(stderr))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let printed = if printed.is_empty() {
+        "nothing".to_string()
+    } else {
+        printed
+            .join(" | ")
+            .chars()
+            .take(PROBE_ANSWER_CHARS)
+            .collect()
+    };
+    format!(
+        "could not tell whether {host} already holds a deployment: the host's answer to the \
+         check was cut short; it printed: {printed}\n  nothing on {host} was changed"
+    )
+}
+
+/// The command, run as root, that writes `marker` (the deployment's [`Deployed`] JSON) as the
+/// [`HOST_MARKER_FILE`] of `deployment_id`'s [`HOST_LEDGER`] entry, mode `0600`. It refuses a
+/// ledger or an entry that is a symlink and a missing entry, and writes through a temporary file
+/// `mktemp` creates in the entry, renamed into place with `mv -fT`, so no step follows a name
+/// another process chose and the probe never reads half a marker. Exits non-zero when any step
+/// fails. `None` when `deployment_id` is no deployment id, so no other text reaches a path root
+/// writes.
+fn build_host_marker_command(deployment_id: &str, marker: &str) -> Option<String> {
+    is_deployment_id(deployment_id).then(|| {
+        format!(
+            "L={HOST_LEDGER}; e=\"$L\"/{deployment_id}; [ ! -L \"$L\" ] && [ -d \"$e\" ] \
+             && [ ! -L \"$e\" ] && t=$(mktemp \"$e/.deployment.XXXXXXXXXX\") \
+             && printf '%s\\n' {} > \"$t\" && chmod 600 \"$t\" \
+             && mv -fT \"$t\" \"$e/{HOST_MARKER_FILE}\"",
+            shell_quote(marker)
+        )
+    })
+}
+
 /// What the capsule's `mur run` is given in its unit's `ExecStart=`.
 ///
 /// The `mur run` flags must stay a subset of what the target's `mur run` accepts: an unknown flag
@@ -3196,7 +3435,9 @@ pub(crate) const REMOTE_MUR: &str = "/usr/local/bin/mur";
 /// destroy` removes exactly that:
 ///
 /// - `<deployment id>/` marks a deployment on the host; it holds `ufw-port` (the port, one line)
-///   when this deploy itself added `ufw allow <port>/tcp`;
+///   when this deploy itself added `ufw allow <port>/tcp`, and [`HOST_MARKER_FILE`] once the
+///   deploy succeeded ([`build_host_marker_command`]). An entry without the marker is a deploy
+///   that did not finish; [`build_host_deployments_probe`] lists both;
 /// - `host/mur` and `host/murmur-home`, empty: [`REMOTE_MUR`] and `/root/.murmur` were absent
 ///   when a deploy first placed them;
 /// - `host/route_localnet`: the value `net.ipv4.conf.all.route_localnet` had before a deploy set
@@ -3263,8 +3504,9 @@ pub(crate) fn run_deploy(
     let ssh_key = ssh_key_arg.and_then(|p| p.to_str()).map(|s| s.to_string());
     let key_ref = ssh_key.as_deref();
 
-    // ── 0.05. One deployment per host ─────────────────────────────────────────
-    // Matched on the literal --host, before anything is sent to it.
+    // ── 0.05. One deployment per host: this machine's records ─────────────────
+    // Matched on the literal --host, before anything is sent to it. The host itself is asked at
+    // 3.205, whatever name reaches it.
     let on_host = deployments_on_host(host)?;
     if !on_host.is_empty() && !replace {
         return Err(CliError::new(
@@ -3690,21 +3932,6 @@ pub(crate) fn run_deploy(
         None
     };
 
-    // ── 2.9. --replace: tear down what this machine deployed on the host ──────
-    // After every local step that can fail, so a deploy that would fail anyway leaves the old
-    // deployment running; before the first upload, so a failed teardown uploads nothing.
-    if !on_host.is_empty() {
-        multi.suspend(|| {
-            super::destroy::replace_deployments(&on_host, ssh_user, key_ref, |line| {
-                if json {
-                    capsule_runtime::report_eprintln!("{line}");
-                } else {
-                    capsule_runtime::report_println!("{line}");
-                }
-            })
-        })?;
-    }
-
     // ── 3. Wait for SSH ───────────────────────────────────────────────────────
     activate_step(&ssh_pb, &spinner_style, "SSH  connecting...");
     wait_for_ssh(host, key_ref, ssh_user)?;
@@ -3757,6 +3984,50 @@ pub(crate) fn run_deploy(
                  uploaded"
             ),
         ));
+    }
+
+    // ── 3.205. The host holds no deployment, or --replace takes it down ───────
+    // Read-only, and before 3.25, the first command that changes a file on the host: a refused
+    // deploy changes nothing there. An answer that cannot be read stops the deploy. The teardown
+    // comes after every local step that can fail, so a deploy that would fail anyway leaves the
+    // old deployment running, and before the first upload, so a failed teardown uploads nothing.
+    let probe = target.exec_output(&build_host_deployments_probe())?;
+    let probe_stdout = String::from_utf8_lossy(&probe.stdout);
+    let Some(on_target) =
+        read_host_deployments_probe(&probe_stdout).filter(|_| probe.status.success())
+    else {
+        return Err(CliError::new(
+            E_DEPLOY_003,
+            unknown_host_deployments_message(
+                host,
+                &probe_stdout,
+                &String::from_utf8_lossy(&probe.stderr),
+            ),
+        ));
+    };
+    if !on_target.is_empty() && !replace {
+        return Err(CliError::new(
+            E_DEPLOY_012,
+            host_holds_message(host, &on_target, &load_deployments()?),
+        ));
+    }
+    if replace {
+        let replaced = deployments_to_replace(&on_host, &on_target, &load_deployments()?);
+        let login = Login {
+            host,
+            user: ssh_user,
+            key: key_ref,
+            elevation,
+        };
+        multi.suspend(|| {
+            replace_deployments(&login, &replaced, |line| {
+                if json {
+                    capsule_runtime::report_eprintln!("{line}");
+                } else {
+                    capsule_runtime::report_println!("{line}");
+                }
+            })
+        })?;
     }
 
     // ── 3.21. Is the target's mur already this binary? ────────────────────────
@@ -4629,6 +4900,37 @@ pub(crate) fn run_deploy(
             ));
         }
 
+        // ── 9.5. Mark the deployment as complete on the host ───────────────────
+        // The deploy's last command on the host, into its own ledger entry, never the capsule's
+        // work folder: the next deploy's probe reads the port and --host here. A failure fails the
+        // deploy, and the cleanup removes the entry with whatever was written.
+        let marker = serde_json::to_string(&Deployed {
+            deployment_id: &deployment_id,
+            host,
+            port,
+            url: &public_url,
+        })
+        .map_err(|e| CliError::new(E_IO_003, format!("serialising the deployment: {e}")))?;
+        let marked = match build_host_marker_command(&deployment_id, &marker) {
+            Some(command) => target.exec_to_completion(&command).map(drop),
+            None => Err(CliError::new(
+                E_IO_003,
+                format!("{deployment_id} is not a deployment id; no host marker was written"),
+            )),
+        };
+        if let Err(error) = marked {
+            abandon_step(
+                &start_pb,
+                &done_style,
+                format!(
+                    "{} → capsule  not marked on the host",
+                    style("✗").red().bold()
+                ),
+            );
+            return Err(error);
+        }
+        stop_if_interrupted()?;
+
         finish_step(
             &start_pb,
             &done_style,
@@ -4744,8 +5046,56 @@ fn host_taken_message(host: &str, existing: &[DeploymentRecord]) -> String {
     message
 }
 
+/// The `E-DEPLOY-012` message for a deploy to `host`, which holds the deployments `on_target`;
+/// `records` are this machine's, which say under which `--host` each was recorded here.
+fn host_holds_message(
+    host: &str,
+    on_target: &[HostDeployment],
+    records: &[DeploymentRecord],
+) -> String {
+    let mut message = format!("{host} already holds a deployment:");
+    let mut destroyable = None;
+    for deployment in on_target {
+        let id = &deployment.deployment_id;
+        let record = records.iter().find(|record| &record.deployment_id == id);
+        let mut facts = vec![if deployment.running {
+            "running".to_string()
+        } else {
+            "not running (stopped, failed or ended)".to_string()
+        }];
+        if !deployment.in_ledger {
+            facts.push("made by a mur older than the host ledger".to_string());
+        } else if !deployment.finished {
+            facts.push("its deploy did not finish".to_string());
+        }
+        match deployment.port.or_else(|| record.and_then(record_port)) {
+            Some(port) => facts.push(format!("port {port}")),
+            None => facts.push("port unknown".to_string()),
+        }
+        if let Some(deployed_as) = &deployment.deployed_as {
+            facts.push(format!("deployed as --host {deployed_as}"));
+        }
+        match record {
+            Some(record) => {
+                facts.push(format!("recorded on this machine under {}", record.ip));
+                destroyable.get_or_insert(id);
+            }
+            None => facts.push("not recorded on this machine".to_string()),
+        }
+        message.push_str(&format!("\n    {id}  {}", facts.join(" · ")));
+    }
+    message.push_str(
+        "\n  deploy with `mur deploy run --replace` to tear it down and deploy in its place",
+    );
+    if let Some(id) = destroyable {
+        message.push_str(&format!(", or remove it first with `mur destroy {id}`"));
+    }
+    message.push_str(&format!("\n  nothing on {host} was changed"));
+    message
+}
+
 /// Where a deploy put the capsule: what every output mode prints, and, in this field order, the
-/// `--json` object.
+/// `--json` object and the host marker ([`build_host_marker_command`]).
 #[derive(Debug, serde::Serialize)]
 struct Deployed<'a> {
     deployment_id: &'a str,
@@ -5235,6 +5585,177 @@ mod tests {
             ("", RoostReadiness::Exited),
         ] {
             assert_eq!(read_roost_readiness(stdout), read, "{stdout:?}");
+        }
+
+        assert_eq!(
+            build_host_deployments_probe(),
+            concat!(
+                "units=$(systemctl list-units --all --plain --no-legend --type=service ",
+                "'mur-dep_*.service') || exit 0; ",
+                "for u in $(printf '%s\\n' \"$units\" ",
+                "| awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^mur-dep_.*[.]service$/) ",
+                "{ print $i; break } }'); do ",
+                "wd=$(systemctl show -p WorkingDirectory --value \"$u\" 2>/dev/null); ",
+                "case \"$wd\" in /root/mur-*) ",
+                "st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); ",
+                "printf 'unit %s %s\\n' \"$u\" \"${st:-unknown}\" ;; esac; done; ",
+                "for f in /etc/systemd/system/mur-dep_*.service; do ",
+                "[ -f \"$f\" ] && [ ! -L \"$f\" ] && grep -q '^WorkingDirectory=/root/mur-' \"$f\" ",
+                "&& printf 'unit-file %s\\n' \"${f##*/}\"; done; ",
+                "for e in /root/.murmur-deploy/dep_*; do [ -d \"$e\" ] && [ ! -L \"$e\" ] || continue; ",
+                "n=${e##*/}; printf 'entry %s\\n' \"$n\"; ",
+                "[ -f \"$e/ufw-port\" ] && [ ! -L \"$e/ufw-port\" ] ",
+                "&& printf 'ufw-port %s %s\\n' \"$n\" \"$(head -n 1 \"$e/ufw-port\")\"; ",
+                "[ -f \"$e/deployment.json\" ] && [ ! -L \"$e/deployment.json\" ] ",
+                "&& printf 'marker %s %s\\n' \"$n\" \"$(tr '\\n' ' ' < \"$e/deployment.json\")\"; ",
+                "done; echo mur-deployments-listed",
+            )
+        );
+        let id = |n: u8| format!("dep_{}{n:02x}", "0193ab00000000000000000000c0ff");
+        let found = |n: u8, running: bool, port: Option<u16>, finished: bool, in_ledger: bool| {
+            HostDeployment {
+                deployment_id: id(n),
+                running,
+                port,
+                deployed_as: finished.then(|| "example.com".to_string()),
+                finished,
+                in_ledger,
+            }
+        };
+        let marker = |n: u8, port: u16| {
+            format!(
+                "marker {} {{\"deployment_id\":\"{}\",\"host\":\"example.com\",\"port\":{port}, \
+                 \"url\":\"http://example.com:{port}\"}} ",
+                id(n),
+                id(n)
+            )
+        };
+        let cases: Vec<(&str, String, Vec<HostDeployment>)> = vec![
+            (
+                "a ledger entry with its marker: a deploy that succeeded, the marker's port",
+                format!(
+                    "unit mur-{}.service active\nentry {}\nufw-port {} 4100\n{}\n",
+                    id(1),
+                    id(1),
+                    id(1),
+                    marker(1, 4200)
+                ),
+                vec![found(1, true, Some(4200), true, true)],
+            ),
+            (
+                "a ledger entry with only ufw-port: a deploy that did not finish",
+                format!("entry {}\nufw-port {} 4300\n", id(2), id(2)),
+                vec![found(2, false, Some(4300), false, true)],
+            ),
+            (
+                "a bare ledger entry: its port is unknown",
+                format!("entry {}\n", id(3)),
+                vec![found(3, false, None, false, true)],
+            ),
+            (
+                "a unit file alone: a deployment by a mur that kept no ledger",
+                format!("unit-file mur-{}.service\n", id(4)),
+                vec![found(4, false, None, false, false)],
+            ),
+            (
+                "loaded units: running in four states, not running in every other",
+                [
+                    (5, "active"),
+                    (6, "activating"),
+                    (7, "reloading"),
+                    (8, "deactivating"),
+                    (9, "inactive"),
+                    (10, "failed"),
+                    (11, "unknown"),
+                ]
+                .iter()
+                .map(|(n, state)| format!("unit mur-{}.service {state}\n", id(*n)))
+                .collect(),
+                [(5, true), (6, true), (7, true), (8, true)]
+                    .into_iter()
+                    .chain([(9, false), (10, false), (11, false)])
+                    .map(|(n, running)| found(n, running, None, false, false))
+                    .collect(),
+            ),
+            (
+                "only a -roost unit, active, and its file: the deployment, not running",
+                format!(
+                    "unit mur-{}-roost.service active\nunit-file mur-{}-roost.service\n",
+                    id(12),
+                    id(12)
+                ),
+                vec![found(12, false, None, false, false)],
+            ),
+            (
+                "a marker naming another id is ignored; the entry still counts",
+                format!(
+                    "entry {}\nmarker {} {{\"deployment_id\":\"{}\",\"port\":22,\"host\":\"x\"}}\n",
+                    id(13),
+                    id(13),
+                    id(14)
+                ),
+                vec![found(13, false, None, false, true)],
+            ),
+            (
+                "names that are no deployment id, motd and unreadable lines are skipped",
+                format!(
+                    "Welcome to the host\n\
+                     unit nginx.service active\n\
+                     unit mur-dep_x;rm.service active\n\
+                     unit mur-dep_0193AB00000000000000000000C0FF01.service active\n\
+                     unit mur-{}.service\n\
+                     unit-file mur-dep_01.service\n\
+                     entry dep_../../etc\n\
+                     entry {}x\n\
+                     ufw-port {} not-a-port\n\
+                     marker {} {{not json}}\n",
+                    id(15),
+                    id(16),
+                    id(17),
+                    id(18)
+                ),
+                vec![],
+            ),
+            ("nothing on the host", String::new(), vec![]),
+        ];
+        for (name, listing, expected) in cases {
+            let answer = format!("{listing}{HOST_DEPLOYMENTS_END}\n");
+            assert_eq!(
+                read_host_deployments_probe(&answer),
+                Some(expected),
+                "{name}"
+            );
+        }
+        // No closing line: an empty answer, a dropped connection, a script cut short.
+        for answer in [
+            String::new(),
+            "\n\n".to_string(),
+            format!("entry {}\n", id(1)),
+            format!("{HOST_DEPLOYMENTS_END}\nentry {}\n", id(1)),
+        ] {
+            assert_eq!(read_host_deployments_probe(&answer), None, "{answer:?}");
+        }
+
+        assert_eq!(
+            build_host_marker_command(&id(1), "{\"port\":4100,\"host\":\"it's\"}").as_deref(),
+            Some(concat!(
+                "L=/root/.murmur-deploy; e=\"$L\"/dep_0193ab00000000000000000000c0ff01; ",
+                "[ ! -L \"$L\" ] && [ -d \"$e\" ] && [ ! -L \"$e\" ] ",
+                "&& t=$(mktemp \"$e/.deployment.XXXXXXXXXX\") ",
+                "&& printf '%s\\n' '{\"port\":4100,\"host\":\"it'\\''s\"}' > \"$t\" ",
+                "&& chmod 600 \"$t\" && mv -fT \"$t\" \"$e/deployment.json\"",
+            ))
+        );
+        // Only a deployment id reaches the marker's path.
+        for bad in [
+            "../etc/passwd",
+            "dep_",
+            "dep_a/b",
+            "dep_0193ab00000000000000000000c0ff0",
+            "dep_0193AB00000000000000000000C0FF01",
+            "",
+        ] {
+            assert_eq!(build_host_marker_command(bad, "{}"), None, "{bad:?}");
         }
     }
 

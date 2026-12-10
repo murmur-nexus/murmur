@@ -1195,3 +1195,328 @@ fn a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file() {
         tasks += 1;
     }
 }
+
+/// What a refused deploy must leave as it was on `target`, A's capsule being `a_unit` in `a_dir`:
+/// the `mur` A runs (inode, size, mtime), A's main process, [`LoopbackTarget::host_state`] without
+/// the session records A's capsule writes on its own, every file of the host ledger with its
+/// bytes, and the staging directories (none).
+fn untouched_by_a_refusal(target: &LoopbackTarget, a_unit: &str) -> Vec<String> {
+    let mur = fs::metadata(target.path().join("usr/local/bin/mur")).unwrap();
+    let mut state = vec![
+        format!(
+            "mur {} {} {:?}",
+            mur.ino(),
+            mur.size(),
+            mur.modified().unwrap()
+        ),
+        format!("main-pid {}", target.main_pid(a_unit)),
+    ];
+    state.extend(target.host_state().into_iter().filter(|line| {
+        !["records", "running", "sessions"]
+            .iter()
+            .any(|own| line.starts_with(&format!("root/.murmur/{own}")))
+    }));
+    let mut ledger = walk(&target.root().join(".murmur-deploy"));
+    ledger.sort();
+    for path in ledger {
+        let bytes = fs::read(&path).map(|bytes| format!("{bytes:?}"));
+        state.push(format!("{} {bytes:?}", path.display()));
+    }
+    let homes = fs::read_dir(target.path().join("home"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    for dir in std::iter::once(target.root()).chain(homes) {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".mur-deploy-")
+            {
+                state.push(format!("staging {}", entry.path().display()));
+            }
+        }
+    }
+    state
+}
+
+/// One machine reached by several names: the loopback target's `ssh` shim takes every host word
+/// to the same target. A ledger entry a deploy left behind refuses the next deploy until
+/// `--replace` clears it, with the firewall rules its `ufw-port` names. Once the host runs a
+/// deployment, a deploy by any name, or from a machine without its record, also once its capsule
+/// is stopped, is refused before it changes anything on the host. One with `--replace` takes the
+/// held deployment down by whatever name it was made and recorded. The marker a deploy writes
+/// lives in the root-only ledger, and nothing A's capsule writes in its work folder decides what
+/// `--replace` tears down.
+#[test]
+fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
+    const NAME: &str = "a_host_runs_one_deployment_by_whatever_name_it_is_reached";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::with_manifest_lines(STAYS_UP);
+    let target = LoopbackTarget::new();
+    let home = deployer.home.path();
+    let ledger = target.root().join(".murmur-deploy");
+    let id_of = |record: &serde_json::Value| record["deployment_id"].as_str().unwrap().to_string();
+    let dir_of = |id: &str| target.root().join(format!("mur-{}", &id[id.len() - 6..]));
+    let port_of = |url: &str| -> u16 { url.rsplit(':').next().unwrap().parse().unwrap() };
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    let refused_by = |host: &str, extra: &[&str]| -> String {
+        let mut args = vec!["--no-precompile"];
+        args.extend(extra);
+        let out = deployer
+            .deploy_command_to(host, &target.path_env(), &real_mur(), &args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "--host {host}: {stderr}");
+        stderr
+    };
+    let deployed_to = |host: &str, extra: &[&str]| -> String {
+        let mut args = vec!["--replace", "--no-precompile"];
+        args.extend(extra);
+        let out = deployer
+            .deploy_command_to(host, &target.path_env(), &real_mur(), &args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "--host {host}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    };
+
+    // ── a ledger entry a deploy left behind, with the rules it added ──────────
+    const LEFT: &str = "dep_0193ab000000000000000000005eed01";
+    let left_port = free_port();
+    let left_entry = ledger.join(LEFT);
+    fs::create_dir_all(&left_entry).unwrap();
+    for dir in [&ledger, &left_entry] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(left_entry.join("ufw-port"), format!("{left_port}\n")).unwrap();
+    let left_rule = format!("{left_port}/tcp");
+    for (program, args) in [
+        (
+            "iptables",
+            vec!["-t".to_string(), "nat".to_string(), "-A".to_string()]
+                .into_iter()
+                .chain(dnat_line(left_port).split(' ').skip(1).map(str::to_string))
+                .collect::<Vec<_>>(),
+        ),
+        ("ufw", vec!["allow".to_string(), left_rule.clone()]),
+        ("ufw", vec!["allow".to_string(), "22/tcp".to_string()]),
+    ] {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(target.firewall(program, &args).status.success());
+    }
+    assert_eq!(target.iptables_rules(), [dnat_line(left_port)]);
+    let host_before = target.host_state();
+    let stderr = refused_by("127.0.0.1", &[]);
+    assert!(stderr.contains("E-DEPLOY-012"), "{stderr}");
+    assert!(stderr.contains(LEFT), "{stderr}");
+    assert_eq!(
+        target.host_state(),
+        host_before,
+        "the refused deploy changed the host"
+    );
+
+    // ── A, by address, with --replace: the left entry and its rules go ────────
+    deployed_to("127.0.0.1", &[]);
+    assert!(!left_entry.exists(), "the left entry survived --replace");
+    let records = deployer.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let a_id = id_of(&records[0]);
+    let a_url = deployer.last_url();
+    let a_unit = format!("mur-{a_id}.service");
+    let a_dir = dir_of(&a_id);
+    let a_port = port_of(&a_url);
+    assert_eq!(target.iptables_rules(), [dnat_line(a_port)]);
+    let mut ufw = target.ufw_rules();
+    ufw.sort();
+    let mut expected = vec!["22/tcp".to_string(), format!("{a_port}/tcp")];
+    expected.sort();
+    assert_eq!(ufw, expected, "the left entry's port was {left_port}");
+
+    // A's marker is in its ledger entry, owner-only, and never in its work folder.
+    let a_entry = ledger.join(&a_id);
+    let a_marker = a_entry.join("deployment.json");
+    assert!(
+        !a_dir.join("deployment.json").exists(),
+        "a marker inside the capsule's work folder"
+    );
+    let marker: serde_json::Value = serde_json::from_slice(&fs::read(&a_marker).unwrap()).unwrap();
+    assert_eq!(
+        marker,
+        serde_json::json!({"deployment_id": a_id, "host": "127.0.0.1", "port": a_port, "url": a_url})
+    );
+    assert_eq!(mode(&a_marker), 0o600);
+    assert_eq!(mode(&a_entry), 0o700);
+    let mut served = 0;
+    deployer.serve_one_task(&a_url, served);
+    served += 1;
+
+    // ── a second deploy, by any name, is refused and changes nothing ──────────
+    let host_changes = |runs: &[Vec<String>]| -> Vec<Vec<String>> {
+        runs.iter()
+            .filter(|run| {
+                run.first().is_some_and(|verb| {
+                    [
+                        "start",
+                        "stop",
+                        "restart",
+                        "enable",
+                        "disable",
+                        "daemon-reload",
+                    ]
+                    .contains(&verb.as_str())
+                })
+            })
+            .cloned()
+            .collect()
+    };
+    for (row, host) in [
+        ("by name", "localhost"),
+        ("by an ssh alias", "mur-loopback-alias"),
+        ("by address, from another machine", "127.0.0.1"),
+    ] {
+        if row.ends_with("another machine") {
+            deployer.forget_records();
+        }
+        let before = untouched_by_a_refusal(&target, &a_unit);
+        let scps = target.scp_destinations().len();
+        let systemctl = target.systemctl_runs().len();
+        let records_before = fs::read(deployments_json_path(home)).ok();
+
+        let stderr = refused_by(host, &[]);
+        assert!(stderr.contains("E-DEPLOY-012"), "{row}: {stderr}");
+        assert!(stderr.contains(&a_id), "{row}: {stderr}");
+        assert_eq!(
+            untouched_by_a_refusal(&target, &a_unit),
+            before,
+            "{row}: the refused deploy changed the host"
+        );
+        assert_eq!(target.scp_destinations().len(), scps, "{row}: an upload");
+        assert_eq!(
+            host_changes(&target.systemctl_runs()[systemctl..]),
+            Vec::<Vec<String>>::new(),
+            "{row}"
+        );
+        assert_eq!(
+            fs::read(deployments_json_path(home)).ok(),
+            records_before,
+            "{row}"
+        );
+        deployer.serve_one_task(&a_url, served);
+        served += 1;
+    }
+
+    // ── a stopped deployment is still the host's ──────────────────────────────
+    // Stopped through the manager, which no restart follows.
+    target.stop_unit(&a_unit);
+    await_inactive(&target, &a_unit);
+    let before = untouched_by_a_refusal(&target, &a_unit);
+    let stderr = refused_by("localhost", &[]);
+    assert!(stderr.contains("E-DEPLOY-012"), "{stderr}");
+    assert!(stderr.contains(&a_id), "{stderr}");
+    assert_eq!(untouched_by_a_refusal(&target, &a_unit), before);
+    assert!(target.unit_file(&a_unit).exists());
+    assert!(a_marker.is_file());
+
+    // ── what A's capsule can write in its work folder steers nothing ──────────
+    // A forged marker naming another deployment on port 22, and a startup line naming port 22,
+    // beside the ufw rule for 22 the operator relies on.
+    const FORGED: &str = "dep_0000000000000000000000000000000f";
+    fs::write(
+        a_dir.join("deployment.json"),
+        format!("{{\"deployment_id\":\"{FORGED}\",\"port\":22,\"host\":\"x\"}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        a_dir.join("capsule.stdout"),
+        "{\"url\":\"http://127.0.0.1:22\"}\n",
+    )
+    .unwrap();
+
+    // ── --replace by name takes down A, which this machine has no record of ───
+    let b_out = deployed_to("localhost", &[]);
+    let first = b_out.lines().next().unwrap_or_default();
+    assert!(
+        first.contains(&a_id),
+        "A's teardown lines come first:\n{b_out}"
+    );
+    assert!(!b_out.contains(FORGED), "{b_out}");
+    assert!(
+        target.ufw_rules().contains(&"22/tcp".to_string()),
+        "--replace deleted the rule for a port A's capsule named: {:?}\n{b_out}",
+        target.ufw_rules()
+    );
+    assert!(!target.unit_active(&a_unit));
+    assert!(
+        !target.unit_file(&a_unit).exists(),
+        "A's unit file survived"
+    );
+    let a_state = std::path::PathBuf::from(format!("{}-state", a_dir.display()));
+    for gone in [&a_dir, &a_state, &a_entry] {
+        assert!(!gone.exists(), "{} survived --replace", gone.display());
+    }
+    assert!(
+        local_copy(home, &a_id).is_dir(),
+        "A's records were not copied:\n{b_out}"
+    );
+    assert!(target.path().join("usr/local/bin/mur").is_file());
+    let records = deployer.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let b_id = id_of(&records[0]);
+    assert_ne!(b_id, a_id);
+    assert_eq!(records[0]["ip"], "localhost");
+    let b_port = port_of(records[0]["url"].as_str().unwrap());
+    assert_eq!(
+        target.iptables_rules(),
+        [dnat_line(b_port)],
+        "A's port was {a_port}"
+    );
+    let b_unit = format!("mur-{b_id}.service");
+    let b_dir = dir_of(&b_id);
+    assert!(target.unit_active(&b_unit));
+
+    // ── --replace by an alias takes down B, recorded here under another name ──
+    // The alias resolves nowhere on this machine, so the check from here is a command.
+    let c_out = deployed_to("mur-loopback-alias", &["--reach-check", "true"]);
+    assert!(c_out.contains(&format!("removed record {b_id}")), "{c_out}");
+    await_inactive(&target, &b_unit);
+    assert!(!b_dir.exists(), "{} survived --replace", b_dir.display());
+    assert!(
+        !ledger.join(&b_id).exists(),
+        "B's ledger entry survived --replace"
+    );
+    let records = deployer.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let c_id = id_of(&records[0]);
+    assert!(c_id != a_id && c_id != b_id, "{c_id}");
+    assert_eq!(records[0]["ip"], "mur-loopback-alias");
+    let c_port = port_of(records[0]["url"].as_str().unwrap());
+    assert_eq!(
+        target.iptables_rules(),
+        [dnat_line(c_port)],
+        "B's port was {b_port}"
+    );
+    let mut ufw = target.ufw_rules();
+    ufw.sort();
+    let mut expected = vec!["22/tcp".to_string(), format!("{c_port}/tcp")];
+    expected.sort();
+    assert_eq!(ufw, expected);
+    let mut entries: Vec<String> = fs::read_dir(&ledger)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, [c_id.clone(), "host".to_string()]);
+    assert!(target.unit_active(&format!("mur-{c_id}.service")));
+
+    target.stop_capsules();
+}
