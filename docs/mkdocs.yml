@@ -98,6 +98,10 @@ hooks:
   # counts of .config/test-classes.tsv, the table `scripts/test-classes.py list
   # --counts` prints. Runs before agent_export.py so the agent mirrors get it too.
   - hooks/test_classes.py
+  # Fails the build when a page says `mur beta enable <name>` or `mur beta
+  # disable <name>` and <name> is not a row of KNOWN_BETA_FEATURES, read from
+  # crates/murmur-cli/src/beta.rs. Placeholders and refusal examples are skipped.
+  - hooks/beta_names.py
   # Dumps fully-resolved page markdown to .agent-export/pages.json for the
   # leadtype agent-artifact build (scripts/agent-artifacts.mjs). Build-only;
   # does not alter rendered output.
