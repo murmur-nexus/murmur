@@ -109,8 +109,8 @@ jobs:
       - name: Check every test has a class
         # Every test is in one class -- capsule, isolation or host -- by the class profiles'
         # `default-filter` in .config/nextest.toml (docs/content/contributing/test-classes.md).
-        # This lists the tests of the build above, and of the featureless `new_roster` that the
-        # "Test the build releases ship" step below runs, and fails on a test no
+        # This lists the tests of the build above, and of the `--no-default-features` `new_roster`
+        # that the "Test a build without beta features" step below runs, and fails on a test no
         # class selects or two select. Drift from the checked-in .config/test-classes.tsv is
         # reported in the step summary, not failed: the class rules are the gate, the list is
         # regenerated from them. It lists the whole build, not this slice, so slice 1 alone runs it.
@@ -139,17 +139,18 @@ jobs:
           systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
           cargo nextest run --profile ci --workspace --features beta-all
           --partition slice:${{ matrix.slice }}/3
-      - name: Test the build releases ship
-        # Release builds pass no features, and every other `murmur-cli` test run in this workflow
-        # passes `beta-all`, so this is the only step that runs tests of the featureless build. It
-        # runs `new_roster`, whose `the_default_build_has_only_the_roster_form` is compiled only
-        # without `beta-mur-new`. Slice 1 runs it, so a failure fails the required cargo-test
-        # check. Its profile is `ci`'s under another name, so its JUnit report does not replace the
-        # slice's.
+      - name: Test a build without beta features
+        # Release builds pass no features and include every beta feature through `default`,
+        # the set the suite above already tests. A `--no-default-features` build is the only one
+        # without them, and this step is the only run of its `NotBuilt` paths: `new_roster`'s
+        # `a_build_without_beta_features_*` tests are compiled only without the beta features.
+        # Slice 1 runs it, so a failure fails the required cargo-test check. Its profile is `ci`'s
+        # under another name, so its JUnit report does not replace the slice's.
         if: matrix.slice == 1
         run: >-
           systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity --
-          cargo nextest run --profile ci-default-build -p murmur-cli --test new_roster
+          cargo nextest run --profile ci-default-build -p murmur-cli --no-default-features
+          --test new_roster
       - name: Fail on any test skipped for the host
         # On this host a `[SKIP-HOST]` line is a failure. A missing report is a failure too, not
         # zero skips. Runs even when the suite failed, so a red slice still lists them. The step
@@ -172,9 +173,9 @@ jobs:
     # AppArmor and systemd, and an image change should be a deliberate edit here.
     runs-on: ubuntu-24.04
     # Makes the runner a host that installs `scoped` and `sealed` and proves it did, then runs the
-    # escape probe, the escape-conformance gate at both classes, and the tests of the featureless
-    # build releases ship. It runs beside the `suite` slices and is not a required check. A cold
-    # cache is the case to clear: this job has its own cache, saved only when the job succeeds.
+    # escape probe and the escape-conformance gate at both classes. It runs beside the `suite`
+    # slices and is not a required check. A cold cache is the case to clear: this job has its own
+    # cache, saved only when the job succeeds.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -224,9 +225,9 @@ jobs:
           systemd-run --user --scope --quiet --collect -p Delegate=yes --
           python3 -I .github/scripts/assert-containment-tier.py --class sealed --mur target/debug/mur
       - name: Open user namespaces to the test binaries
-        # The dev AppArmor profile names only target/{debug,release}/mur. The escape probe and the
-        # featureless run are test binaries, which create namespaces themselves (the
-        # skip_without_host_support and tiers probes); under the restriction they would print
+        # The dev AppArmor profile names only target/{debug,release}/mur. The escape probe's
+        # `guest_workers` run is a test binary, which creates namespaces itself (the
+        # skip_without_host_support and tiers probes); under the restriction it would print
         # `[SKIP-HOST]`, so the restriction is lifted host-wide. The tier assertions above ran
         # under the grant the host preparation chose, which is the dev profile unless it fell back
         # to this same sysctl.
@@ -324,6 +325,12 @@ jobs:
       - name: Build the release binaries
         # What release.yml builds, without a target triple.
         run: cargo build -p murmur-cli -p mur-roost --release
+      - name: Release builds include every beta feature
+        # The route a new user takes: a release `mur`, from an empty HOME, lists every beta
+        # feature as built in, refuses `mur deploy` until `mur beta enable mur-deploy`, and runs
+        # it after. release.yml builds with no features, so this binary has the feature set every
+        # release ships.
+        run: scripts/check-beta-built-in.sh target/release/mur
       - name: No escape probe in a release
         # The released binaries carry none of the test-only `escape-probe` feature's markers, and
         # a release-profile build with the feature is refused by its compile_error!.
@@ -353,7 +360,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Lints without features
         # Code only some features use must be gated behind them, and this run is what catches it.
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        # `murmur-cli`'s default holds every beta feature, so this run leaves the defaults out.
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
   test-classes-tool:
     name: test-classes tool

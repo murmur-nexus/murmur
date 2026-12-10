@@ -10,13 +10,16 @@ the PR if the block is missing or malformed.
 
 ## Adding a beta feature
 
-When a new capability is not yet ready for all users, gate it behind a Cargo feature and a
-runtime flag. The full lifecycle:
+When a new capability is not ready for all users, gate it behind a Cargo feature and a runtime
+flag. The Cargo feature joins `beta-all`, which `murmur-cli`'s `default` enables, so the feature
+ships in every release build, `cargo install murmur-cli` and `cargo build`, refused until the user
+enables its flag. Only a `--no-default-features` build leaves it out. The full lifecycle:
 
 ```
 private branch / draft PR
        ↓
-Cargo feature: beta-<name>    ← compiled in, invisible by default
+Cargo feature: beta-<name>    ← in beta-all, so in every default and release build;
+                                hidden and refused until enabled
        ↓
 mur beta enable <name>        ← user opts into the public beta
        ↓
@@ -27,11 +30,12 @@ graduate: remove the table row and the #[cfg] guards
 
 ### Step 1 — Add a Cargo feature
 
-In `crates/murmur-cli/Cargo.toml`, add the feature and list it in `beta-all`:
+In `crates/murmur-cli/Cargo.toml`, add the feature and list it in `beta-all`. `default` enables
+`beta-all`, so the next release ships the feature behind its flag:
 
 ```toml
 [features]
-default = []
+default = ["beta-all"]
 beta = []
 beta-blueprint = ["beta"]   # ← add one line per new feature
 beta-all = ["beta-blueprint"]
@@ -166,7 +170,7 @@ push to `main`, split across three `suite` jobs that run in parallel:
 
 | Job | What it runs | It fails when |
 |---|---|---|
-| `suite (1/3)`, `suite (2/3)`, `suite (3/3)` | One third of the suite each, selected by nextest's `--partition slice:<K>/3`, inside a delegated scope. `suite (1/3)` also checks that [every test has a class](test-classes.md) and runs `new_roster` on the featureless build releases ship | a test fails, or prints a `[SKIP-HOST]` line |
+| `suite (1/3)`, `suite (2/3)`, `suite (3/3)` | One third of the suite each, selected by nextest's `--partition slice:<K>/3`, inside a delegated scope. `suite (1/3)` also checks that [every test has a class](test-classes.md) and runs `new_roster` on a `--no-default-features` build, which has no beta features | a test fails, or prints a `[SKIP-HOST]` line |
 | `cargo-test` | Nothing of its own: it is the check `main` requires before a merge | any `suite` job failed or was cancelled |
 | `escape-conformance` | The tier assertions for `scoped` and `sealed`, the escape probe, and the [escape-conformance gate](../reference/containment.md#the-escape-conformance-harness) at both classes | the runner does not reach a class, the probe or the gate fails |
 
@@ -252,11 +256,17 @@ CI also runs a `lint` job on every push and pull request:
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 ```
 
-Run both locally before submitting a PR. `--all-features` includes the beta CLI surfaces
-(`topology_cmd`, `deploy_cmd`) in the clippy pass, so a change gated behind a beta feature is
-still checked; it also turns on the allocator features above. An `#[allow(...)]` is acceptable
+Run all three locally before submitting a PR:
+
+| Clippy run | What it checks |
+|---|---|
+| `--all-features` | Code behind every feature, the allocator features above included |
+| `--no-default-features` | The build with no beta features, where code only a feature uses must be behind that feature |
+
+ An `#[allow(...)]` is acceptable
 when the lint's default judgment is wrong at that specific site, but it needs a comment saying why
 — a bare `#[allow(...)]` with no justification, or a crate-level `#![allow(...)]`, will not pass
 review.

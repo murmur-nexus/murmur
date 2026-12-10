@@ -382,8 +382,9 @@ beta:
 |---|---|---|
 | `enabled` | array of strings | Feature names opted into: `mur-new`, `mur-deploy`, `mur-topology`. An absent `beta:` section is equivalent to `enabled: []` |
 
-A feature this build of `mur` lacks has no effect until you run a build that includes it.
-[`mur beta list`](cli.md#mur-beta) shows which ones yours includes.
+A name saved here has no effect in a `mur` that does not include the feature.
+[`mur beta`](cli.md#mur-beta) says which builds include them, and
+[`mur beta list`](cli.md#mur-beta-list) shows which ones yours does.
 
 ### `host_paths:` section { #host-paths }
 

@@ -71,14 +71,16 @@ uuid = { version = "1", features = ["v4", "v7"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [features]
-default = []
+# Releases, `cargo install murmur-cli` and `cargo build` pass no features, so this is what ships:
+# every beta feature, each refused until `mur beta enable <name>`.
+default = ["beta-all"]
 beta = []
 # Per-feature Cargo gates are added here as features land:
 beta-mur-new = ["beta"]
 beta-mur-deploy = ["beta"]
 beta-mur-topology = ["beta"]
-# Every beta feature, the set CI and scripts/test.sh build and test; `beta_features` fails when a
-# `beta-*` feature is missing from it.
+# Every beta feature, enabled by `default` and named by CI and scripts/test.sh. `beta::tests`
+# fails when a `beta-*` feature is missing from it or `default` stops enabling it.
 beta-all = ["beta-mur-new", "beta-mur-deploy", "beta-mur-topology"]
 # beta-blueprint = ["beta"]
 # beta-dag-topology = ["beta"]
@@ -150,7 +152,8 @@ path = "tests/guest_workers.rs"
 name = "host_probe_staging"
 path = "tests/host_probe_staging.rs"
 
-# CI also builds it alone without features and runs it with `--test new_roster`.
+# CI also runs it with `--no-default-features --test new_roster`, the only run of a build
+# without beta features.
 [[test]]
 name = "new_roster"
 path = "tests/new_roster.rs"

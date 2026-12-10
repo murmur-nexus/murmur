@@ -789,9 +789,10 @@ fn main() {
         capsule_runtime::secret_mask::register_config_credentials(&path);
     }
 
-    // Read on first use: by the gate below only for a beta command this build includes, and by
-    // the hiding of disabled beta commands from `mur --help`, which a build without beta
-    // features skips.
+    // Read on first use: by the gate below only for a beta command this build includes, by
+    // `mur new <task>`'s dispatch, and by the hiding of disabled beta commands, which runs only
+    // on an invocation that can print the top-level command list or `mur new`'s help. Any other
+    // command, `mur run` included, does not read it here.
     let beta_config =
         std::cell::LazyCell::new(|| config::load_effective_mur_config().unwrap_or_default().beta);
 
@@ -823,25 +824,34 @@ fn main() {
     )))]
     let cmd = Cli::command();
 
-    // `mur new --roster` is in every build; only the task form is beta.
-    #[cfg(feature = "beta-mur-new")]
-    if !beta_config.is_enabled("mur-new") {
-        cmd = cmd.mut_subcommand("new", |sc| {
-            sc.about(
-                "Scaffold a formation: ./<NAME>/ holding a roster.yaml and one capsule per member",
-            )
-            .mut_arg("task", |arg| arg.hide(true))
-            .mut_arg("index", |arg| arg.help(ROSTER_INDEX_HELP))
-        });
-    }
-    #[cfg(feature = "beta-mur-deploy")]
-    if !beta_config.is_enabled("mur-deploy") {
-        cmd = cmd.mut_subcommand("deploy", |sc| sc.hide(true));
-        cmd = cmd.mut_subcommand("destroy", |sc| sc.hide(true));
-    }
-    #[cfg(feature = "beta-mur-topology")]
-    if !beta_config.is_enabled("mur-topology") {
-        cmd = cmd.mut_subcommand("topology", |sc| sc.hide(true));
+    // Hiding a disabled beta command changes only the top-level command list and `mur new`'s
+    // help, and it reads the config, so no other invocation applies it.
+    #[cfg(any(
+        feature = "beta-mur-new",
+        feature = "beta-mur-deploy",
+        feature = "beta-mur-topology"
+    ))]
+    if beta::can_print_command_list(&cmd, &args) {
+        // `mur new --roster` is in every build; only the task form is beta.
+        #[cfg(feature = "beta-mur-new")]
+        if !beta_config.is_enabled("mur-new") {
+            cmd = cmd.mut_subcommand("new", |sc| {
+                sc.about(
+                    "Scaffold a formation: ./<NAME>/ holding a roster.yaml and one capsule per member",
+                )
+                .mut_arg("task", |arg| arg.hide(true))
+                .mut_arg("index", |arg| arg.help(ROSTER_INDEX_HELP))
+            });
+        }
+        #[cfg(feature = "beta-mur-deploy")]
+        if !beta_config.is_enabled("mur-deploy") {
+            cmd = cmd.mut_subcommand("deploy", |sc| sc.hide(true));
+            cmd = cmd.mut_subcommand("destroy", |sc| sc.hide(true));
+        }
+        #[cfg(feature = "beta-mur-topology")]
+        if !beta_config.is_enabled("mur-topology") {
+            cmd = cmd.mut_subcommand("topology", |sc| sc.hide(true));
+        }
     }
 
     let matches = cmd

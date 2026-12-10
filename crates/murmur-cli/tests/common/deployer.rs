@@ -1,7 +1,8 @@
 //! The deploying machine for `mur deploy run` tests against a
-//! [`LoopbackTarget`](super::loopback_target::LoopbackTarget): a `HOME` with `mur-deploy` enabled,
-//! an agent capsule whose anthropic driver reaches an in-test upstream, with one WASM tool and one
-//! skill, installed in its global store without precompiling.
+//! [`LoopbackTarget`](super::loopback_target::LoopbackTarget): a `HOME` where
+//! `mur beta enable mur-deploy` turned the beta flag on, and an agent capsule whose anthropic
+//! driver reaches an in-test upstream, with one WASM tool and one skill, installed in its global
+//! store without precompiling.
 
 use std::{
     fs,
@@ -30,8 +31,9 @@ pub const CEILING_ENV: &str = "MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES";
 
 const END_TURN: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
 
-/// The deploying machine: a `HOME` with `mur-deploy` enabled and the capsule's three artifacts in
-/// its global store, installed without precompiling, and the capsule's project directory.
+/// The deploying machine: a `HOME` where `mur beta enable mur-deploy` enabled the feature, with
+/// the capsule's three artifacts in its global store, installed without precompiling, and the
+/// capsule's project directory.
 pub struct Deployer {
     pub home: TempDir,
     pub project: TempDir,
@@ -59,11 +61,12 @@ impl Deployer {
         let project = TempDir::new().unwrap();
         let artifacts = TempDir::new().unwrap();
         fs::create_dir_all(home.path().join(".murmur")).unwrap();
-        fs::write(
-            home.path().join(".murmur/config.yaml"),
-            "beta:\n  enabled:\n    - mur-deploy\n",
-        )
-        .unwrap();
+        Command::cargo_bin("mur")
+            .unwrap()
+            .env("HOME", home.path())
+            .args(["beta", "enable", "mur-deploy"])
+            .assert()
+            .success();
 
         let zips = [
             super::create_driver_artifact(

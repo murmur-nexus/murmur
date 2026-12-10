@@ -5,6 +5,7 @@
     `mur deploy` is a beta feature and is hidden by default. Enable it first with
     `mur beta enable mur-deploy`. The same flag also enables `mur deploy ls` and the
     teardown counterpart `mur destroy` (both used below) — they are gated together.
+    Every release after 0.14.0 includes `mur-deploy`; `mur beta list` shows whether yours does.
     Behavior and flags may change in future releases.
 
 `mur deploy run` uploads your capsule files to an existing VM via SSH, starts the capsule, and returns a public A2A endpoint. You create and manage the VM through your cloud provider's dashboard — `mur deploy run` never provisions or terminates VMs on your behalf.
