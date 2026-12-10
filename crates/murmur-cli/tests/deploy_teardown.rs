@@ -220,12 +220,15 @@ fn url_host(url: &str) -> &str {
 /// A manual deployment seeded on `target` the way deploy leaves one: its unit running from its
 /// directory (which holds `.env`), the DNAT rule for its port added `dnat_copies` times, `ufw
 /// allow <port>/tcp`, and a record without `ssh_user` or `ssh_key` plus key and staging
-/// directories under `home`.
+/// directories under `home`. With `unit_file` the unit comes from an enabled unit file and the
+/// deployment has its state directory, as deploy leaves one now; without, it is a transient unit,
+/// as deploy left one before it wrote unit files.
 struct Seeded {
     id: String,
     port: u16,
     unit: String,
     dir: std::path::PathBuf,
+    state: std::path::PathBuf,
 }
 
 fn seed_manual_deployment(
@@ -233,16 +236,29 @@ fn seed_manual_deployment(
     home: &Path,
     id: &str,
     dnat_copies: usize,
+    unit_file: bool,
 ) -> Seeded {
     let short = &id[id.len() - 6..];
     let dir = target.root().join(format!("mur-{short}"));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(".env"), "GATEWAY_TEST_KEY=sk-seeded\n").unwrap();
+    let state = target.root().join(format!("mur-{short}-state"));
     let unit = format!("mur-{id}.service");
-    let started = target.ssh(&format!(
-        "systemd-run --unit={unit} --collect --quiet -p Type=exec \
-         --working-directory=/root/mur-{short} -- /bin/sh -c 'sleep 600; : /root/mur-{short}/'"
-    ));
+    let started = if unit_file {
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("door.key"), [7u8; 32]).unwrap();
+        target.ssh(&format!(
+            "printf '[Service]\\nType=exec\\nWorkingDirectory=/root/mur-{short}\\n\
+             ExecStart=/bin/sh -c \"sleep 600; : /root/mur-{short}/\"\\n\\n[Install]\\n\
+             WantedBy=multi-user.target\\n' > /etc/systemd/system/{unit} \
+             && systemctl daemon-reload && systemctl enable {unit} && systemctl start {unit}"
+        ))
+    } else {
+        target.ssh(&format!(
+            "systemd-run --unit={unit} --collect --quiet -p Type=exec \
+             --working-directory=/root/mur-{short} -- /bin/sh -c 'sleep 600; : /root/mur-{short}/'"
+        ))
+    };
     assert!(started.status.success(), "{started:?}");
     assert!(target.unit_active(&unit), "{unit} did not start");
     let port = free_port();
@@ -281,6 +297,7 @@ fn seed_manual_deployment(
         port,
         unit,
         dir,
+        state,
     }
 }
 
@@ -298,7 +315,9 @@ fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
         home.path(),
         "dep_019f00000000700080000000001e2a3b",
         2,
+        true,
     );
+    assert_eq!(target.unit_enabled_state(&seeded.unit), "enabled-runtime");
     // Another port's rule, which destroy must leave alone.
     let other = seeded.port.wrapping_add(1).max(1);
     let other_rule = format!("127.0.0.1:{other}");
@@ -339,6 +358,14 @@ fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
     assert_eq!(target.iptables_rules(), [dnat_line(other)]);
     assert!(target.ufw_rules().is_empty(), "{:?}", target.ufw_rules());
     assert!(!seeded.dir.exists(), "{} survived", seeded.dir.display());
+    assert!(
+        !seeded.state.exists(),
+        "{} survived",
+        seeded.state.display()
+    );
+    assert!(!target.unit_file(&seeded.unit).exists());
+    let enabled = target.unit_enabled_state(&seeded.unit);
+    assert!(!enabled.starts_with("enabled"), "{enabled}");
     assert!(read_deployments(home.path()).is_empty());
     assert!(!deploy_keys_dir(home.path(), &seeded.id).exists());
     assert!(!deploy_staging_dir(home.path(), &seeded.id).exists());
@@ -372,6 +399,7 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
             home.path(),
             "dep_019f0000000070008000000000c0ffee",
             2,
+            false,
         );
         let rules_before = target.iptables_rules();
         let commands_before = target.commands().len();
@@ -514,13 +542,10 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         .join(format!("mur-{}", &a_id[a_id.len() - 6..]));
     let a_port: u16 = a.url.rsplit(':').next().unwrap().parse().unwrap();
 
-    // ── A's capsule dies: ls says so ──────────────────────────────────────────
-    let main_pid = target.main_pid(&a_unit);
-    assert!(main_pid > 0);
-    // SAFETY: `kill` takes no pointers; the pid is the unit's live main process.
-    unsafe {
-        libc::kill(main_pid as i32, libc::SIGKILL);
-    }
+    // ── A's capsule is stopped: ls says so ────────────────────────────────────
+    // Stopped through the manager, which no restart follows; a killed capsule would come back.
+    assert!(target.main_pid(&a_unit) > 0);
+    target.stop_unit(&a_unit);
     await_inactive(&target, &a_unit);
     let ls = mur(home, &target, &["deploy", "ls"]);
     let ls_out = String::from_utf8_lossy(&ls.stdout);
@@ -576,6 +601,16 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         "A's port was {a_port}"
     );
     assert!(!a_dir.exists(), "{} survived --replace", a_dir.display());
+    assert!(
+        b.stdout
+            .contains(&format!("removed the stopped service {a_unit}")),
+        "{}",
+        b.stdout
+    );
+    assert!(
+        !target.unit_file(&a_unit).exists(),
+        "A's unit file survived --replace"
+    );
     let ls = mur(home, &target, &["deploy", "ls"]);
     let ls_out = String::from_utf8_lossy(&ls.stdout);
     assert!(row(&ls_out, &b_id).contains("running"), "{ls_out}");

@@ -144,7 +144,12 @@ A public door's card is exactly the card at the top of this page.
 ### Tokens { #tokens }
 
 An authenticated capsule's runtime mints its tokens at launch, and [`mur token`](cli.md#mur-token)
-prints them. A token is valid until the session ends; a restart or a `--resume` mints new ones.
+prints them. Each token is sealed with the session's door key:
+
+| Session started | Door key | A token is valid |
+|---|---|---|
+| Without `--door-key-file` | Generated in memory at launch, never written | Until the session ends; a restart or a `--resume` mints new ones |
+| With [`mur run --door-key-file <path>`](cli.md#mur-run), as [`mur deploy run`](cli.md#deploy-state-dir) starts a capsule | Read from that file, created on the first launch | At every launch that reads the same file; removing the file revokes every token |
 
 | Credential | Scopes | Minted |
 |---|---|---|

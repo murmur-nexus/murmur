@@ -2286,6 +2286,7 @@ mur run --roster [<path>] [--task <path-or-text>] [--json]
 | `--workdir` | `<manifest-dir>/workdir/<session-id>` | The capsule's [work folder](workdir.md#work-folder). The runtime creates nothing in it, and the session's records are kept under `~/.murmur/records/<this directory>/`. See [Session directories](workdir.md) |
 | `--bind` | `127.0.0.1` | Address the capsule's HTTP server binds. Use `0.0.0.0` to accept connections from other machines. An address off loopback on a capsule declaring no [`network.authentication`](manifest.md#field-network-authentication) prints [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr |
 | `--port` | the manifest's [`network.internal_port`](manifest.md#field-network), else one the OS assigns | Port the door binds on, 1–65535, overriding `network.internal_port`. A port already bound fails the launch with `E-RUN-010`. Refused with `--roster` |
+| `--door-key-file` | — | File the door key is read from, so every launch with it mints the same door tokens. When nothing is at the path, `mur run` creates the file, mode `600`, holding 32 bytes from the OS random source; its directory is not created. An existing file must be a regular file of exactly 32 bytes, owned by the user `mur` runs as, with no group or other permission bit; anything else fails the launch with `E-IO-003`, naming the path and the fix (`chmod 600 <path>`, or remove the file to mint a new key, which changes every token). Ignored, and no file created, for a capsule that declares no [`network.authentication`](manifest.md#field-network-authentication). [`mur deploy run`](#deploy-state-dir) passes it |
 | `--json` | off | Emit launch info as a single JSON line instead of human-readable output. Takes precedence over `--verbose` |
 | `--verbose`, `-v` | off | Add `workdir:`, `records:`, `manifest:`, `driver:` and `skills:` to the startup lines, and `formation:` for a [formation member](#mur-run-formation) |
 | `--lifecycle-task-acceptance` | — | Override `lifecycle.task_acceptance` (`none`\|`single`\|`queue`) |
@@ -3466,12 +3467,18 @@ for people.
 2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. With `--replace`, then tear down each deployment on the host as [`mur destroy`](#mur-destroy) does, printing the same lines (on stderr under `--json`); a step that fails stops the deploy with `E-DEPLOY-013` before anything is uploaded
 3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
-5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
+5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemctl` is on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
 6. Upload the `mur` binary, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by a deploy that was killed more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source
-7. Install the upload as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`
+7. Install the upload as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`. Create the deployment's [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, mode `700`
 8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any; they travel as a file, never on a command line
 9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
-10. With `--port`, ask the VM's `mur` whether `mur run` takes `--port` (`mur run --port 1 --help`). A `mur` that does not is refused with `E-DEPLOY-011` before anything starts. Start the capsule as the transient systemd system service `mur-<deployment ID>.service`, described in [The capsule's service](#deploy-service); `--port <n>` is passed to its `mur run`
+10. Ask the VM's `mur` whether `mur run` takes the flags the capsule's service needs (`mur run <flag> --help`), then write the service's first unit file and start it, as [The capsule's service](#deploy-service) describes:
+
+    | Flag | Asked when | A `mur` that does not take it |
+    |---|---|---|
+    | `--port 1` | `--port` is given | Refused with `E-DEPLOY-011` before anything starts |
+    | `--port 1` | No `--port` and no `network.internal_port`: the OS assigns the port | [`W-DEPLOY-005`](diagnostics.md#w-deploy-005); the port is not pinned in step 13 |
+    | `--door-key-file /root/mur-<id>-state/door.key` | The manifest declares [`network.authentication`](manifest.md#field-network-authentication) | [`W-DEPLOY-005`](diagnostics.md#w-deploy-005); the unit runs without it, and a restart mints new tokens |
 11. Wait for the capsule to come up, within these bounds; a capsule that does not is stopped, see [The capsule's service](#deploy-service):
 
     | Check | Bound |
@@ -3489,22 +3496,23 @@ for people.
     | `ufw` | `ufw allow <port>/tcp`; skipped without a word when `ufw` is not installed | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004); the deploy continues, since a VM whose `ufw` is inactive still forwards the port |
 
     `E-DEPLOY-010` names the step, quotes its error, and gives the command to run on the VM to see why
-13. Check that the capsule answers at `http://<host>:<port>`, the URL the deploy prints, from outside the VM:
+13. Rewrite the unit file into its final form, reload the system manager and `systemctl enable` the unit, so the capsule is restarted after a crash and started at boot. When the OS assigned the port, the final `ExecStart` passes it as `--port <port>`, so every later start binds the same one. The running capsule is not restarted. A command that fails stops the deploy with `E-DEPLOY-003`, as in [A failed or interrupted deploy](#deploy-failure)
+14. Check that the capsule answers at `http://<host>:<port>`, the URL the deploy prints, from outside the VM:
 
     | Check | Passes when |
     |---|---|
     | Without `--reach-check`: probe the URL from this machine, `GET /.well-known/agent-card.json`, retried for up to 15 s | Any HTTP status line comes back |
     | With `--reach-check`: run the command on this machine | It exits `0` within 60 s |
 
-    When it fails, deploy fails with `E-DEPLOY-015`, naming the URL and the port and what the check saw, and cleans up as in [A failed or interrupted deploy](#deploy-failure): the unit is stopped, the port's rules and `/root/mur-<id>/` are removed, and nothing is recorded
-14. Say who may call the published door:
+    When it fails, deploy fails with `E-DEPLOY-015`, naming the URL and the port and what the check saw, and cleans up as in [A failed or interrupted deploy](#deploy-failure): the unit is stopped and its unit file removed, the port's rules, `/root/mur-<id>/` and the [state directory](#deploy-state-dir) are removed, and nothing is recorded
+15. Say who may call the published door:
 
     | Manifest | Output |
     |---|---|
     | No [`network.authentication`](manifest.md#field-network-authentication) | [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr, naming the public URL |
-    | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token <session_id>` on stdout; for a login that is not root the command is `ssh <user>@<host> sudo -H /usr/local/bin/mur token <session_id>`. No token leaves the VM |
+    | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token` on stdout; for a login that is not root the command is `ssh <user>@<host> sudo -H /usr/local/bin/mur token`. It prints the newest running session's operator token, which every restart of the capsule keeps. No token leaves the VM |
 
-15. Persist to `~/.murmur/deployments.json` with status `running`; print the [output](#mur-deploy-run-output)
+16. Persist to `~/.murmur/deployments.json` with status `running`; print the [output](#mur-deploy-run-output)
 
 Artifacts are pre-staged in step 7, so the remote `mur run` finds them installed and starts without fetching anything. Step 9 compiles them with the VM's own `mur`, so the capsule's first launch loads compiled forms instead of compiling; see [Precompile on the target](#deploy-precompile).
 
@@ -3521,19 +3529,54 @@ The flow depends on `mur run --json` — see [`mur run`](#mur-run) for the `--js
 
 ### The capsule's service { #deploy-service }
 
-The capsule runs as a transient service of the VM's systemd system manager, so it belongs to no login session and keeps running after every SSH connection to the VM ends:
+The capsule runs as the service `mur-<deployment ID>.service` of the VM's systemd system manager, from the unit file `/etc/systemd/system/mur-<deployment ID>.service`. It belongs to no login session, keeps running after every SSH connection to the VM ends, and runs until [`mur destroy`](#mur-destroy) removes it.
+
+The first unit file, which step 10 starts, holds the execution properties alone:
 
 | Property | Value |
 |---|---|
-| Unit | `mur-<deployment ID>.service`, started with `systemd-run --collect` |
 | `Type` | `exec`; `mur` is the unit's only process and its main PID |
 | `Delegate` | `yes`: `mur` adopts the unit's cgroup as its [delegated scope](resource-limits.md#delegated-scope) and builds the capsule's cgroups below it |
 | `LimitNOFILE` | `65536` |
-| Working directory, `HOME` | `/root/mur-<id>`, `/root` |
-| stdout, stderr | `/root/mur-<id>/capsule.stdout`, `/root/mur-<id>/capsule.stderr` |
-| Command | `/bin/sh -c '<.env export> exec /usr/local/bin/mur run --manifest <path> --workdir /root/mur-<id> --json [--contained-launch] [--port <n>]'` |
+| `WorkingDirectory`, `Environment=HOME` | `/root/mur-<id>`, `/root` |
+| `StandardOutput`, `StandardError` | `append:/root/mur-<id>/capsule.stdout`, `append:/root/mur-<id>/capsule.stderr`; every start appends |
+| `ExecStart` | `/bin/sh -c '<.env export> exec /usr/local/bin/mur run --manifest <path> --workdir /root/mur-<id> --json [--contained-launch] [--door-key-file /root/mur-<id>-state/door.key] [--port <n>]'` |
 
-`systemctl status mur-<deployment ID>.service` on the VM shows the capsule's processes; `systemctl stop` ends every one of them.
+It has no restart property, so the checks of step 11 see exactly one start. Step 13 rewrites it with these added:
+
+| Section | Setting | Effect |
+|---|---|---|
+| `[Unit]` | `After=network-online.target`, `Wants=network-online.target` | Started after the network at boot |
+| `[Unit]` | `StartLimitIntervalSec=300`, `StartLimitBurst=5` | At most 5 starts in 300 s; then the unit stays `failed` |
+| `[Unit]` | `ConditionPathExists=!/root/mur-<id>-state/ended` | A capsule that ended on purpose is not started again, not at boot either |
+| `[Service]` | `Restart=on-failure`, `RestartSec=2` | A capsule that crashes is started again 2 s later |
+| `[Service]` | `ExecStartPre=-/bin/sh -c '…'` | Before every start: `sysctl -w net.ipv4.conf.all.route_localnet=1`, and the DNAT rule of step 12 unless `iptables -t nat -C` finds it, so the port is forwarded again after a reboot. A failure does not keep the capsule down; `systemctl status` shows it |
+| `[Service]` | `ExecStop=`, `ExecStopPost=` | Write the `stop-requested` and `ended` markers below |
+| `[Service]` | `ExecStart` | Also `--port <port>` when the OS assigned the port at the first start |
+| `[Install]` | `WantedBy=multi-user.target` | Started at boot |
+
+The unit file names paths only, never a token, a key or a `.env` value. `systemctl status mur-<deployment ID>.service` on the VM shows the deployment whether it runs, crash-looped to a stop or ended; `systemctl stop` ends every capsule process.
+
+**What happens when the capsule ends:**
+{: #deploy-restart }
+
+| How the capsule ended | Restarted | At the next boot |
+|---|---|---|
+| Killed by `SIGKILL` (`kill -9`), a crash, an OOM kill, or a non-zero exit | Yes, 2 s later, at most 5 starts in 300 s | Started |
+| Exit `0` systemd did not ask for: its [`lifecycle`](manifest.md#idle-timeout) ended it (`after_task: exit`, the idle window), or `kill` (`SIGTERM`) or [`mur stop`](#mur-stop) on the VM while it was idle | No; `ended` is written | Not started: `systemctl status` says the condition was not met |
+| A stop systemd asked for: `systemctl stop`, a shutdown or reboot | No | Started |
+| A `SIGTERM` or `mur stop` while a task runs: the session ends `canceled`, exit `1` | Yes, as a non-zero exit | Started |
+
+A crashed capsule is back once `RestartSec` and its own startup have passed. After the fifth start in 300 s the unit stays `failed` until a person runs `systemctl reset-failed` and `systemctl start`, or redeploys; [`mur deploy ls`](#mur-deploy-ls) lists it as `not answering`. To simulate a crash, send `kill -9` to the unit's main process (`systemctl show -p MainPID --value mur-<deployment ID>.service`); a plain `kill` is a clean end. To start an ended capsule again, remove `/root/mur-<id>-state/ended` and run `systemctl start mur-<deployment ID>.service`, or redeploy with `--replace`.
+
+**The state directory** `/root/mur-<id>-state/`, mode `700`, owned by root, lies outside the capsule's work folder `/root/mur-<id>/`, so the capsule's own commands cannot read or forge what it holds:
+{: #deploy-state-dir }
+
+| File | Written by | Holds |
+|---|---|---|
+| `door.key` | The capsule's `mur run --door-key-file`, on its first start; mode `600` | The 32-byte key every door token is sealed with. Every start reads it, so the operator token and each declared credential's token stay the same across restarts and reboots. It never leaves the VM: deploy never reads, downloads or prints it |
+| `ended` | `ExecStopPost=`, after an exit `0` without `stop-requested` | Nothing; while it exists the unit is not started |
+| `stop-requested` | `ExecStop=`, when systemd stops the running capsule | Nothing; `ExecStopPost=` reads and removes it |
 
 A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to the last 20 lines of `capsule.stderr`, then cleans up as in [A failed or interrupted deploy](#deploy-failure); the rest of the file is removed with its directory:
 
@@ -3552,16 +3595,16 @@ From step 6 on, a deploy that fails, or is interrupted by `SIGINT` (Ctrl-C), `SI
 | Failed or interrupted | Removed from the VM |
 |---|---|
 | Steps 6 and 7, before the install | `~/.mur-deploy-<random>`, which holds a copy of the `.env` |
-| From step 7 on | `/root/mur-<id>/` with its `.env`, as the files step of [`mur destroy`](#mur-destroy) does; the unit, stopped, once step 10 started it |
+| From step 7 on | `/root/mur-<id>/` with its `.env` and the [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, as the files step of [`mur destroy`](#mur-destroy) does; the unit, stopped, and its unit file, once step 10 started it |
 | From step 12's `iptables` step on | Also the port forwarding rule and the `ufw` rule, as `mur destroy` removes them |
 
-When the VM cannot be reached for the cleanup, each line names what is left there and the command that removes it, such as `ssh <user>@<host> sudo rm -rf /root/mur-<id>` or `ssh <user>@<host> sudo systemctl stop mur-<deployment ID>.service` (no `sudo` for a root login).
+When the VM cannot be reached for the cleanup, each line names what is left there and the command that removes it, such as `ssh <user>@<host> sudo rm -rf /root/mur-<id> /root/mur-<id>-state` or `ssh <user>@<host> sudo systemctl stop mur-<deployment ID>.service` (no `sudo` for a root login).
 
 An interrupt is acted on when the command in flight on the VM ends:
 
 | Interrupt | The command in flight |
 |---|---|
-| Ctrl-C in a terminal | Ends at once, unless it installs the files (step 7), starts the capsule (step 10) or opens the port (step 12): deploy lets those finish, then cleans up |
+| Ctrl-C in a terminal | Ends at once, unless it installs the files (step 7), starts the capsule (step 10), opens the port (step 12) or enables the unit (step 13): deploy lets those finish, then cleans up |
 | `SIGTERM` sent to `mur` alone | Runs to its end, at most the 120 s startup wait |
 
 What the cleanup cannot cover:
@@ -3570,7 +3613,7 @@ What the cleanup cannot cover:
 |---|---|
 | Ctrl-C before step 6 | Nothing of this deploy; `mur` ends at once |
 | `SIGKILL`, power loss, or a connection lost for good, during steps 6 and 7 | `~/.mur-deploy-<random>`, mode `700`, with a copy of the `.env`; the next deploy by that login removes it once it is a day old |
-| The same, from step 7 on | `/root/mur-<id>/` with its `.env`, and the unit if it was started; remove them with the commands above |
+| The same, from step 7 on | `/root/mur-<id>/` with its `.env`, `/root/mur-<id>-state/`, and the unit with its unit file if it was started; remove them with the commands above, and the unit file after `systemctl disable` |
 | A second Ctrl-C during the cleanup | What the cleanup had not yet removed, named in the error |
 
 ### Precompile on the target { #deploy-precompile }
@@ -3616,7 +3659,7 @@ mur deploy run \
 | `E-DEPLOY-012` | `~/.murmur/deployments.json` already holds a deployment on `--host`, and `--replace` was not given; nothing was sent to the host |
 | `E-DEPLOY-013` | `--replace` could not tear down a deployment on the host; nothing was uploaded |
 | `E-DEPLOY-014` | The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the VM; see [A failed or interrupted deploy](#deploy-failure) |
-| `E-DEPLOY-015` | The capsule runs on the VM, but did not answer at the URL from this machine within 15 s, or `--reach-check` did not exit `0` within 60 s (step 13); its unit was stopped, its port's rules and files removed and nothing was recorded |
+| `E-DEPLOY-015` | The capsule runs on the VM, but did not answer at the URL from this machine within 15 s, or `--reach-check` did not exit `0` within 60 s (step 14); its unit was stopped, its port's rules and files removed and nothing was recorded |
 
 **Warnings** (the deploy continues and exits `0`):
 
@@ -3625,6 +3668,7 @@ mur deploy run \
 | [`W-DEPLOY-001`](diagnostics.md#w-deploy-001) | The VM compiled none, or not all, of the uploaded artifacts |
 | [`W-DEPLOY-002`](diagnostics.md#w-deploy-002) | The VM's `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` differs from this machine's |
 | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004) | `ufw allow <port>/tcp` failed on the VM |
+| [`W-DEPLOY-005`](diagnostics.md#w-deploy-005) | The VM's `mur run` takes no `--port` (for a port the OS assigns) or no `--door-key-file` (for an authenticated capsule), so a restart may move the port or change the door tokens |
 
 ### Getting the `mur` binary { #deploy-mur-binary }
 
@@ -3703,15 +3747,24 @@ root:
 
 | Step | On the host |
 |---|---|
-| Service | Stop `mur-<deployment ID>.service` when it is running, which ends every capsule process |
+| Service | Stop `mur-<deployment ID>.service` when it is running, which ends every capsule process; then, when `/etc/systemd/system/mur-<deployment ID>.service` exists, `systemctl disable` it, remove the file and reload the system manager, so nothing starts it at the next boot |
 | Port forwarding | Delete every copy of the DNAT rule deploy added for the port in `URL` (at most 16) |
 | `ufw` | `ufw delete allow <port>/tcp`, when `ufw` is installed |
-| Files | Remove `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), which holds the capsule's files and its `.env` |
+| Files | Remove `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), which holds the capsule's files and its `.env`, and the [state directory](#deploy-state-dir) `/root/mur-<id>-state/`, which holds its door key |
 
 Shared state stays and is not reported: `/usr/local/bin/mur`, `/root/.murmur/` and the host-wide
 `net.ipv4.conf.all.route_localnet` sysctl, which other deployments may need.
 
-Destroy prints one line per thing it changed and one per thing that was already gone. When every
+Destroy prints one line per thing it changed and one per thing that was already gone. The service
+line is one of:
+
+| Line | The service |
+|---|---|
+| `stopped mur-<deployment ID>.service on <host>` | Was running; stopped, and its unit file removed |
+| `removed the stopped service mur-<deployment ID>.service on <host>` | Was not running (it ended, or crash-looped to a stop); its unit file removed |
+| `mur-<deployment ID>.service was not running on <host>` | Neither ran nor had a unit file |
+
+When every
 step changed its thing or found it gone, it removes the record, then the deployment's key and
 staging directories under `~/.murmur/`, and exits `0`. When a step could not check or change its
 thing, or the host could not be reached, it fails with `E-DEPLOY-013`, naming each such step with
@@ -3730,7 +3783,7 @@ $ mur destroy dep_01954a3b
 stopped mur-dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b.service on 1.2.3.4
 removed 1 port forwarding rule for port 9000
 removed the ufw rule allowing 9000/tcp
-removed /root/mur-5f6a7b on 1.2.3.4 (the deployment's files and .env)
+removed /root/mur-5f6a7b and /root/mur-5f6a7b-state on 1.2.3.4 (the deployment's files, .env and door key)
 removed record dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
 ```
 

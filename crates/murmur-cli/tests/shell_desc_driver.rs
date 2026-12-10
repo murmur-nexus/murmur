@@ -78,6 +78,7 @@ fn shell_desc_driver_not_declared_falls_back_to_generic() {
             exports: None,
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,

@@ -104,6 +104,7 @@ fn stage(home: &TempDir, manifest: &Path) -> StagedSession {
                 .network
                 .as_ref()
                 .and_then(|network| network.authentication.clone()),
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,

@@ -1,8 +1,9 @@
 //! `mur destroy`: takes a deployment down on its host, then forgets it.
 //!
 //! For a `manual` deployment one SSH command runs [`build_teardown_script`] on the host: it stops
-//! the capsule's service, deletes the DNAT rule deploy added for its port, deletes the `ufw` rule,
-//! and removes the deployment's directory. Shared state stays: `/usr/local/bin/mur`,
+//! the capsule's service and removes its unit file, deletes the DNAT rule deploy added for its
+//! port, deletes the `ufw` rule, and removes the deployment's directory and its state directory.
+//! Nothing of it comes back at the next boot. Shared state stays: `/usr/local/bin/mur`,
 //! `/root/.murmur/` and the host-wide `route_localnet` sysctl, which other deployments may need.
 //! Only when every step changed its thing or found it already gone is the record removed.
 
@@ -11,8 +12,8 @@ use std::path::Path;
 use crate::error::{CliError, E_IO_003};
 
 use super::deploy::{
-    deploy_unit_name, dnat_rule, remote_deploy_dir, shell_quote, ssh_exec_output,
-    without_ssh_noise, Elevation, STDERR_LINE_CHARS,
+    deploy_unit_name, dnat_rule, remote_deploy_dir, remote_state_dir, shell_quote, ssh_exec_output,
+    unit_file_path, without_ssh_noise, Elevation, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, record_port, remove_deployment,
@@ -31,13 +32,14 @@ pub(crate) const MAX_FORWARD_DELETES: u32 = 16;
 /// One step of [`build_teardown_script`], in the order it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TeardownStep {
-    /// Stop `mur-<deployment id>.service`.
+    /// Stop `mur-<deployment id>.service`, disable it and remove its unit file.
     Service,
     /// Delete every copy of the DNAT rule for the deployment's port.
     Forward,
     /// `ufw delete allow <port>/tcp`, when `ufw` is installed.
     Ufw,
-    /// Remove the deployment's directory on the host, which holds its `.env`.
+    /// Remove the deployment's directory on the host, which holds its `.env`, and its state
+    /// directory, which holds its door key.
     Files,
 }
 
@@ -66,8 +68,12 @@ pub(crate) enum Outcome {
     /// The step changed the host: the service stopped, `n` forwarding rules deleted (`n` is 1 for
     /// every other step).
     Changed(u32),
-    /// There was nothing to change: the service was not running, no rule, no directory.
+    /// There was nothing to change: the service was not running and had no unit file, no rule, no
+    /// directory.
     Absent,
+    /// The service was not running, and its unit file was disabled and removed: an ended or
+    /// crash-looped capsule. Only the service step reports it.
+    Removed,
     /// `ufw` is not installed on the host. Never printed.
     NotInstalled,
     /// The step could not change its thing; the reason, as the host said it.
@@ -135,14 +141,45 @@ impl Teardown {
     }
 }
 
-/// The script, run as root on the host, that takes down the deployment whose service is `unit`,
-/// whose door is on `port` and whose files are in `dir`. It always exits 0 and prints one
-/// `<key>=<status>` line per step, each on one line, in this order:
+/// The teardown's service step for `unit`, a script run as root that prints one `service=` line
+/// and always exits 0.
 ///
-/// 1. `service=`: when `unit`'s `ActiveState` is `active`, `activating`, `reloading` or
-///    `deactivating`, `systemctl stop` → `stopped` or `failed <text>`; any other state →
-///    `absent`; `systemctl show` itself failing → `failed <text>`, since the state is unknown.
-///    Then `systemctl reset-failed`, silenced, so no failed leftover stays listed.
+/// 1. When `unit`'s `ActiveState` is `active`, `activating`, `reloading` or `deactivating`,
+///    `systemctl stop` it; `systemctl show` itself failing is `failed <text>`, since the state is
+///    unknown, and so is a failed stop.
+/// 2. Unless step 1 failed, when the unit file ([`unit_file_path`]) exists: `systemctl disable`,
+///    remove the file, `systemctl daemon-reload`.
+/// 3. `systemctl reset-failed`, silenced, so no failed leftover stays listed.
+///
+/// The status: `stopped` (it was running), `removed` (not running, unit file removed), `absent`
+/// (neither: also every deployment whose unit was transient), or `failed <text>`.
+fn build_service_step(unit: &str) -> String {
+    format!(
+        "one() {{ printf '%s' \"$1\" | tr '\\n' ' '; }}; u={}; uf={}; \
+         if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then \
+         case \"$st\" in active|activating|reloading|deactivating) \
+         if out=$(systemctl stop \"$u\" 2>&1); then ss=stopped; \
+         else ss=\"failed $(one \"$out\")\"; fi ;; \
+         *) ss=absent ;; esac; \
+         else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); \
+         ss=\"failed $(one \"${{out:-systemctl show exited non-zero}}\")\"; fi; \
+         case \"$ss\" in failed*) ;; *) \
+         if [ -e \"$uf\" ] || [ -L \"$uf\" ]; then \
+         if out=$(systemctl disable \"$u\" 2>&1) && out=$(rm -f \"$uf\" 2>&1); then \
+         if [ \"$ss\" = absent ]; then ss=removed; fi; systemctl daemon-reload >/dev/null 2>&1; \
+         else ss=\"failed $(one \"$out\")\"; fi; fi ;; esac; \
+         echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
+        shell_quote(unit),
+        shell_quote(&unit_file_path(unit)),
+    )
+}
+
+/// The script, run as root on the host, that takes down the deployment whose service is `unit`,
+/// whose door is on `port`, whose files are in `dir` and whose door key and markers are in
+/// `state_dir`. It always exits 0 and prints one `<key>=<status>` line per step, each on one line,
+/// in this order:
+///
+/// 1. `service=`: [`build_service_step`].
 /// 2. `forward=`: while `iptables -C` finds the DNAT rule, `-D` it, at most
 ///    [`MAX_FORWARD_DELETES`] times → `removed <n>`, `absent`, or `failed <text>` (a `-D` failed,
 ///    the rule still checks present after the bound, or `-C` exited with anything but 0 or 1:
@@ -150,23 +187,17 @@ impl Teardown {
 ///    `absent`.
 /// 3. `ufw=`: `ufw delete allow <port>/tcp` → `removed`, `absent` (ufw's `Could not delete
 ///    non-existent rule`), or `failed <text>`; no `ufw` on the `PATH` → `none`.
-/// 4. `files=`: `rm -rf` of `dir` → `removed`, `absent`, or `failed <text>`.
+/// 4. `files=`: removes `dir` and `state_dir` recursively → `removed` when either was there,
+///    `absent` when neither was, or `failed <path>: <text>` for each that could not be removed.
 ///
 /// Without a `port` the forward and ufw steps are left out. Read by [`read_teardown_script`].
-pub(crate) fn build_teardown_script(unit: &str, port: Option<u16>, dir: &str) -> String {
-    let mut script = format!(
-        "u={}; d={}; one() {{ printf '%s' \"$1\" | tr '\\n' ' '; }}; \
-         if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then \
-         case \"$st\" in active|activating|reloading|deactivating) \
-         if out=$(systemctl stop \"$u\" 2>&1); then echo service=stopped; \
-         else echo \"service=failed $(one \"$out\")\"; fi ;; \
-         *) echo service=absent ;; esac; \
-         else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); \
-         echo \"service=failed $(one \"${{out:-systemctl show exited non-zero}}\")\"; fi; \
-         systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
-        shell_quote(unit),
-        shell_quote(dir),
-    );
+pub(crate) fn build_teardown_script(
+    unit: &str,
+    port: Option<u16>,
+    dir: &str,
+    state_dir: &str,
+) -> String {
+    let mut script = build_service_step(unit);
     if let Some(port) = port {
         let rule = dnat_rule(port);
         script.push_str(&format!(
@@ -191,10 +222,16 @@ pub(crate) fn build_teardown_script(unit: &str, port: Option<u16>, dir: &str) ->
              else echo ufw=none; fi; "
         ));
     }
-    script.push_str(
-        "if [ -e \"$d\" ]; then if out=$(rm -rf \"$d\" 2>&1); then echo files=removed; \
-         else echo \"files=failed $(one \"$out\")\"; fi; else echo files=absent; fi; exit 0",
-    );
+    script.push_str(&format!(
+        "fr=; ff=; for p in {} {}; do \
+         if [ -e \"$p\" ] || [ -L \"$p\" ]; then \
+         if out=$(rm -rf \"$p\" 2>&1); then fr=1; \
+         else ff=\"${{ff:+$ff; }}$p: $(one \"$out\")\"; fi; fi; done; \
+         if [ -n \"$ff\" ]; then echo \"files=failed $ff\"; \
+         elif [ -n \"$fr\" ]; then echo files=removed; else echo files=absent; fi; exit 0",
+        shell_quote(dir),
+        shell_quote(state_dir),
+    ));
     script
 }
 
@@ -235,6 +272,7 @@ fn read_status(step: TeardownStep, status: &str) -> Outcome {
     }
     match (step, status) {
         (TeardownStep::Service, "stopped") => Outcome::Changed(1),
+        (TeardownStep::Service, "removed") => Outcome::Removed,
         (TeardownStep::Ufw | TeardownStep::Files, "removed") => Outcome::Changed(1),
         (TeardownStep::Ufw, "none") => Outcome::NotInstalled,
         (_, "absent") => Outcome::Absent,
@@ -304,6 +342,7 @@ pub(crate) fn tear_down(
         &deploy_unit_name(&record.deployment_id),
         port,
         &remote_deploy_dir(&record.deployment_id),
+        &remote_state_dir(&record.deployment_id),
     );
     let output = ssh_exec_output(&record.ip, key, user, &elevation_for(user).apply(&script))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -328,6 +367,7 @@ pub(crate) fn tear_down(
 pub(crate) fn teardown_lines(record: &DeploymentRecord, teardown: &Teardown) -> Vec<String> {
     let unit = deploy_unit_name(&record.deployment_id);
     let dir = remote_deploy_dir(&record.deployment_id);
+    let state = remote_state_dir(&record.deployment_id);
     let host = &record.ip;
     let port = record_port(record).map_or_else(|| "?".to_string(), |p| p.to_string());
     teardown
@@ -337,6 +377,7 @@ pub(crate) fn teardown_lines(record: &DeploymentRecord, teardown: &Teardown) -> 
             let line = match (step, outcome) {
                 (_, Outcome::Failed(_) | Outcome::NotInstalled) => return None,
                 (TeardownStep::Service, Outcome::Changed(_)) => format!("stopped {unit} on {host}"),
+                (_, Outcome::Removed) => format!("removed the stopped service {unit} on {host}"),
                 (TeardownStep::Service, Outcome::Absent) => {
                     format!("{unit} was not running on {host}")
                 }
@@ -351,11 +392,12 @@ pub(crate) fn teardown_lines(record: &DeploymentRecord, teardown: &Teardown) -> 
                     format!("removed the ufw rule allowing {port}/tcp")
                 }
                 (TeardownStep::Ufw, Outcome::Absent) => format!("no ufw rule allowing {port}/tcp"),
-                (TeardownStep::Files, Outcome::Changed(_)) => {
-                    format!("removed {dir} on {host} (the deployment's files and .env)")
-                }
+                (TeardownStep::Files, Outcome::Changed(_)) => format!(
+                    "removed {dir} and {state} on {host} (the deployment's files, .env and door \
+                     key)"
+                ),
                 (TeardownStep::Files, Outcome::Absent) => {
-                    format!("{dir} on {host} was already gone")
+                    format!("{dir} and {state} on {host} were already gone")
                 }
             };
             Some(line)
@@ -378,7 +420,11 @@ fn failure_lines(record: &DeploymentRecord, teardown: &Teardown) -> Vec<String> 
                 TeardownStep::Service => deploy_unit_name(&record.deployment_id),
                 TeardownStep::Forward => format!("the port forwarding for port {port}"),
                 TeardownStep::Ufw => format!("the ufw rule allowing {port}/tcp"),
-                TeardownStep::Files => remote_deploy_dir(&record.deployment_id),
+                TeardownStep::Files => format!(
+                    "{} and {}",
+                    remote_deploy_dir(&record.deployment_id),
+                    remote_state_dir(&record.deployment_id)
+                ),
             };
             format!("could not remove {what}: {reason}")
         })
@@ -526,22 +572,35 @@ mod tests {
 
     #[test]
     fn the_teardown_script_is_pinned() {
+        let service = concat!(
+            "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ",
+            "u='mur-dep_0193ab00000000000000000000000000.service'; ",
+            "uf='/etc/systemd/system/mur-dep_0193ab00000000000000000000000000.service'; ",
+            "if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then ",
+            "case \"$st\" in active|activating|reloading|deactivating) ",
+            "if out=$(systemctl stop \"$u\" 2>&1); then ss=stopped; ",
+            "else ss=\"failed $(one \"$out\")\"; fi ;; ",
+            "*) ss=absent ;; esac; ",
+            "else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); ",
+            "ss=\"failed $(one \"${out:-systemctl show exited non-zero}\")\"; fi; ",
+            "case \"$ss\" in failed*) ;; *) ",
+            "if [ -e \"$uf\" ] || [ -L \"$uf\" ]; then ",
+            "if out=$(systemctl disable \"$u\" 2>&1) && out=$(rm -f \"$uf\" 2>&1); then ",
+            "if [ \"$ss\" = absent ]; then ss=removed; fi; systemctl daemon-reload >/dev/null 2>&1; ",
+            "else ss=\"failed $(one \"$out\")\"; fi; fi ;; esac; ",
+            "echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
+        );
+        assert_eq!(
+            build_service_step("mur-dep_0193ab00000000000000000000000000.service"),
+            service
+        );
         let script = build_teardown_script(
             "mur-dep_0193ab00000000000000000000000000.service",
             Some(9000),
             "/root/mur-0193ab",
+            "/root/mur-0193ab-state",
         );
-        let expected = concat!(
-            "u='mur-dep_0193ab00000000000000000000000000.service'; d='/root/mur-0193ab'; ",
-            "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ",
-            "if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then ",
-            "case \"$st\" in active|activating|reloading|deactivating) ",
-            "if out=$(systemctl stop \"$u\" 2>&1); then echo service=stopped; ",
-            "else echo \"service=failed $(one \"$out\")\"; fi ;; ",
-            "*) echo service=absent ;; esac; ",
-            "else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); ",
-            "echo \"service=failed $(one \"${out:-systemctl show exited non-zero}\")\"; fi; ",
-            "systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
+        let rest = concat!(
             "if command -v iptables >/dev/null 2>&1; then n=0; f=; ",
             "while :; do ",
             "if out=$(iptables -t nat -C PREROUTING -p tcp --dport 9000 -j DNAT ",
@@ -563,21 +622,30 @@ mod tests {
             "*) if [ \"$s\" = 0 ]; then echo ufw=removed; ",
             "else echo \"ufw=failed $(one \"$out\")\"; fi ;; esac; ",
             "else echo ufw=none; fi; ",
-            "if [ -e \"$d\" ]; then if out=$(rm -rf \"$d\" 2>&1); then echo files=removed; ",
-            "else echo \"files=failed $(one \"$out\")\"; fi; else echo files=absent; fi; exit 0",
+            "fr=; ff=; for p in '/root/mur-0193ab' '/root/mur-0193ab-state'; do ",
+            "if [ -e \"$p\" ] || [ -L \"$p\" ]; then ",
+            "if out=$(rm -rf \"$p\" 2>&1); then fr=1; ",
+            "else ff=\"${ff:+$ff; }$p: $(one \"$out\")\"; fi; fi; done; ",
+            "if [ -n \"$ff\" ]; then echo \"files=failed $ff\"; ",
+            "elif [ -n \"$fr\" ]; then echo files=removed; else echo files=absent; fi; exit 0",
         );
-        assert_eq!(script, expected);
+        assert_eq!(script, format!("{service}{rest}"));
         assert_eq!(MAX_FORWARD_DELETES, 16);
 
         // Without a port the script sends no forward or ufw step.
-        let portless = build_teardown_script("mur-dep_x.service", None, "/root/mur-x");
+        let portless = build_teardown_script(
+            "mur-dep_x.service",
+            None,
+            "/root/mur-x",
+            "/root/mur-x-state",
+        );
         assert!(!portless.contains("iptables") && !portless.contains("ufw"));
         assert!(portless.contains("service=") && portless.contains("files="));
     }
 
     #[test]
     fn the_teardown_reader_maps_every_status() {
-        use Outcome::{Absent, Changed, Failed, NotInstalled};
+        use Outcome::{Absent, Changed, Failed, NotInstalled, Removed};
         let all = |stdout: &str| read_teardown_script(stdout, "");
         let failed = |text: &str| Failed(text.to_string());
         let cases: Vec<(&str, &str, Teardown)> = vec![
@@ -587,6 +655,16 @@ mod tests {
                 Teardown {
                     service: Changed(1),
                     forward: Changed(2),
+                    ufw: Changed(1),
+                    files: Changed(1),
+                },
+            ),
+            (
+                "an ended capsule: its unit file removed",
+                "service=removed\nforward=removed 1\nufw=removed\nfiles=removed\n",
+                Teardown {
+                    service: Removed,
+                    forward: Changed(1),
                     ufw: Changed(1),
                     files: Changed(1),
                 },
@@ -620,6 +698,16 @@ mod tests {
                     forward: failed("unreadable answer: forward=removed 0"),
                     ufw: failed("unreadable answer: ufw=none-ish"),
                     files: failed("unreadable answer: files=removed 3"),
+                },
+            ),
+            (
+                "only the service step reports a removed unit",
+                "service=stopped\nforward=removed\nufw=removed\nfiles=absent\n",
+                Teardown {
+                    service: Changed(1),
+                    forward: failed("unreadable answer: forward=removed"),
+                    ufw: Changed(1),
+                    files: Absent,
                 },
             ),
             (

@@ -152,6 +152,7 @@ fn stage_door_with(
                 .network
                 .as_ref()
                 .and_then(|network| network.authentication.clone()),
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: member.as_ref().map(|member| member.formation_id().clone()),

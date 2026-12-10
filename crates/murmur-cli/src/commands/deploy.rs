@@ -114,6 +114,28 @@ const W_DEPLOY_003: &str = "W-DEPLOY-003";
 /// `ufw allow <port>/tcp` failed on the target; the deploy succeeded, since a host whose `ufw` is
 /// inactive still forwards the port.
 const W_DEPLOY_004: &str = "W-DEPLOY-004";
+/// The target's `mur` cannot keep the capsule's port or door tokens across a restart: its
+/// `mur run` takes no `--port` (for a port the OS assigned) or no `--door-key-file` (for an
+/// authenticated capsule). The deploy succeeded.
+const W_DEPLOY_005: &str = "W-DEPLOY-005";
+
+/// The directory deploy writes the capsule's unit file in on the target.
+pub(crate) const UNIT_DIR: &str = "/etc/systemd/system";
+/// How long systemd waits before starting a capsule that failed again: `RestartSec=`.
+const RESTART_SEC: u64 = 2;
+/// The window [`START_LIMIT_BURST`] counts starts in: `StartLimitIntervalSec=`.
+const START_LIMIT_INTERVAL_SEC: u64 = 300;
+/// The most starts in [`START_LIMIT_INTERVAL_SEC`]; past it the unit stays `failed`:
+/// `StartLimitBurst=`.
+const START_LIMIT_BURST: u32 = 5;
+/// The door key's file in the deployment's state directory ([`remote_state_dir`]).
+const DOOR_KEY_FILE: &str = "door.key";
+/// The marker the unit's `ExecStopPost=` writes in the state directory when the capsule ended on
+/// purpose; while it exists the unit is not started (`ConditionPathExists=!`).
+const ENDED_MARKER: &str = "ended";
+/// The marker the unit's `ExecStop=` writes in the state directory for a stop systemd asked for,
+/// which `ExecStopPost=` reads and removes.
+const STOP_REQUESTED_MARKER: &str = "stop-requested";
 
 // ─── CLI ─────────────────────────────────────────────────────────────────────
 
@@ -900,15 +922,22 @@ fn read_staging_command(stdout: &str) -> Option<String> {
 ///   [`REMOTE_MUR`] (atomic, and safe while an older capsule's `mur` runs); `/usr/local/bin` is
 ///   created `0755` when missing;
 /// - `deploy/` is copied into `remote_deploy_dir`, and `.env`, when there is one, ends `0600`;
+/// - `remote_state_dir` ([`remote_state_dir`]) is created `0700`, empty;
 /// - `artifacts/`, when there is one, is copied into the target's store.
 ///
 /// `cp -R` preserves no ownership, so everything placed belongs to root.
-fn build_place_command(staging: &str, remote_deploy_dir: &str, short_id: &str) -> String {
+fn build_place_command(
+    staging: &str,
+    remote_deploy_dir: &str,
+    remote_state_dir: &str,
+    short_id: &str,
+) -> String {
     let store = remote_store().root().display().to_string();
     let new = format!("/usr/local/bin/.mur-{short_id}.new");
     format!(
         "set -e; mkdir -p -m 0755 /usr/local/bin; cp {staging}/mur {new}; chmod 0755 {new}; \
          mv -f {new} {REMOTE_MUR}; mkdir -p {remote_deploy_dir}; \
+         mkdir -p -m 0700 {remote_state_dir}; chmod 0700 {remote_state_dir}; \
          cp -R {staging}/deploy/. {remote_deploy_dir}/; \
          if [ -f {remote_deploy_dir}/.env ]; then chmod 0600 {remote_deploy_dir}/.env; fi; \
          if [ -d {staging}/artifacts ]; then mkdir -p {store}; \
@@ -1618,9 +1647,16 @@ fn build_contained_launch_probe(mur: &str) -> String {
     build_mur_run_probe(mur, capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG)
 }
 
-/// The [`build_mur_run_probe`] for `mur run --port`, sent only for a deploy given `--port`.
+/// The [`build_mur_run_probe`] for `mur run --port`, sent for a deploy given `--port` and for a
+/// capsule whose port the OS assigns.
 fn build_port_probe(mur: &str) -> String {
     build_mur_run_probe(mur, "--port 1")
+}
+
+/// The [`build_mur_run_probe`] for `mur run --door-key-file <door_key>`, sent only for a manifest
+/// that declares `network.authentication`. `--help` exits before the file is touched.
+fn build_door_key_probe(mur: &str, door_key: &str) -> String {
+    build_mur_run_probe(mur, &format!("--door-key-file {door_key}"))
 }
 
 /// Whether the last non-empty line of a [`build_mur_run_probe`]'s stdout says the target's `mur`
@@ -1647,6 +1683,19 @@ pub(crate) fn remote_deploy_dir(deployment_id: &str) -> String {
     format!("/root/mur-{}", deploy_short_id(deployment_id))
 }
 
+/// The root-only directory on the target that holds a deployment's door key and the markers its
+/// unit's own scripts manage ([`DOOR_KEY_FILE`], [`ENDED_MARKER`], [`STOP_REQUESTED_MARKER`]):
+/// `/root/mur-<short id>-state`, mode `0700`. It lies outside [`remote_deploy_dir`], the capsule's
+/// work folder, whose files the capsule's own commands can read and write.
+pub(crate) fn remote_state_dir(deployment_id: &str) -> String {
+    format!("{}-state", remote_deploy_dir(deployment_id))
+}
+
+/// The unit file of `unit` on the target: `/etc/systemd/system/<unit>`.
+pub(crate) fn unit_file_path(unit: &str) -> String {
+    format!("{UNIT_DIR}/{unit}")
+}
+
 /// The last six hex characters of `deployment_id`. They are random bits of its UUID v7; the first
 /// characters are its timestamp, which every deploy within hours of another shares, and two deploys
 /// sharing a directory would read each other's `capsule.stdout`.
@@ -1656,12 +1705,12 @@ fn deploy_short_id(deployment_id: &str) -> String {
     hex.chars().skip(skip).collect()
 }
 
-/// The command that asks the target whether it runs a systemd system manager that can start the
-/// capsule as a service: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its
-/// `PATH`. Prints `systemd` or `none`, and always exits 0.
+/// The command that asks the target whether it runs a systemd system manager that can run the
+/// capsule as a service: `/run/systemd/system` exists and `systemctl` is on its `PATH`. Prints
+/// `systemd` or `none`, and always exits 0.
 fn build_systemd_probe() -> String {
-    "[ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1 \
-     && command -v systemctl >/dev/null 2>&1 && echo systemd || echo none"
+    "[ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && echo systemd \
+     || echo none"
         .to_string()
 }
 
@@ -1675,72 +1724,166 @@ fn read_systemd_probe(stdout: &str) -> bool {
         .is_some_and(|line| line.trim() == "systemd")
 }
 
-/// The command that starts the capsule on the target as the transient system service `unit`
-/// ([`deploy_unit_name`]), and returns once `mur` has been executed in it.
+/// What the capsule's `mur run` is given in its unit's `ExecStart=`.
 ///
-/// It asks the system manager (never `--user`, never `--scope`), so the capsule belongs to no login
-/// session and outlives every SSH connection. `Delegate=yes` hands the unit's cgroup to `mur`,
-/// which adopts it as its delegated scope; `LimitNOFILE=65536` is the open-file floor `mur doctor`
-/// checks. stdout and stderr go to [`CAPSULE_STDOUT`] and [`CAPSULE_STDERR`] in the deploy
-/// directory. `/bin/sh` sources the deploy's `.env` with the same [`remote_env_prefix`] the compile
-/// used, so both share one `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES`, then `exec`s `mur`, which
-/// is the unit's only process and its main PID.
-///
-/// The `mur run` flags must stay a subset of what `mur run` accepts: an unknown flag makes the
-/// remote `mur run` exit on argument parsing, which deploy reports as `E-DEPLOY-007`. Artifacts
-/// are pre-staged by the upload step, so no fetch flag belongs here.
-///
-/// `accepts_contained_launch` is [`read_mur_run_probe`]'s answer for the target's `mur`.
-/// When it is `true` the command passes [`capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG`],
-/// so a deployed capsule is contained whatever the target's global config says. A `mur` that does
-/// not know the flag has no unconfined stance, so it runs contained without it.
-///
-/// `port` is the deploy's `--port`, passed on as `mur run --port`, last; without it the door's port
-/// is the manifest's `network.internal_port`, or one the OS assigns.
-///
-/// `systemd-run` expands `$` in a service's command line, so nothing here may contain one.
-fn build_start_command(
-    remote_deploy_dir: &str,
-    remote_manifest: &str,
-    unit: &str,
+/// The `mur run` flags must stay a subset of what the target's `mur run` accepts: an unknown flag
+/// makes it exit on argument parsing, which deploy reports as `E-DEPLOY-007`. Artifacts are
+/// pre-staged by the upload step, so no fetch flag belongs here.
+#[derive(Debug, Clone, Copy)]
+struct CapsuleCommand<'a> {
+    remote_deploy_dir: &'a str,
+    remote_manifest: &'a str,
+    /// [`read_mur_run_probe`]'s answer for [`capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG`].
+    /// When `true` the flag is passed, so a deployed capsule is contained whatever the target's
+    /// global config says. A `mur` that does not know the flag has no unconfined stance, so it
+    /// runs contained without it.
     accepts_contained_launch: bool,
+    /// `mur run --door-key-file`: the door key in the deployment's state directory, for an
+    /// authenticated capsule whose target `mur` takes the flag.
+    door_key_file: Option<&'a str>,
+    /// `mur run --port`, passed last: the deploy's `--port`, or, in the final unit, the port the OS
+    /// assigned at the first start. Without it the door's port is the manifest's
+    /// `network.internal_port`, or one the OS assigns.
     port: Option<u16>,
-) -> String {
-    format!(
-        "systemd-run --unit={unit} --collect --quiet -p Type=exec -p Delegate=yes \
-         -p LimitNOFILE=65536 -p StandardOutput=file:{remote_deploy_dir}/{CAPSULE_STDOUT} \
-         -p StandardError=file:{remote_deploy_dir}/{CAPSULE_STDERR} \
-         --working-directory={remote_deploy_dir} --setenv=HOME=/root \
-         -- /bin/sh -c '{}'",
-        build_exec_start(
-            remote_deploy_dir,
-            remote_manifest,
-            accepts_contained_launch,
-            port
-        )
-    )
 }
 
-/// The script the unit's `/bin/sh` runs: the `.env` prefix, then `exec mur run …`.
-fn build_exec_start(
-    remote_deploy_dir: &str,
-    remote_manifest: &str,
-    accepts_contained_launch: bool,
-    port: Option<u16>,
-) -> String {
-    let contained = if accepts_contained_launch {
+/// The script the unit's `/bin/sh` runs: the `.env` prefix, then `exec mur run …`. `/bin/sh`
+/// sources the deploy's `.env` with the same [`remote_env_prefix`] the compile used, so both share
+/// one `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES`, then `exec`s `mur`, which is the unit's only
+/// process and its main PID.
+fn build_exec_start(command: &CapsuleCommand<'_>) -> String {
+    let contained = if command.accepts_contained_launch {
         format!(" {}", capsule_runtime::child_launch::CONTAINED_LAUNCH_FLAG)
     } else {
         String::new()
     };
-    let port = port
+    let door_key = command
+        .door_key_file
+        .map(|path| format!(" --door-key-file {path}"))
+        .unwrap_or_default();
+    let port = command
+        .port
         .map(|port| format!(" --port {port}"))
         .unwrap_or_default();
     format!(
-        "{}exec {REMOTE_MUR} run --manifest {remote_manifest} --workdir {remote_deploy_dir} \
-         --json{contained}{port}",
-        remote_env_prefix(remote_deploy_dir),
+        "{}exec {REMOTE_MUR} run --manifest {manifest} --workdir {dir} --json{contained}{door_key}{port}",
+        remote_env_prefix(command.remote_deploy_dir),
+        manifest = command.remote_manifest,
+        dir = command.remote_deploy_dir,
     )
+}
+
+/// The capsule's unit file as the first start runs it: the execution properties alone, and no
+/// restart property, so the deploy's startup, settle and door checks see exactly one start.
+///
+/// `Delegate=yes` hands the unit's cgroup to `mur`, which adopts it as its delegated scope;
+/// `LimitNOFILE=65536` is the open-file floor `mur doctor` checks. stdout and stderr are appended
+/// to [`CAPSULE_STDOUT`] and [`CAPSULE_STDERR`] in the deploy directory, so a later start adds to
+/// them. systemd expands `$` and `%` in a unit file, so nothing here holds either; the file names
+/// paths only, never a token, a key or a `.env` value.
+fn build_first_unit(deployment_id: &str, command: &CapsuleCommand<'_>) -> String {
+    build_unit(deployment_id, command, None)
+}
+
+/// The capsule's unit file once the deploy passed every check: [`build_first_unit`]'s properties,
+/// and what keeps the capsule running until it is destroyed.
+///
+/// | Setting | Effect |
+/// |---|---|
+/// | `After=`/`Wants=network-online.target` | Started after the network at boot |
+/// | `StartLimitIntervalSec=`/`StartLimitBurst=` | At most [`START_LIMIT_BURST`] starts in [`START_LIMIT_INTERVAL_SEC`] s, then `failed` |
+/// | `ConditionPathExists=!<state dir>/ended` | A capsule that ended on purpose is not started again, at boot either |
+/// | `Restart=on-failure`, `RestartSec=` | A signal other than systemd's clean ones, or a non-zero exit, starts it again [`RESTART_SEC`] s later |
+/// | `ExecStartPre=-` | Re-applies `route_localnet` and the DNAT rule for `exposed_port` before every start, so a reboot does not leave the port closed |
+/// | `ExecStop=` | Marks a stop systemd asked for (`stop-requested`) while the main process runs |
+/// | `ExecStopPost=` | An `exit 0` without that mark writes `ended`; removes the mark |
+/// | `WantedBy=multi-user.target` | Started at boot once enabled |
+///
+/// A variable the unit's scripts read is written `$$NAME`, which systemd passes on as `$NAME`.
+fn build_final_unit(
+    deployment_id: &str,
+    command: &CapsuleCommand<'_>,
+    remote_state_dir: &str,
+    exposed_port: u16,
+) -> String {
+    build_unit(
+        deployment_id,
+        command,
+        Some((remote_state_dir, exposed_port)),
+    )
+}
+
+/// [`build_first_unit`] without `durable`, [`build_final_unit`] with its state directory and port.
+fn build_unit(
+    deployment_id: &str,
+    command: &CapsuleCommand<'_>,
+    durable: Option<(&str, u16)>,
+) -> String {
+    let dir = command.remote_deploy_dir;
+    let mut unit = format!("[Unit]\nDescription=mur deploy capsule {deployment_id}\n");
+    if let Some((state, _)) = durable {
+        unit.push_str(&format!(
+            "After=network-online.target\nWants=network-online.target\n\
+             StartLimitIntervalSec={START_LIMIT_INTERVAL_SEC}\nStartLimitBurst={START_LIMIT_BURST}\n\
+             ConditionPathExists=!{state}/{ENDED_MARKER}\n"
+        ));
+    }
+    unit.push_str(&format!(
+        "\n[Service]\nType=exec\nDelegate=yes\nLimitNOFILE=65536\nWorkingDirectory={dir}\n\
+         Environment=HOME=/root\nStandardOutput=append:{dir}/{CAPSULE_STDOUT}\n\
+         StandardError=append:{dir}/{CAPSULE_STDERR}\n"
+    ));
+    if let Some((_, port)) = durable {
+        let rule = dnat_rule(port);
+        unit.push_str(&format!(
+            "Restart=on-failure\nRestartSec={RESTART_SEC}\n\
+             ExecStartPre=-/bin/sh -c 'sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null \
+             && {{ iptables -t nat -C PREROUTING {rule} 2>/dev/null \
+             || iptables -t nat -A PREROUTING {rule}; }}'\n"
+        ));
+    }
+    unit.push_str(&format!(
+        "ExecStart=/bin/sh -c '{}'\n",
+        build_exec_start(command)
+    ));
+    if let Some((state, _)) = durable {
+        let requested = format!("{state}/{STOP_REQUESTED_MARKER}");
+        unit.push_str(&format!(
+            "ExecStop=/bin/sh -c '[ -n \"$$MAINPID\" ] && : > {requested}; exit 0'\n\
+             ExecStopPost=/bin/sh -c 'if [ \"$$EXIT_CODE\" = exited ] \
+             && [ \"$$EXIT_STATUS\" = 0 ] && [ ! -e {requested} ]; \
+             then : > {state}/{ENDED_MARKER}; fi; rm -f {requested}'\n\
+             \n[Install]\nWantedBy=multi-user.target\n"
+        ));
+    }
+    unit
+}
+
+/// The command that writes `unit_text` as `unit`'s unit file ([`unit_file_path`]), through a
+/// temporary file renamed over it, and has the system manager reload, then runs `then` on `unit`.
+fn build_unit_write(unit: &str, unit_text: &str, then: &str) -> String {
+    let path = unit_file_path(unit);
+    let temporary = format!("{UNIT_DIR}/.{unit}.new");
+    format!(
+        "printf '%s' {} > {temporary} && mv -f {temporary} {path} && systemctl daemon-reload \
+         && systemctl {then} {unit}",
+        shell_quote(unit_text)
+    )
+}
+
+/// The command that writes the first unit file of `unit` and starts it, returning once `mur` has
+/// been executed in it (`Type=exec`).
+///
+/// It asks the system manager, never `--user` and never for a scope, so the capsule belongs to no
+/// login session and outlives every SSH connection.
+fn build_start_command(unit: &str, first_unit: &str) -> String {
+    build_unit_write(unit, first_unit, "start")
+}
+
+/// The command that rewrites `unit`'s unit file into its final form and enables it for boot. The
+/// reload does not restart the running capsule; the new settings apply from its next start.
+fn build_durable_command(unit: &str, final_unit: &str) -> String {
+    build_unit_write(unit, final_unit, "enable")
 }
 
 /// The command that waits, up to [`START_LINE_TIMEOUT`], for the first complete line of the
@@ -2252,9 +2395,10 @@ fn unreachable_message(
     message
 }
 
-/// What a failed deploy takes off the host, the way `mur destroy` does: the capsule's unit, the
-/// port forwarding and `ufw` rule once the deploy opened its port, and `/root/mur-<id>/` with its
-/// `.env`. Armed just before the uploads are placed and disarmed once the deployment is recorded.
+/// What a failed deploy takes off the host, the way `mur destroy` does: the capsule's unit and its
+/// unit file, which a boot would otherwise start, the port forwarding and `ufw` rule once the
+/// deploy opened its port, `/root/mur-<id>/` with its `.env`, and the state directory with its door
+/// key. Armed just before the uploads are placed and disarmed once the deployment is recorded.
 /// [`Self::clean_up`] runs [`build_teardown_script`] once and says what it removed or left; a drop
 /// while still armed (a panic) runs it silently.
 struct HostCleanup<'a> {
@@ -2263,10 +2407,12 @@ struct HostCleanup<'a> {
     unit: String,
     /// `/root/mur-<id>`.
     dir: String,
+    /// `/root/mur-<id>-state` ([`remote_state_dir`]).
+    state_dir: String,
     /// Set once the exposure script may have added the port's forwarding rule; until then the
     /// teardown sends no `iptables` or `ufw` command.
     port: Option<u16>,
-    /// Whether the start command was sent, so the unit can be running.
+    /// Whether the start command was sent, so the unit file can be there and the unit running.
     started: bool,
     /// Whether [`Self::stop_unit`] saw the unit not running.
     stopped: bool,
@@ -2293,7 +2439,7 @@ impl HostCleanup<'_> {
             return None;
         }
         let target = self.target;
-        let script = build_teardown_script(&self.unit, self.port, &self.dir);
+        let script = build_teardown_script(&self.unit, self.port, &self.dir, &self.state_dir);
         Some(match target.exec_output(&script) {
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2330,7 +2476,7 @@ impl HostCleanup<'_> {
             ..
         } = *self.target;
         let sudo = elevation.person_prefix();
-        let (unit, dir) = (&self.unit, &self.dir);
+        let (unit, dir, state_dir) = (&self.unit, &self.dir, &self.state_dir);
         let never_ran = teardown.never_ran();
         let because = |reason: &str| {
             if never_ran.is_some() {
@@ -2353,6 +2499,15 @@ impl HostCleanup<'_> {
                 )),
                 _ => done.push(format!("the unit {unit} is stopped")),
             }
+            if let Outcome::Failed(reason) = &teardown.service {
+                let unit_file = unit_file_path(unit);
+                left.push(format!(
+                    "left the unit file {unit_file} on {host}, which a reboot may start{}\n    \
+                     remove it with: ssh {user}@{host} {sudo}systemctl disable {unit}, then \
+                     ssh {user}@{host} {sudo}rm {unit_file}",
+                    because(reason)
+                ));
+            }
         }
         if let Some(port) = self.port {
             match &teardown.forward {
@@ -2365,7 +2520,7 @@ impl HostCleanup<'_> {
                     because(reason),
                     dnat_rule(port)
                 )),
-                Outcome::Absent | Outcome::NotInstalled => {}
+                Outcome::Absent | Outcome::Removed | Outcome::NotInstalled => {}
             }
             match &teardown.ufw {
                 Outcome::Changed(_) => {
@@ -2376,19 +2531,20 @@ impl HostCleanup<'_> {
                      ssh {user}@{host} {sudo}ufw delete allow {port}/tcp",
                     because(reason)
                 )),
-                Outcome::Absent | Outcome::NotInstalled => {}
+                Outcome::Absent | Outcome::Removed | Outcome::NotInstalled => {}
             }
         }
         match &teardown.files {
             Outcome::Changed(_) => done.push(format!(
-                "removed {dir} from {host} (the deploy's files and its .env)"
+                "removed {dir} and {state_dir} from {host} (the deploy's files, its .env and its \
+                 door key)"
             )),
             Outcome::Failed(reason) => left.push(format!(
-                "left {dir} on {host}, which holds this deploy's .env{}\n    remove it with: \
-                 ssh {user}@{host} {sudo}rm -rf {dir}",
+                "left {dir} and {state_dir} on {host}, which hold this deploy's .env and door \
+                 key{}\n    remove them with: ssh {user}@{host} {sudo}rm -rf {dir} {state_dir}",
                 because(reason)
             )),
-            Outcome::Absent | Outcome::NotInstalled => {}
+            Outcome::Absent | Outcome::Removed | Outcome::NotInstalled => {}
         }
         done.extend(left);
         done
@@ -2931,9 +3087,9 @@ pub(crate) fn run_deploy(
         return Err(CliError::new(
             E_DEPLOY_008,
             format!(
-                "{host} has no systemd system manager (no /run/systemd/system, or no systemd-run \
-                 or systemctl on its PATH); mur deploy runs the capsule as a systemd service, so \
-                 nothing was uploaded"
+                "{host} has no systemd system manager (no /run/systemd/system, or no systemctl \
+                 on its PATH); mur deploy runs the capsule as a systemd service, so nothing was \
+                 uploaded"
             ),
         ));
     }
@@ -2951,10 +3107,12 @@ pub(crate) fn run_deploy(
     })?;
     let unit = deploy_unit_name(&deployment_id);
     let remote_deploy_dir = remote_deploy_dir(&deployment_id);
+    let remote_state_dir = remote_state_dir(&deployment_id);
     let mut cleanup = HostCleanup {
         target: &target,
         unit: unit.clone(),
         dir: remote_deploy_dir.clone(),
+        state_dir: remote_state_dir.clone(),
         port: None,
         started: false,
         stopped: false,
@@ -3172,6 +3330,7 @@ pub(crate) fn run_deploy(
         target.exec_to_completion(&build_place_command(
             &remote_staging,
             &remote_deploy_dir,
+            &remote_state_dir,
             &deploy_short_id(&deployment_id),
         ))?;
         staging_guard.remove()?;
@@ -3258,7 +3417,11 @@ pub(crate) fn run_deploy(
         let accepts_contained_launch =
             read_mur_run_probe(&target.exec(&build_contained_launch_probe(REMOTE_MUR))?);
         stop_if_interrupted()?;
-        // Asked only for `--port`, and failing closed the same way: a target `mur` without
+        let which_mur = || match mur_binary_arg {
+            Some(path) => format!("--mur-binary {}", path.display()),
+            None => format!("mur v{mur_version} for {target_platform}, downloaded"),
+        };
+        // Asked for `--port`, and failing closed the same way: a target `mur` without
         // `mur run --port` would exit on the unknown flag, so it is refused before anything starts.
         if let Some(port) = port_arg {
             if !read_mur_run_probe(&target.exec(&build_port_probe(REMOTE_MUR))?) {
@@ -3267,15 +3430,12 @@ pub(crate) fn run_deploy(
                     &done_style,
                     format!("{} → capsule  not started", style("✗").red().bold()),
                 );
-                let which = match mur_binary_arg {
-                    Some(path) => format!("--mur-binary {}", path.display()),
-                    None => format!("mur v{mur_version} for {target_platform}, downloaded"),
-                };
                 return Err(CliError::with_hint(
                     E_DEPLOY_011,
                     format!(
-                        "the target's mur ({which}) does not accept `mur run --port`, so the capsule \
-                         cannot be published on port {port}; nothing was started"
+                        "the target's mur ({}) does not accept `mur run --port`, so the capsule \
+                         cannot be published on port {port}; nothing was started",
+                        which_mur()
                     ),
                     format!(
                         "pass a --mur-binary whose `mur run` takes --port, or deploy without --port \
@@ -3284,14 +3444,61 @@ pub(crate) fn run_deploy(
                 ));
             }
         }
+        // What keeps the port and the door tokens across a restart, asked only when there is something
+        // to keep: a port the OS assigns is pinned with `mur run --port` in the final unit, and an
+        // authenticated capsule's key lives in the state directory. A target `mur` without the flag
+        // still deploys, with `W-DEPLOY-005`.
+        let mut restart_warnings = Vec::new();
+        let os_assigns_port = port_arg.is_none()
+            && runtime_manifest
+                .network
+                .as_ref()
+                .and_then(|network| network.internal_port)
+                .is_none();
+        let pins_port = os_assigns_port && {
+            let accepted = read_mur_run_probe(&target.exec(&build_port_probe(REMOTE_MUR))?);
+            if !accepted {
+                restart_warnings.push(format!(
+                    "warning[{W_DEPLOY_005}]: the target's mur ({}) does not accept \
+                     `mur run --port`, so the capsule's port is not kept across a restart: after \
+                     a crash or a reboot it binds a port the OS assigns, which the port \
+                     forwarding does not reach; pass a --mur-binary whose `mur run` takes --port, \
+                     or deploy with --port or network.internal_port",
+                    which_mur()
+                ));
+            }
+            accepted
+        };
+        let door_key = format!("{remote_state_dir}/{DOOR_KEY_FILE}");
+        let authenticated = runtime_manifest
+            .network
+            .as_ref()
+            .is_some_and(|network| network.authentication.is_some());
+        let keeps_door_key = authenticated && {
+            let probe = build_door_key_probe(REMOTE_MUR, &door_key);
+            let accepted = read_mur_run_probe(&target.exec(&probe)?);
+            if !accepted {
+                restart_warnings.push(format!(
+                    "warning[{W_DEPLOY_005}]: the target's mur ({}) does not accept \
+                     `mur run --door-key-file`, so the capsule's door tokens are not kept across \
+                     a restart: after a crash or a reboot it mints new ones and every token read \
+                     before stops working; pass a --mur-binary whose `mur run` takes \
+                     --door-key-file",
+                    which_mur()
+                ));
+            }
+            accepted
+        };
         stop_if_interrupted()?;
-        let start_command = build_start_command(
-            &remote_deploy_dir,
-            &remote_manifest,
-            &unit,
+        let mut capsule_command = CapsuleCommand {
+            remote_deploy_dir: &remote_deploy_dir,
+            remote_manifest: &remote_manifest,
             accepts_contained_launch,
-            port_arg,
-        );
+            door_key_file: keeps_door_key.then_some(door_key.as_str()),
+            port: port_arg,
+        };
+        let start_command =
+            build_start_command(&unit, &build_first_unit(&deployment_id, &capsule_command));
         // The unit is stopped and the capsule's stderr read before the cleanup removes the directory.
         let not_up =
             |cleanup: &mut HostCleanup<'_>, code: &'static str, what: String| -> CliError {
@@ -3308,10 +3515,10 @@ pub(crate) fn run_deploy(
                 CliError::new(code, not_up_message(&what, &tail, &remote_deploy_dir))
             };
 
-        // Set before the start: from here on, the cleanup names the unit.
+        // Set before the unit file is written: from here on, the cleanup names the unit.
         cleanup.started = true;
-        // `systemd-run` also fails for a capsule that exits at once, so a failed start quotes the
-        // capsule's stderr like any capsule that is not up.
+        // `systemctl start` also fails for a capsule that exits at once, so a failed start quotes
+        // the capsule's stderr like any capsule that is not up.
         if let Err(error) = target.exec_to_completion(&start_command) {
             return Err(not_up(
                 &mut cleanup,
@@ -3479,9 +3686,30 @@ pub(crate) fn run_deploy(
             }
         }
 
+        // ── 9.3. The unit keeps the capsule running from now on ──────────────────
+        // Every check passed: the unit file takes its final form, with the port the capsule bound
+        // pinned when the OS assigned it, and is enabled for boot. The running capsule carries on.
+        if pins_port {
+            capsule_command.port = Some(port);
+        }
+        let durable = build_durable_command(
+            &unit,
+            &build_final_unit(&deployment_id, &capsule_command, &remote_state_dir, port),
+        );
+        if let Err(error) = target.exec_to_completion(&durable) {
+            abandon_step(
+                &start_pb,
+                &done_style,
+                format!("{} → capsule  not enabled", style("✗").red().bold()),
+            );
+            return Err(error);
+        }
+        stop_if_interrupted()?;
+        warnings.extend(restart_warnings);
+
         let public_url = format!("http://{host}:{port}");
 
-        // ── 9.3. The capsule answers at the URL deploy reports ───────────────────
+        // ── 9.4. The capsule answers at the URL deploy reports ───────────────────
         // Checked from outside the host: the door answered on 127.0.0.1 there, but a cloud
         // firewall, a host firewall or the network between can still drop the port.
         activate_step(
@@ -3531,14 +3759,7 @@ pub(crate) fn run_deploy(
         // The port is on the network now, whatever the capsule bound: say who may call it. Warnings go
         // to stderr now; the token hint follows the deploy's output, once the record is written.
         let mut token_hints = Vec::new();
-        for line in door_lines(
-            &runtime_manifest,
-            &start_info,
-            &public_url,
-            ssh_user,
-            host,
-            elevation,
-        ) {
+        for line in door_lines(&runtime_manifest, &public_url, ssh_user, host, elevation) {
             match line {
                 DoorLine::Warning(warning) => warnings.push(warning),
                 DoorLine::TokenHint(hint) => token_hints.push(hint),
@@ -3727,13 +3948,12 @@ enum DoorLine {
 ///
 /// A manifest without `network.authentication` is `W-SEC-032`, since deploy publishes the
 /// loopback-bound port through DNAT and no bind check ever sees it exposed. An authenticated one
-/// is one line naming the `ssh … mur token` command that reads a token from the session's running
-/// record on the target: no token leaves the target. The record lives under root's `HOME`, so a
-/// sudo login's command runs `mur` through `sudo -H`. The session id comes off the remote readiness
-/// line; without one the command names none, which `mur token` reads as `@1`.
+/// is one line naming the `ssh … mur token` command that reads the newest live session's operator
+/// token from its running record on the target: no token leaves the target, and the command keeps
+/// working after every restart of the capsule, which mints the same tokens. The record lives under
+/// root's `HOME`, so a sudo login's command runs `mur` through `sudo -H`.
 fn door_lines(
     manifest: &RuntimeManifest,
-    start_info: &serde_json::Value,
     public_url: &str,
     ssh_user: &str,
     host: &str,
@@ -3749,17 +3969,8 @@ fn door_lines(
         Elevation::None => "",
         Elevation::Sudo => "sudo -H ",
     };
-    let mut command = format!("ssh {ssh_user}@{host} {sudo}{REMOTE_MUR} token");
-    if let Some(session_id) = start_info
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|session_id| !session_id.is_empty())
-    {
-        command.push(' ');
-        command.push_str(session_id);
-    }
     vec![DoorLine::TokenHint(format!(
-        "door: bearer — read a token on the target: {command}"
+        "door: bearer — read a token on the target: ssh {ssh_user}@{host} {sudo}{REMOTE_MUR} token"
     ))]
 }
 
@@ -3776,18 +3987,26 @@ mod tests {
 
     const UNIT: &str = "mur-dep_0193ab.service";
 
-    fn start(contained: bool) -> String {
-        start_on(contained, None)
+    const ID: &str = "dep_0193ab";
+    const STATE: &str = "/root/mur-abc123-state";
+    const KEY: &str = "/root/mur-abc123-state/door.key";
+
+    fn command(
+        contained: bool,
+        door_key_file: Option<&'static str>,
+        port: Option<u16>,
+    ) -> CapsuleCommand<'static> {
+        CapsuleCommand {
+            remote_deploy_dir: "/root/mur-abc123",
+            remote_manifest: "/root/mur-abc123/murmur.yaml",
+            accepts_contained_launch: contained,
+            door_key_file,
+            port,
+        }
     }
 
-    fn start_on(contained: bool, port: Option<u16>) -> String {
-        build_start_command(
-            "/root/mur-abc123",
-            "/root/mur-abc123/murmur.yaml",
-            UNIT,
-            contained,
-            port,
-        )
+    fn start(contained: bool) -> String {
+        build_start_command(UNIT, &build_first_unit(ID, &command(contained, None, None)))
     }
 
     #[test]
@@ -3813,45 +4032,114 @@ mod tests {
         assert!(!script.contains("--unconfined"), "{script}");
     }
 
-    /// The capsule starts as a transient system service of its own, never as a child of the
-    /// deploy's SSH session, never through a user manager and never as a scope.
+    /// The capsule runs as a system service of its own, never a child of the deploy's SSH session,
+    /// never through a user manager and never as a scope. Its first unit file has no restart
+    /// property; the final one keeps it running, comes back at boot with its port forwarded and
+    /// marks an end on purpose. Neither holds an unescaped `$` or any `%`.
     #[test]
-    fn the_start_script_is_pinned_byte_for_byte() {
-        let head = "systemd-run --unit=mur-dep_0193ab.service --collect --quiet -p Type=exec \
-                    -p Delegate=yes -p LimitNOFILE=65536 \
-                    -p StandardOutput=file:/root/mur-abc123/capsule.stdout \
-                    -p StandardError=file:/root/mur-abc123/capsule.stderr \
-                    --working-directory=/root/mur-abc123 --setenv=HOME=/root -- /bin/sh -c \
-                    '[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; \
+    fn the_unit_files_are_pinned_byte_for_byte() {
+        let exec = "[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; \
                     exec /usr/local/bin/mur run --manifest /root/mur-abc123/murmur.yaml \
                     --workdir /root/mur-abc123 --json";
-        assert_eq!(start(true), format!("{head} --contained-launch'"));
-        assert_eq!(start(false), format!("{head}'"));
-        // `--port` is passed on last; without it the command is the one above.
+        let first = build_first_unit(ID, &command(true, Some(KEY), None));
         assert_eq!(
-            start_on(true, Some(9000)),
-            format!("{head} --contained-launch --port 9000'")
+            first,
+            format!(
+                "[Unit]\nDescription=mur deploy capsule dep_0193ab\n\n[Service]\nType=exec\n\
+                 Delegate=yes\nLimitNOFILE=65536\nWorkingDirectory=/root/mur-abc123\n\
+                 Environment=HOME=/root\n\
+                 StandardOutput=append:/root/mur-abc123/capsule.stdout\n\
+                 StandardError=append:/root/mur-abc123/capsule.stderr\n\
+                 ExecStart=/bin/sh -c '{exec} --contained-launch --door-key-file {KEY}'\n"
+            )
         );
-        assert_eq!(start_on(false, Some(1)), format!("{head} --port 1'"));
-        // A root login sends it as built; a sudo login wraps it whole, its single quotes escaped.
-        assert_eq!(Elevation::None.apply(&start(true)), start(true));
-        let esc = r"'\''";
-        let elevated_head = head.replace('\'', esc);
+        let final_unit = build_final_unit(ID, &command(true, Some(KEY), Some(41873)), STATE, 41873);
+        let rule = "-p tcp --dport 41873 -j DNAT --to-destination 127.0.0.1:41873";
         assert_eq!(
-            Elevation::Sudo.apply(&start(true)),
-            format!("sudo -n -H -- sh -c '{elevated_head} --contained-launch{esc}'")
+            final_unit,
+            format!(
+                "[Unit]\nDescription=mur deploy capsule dep_0193ab\n\
+                 After=network-online.target\nWants=network-online.target\n\
+                 StartLimitIntervalSec=300\nStartLimitBurst=5\n\
+                 ConditionPathExists=!/root/mur-abc123-state/ended\n\
+                 \n[Service]\nType=exec\nDelegate=yes\nLimitNOFILE=65536\n\
+                 WorkingDirectory=/root/mur-abc123\nEnvironment=HOME=/root\n\
+                 StandardOutput=append:/root/mur-abc123/capsule.stdout\n\
+                 StandardError=append:/root/mur-abc123/capsule.stderr\n\
+                 Restart=on-failure\nRestartSec=2\n\
+                 ExecStartPre=-/bin/sh -c 'sysctl -w net.ipv4.conf.all.route_localnet=1 \
+                 >/dev/null && {{ iptables -t nat -C PREROUTING {rule} 2>/dev/null \
+                 || iptables -t nat -A PREROUTING {rule}; }}'\n\
+                 ExecStart=/bin/sh -c '{exec} --contained-launch --door-key-file {KEY} \
+                 --port 41873'\n\
+                 ExecStop=/bin/sh -c '[ -n \"$$MAINPID\" ] && \
+                 : > /root/mur-abc123-state/stop-requested; exit 0'\n\
+                 ExecStopPost=/bin/sh -c 'if [ \"$$EXIT_CODE\" = exited ] && \
+                 [ \"$$EXIT_STATUS\" = 0 ] && [ ! -e /root/mur-abc123-state/stop-requested ]; \
+                 then : > /root/mur-abc123-state/ended; fi; \
+                 rm -f /root/mur-abc123-state/stop-requested'\n\
+                 \n[Install]\nWantedBy=multi-user.target\n"
+            )
         );
-        for script in [start(true), start(false), start_on(true, Some(65535))] {
-            for word in ["--user", "--scope", "nohup", "$"] {
-                assert!(!script.contains(word), "{word} in {script}");
+        // `--door-key-file` and `--port` are each left out without a value; `--port` comes last.
+        assert_eq!(
+            build_exec_start(&command(false, None, None)),
+            exec.to_string()
+        );
+        assert_eq!(
+            build_exec_start(&command(false, None, Some(1))),
+            format!("{exec} --port 1")
+        );
+        let units = [
+            first.clone(),
+            final_unit.clone(),
+            build_first_unit(ID, &command(false, None, Some(65535))),
+        ];
+        for unit in &units {
+            assert!(!unit.contains('%'), "{unit}");
+            assert!(!unit.replace("$$", "").contains('$'), "{unit}");
+            for word in ["--user", "--scope", "nohup", "mdt1."] {
+                assert!(!unit.contains(word), "{word} in {unit}");
             }
         }
+
+        // Written through a temporary file, reloaded, then started or enabled.
+        let written = |then: &str, text: &str| {
+            format!(
+                "printf '%s' {} > /etc/systemd/system/.mur-dep_0193ab.service.new \
+                 && mv -f /etc/systemd/system/.mur-dep_0193ab.service.new \
+                 /etc/systemd/system/mur-dep_0193ab.service && systemctl daemon-reload \
+                 && systemctl {then} mur-dep_0193ab.service",
+                shell_quote(text)
+            )
+        };
+        assert_eq!(build_start_command(UNIT, &first), written("start", &first));
+        assert_eq!(
+            build_durable_command(UNIT, &final_unit),
+            written("enable", &final_unit)
+        );
+        // A root login sends it as built; a sudo login wraps it whole, its single quotes escaped.
+        let start = build_start_command(UNIT, &first);
+        assert_eq!(Elevation::None.apply(&start), start);
+        assert_eq!(
+            Elevation::Sudo.apply(&start),
+            format!("sudo -n -H -- sh -c {}", shell_quote(&start))
+        );
+
         let unit = deploy_unit_name("dep_0193ab");
         assert_eq!(unit, "mur-dep_0193ab.service");
         assert!(!unit.starts_with("murmur-"), "{unit}");
         assert_eq!(
+            unit_file_path(&unit),
+            "/etc/systemd/system/mur-dep_0193ab.service"
+        );
+        assert_eq!(
             remote_deploy_dir("dep_abc1234567890abcdef1234567890ab"),
             "/root/mur-7890ab"
+        );
+        assert_eq!(
+            remote_state_dir("dep_abc1234567890abcdef1234567890ab"),
+            "/root/mur-7890ab-state"
         );
     }
 
@@ -3860,8 +4148,8 @@ mod tests {
     fn the_target_checks_are_pinned_and_read_from_their_last_line() {
         assert_eq!(
             build_systemd_probe(),
-            "[ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1 \
-             && command -v systemctl >/dev/null 2>&1 && echo systemd || echo none"
+            "[ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && echo systemd \
+             || echo none"
         );
         assert!(read_systemd_probe("motd\nsystemd\n"));
         assert!(!read_systemd_probe("none\n"));
@@ -3941,6 +4229,11 @@ mod tests {
             "/usr/local/bin/mur run --port 1 --help >/dev/null 2>&1 \
              && echo accepted || echo refused"
         );
+        assert_eq!(
+            build_door_key_probe(REMOTE_MUR, KEY),
+            "/usr/local/bin/mur run --door-key-file /root/mur-abc123-state/door.key --help \
+             >/dev/null 2>&1 && echo accepted || echo refused"
+        );
         assert!(read_mur_run_probe("accepted\n"));
         assert!(read_mur_run_probe("motd\naccepted\n\n"));
         assert!(!read_mur_run_probe("refused\n"));
@@ -3988,12 +4281,21 @@ mod tests {
             let probe = sh(&build_contained_launch_probe(&mur));
             let accepted = read_mur_run_probe(&String::from_utf8_lossy(&probe.stdout));
             assert_eq!(accepted, expect_accepted, "{mur}");
-            let script =
-                build_start_command("/srv/dep", "/srv/dep/murmur.yaml", UNIT, accepted, None);
-            assert_eq!(script.contains("--contained-launch"), accepted, "{script}");
-            let run = script
-                .split_once(" -- /bin/sh -c '")
-                .and_then(|(_, rest)| rest.strip_suffix('\''))
+            let unit = build_first_unit(
+                ID,
+                &CapsuleCommand {
+                    remote_deploy_dir: "/srv/dep",
+                    remote_manifest: "/srv/dep/murmur.yaml",
+                    accepts_contained_launch: accepted,
+                    door_key_file: None,
+                    port: None,
+                },
+            );
+            assert_eq!(unit.contains("--contained-launch"), accepted, "{unit}");
+            let run = unit
+                .lines()
+                .find_map(|line| line.strip_prefix("ExecStart=/bin/sh -c '"))
+                .and_then(|rest| rest.strip_suffix('\''))
                 .map(|run| run.replacen(REMOTE_MUR, &mur, 1))
                 .expect("the unit's ExecStart runs mur under /bin/sh -c");
             let started = sh(&run);
@@ -4107,12 +4409,7 @@ mod tests {
             prefix,
             "[ -f /root/mur-abc123/.env ] && set -a && . /root/mur-abc123/.env && set +a; "
         );
-        let start = build_exec_start(
-            "/root/mur-abc123",
-            "/root/mur-abc123/murmur.yaml",
-            true,
-            None,
-        );
+        let start = build_exec_start(&command(true, None, None));
         let compile = build_precompile_command(
             "/root/mur-abc123",
             &["/root/.murmur/artifacts/local/a/0.1.0/a-0.1.0.mur.zip".to_string()],
@@ -5051,12 +5348,14 @@ mod tests {
             build_place_command(
                 "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
                 "/root/mur-abc123",
+                "/root/mur-abc123-state",
                 "abc123"
             ),
             "set -e; mkdir -p -m 0755 /usr/local/bin; \
              cp /home/ubuntu/.mur-deploy-Ab3dE6gH9j/mur /usr/local/bin/.mur-abc123.new; \
              chmod 0755 /usr/local/bin/.mur-abc123.new; \
              mv -f /usr/local/bin/.mur-abc123.new /usr/local/bin/mur; mkdir -p /root/mur-abc123; \
+             mkdir -p -m 0700 /root/mur-abc123-state; chmod 0700 /root/mur-abc123-state; \
              cp -R /home/ubuntu/.mur-deploy-Ab3dE6gH9j/deploy/. /root/mur-abc123/; \
              if [ -f /root/mur-abc123/.env ]; then chmod 0600 /root/mur-abc123/.env; fi; \
              if [ -d /home/ubuntu/.mur-deploy-Ab3dE6gH9j/artifacts ]; then \
@@ -5537,7 +5836,6 @@ mod tests {
     fn door_lines_warn_about_a_published_public_door() {
         let lines = door_lines(
             &door_manifest(""),
-            &serde_json::json!({"url": "localhost:41873"}),
             "http://203.0.113.9:41873",
             "root",
             "203.0.113.9",
@@ -5558,68 +5856,36 @@ mod tests {
         );
     }
 
+    /// The line names no session: `mur token` reads the newest live session, which every restart
+    /// of the capsule replaces with one minting the same tokens.
     #[test]
     fn door_lines_name_the_command_that_reads_a_token_on_the_target() {
         let manifest = door_manifest(
             "network:\n  authentication:\n    scheme: bearer\n    credentials:\n      \
              watcher: {scopes: [GetTask]}\n      auditor: {scopes: [GetTask]}\n",
         );
-        // A remote `mur` that still printed tokens is never echoed.
-        let start_info = serde_json::json!({
-            "url": "localhost:41873",
-            "session_id": "ses_0199c4e2f1b7712a9d3e4f5061728394",
-            "auth": "bearer",
-            "tokens": {"watcher": "mdt1.w.w", "operator": "mdt1.o.o"},
-        });
-        let lines = door_lines(
-            &manifest,
-            &start_info,
-            "http://203.0.113.9:41873",
-            "root",
-            "203.0.113.9",
-            Elevation::None,
-        );
+        let lines = |user: &str, elevation: Elevation| {
+            door_lines(
+                &manifest,
+                "http://203.0.113.9:41873",
+                user,
+                "203.0.113.9",
+                elevation,
+            )
+        };
         assert_eq!(
-            lines,
+            lines("root", Elevation::None),
             vec![DoorLine::TokenHint(
                 "door: bearer — read a token on the target: ssh root@203.0.113.9 \
-                 /usr/local/bin/mur token ses_0199c4e2f1b7712a9d3e4f5061728394"
+                 /usr/local/bin/mur token"
                     .to_string()
             )]
         );
-        assert!(!format!("{lines:?}").contains("mdt1."), "{lines:?}");
         // The token lives under root's `HOME`, so a sudo login reads it through `sudo -H`.
         assert_eq!(
-            door_lines(
-                &manifest,
-                &start_info,
-                "http://203.0.113.9:41873",
-                "ubuntu",
-                "203.0.113.9",
-                Elevation::Sudo,
-            ),
+            lines("ubuntu", Elevation::Sudo),
             vec![DoorLine::TokenHint(
                 "door: bearer — read a token on the target: ssh ubuntu@203.0.113.9 sudo -H \
-                 /usr/local/bin/mur token ses_0199c4e2f1b7712a9d3e4f5061728394"
-                    .to_string()
-            )]
-        );
-    }
-
-    #[test]
-    fn door_lines_name_no_session_when_the_readiness_line_carries_none() {
-        let manifest = door_manifest("network:\n  authentication:\n    scheme: bearer\n");
-        assert_eq!(
-            door_lines(
-                &manifest,
-                &serde_json::json!({"url": "localhost:41873"}),
-                "http://203.0.113.9:41873",
-                "ubuntu",
-                "203.0.113.9",
-                Elevation::None,
-            ),
-            vec![DoorLine::TokenHint(
-                "door: bearer — read a token on the target: ssh ubuntu@203.0.113.9 \
                  /usr/local/bin/mur token"
                     .to_string()
             )]
@@ -5628,13 +5894,7 @@ mod tests {
 
     #[test]
     fn the_start_script_never_asks_for_the_tokens() {
-        let script = build_start_command(
-            "/opt/murmur/dep_x",
-            "/opt/murmur/dep_x/murmur.yaml",
-            UNIT,
-            true,
-            None,
-        );
+        let script = start(true);
         assert!(script.contains(" --json "), "{script}");
         assert!(
             !script.contains(capsule_runtime::READINESS_TOKENS_FLAG),

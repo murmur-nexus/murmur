@@ -322,6 +322,7 @@ fn launch(exports: Option<&str>, responses: usize) -> Capsule {
             exports: runtime_manifest.exports.clone(),
             control: None,
             door_authentication: None,
+            door_key_file: None,
             spawn_grant: None,
             machine_tokens_per_day: None,
             formation_id: None,

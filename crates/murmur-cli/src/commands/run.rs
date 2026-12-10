@@ -151,6 +151,7 @@ pub(crate) fn run_run(
     verbose: bool,
     bind_addr: &str,
     port_arg: Option<u16>,
+    door_key_file_arg: Option<&Path>,
     no_env_file: bool,
     containment_arg: Option<&str>,
     stance_flags: crate::stance::StanceFlags,
@@ -1058,6 +1059,7 @@ pub(crate) fn run_run(
             .network
             .as_ref()
             .and_then(|network| network.authentication.clone()),
+        door_key_file: door_key_file_arg.map(absolutise),
         spawn_grant,
         machine_tokens_per_day,
         formation_id,

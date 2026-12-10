@@ -7,7 +7,9 @@
 //! Two authorities mint tokens in this shape: the peer file handles in [`crate::peer_handoff`],
 //! and the spawn credentials and approvals `mur-roost` issues. The parts that must not vary live
 //! here — the constant-time comparison, the unambiguous MAC input, and a key that never leaves the
-//! process it was generated in.
+//! process it was generated in. The one exception is the door key of a session started with
+//! `mur run --door-key-file`, which [`MintKey::load_or_create`] reads from that file, and which
+//! that file is the only place it is written.
 //!
 //! **A token is bound to its family by two values a caller cannot influence**: the version tag,
 //! compared before the MAC, and the MAC domain, mixed into the MAC. Distinct pairs mean a token of
@@ -47,11 +49,23 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// The 32-byte HMAC key one authority mints and verifies with.
 ///
-/// Never written to disk, never placed in an environment variable, and never copied out of this
-/// type: a key that reaches durable storage outlives the process whose lifetime is the only
-/// revocation mechanism there is. Dropping it makes every outstanding token unverifiable at once
-/// — revoke-all with no revocation list.
+/// Never placed in an environment variable and never copied out of this type. A generated key is
+/// never written to disk: a key that reaches durable storage outlives the process whose lifetime
+/// is the only revocation mechanism there is. Dropping it makes every outstanding token
+/// unverifiable at once — revoke-all with no revocation list.
+///
+/// The door key of a session started with `mur run --door-key-file` is the exception:
+/// [`Self::load_or_create`] reads it from that root-only file, creating it on the first launch,
+/// so the door tokens outlive a restart of the session. Revoking them means removing the file.
 pub struct MintKey([u8; 32]);
+
+/// Why [`MintKey::load_or_create`] did not produce a key from its file: what is wrong, and what a
+/// person does about it. Neither carries key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyFileRefusal {
+    pub reason: String,
+    pub fix: String,
+}
 
 impl MintKey {
     /// 32 bytes from the operating system's CSPRNG.
@@ -60,6 +74,121 @@ impl MintKey {
         getrandom::fill(&mut bytes)
             .map_err(|error| format!("failed to generate a mint key: {error}"))?;
         Ok(Self(bytes))
+    }
+
+    /// The key held in the file at `path`, created there first when nothing is at `path`.
+    ///
+    /// - Nothing at `path`: the file is created with `O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`,
+    ///   holding 32 bytes from the operating system's CSPRNG, synced, and that key is returned.
+    ///   Its parent directory is not created. A write that fails removes the file again.
+    /// - A file at `path`: it is opened with `O_NOFOLLOW` and must be a regular file of exactly 32
+    ///   bytes, owned by this process's effective uid, with no group or other permission bit; its
+    ///   bytes are the key.
+    ///
+    /// Anything else is a [`KeyFileRefusal`]. The bytes are held only in the returned key: the
+    /// read buffer is zeroized.
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self, KeyFileRefusal> {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let remove_fix = format!(
+            "remove {} to mint a new key on the next launch, which changes every door token",
+            path.display()
+        );
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path);
+        match created {
+            Ok(mut file) => {
+                let key = Self::generate().map_err(|reason| KeyFileRefusal {
+                    reason,
+                    fix: "retry the launch".to_string(),
+                })?;
+                if let Err(error) = file.write_all(&key.0).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(KeyFileRefusal {
+                        reason: format!("could not write a new key: {error}"),
+                        fix: format!(
+                            "make {} writable by this user and retry",
+                            path.parent().unwrap_or(path).display()
+                        ),
+                    });
+                }
+                return Ok(key);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(KeyFileRefusal {
+                    reason: format!("could not create it: {error}"),
+                    fix: format!(
+                        "create the directory {} for this user, or name another path",
+                        path.parent().unwrap_or(path).display()
+                    ),
+                })
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| KeyFileRefusal {
+                reason: if error.raw_os_error() == Some(libc::ELOOP) {
+                    "it is a symbolic link".to_string()
+                } else {
+                    format!("could not open it: {error}")
+                },
+                fix: remove_fix.clone(),
+            })?;
+        let metadata = file.metadata().map_err(|error| KeyFileRefusal {
+            reason: format!("could not read its metadata: {error}"),
+            fix: remove_fix.clone(),
+        })?;
+        if !metadata.is_file() {
+            return Err(KeyFileRefusal {
+                reason: "it is not a regular file".to_string(),
+                fix: remove_fix,
+            });
+        }
+        let euid = rustix::process::geteuid().as_raw();
+        if metadata.uid() != euid {
+            return Err(KeyFileRefusal {
+                reason: format!("it is owned by uid {}, not by uid {euid}", metadata.uid()),
+                fix: format!("chown {euid} {}, or {remove_fix}", path.display()),
+            });
+        }
+        let mode = metadata.mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            return Err(KeyFileRefusal {
+                reason: format!("its mode {mode:04o} gives group or others access"),
+                fix: format!("chmod 600 {}", path.display()),
+            });
+        }
+        if metadata.len() != 32 {
+            return Err(KeyFileRefusal {
+                reason: format!("it holds {} bytes, not 32", metadata.len()),
+                fix: remove_fix,
+            });
+        }
+        let mut key = Self([0u8; 32]);
+        let mut extra = [0u8; 1];
+        let read = file
+            .read_exact(&mut key.0)
+            .and_then(|()| file.read(&mut extra));
+        match read {
+            Ok(0) => Ok(key),
+            Ok(_) => Err(KeyFileRefusal {
+                reason: "it grew past 32 bytes while it was read".to_string(),
+                fix: remove_fix,
+            }),
+            Err(error) => Err(KeyFileRefusal {
+                reason: format!("could not read it: {error}"),
+                fix: remove_fix,
+            }),
+        }
     }
 
     /// Builds a fresh MAC context. Private: the key bytes never leave this module.

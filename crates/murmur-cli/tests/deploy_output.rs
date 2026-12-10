@@ -47,16 +47,30 @@ fn record_ids(deployer: &Deployer) -> Vec<String> {
         .collect()
 }
 
-/// The commands the target was sent whose text holds `needle`.
+/// The commands the target was sent whose text holds `needle`, leaving out the one that writes the
+/// durable unit file, whose `ExecStartPre=` repeats the exposure.
 fn commands_with(target: &LoopbackTarget, needle: &str) -> Vec<String> {
     target
         .commands()
         .into_iter()
-        .filter(|command| command.contains(needle))
+        .filter(|command| command.contains(needle) && !command.contains("systemctl enable "))
         .collect()
 }
 
-/// The start command's `mur run`, one per deploy.
+/// The commands that write a unit file naming the capsule's `mur run` and then `systemctl
+/// <verb>` it: `start` for the first unit file, one per deploy; `enable` for the final one, one
+/// per deploy that passed every check.
+fn unit_writes(target: &LoopbackTarget, verb: &str) -> Vec<String> {
+    target
+        .commands()
+        .into_iter()
+        .filter(|command| {
+            command.contains(START) && command.contains(&format!("systemctl {verb} mur-"))
+        })
+        .collect()
+}
+
+/// The unit file's `mur run`.
 const START: &str = "/usr/local/bin/mur run --manifest ";
 /// The exposure script, one per deploy whose capsule came up.
 const EXPOSURE: &str = "net.ipv4.conf.all.route_localnet=1";
@@ -112,7 +126,7 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
             deployed.stdout
         );
     }
-    let starts = commands_with(&target, START);
+    let starts = unit_writes(&target, "start");
     assert_eq!(starts.len(), 1, "{starts:#?}");
     assert!(
         starts[0].contains(&format!(" --port {port}'")),
@@ -175,9 +189,17 @@ fn a_chosen_port_is_published_and_every_output_mode_says_where() {
     assert_ne!(json_port, u64::from(port), "{line}");
     assert_eq!(object["url"], format!("http://127.0.0.1:{json_port}"));
     assert_eq!(object["url"], deployer.last_url().as_str());
-    let starts = commands_with(&target, START);
+    let starts = unit_writes(&target, "start");
     assert_eq!(starts.len(), 3, "{starts:#?}");
     assert!(!starts[2].contains("--port"), "{}", starts[2]);
+    // The OS assigned this capsule's port: the final unit pins it for every later start.
+    let enables = unit_writes(&target, "enable");
+    assert_eq!(enables.len(), 2, "{enables:#?}");
+    assert!(
+        enables[1].contains(&format!(" --port {json_port}'")),
+        "{}",
+        enables[1]
+    );
 
     // ── stdout a terminal: the box ───────────────────────────────────────────
     let Some(script) = capsule_runtime::find_on_path("script") else {
@@ -320,6 +342,25 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// A target `mur` that, like a clap without the flag, refuses `run <flag> … --help`, and forwards
+/// everything else to the real `mur`.
+fn mur_refusing(dir: &Path, flag: &str) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    write_script(
+        dir,
+        "mur",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = run ] && [ \"$2\" = {flag} ]; then\n  \
+             echo \"error: unexpected argument '{flag}' found\" >&2\n  exit 2\nfi\n\
+             exec '{}' \"$@\"\n",
+            real_mur().display()
+        ),
+    )
+}
+
+/// A target `mur` without `mur run --port` refuses a deploy given `--port` before anything starts.
+/// A deploy that needs `--port` or `--door-key-file` only to keep the port or the tokens across a
+/// restart still deploys, with one `W-DEPLOY-005` per missing flag, and leaves the flag out.
 #[test]
 fn a_target_mur_without_run_port_is_refused_before_the_start() {
     const NAME: &str = "a_target_mur_without_run_port_is_refused_before_the_start";
@@ -328,17 +369,7 @@ fn a_target_mur_without_run_port_is_refused_before_the_start() {
     }
     let deployer = Deployer::with_manifest_lines(STAYS_UP);
     let scripts = TempDir::new().unwrap();
-    // Refuses `run --port … --help` as a clap without the flag does; forwards everything else.
-    let old_mur = write_script(
-        scripts.path(),
-        "mur",
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = run ] && [ \"$2\" = --port ]; then\n  \
-             echo \"error: unexpected argument '--port' found\" >&2\n  exit 2\nfi\n\
-             exec '{}' \"$@\"\n",
-            real_mur().display()
-        ),
-    );
+    let old_mur = mur_refusing(&scripts.path().join("no-port"), "--port");
 
     let target = LoopbackTarget::new();
     let output = deployer
@@ -353,21 +384,42 @@ fn a_target_mur_without_run_port_is_refused_before_the_start() {
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("E-DEPLOY-011"), "{stderr}");
     assert!(output.stdout.is_empty());
-    assert!(
-        target.systemd_runs().is_empty(),
-        "{:?}",
-        target.systemd_runs()
-    );
+    assert!(target.units().is_empty(), "{:?}", target.units());
     assert!(deployer.records().is_empty());
     let left = target.leftover_secrets();
     assert!(left.is_empty(), "left on the target: {left:?}\n{stderr}");
 
+    // The OS assigns the port: it cannot be pinned, so a restart may move it.
     let target = LoopbackTarget::new();
-    deployer.deploy(&target, &old_mur, &["--no-precompile"], None);
+    let deployed = deployer.deploy(&target, &old_mur, &["--no-precompile"], None);
     assert_eq!(deployer.records().len(), 1);
-    assert!(
-        commands_with(&target, "run --port 1 --help").is_empty(),
-        "the port probe was sent for a deploy without --port"
+    let warnings = deployed.warnings("W-DEPLOY-005");
+    assert_eq!(warnings.len(), 1, "{}", deployed.stderr);
+    assert!(warnings[0].contains("--port"), "{}", warnings[0]);
+    let enables = unit_writes(&target, "enable");
+    assert_eq!(enables.len(), 1, "{enables:#?}");
+    assert!(!enables[0].contains("--port"), "{}", enables[0]);
+    target.stop_capsules();
+
+    // An authenticated capsule whose target `mur` cannot keep its door key.
+    let authenticated = Deployer::with_manifest_lines(&format!(
+        "{STAYS_UP}network:\n  authentication:\n    scheme: bearer\n"
+    ));
+    let no_key_file = mur_refusing(&scripts.path().join("no-key-file"), "--door-key-file");
+    let target = LoopbackTarget::new();
+    let deployed = authenticated.deploy(&target, &no_key_file, &["--no-precompile"], None);
+    assert_eq!(authenticated.records().len(), 1);
+    let warnings = deployed.warnings("W-DEPLOY-005");
+    assert_eq!(warnings.len(), 1, "{}", deployed.stderr);
+    assert!(warnings[0].contains("--door-key-file"), "{}", warnings[0]);
+    let unit = format!(
+        "mur-{}.service",
+        authenticated.records()[0]["deployment_id"]
+            .as_str()
+            .unwrap()
     );
+    let exec_start = target.unit_property(&unit, "ExecStart");
+    assert!(exec_start.contains("mur run --manifest"), "{exec_start}");
+    assert!(!exec_start.contains("--door-key-file"), "{exec_start}");
     target.stop_capsules();
 }

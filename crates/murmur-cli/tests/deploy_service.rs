@@ -1,10 +1,14 @@
-//! `mur deploy run` starts the capsule as a transient systemd system service of its own,
-//! `mur-<deployment id>.service`, and reports success only once the capsule printed its startup
-//! line, stayed up through the settle time and answered on its door. A capsule that is not up
-//! fails the deploy with its own reason, and nothing is left running or recorded.
+//! `mur deploy run` runs the capsule as a systemd system service of its own,
+//! `mur-<deployment id>.service`, from a unit file it enables for boot, and reports success only
+//! once the capsule printed its startup line, stayed up through the settle time and answered on
+//! its door. A capsule that is not up fails the deploy with its own reason, and nothing is left
+//! running, recorded or installed. A deployed capsule that crashes comes back with the same door
+//! tokens, one that keeps crashing stops being restarted, one that ends on purpose stays ended,
+//! and `mur destroy` removes it for good.
 //!
 //! Every deploy here goes to a [`LoopbackTarget`], whose system manager is this user's systemd
-//! user manager behind the target's `systemd-run` and `systemctl` stand-ins.
+//! user manager behind the target's `systemctl` stand-in; its reboot is
+//! [`LoopbackTarget::simulate_reboot`].
 #![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
@@ -96,10 +100,15 @@ fn a_deployed_capsule_runs_in_its_own_service_and_stops_with_it() {
     let deployment_id = records[0]["deployment_id"].as_str().unwrap().to_string();
     let unit = format!("mur-{deployment_id}.service");
 
-    let runs = target.systemd_runs();
-    assert_eq!(runs.len(), 1, "{runs:#?}");
-    assert!(runs[0].contains(&format!("--unit={unit}")), "{runs:#?}");
-    assert!(runs[0].contains(&"Delegate=yes".to_string()), "{runs:#?}");
+    assert_eq!(target.units(), std::slice::from_ref(&unit));
+    assert!(
+        target.systemd_runs().is_empty(),
+        "{:?}",
+        target.systemd_runs()
+    );
+    assert_eq!(target.unit_property(&unit, "Delegate"), "yes");
+    assert_eq!(target.unit_property(&unit, "Restart"), "on-failure");
+    assert_eq!(target.unit_enabled_state(&unit), "enabled-runtime");
     for command in target.commands() {
         for word in ["nohup", "--user", "--scope"] {
             assert!(!command.contains(word), "{word} in {command}");
@@ -178,7 +187,7 @@ fn target_mur(dir: &Path, body: &str) -> PathBuf {
 }
 
 /// A [`target_mur`] body that fails before its startup line. It lives for a second first:
-/// `systemd-run` fails when the process is gone before the start is reported.
+/// `systemctl start` fails when the process is gone before the start is reported.
 const EXITS_BEFORE_STARTUP_LINE: &str =
     "  echo 'sentinel: the capsule could not start' >&2\n  sleep 1\n  exit 3";
 
@@ -214,8 +223,8 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         code: &'a str,
         capsule_line: &'a str,
         within: Option<Duration>,
-        /// The start command exits 1 once the capsule has written its line, as `systemd-run` does
-        /// for a capsule that ends before it reports.
+        /// The start command exits 1 once the capsule has written its line, as `systemctl start`
+        /// does for a capsule that ends before it reports.
         start_fails: bool,
     }
     let rows = [
@@ -274,7 +283,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
                 wrapper.path(),
                 "ssh",
                 &format!(
-                    "#!/bin/sh\ncase \"$*\" in\n  *'systemd-run --unit='*)\n    \
+                    "#!/bin/sh\ncase \"$*\" in\n  *'systemctl start mur-'*)\n    \
                      '{shim}' \"$@\"\n    \
                      until grep -q sentinel '{root}'/mur-*/capsule.stderr 2>/dev/null; do \
                      sleep 0.05; done\n    exit 1 ;;\nesac\nexec '{shim}' \"$@\"\n",
@@ -325,6 +334,14 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             left.is_empty(),
             "{row}: left on the target: {left:?}\n{stderr}"
         );
+        // No unit file is left for a boot to start.
+        assert!(
+            !target.unit_file(&units[0]).exists(),
+            "{row}: {} was left",
+            target.unit_file(&units[0]).display()
+        );
+        let enabled = target.unit_enabled_state(&units[0]);
+        assert!(!enabled.starts_with("enabled"), "{row}: {enabled}");
         target.await_no_processes(Duration::from_secs(10));
     }
 }
@@ -448,8 +465,8 @@ fn a_deploy_succeeds_only_when_its_reach_check_answers() {
     }
 }
 
-/// The cleanup's `ssh` is refused, so the failed deploy cannot remove its directory: the error
-/// still carries the capsule's own line, and names the directory it left on the host.
+/// The cleanup's `ssh` is refused, so the failed deploy cannot remove its directories: the error
+/// still carries the capsule's own line, and names what it left on the host.
 #[test]
 fn a_failed_deploy_that_cannot_clean_up_names_what_it_left() {
     const NAME: &str = "a_failed_deploy_that_cannot_clean_up_names_what_it_left";
@@ -483,29 +500,22 @@ fn a_failed_deploy_that_cannot_clean_up_names_what_it_left() {
         stderr.contains("sentinel: the capsule could not start"),
         "{stderr}"
     );
-    let left: Vec<String> = fs::read_dir(target.root())
+    let mut left: Vec<String> = fs::read_dir(target.root())
         .unwrap()
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with("mur-"))
         .collect();
-    assert_eq!(left.len(), 1, "{left:?}");
-    // Named with the command that removes it, which only a reported cleanup prints.
-    let remove = format!("rm -rf /root/{}", left[0]);
+    left.sort();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(left[1], format!("{}-state", left[0]), "{left:?}");
+    // Named with the command that removes them, which only a reported cleanup prints.
+    let remove = format!("rm -rf /root/{} /root/{}", left[0], left[1]);
     assert!(stderr.contains(&remove), "{stderr}");
     assert!(deployer.records().is_empty(), "{:?}", deployer.records());
     let units = target.units();
     assert_eq!(units.len(), 1, "{units:?}");
     assert!(!target.unit_active(&units[0]), "{} is active", units[0]);
-}
-
-/// Waits, up to `bound`, for `done` to answer true.
-fn wait_until(what: &str, bound: Duration, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + bound;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// Ctrl-C once the `.env` is on the host, in both places it can land: while the install command
@@ -572,7 +582,7 @@ fn an_interrupted_deploy_removes_what_it_put_on_the_host() {
         });
         let group = child.id() as i32;
 
-        wait_until(row, Duration::from_secs(300), || {
+        wait_until(Duration::from_secs(300), row, || {
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "{row}: the deploy ended before it was interrupted"
@@ -604,7 +614,7 @@ fn an_interrupted_deploy_removes_what_it_put_on_the_host() {
 
         let mut status = None;
         let exits = format!("{row}: the interrupted deploy exits");
-        wait_until(&exits, Duration::from_secs(60), || {
+        wait_until(Duration::from_secs(60), &exits, || {
             status = child.try_wait().unwrap();
             status.is_some()
         });
@@ -667,4 +677,360 @@ fn a_target_without_systemd_is_refused_before_anything_is_uploaded() {
         "the target ran more than the SSH and privilege checks before the probe: {commands:#?}"
     );
     assert!(deployer.records().is_empty());
+}
+
+/// A bearer door with one declared credential besides the operator.
+const AUTHENTICATED: &str =
+    "network:\n  authentication:\n    scheme: bearer\n    credentials:\n      \
+                             watcher: {scopes: [GetTask]}\n";
+
+/// Waits, up to `bound`, until `ready` holds; fails the test naming `what` otherwise.
+fn wait_until(bound: Duration, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what} within {bound:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The status code the door at `address` answers a `SendMessage` with, presenting `token` when
+/// there is one; `None` when nothing answers.
+fn door_status(address: &str, token: Option<&str>) -> Option<u16> {
+    use std::io::{Read, Write};
+    let mut stream = TcpStream::connect(address).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"tsk_none"}}"#;
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "POST / HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+         A2A-Version: 1.0\r\n{authorization}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head).ok()?;
+    std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
+}
+
+/// The `ssh <login> <command>` the deploy's `door:` line names, split into login and command.
+fn door_command(stdout: &str) -> (String, String) {
+    let hint = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("door: bearer — read a token on the target: ssh "))
+        .unwrap_or_else(|| panic!("no door line in {stdout}"));
+    let (login, command) = hint.split_once(' ').unwrap();
+    (login.to_string(), command.to_string())
+}
+
+/// Every regular file at or below `dir`, skipping symbolic links.
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => stack.push(entry.path()),
+                Ok(kind) if kind.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
+/// The files at or below `dir` whose bytes hold `needle`. Files over 32 MiB (the `mur` binary,
+/// compiled forms) are skipped: neither a token nor a key is ever written into one.
+fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    files_below(dir)
+        .into_iter()
+        .filter(|path| fs::metadata(path).is_ok_and(|m| m.len() <= 32 << 20))
+        .filter(|path| {
+            fs::read(path).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+        })
+        .collect()
+}
+
+fn sigkill(pid: u32) {
+    // SAFETY: `kill` takes no pointers; a pid that has exited meanwhile is ESRCH.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+}
+
+/// `mur <args>` on the deploying machine of `deployer`, reaching `target`.
+fn mur_on(deployer: &Deployer, target: &LoopbackTarget, args: &[&str]) -> std::process::Output {
+    assert_cmd::Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", deployer.home.path())
+        .env("PATH", target.path_env())
+        .args(args)
+        .timeout(Duration::from_secs(120))
+        .output()
+        .unwrap()
+}
+
+/// S1, S2, S5, S6: a killed capsule is started again 2 s later and its door takes the token read
+/// at deploy time; after a reboot it is back on the same port, forwarded again, with the same
+/// token; the key lives in the root-only state directory and the token nowhere but the running
+/// record; `mur destroy` removes the unit file and both directories, so a reboot brings nothing
+/// back.
+#[test]
+fn a_deployed_capsule_comes_back_with_its_token_until_it_is_destroyed() {
+    const NAME: &str = "a_deployed_capsule_comes_back_with_its_token_until_it_is_destroyed";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::with_manifest_lines(&format!("{STAYS_UP}{AUTHENTICATED}"));
+    let target = LoopbackTarget::new();
+    let deployed = deployer.deploy(&target, &real_mur(), &[], None);
+    let id = deployer.records()[0]["deployment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unit = format!("mur-{id}.service");
+    let short = &id[id.len() - 6..];
+    let dir = target.root().join(format!("mur-{short}"));
+    let state = target.root().join(format!("mur-{short}-state"));
+    let address = deployed.url.trim_start_matches("http://").to_string();
+    let port: u16 = address.rsplit(':').next().unwrap().parse().unwrap();
+
+    let (login, read_token) = door_command(&deployed.stdout);
+    assert!(!read_token.contains("ses_"), "{read_token}");
+    let token_of = |credential: &str| {
+        let output = target.ssh_as(&login, &format!("{read_token} --credential {credential}"));
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let token = token_of("operator");
+    let watcher = token_of("watcher");
+    assert!(token.starts_with("mdt1.") && watcher.starts_with("mdt1."));
+
+    // ── S5: the key, root-only, outside the work folder ───────────────────────
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&state), 0o700);
+    let key_file = state.join("door.key");
+    let key = fs::read(&key_file).unwrap();
+    assert_eq!(key.len(), 32);
+    assert_eq!(mode(&key_file), 0o600);
+    // SAFETY: `getuid` takes no arguments and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&fs::metadata(&key_file).unwrap()),
+        uid
+    );
+    assert!(files_holding(&dir, &key).is_empty());
+
+    // ── S1: SIGKILL, and the capsule is back with the same tokens ─────────────
+    let killed = target.main_pid(&unit);
+    assert!(killed > 0, "{unit} is not running");
+    sigkill(killed);
+    wait_until(
+        Duration::from_secs(60),
+        "a new main process and an answering door",
+        || {
+            let pid = target.main_pid(&unit);
+            pid > 0 && pid != killed && door_status(&address, None).is_some()
+        },
+    );
+    assert_eq!(target.unit_property(&unit, "NRestarts"), "1");
+    let seen = deployer.arrivals().len();
+    deployer.serve_one_task_with_token(&deployed.url, seen, Some(&token));
+    assert_eq!(token_of("operator"), token);
+    assert_eq!(token_of("watcher"), watcher);
+    assert_eq!(door_status(&address, None), Some(401));
+
+    // ── S2: a reboot brings it back on its port, forwarded again ──────────────
+    let before_reboot = target.main_pid(&unit);
+    target.simulate_reboot();
+    assert!(
+        target.unit_active(&unit),
+        "{unit} did not come back at boot"
+    );
+    assert_ne!(target.main_pid(&unit), before_reboot);
+    let dnat =
+        format!("nat PREROUTING -p tcp --dport {port} -j DNAT --to-destination 127.0.0.1:{port}");
+    assert_eq!(target.iptables_rules(), [dnat]);
+    wait_until(
+        Duration::from_secs(60),
+        "the door answering after the reboot",
+        || door_status(&address, None).is_some(),
+    );
+    deployer.serve_one_task_with_token(&deployed.url, seen + 1, Some(&token));
+    assert_eq!(token_of("operator"), token);
+
+    // ── S5: the token is in the running records only, the key in its file only ─
+    let token_bytes = token.as_bytes();
+    let running = target.root().join(".murmur/running");
+    let holding = files_holding(target.path(), token_bytes);
+    assert!(!holding.is_empty());
+    for path in &holding {
+        assert!(
+            path.starts_with(&running),
+            "the token is in {}",
+            path.display()
+        );
+    }
+    assert!(files_holding(deployer.home.path(), token_bytes).is_empty());
+    for command in target.commands() {
+        assert!(!command.contains(&token), "the token was sent: {command}");
+    }
+    let unit_text = fs::read_to_string(target.unit_file(&unit)).unwrap();
+    assert!(!unit_text.contains(&token));
+    for property in ["ExecStart", "ExecStartPre", "Environment"] {
+        assert!(
+            !target.unit_property(&unit, property).contains(&token),
+            "{property}"
+        );
+    }
+    let mut key_holders = files_holding(target.path(), &key);
+    key_holders.extend(files_holding(deployer.home.path(), &key));
+    assert_eq!(key_holders, std::slice::from_ref(&key_file));
+
+    // ── S6: destroy, then a reboot brings nothing back ────────────────────────
+    let out = mur_on(&deployer, &target, &["destroy", &id]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains(&format!("stopped {unit}")), "{stdout}");
+    assert!(stdout.contains(&format!("mur-{short}-state")), "{stdout}");
+    assert!(!target.unit_file(&unit).exists());
+    let enabled = target.unit_enabled_state(&unit);
+    assert!(!enabled.starts_with("enabled"), "{enabled}");
+    assert!(!dir.exists() && !state.exists());
+    target.simulate_reboot();
+    target.await_no_processes(Duration::from_secs(30));
+    assert!(
+        TcpStream::connect(&address).is_err(),
+        "{address} answers after destroy"
+    );
+}
+
+/// S3: a capsule whose lifecycle ends it after one task exits 0 on its own: it is not restarted,
+/// its state directory remembers the end, and a reboot does not start it.
+#[test]
+fn a_deployed_capsule_that_ends_on_its_own_stays_ended() {
+    const NAME: &str = "a_deployed_capsule_that_ends_on_its_own_stays_ended";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::with_manifest_lines(&format!(
+        "lifecycle:\n  task_acceptance: single\n  after_task: exit\n{AUTHENTICATED}"
+    ));
+    let target = LoopbackTarget::new();
+    // An idle window far past the deploy's checks: the task, not the window, ends the capsule.
+    let deployed = deployer.deploy(
+        &target,
+        &real_mur(),
+        &["--allow-exit", "--env", "MURMUR_A2A_TIMEOUT_SECS=900"],
+        None,
+    );
+    let id = deployer.records()[0]["deployment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unit = format!("mur-{id}.service");
+    let state = target
+        .root()
+        .join(format!("mur-{}-state", &id[id.len() - 6..]));
+    let (login, read_token) = door_command(&deployed.stdout);
+    let token = target.ssh_as(&login, &read_token);
+    assert!(token.status.success(), "{token:?}");
+    let token = String::from_utf8(token.stdout).unwrap().trim().to_string();
+
+    deployer.serve_one_task_with_token(&deployed.url, 0, Some(&token));
+    wait_until(
+        Duration::from_secs(120),
+        "the capsule ending after its task",
+        || target.unit_property(&unit, "ActiveState") == "inactive",
+    );
+    assert_eq!(target.unit_property(&unit, "NRestarts"), "0");
+    assert!(state.join("ended").exists());
+    assert!(!state.join("stop-requested").exists());
+
+    target.simulate_reboot();
+    assert!(!target.unit_active(&unit));
+    assert_eq!(target.unit_property(&unit, "ActiveState"), "inactive");
+    assert_eq!(target.unit_property(&unit, "ConditionResult"), "no");
+    assert_eq!(target.unit_status_code(&unit), 3);
+    let address = deployed.url.trim_start_matches("http://");
+    assert!(TcpStream::connect(address).is_err(), "{address} answers");
+}
+
+/// S4: a capsule that crashes at every start is restarted at most five times in five minutes,
+/// then stays `failed`: `systemctl status` still shows it and `mur deploy ls` lists it as not
+/// answering.
+#[test]
+fn a_deployed_capsule_that_keeps_crashing_stops_being_restarted() {
+    const NAME: &str = "a_deployed_capsule_that_keeps_crashing_stops_being_restarted";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::with_manifest_lines(STAYS_UP);
+    let scripts = TempDir::new().unwrap();
+    let trigger = scripts.path().join("crash");
+    let runs = scripts.path().join("runs");
+    let mur = target_mur(
+        scripts.path(),
+        &format!(
+            "  echo run >> '{}'\n  if [ -e '{}' ]; then exit 3; fi",
+            runs.display(),
+            trigger.display()
+        ),
+    );
+    let target = LoopbackTarget::new();
+    deployer.deploy(&target, &mur, &["--no-precompile"], None);
+    let id = deployer.records()[0]["deployment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unit = format!("mur-{id}.service");
+
+    fs::write(&trigger, "").unwrap();
+    let pid = target.main_pid(&unit);
+    assert!(pid > 0);
+    sigkill(pid);
+    wait_until(
+        Duration::from_secs(120),
+        "the unit failing for good",
+        || target.unit_property(&unit, "ActiveState") == "failed",
+    );
+    // The deploy's own start came before the durable unit file's `daemon-reload`, which sets
+    // the start counter back, so only the restarts after the kill count towards the limit.
+    let starts = fs::read_to_string(&runs).unwrap().lines().count();
+    let restarted = starts - 1;
+    assert!(
+        (4..=5).contains(&restarted),
+        "{restarted} restarts within the start limit window"
+    );
+    // systemd 255 also counts the restart the start limit refused.
+    let restarts: usize = target.unit_property(&unit, "NRestarts").parse().unwrap();
+    assert!(
+        (restarted..=restarted + 1).contains(&restarts),
+        "NRestarts {restarts} after {restarted} restarts"
+    );
+    // Which result a start-limit stop leaves depends on the systemd version: 255 keeps the last
+    // run's `exit-code`.
+    let result = target.unit_property(&unit, "Result");
+    assert!(
+        result == "start-limit-hit" || result == "exit-code",
+        "Result {result}"
+    );
+    assert_eq!(target.unit_property(&unit, "LoadState"), "loaded");
+    assert_eq!(target.unit_status_code(&unit), 3);
+
+    let ls = mur_on(&deployer, &target, &["deploy", "ls"]);
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    let row = ls_out
+        .lines()
+        .find(|line| line.contains(&id))
+        .unwrap_or_else(|| panic!("no row for {id} in {ls_out}"));
+    assert!(row.contains("not answering"), "{ls_out}");
 }

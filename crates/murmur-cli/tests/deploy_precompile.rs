@@ -102,8 +102,9 @@ fn assert_forms_of_tool_and_driver(target: &LoopbackTarget, listing: &str) {
 }
 
 /// `commands` with the target's own path `t` (in the staging directory it printed), the deploy's
-/// `/root/mur-<6 hex>`, its unit's `mur-dep_<32 hex>`, its staging directory's
-/// `.mur-deploy-<10 random>` and the capsule port of `url` replaced by placeholders.
+/// `/root/mur-<6 hex>`, its unit's `mur-dep_<32 hex>`, the unit file's `Description=` id, its
+/// staging directory's `.mur-deploy-<10 random>` and the capsule port of `url` replaced by
+/// placeholders.
 fn normalised(commands: &[String], url: &str, t: &Path) -> Vec<String> {
     let t = t.display().to_string();
     let port = url.rsplit(':').next().unwrap();
@@ -126,6 +127,7 @@ fn normalised(commands: &[String], url: &str, t: &Path) -> Vec<String> {
             let out = placeholder(&out, "/root/mur-", 6);
             let out = placeholder(&out, ".mur-deploy-", 10);
             let out = placeholder(&out, "/usr/local/bin/.mur-", 6);
+            let out = placeholder(&out, "capsule dep_", 32);
             placeholder(&out, "mur-dep_", 32).replace(port, "<port>")
         })
         .collect()
@@ -150,10 +152,12 @@ fn is_place(command: &str) -> bool {
         && command.contains("/.env; fi; ")
 }
 
-/// The start command's `mur run`. `mur run --contained-launch --help`, the probe sent before it,
-/// is not one.
+/// The command that writes the first unit file and starts it. `mur run --contained-launch --help`,
+/// the probe sent before it, and the command that rewrites the unit file into its durable form
+/// and enables it are not one.
 fn is_start(command: &str) -> bool {
     command.contains("/usr/local/bin/mur run --manifest ")
+        && command.contains("systemctl start mur-")
 }
 
 fn is_contained_launch_probe(command: &str) -> bool {
