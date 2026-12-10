@@ -5802,7 +5802,7 @@ feature enabled in either `~/.murmur/config.yaml` or `<cwd>/.murmur/config.yaml`
 Beta features:
 
   mur-new        built in   disabled   LLM-powered manifest generation from a task description
-  mur-deploy     built in   enabled    Cloud deployment to Hetzner, AWS, or DigitalOcean (A2A endpoints are unauthenticated until v2.0.0)
+  mur-deploy     built in   enabled    Deploy a capsule over SSH to a Linux VM you already run; mur creates and deletes no VMs (the A2A door answers any caller unless network.authentication is declared)
   mur-topology   built in   disabled   Capsule session graph viewer — requires a running Grafana Tempo OTel backend
 
 Use `mur beta enable <name>` or `mur beta disable <name>` to opt in or out.
