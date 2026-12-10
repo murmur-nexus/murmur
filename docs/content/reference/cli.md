@@ -3404,7 +3404,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--no-precompile` | off | Skip compiling the uploaded WASM artifacts on the target; they compile on the capsule's first launch instead |
 | `--port` | the manifest's [`network.internal_port`](manifest.md#field-network), else one the OS assigns | Port the capsule is published on, 1–65535, passed to the target's `mur run` as `--port`. Set it to open the cloud firewall before deploying. The port is printed either way |
 | `--json` | off | Print one JSON object on stdout and draw no progress |
-| `--replace` | off | Tear down every deployment `~/.murmur/deployments.json` holds for `--host` first, as [`mur destroy`](#mur-destroy) does (records copied to this machine first), logging in with this deploy's `--ssh-user` and `--ssh-key`, but keep `/usr/local/bin/mur`, `/root/.murmur/` and `route_localnet` for the deploy that follows. Without it, a deploy to such a host is refused with `E-DEPLOY-012` |
+| `--replace` | off | Tear down every deployment the host holds, and every one `~/.murmur/deployments.json` holds for `--host`, whatever `--host` either deploy used, as [`mur destroy`](#mur-destroy) does (records copied to this machine first), logging in with this deploy's `--ssh-user` and `--ssh-key`, but keep `/usr/local/bin/mur`, `/root/.murmur/` and `route_localnet` for the deploy that follows. This machine's record of each is removed, under whatever host name it was made. Without it, a deploy to a host that holds a deployment is refused with `E-DEPLOY-012` (step 1 or step 5) |
 | `--allow-exit` | off | The capsule is meant to end on its own: skip the [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) lifecycle warning |
 | `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (`http://<host>:<port>`), `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. It gets no input, so it cannot prompt. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
 
@@ -3466,11 +3466,24 @@ for people.
 
 **Deployment flow:**
 
-1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. The match is on the literal `--host` string, so a hostname and its IP address are different hosts here. Then check the manifest's [`lifecycle`](manifest.md#idle-timeout): when it ends the capsule on its own — every combination but `task_acceptance: queue` with `after_task: sleep` — print [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) on stderr, unless `--allow-exit` is given; the deploy continues
-2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. For a capsule that declares `capabilities.spawn.allow`, also resolve what [A capsule that spawns](#deploy-spawn) adds, from the global store, and the `mur-roost` binary; a missing piece is refused before anything is sent. With `--replace`, then tear down each deployment on the host as [`mur destroy`](#mur-destroy) does, without its shared step, printing the same lines (on stderr under `--json`); a step that fails, a records copy included, stops the deploy with `E-DEPLOY-013` before anything is uploaded
+1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. This match is on the literal `--host` string and is a first check only: step 5 asks the host itself, whatever name reaches it. Then check the manifest's [`lifecycle`](manifest.md#idle-timeout): when it ends the capsule on its own — every combination but `task_acceptance: queue` with `after_task: sleep` — print [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) on stderr, unless `--allow-exit` is given; the deploy continues
+2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. For a capsule that declares `capabilities.spawn.allow`, also resolve what [A capsule that spawns](#deploy-spawn) adds, from the global store, and the `mur-roost` binary; a missing piece is refused before anything is sent
 3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
-5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemctl` is on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
+5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemctl` is on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded. Then list, with one read-only command as root, the deployments the VM holds, whatever `--host` and whatever machine deployed them:
+
+    | Found on the VM | Means | Port `--replace` removes the rules of |
+    |---|---|---|
+    | A [host ledger](#deploy-host-ledger) entry `/root/.murmur-deploy/<deployment ID>/` with `deployment.json` | A deploy that succeeded | The one `deployment.json` names |
+    | A ledger entry without `deployment.json` | A deploy that did not finish: killed after step 7, or whose cleanup could not remove everything | The entry's `ufw-port`, else unknown |
+    | A unit file `/etc/systemd/system/mur-dep_*.service`, or a loaded `mur-dep_*.service` unit, working in a `/root/mur-*` directory, with no ledger entry | A deployment by a `mur` older than the host ledger | This machine's record, else unknown |
+    | Only `mur-<deployment ID>-roost.service` | What is left of a spawning deployment's `mur-roost` | As above |
+
+    A deployment counts whether or not its capsule runs: stopped, `failed` and ended on purpose count as much as running. Then:
+
+    - Without `--replace`, a VM that holds any deployment is refused with `E-DEPLOY-012`, naming each one's ID, whether it runs, its port and the `--host` it was deployed as when known, whether this machine has a record of it and under which host name, and whether its deploy did not finish. Nothing on the VM was changed
+    - An answer that cannot be read is refused with `E-DEPLOY-003`; nothing on the VM was changed
+    - With `--replace`, each is torn down, with this machine's records for `--host`, as [`mur destroy`](#mur-destroy) does without its shared step, through this deploy's login, printing the same lines (on stderr under `--json`). Its records are copied to `~/.murmur/records/deployments/<deployment ID>/`, also for a deployment this machine has no record of. One whose port is unknown keeps its port forwarding and `ufw` rule, and a line says so. A step that fails, a records copy included, stops the deploy with `E-DEPLOY-013` before anything is uploaded
 6. Upload the `mur` binary, `mur-roost` for a capsule that spawns, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by a deploy that was killed more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source. The binary is uploaded only when `/usr/local/bin/mur` on the VM is not already the same file. It counts as the same file when it is:
 
     - a regular file, not a symlink
@@ -3514,14 +3527,15 @@ for people.
     | With `--reach-check`: run the command on this machine | It exits `0` within 60 s |
 
     When it fails, deploy fails with `E-DEPLOY-015`, naming the URL and the port and what the check saw, and cleans up as in [A failed or interrupted deploy](#deploy-failure): the unit is stopped and its unit file removed, the port's rules, `/root/mur-<id>/` and the [state directory](#deploy-state-dir) are removed, and nothing is recorded
-15. Say who may call the published door:
+15. Write `/root/.murmur-deploy/<deployment ID>/deployment.json`, mode `600`, holding `deployment_id`, `host` (this deploy's `--host`), `port` and `url`: the last command on the VM, which marks the deployment as complete for the next deploy's step 5. A failure fails the deploy with `E-DEPLOY-003`, as in [A failed or interrupted deploy](#deploy-failure)
+16. Say who may call the published door:
 
     | Manifest | Output |
     |---|---|
     | No [`network.authentication`](manifest.md#field-network-authentication) | [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr, naming the public URL |
     | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token` on stdout; for a login that is not root the command is `ssh <user>@<host> sudo -H /usr/local/bin/mur token`. It prints the newest running session's operator token, which every restart of the capsule keeps. No token leaves the VM |
 
-16. Persist to `~/.murmur/deployments.json` with status `running`; print the [output](#mur-deploy-run-output)
+17. Persist to `~/.murmur/deployments.json` with status `running`; print the [output](#mur-deploy-run-output)
 
 Artifacts are pre-staged in step 7, so the remote `mur run` finds them installed and starts without fetching anything. Step 9 compiles them with the VM's own `mur`, so the capsule's first launch loads compiled forms instead of compiling; see [Precompile on the target](#deploy-precompile).
 
@@ -3694,7 +3708,7 @@ mur deploy run \
 | `E-DEPLOY-009` | The login user is neither root nor allowed passwordless `sudo`; nothing was uploaded |
 | `E-DEPLOY-010` | Opening the port failed at `route_localnet` or `iptables`; its unit was stopped, its files removed and nothing was recorded |
 | `E-DEPLOY-011` | `--port` was given, but the VM's `mur` does not accept `mur run --port`; nothing was started |
-| `E-DEPLOY-012` | `~/.murmur/deployments.json` already holds a deployment on `--host`, and `--replace` was not given; nothing was sent to the host |
+| `E-DEPLOY-012` | `--replace` was not given, and `~/.murmur/deployments.json` holds a deployment on the literal `--host` (nothing was sent to the host), or the VM holds a deployment, whatever name reached it, from whatever machine, running or not, finished or not (step 5; nothing on the VM was changed) |
 | `E-DEPLOY-013` | `--replace` could not tear down a deployment on the host; nothing was uploaded |
 | `E-DEPLOY-014` | The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the VM; see [A failed or interrupted deploy](#deploy-failure) |
 | `E-DEPLOY-015` | The capsule runs on the VM, but did not answer at the URL from this machine within 15 s, or `--reach-check` did not exit `0` within 60 s (step 14); its unit was stopped, its port's rules and files removed and nothing was recorded |
@@ -3857,6 +3871,7 @@ removes that and nothing that was there before:
 |---|---|---|
 | `<deployment ID>/` | By step 7 of every deploy | The deployment is on the host. It stays until a destroy of it succeeds at every step |
 | `<deployment ID>/ufw-port` | When the deploy added `ufw allow <port>/tcp` | The `ufw` rule is this deployment's |
+| `<deployment ID>/deployment.json` | Last, by a deploy that succeeded (step 15) | The deployment's `deployment_id`, `host`, `port` and `url`. An entry without it is a deploy that did not finish, which refuses the next deploy until one with `--replace` |
 | `host/mur` | When `/usr/local/bin/mur` was absent | The last deployment out removes it |
 | `host/murmur-home` | When `/root/.murmur/` was absent | The last deployment out removes it |
 | `host/route_localnet` | When `route_localnet` was not `1` | The value it is set back to |

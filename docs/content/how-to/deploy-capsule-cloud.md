@@ -267,16 +267,19 @@ For scripts, `--json` prints one JSON object instead; see
 The deploy above prints no warning. A `W-DEPLOY-003` or `W-SEC-032` line on stderr means the
 manifest lacks Step 2's `lifecycle` or `network` block.
 
-One host holds one deployment. A second `mur deploy run` to the same `--host` is refused with
-`E-DEPLOY-012` until you [destroy the first](#step-9-tear-the-deployment-down), or pass
-`--replace` to tear it down and deploy in one go.
+One host holds one deployment. A second `mur deploy run` to that VM is refused with
+`E-DEPLOY-012`, before anything on it changes, until you
+[destroy the first](#step-9-tear-the-deployment-down), or pass `--replace` to tear it down and
+deploy in one go. The VM itself says which deployments it holds, so the refusal holds whatever
+`--host` names it (its IP address, a DNS name or an SSH config alias), from whatever machine the
+first deploy came, and also for a stopped capsule or a deploy that did not finish.
 
 ### What `mur deploy run` does
 
 1. Checks the manifest, its artifacts and files, and every `--env` entry on this machine, before
    connecting
-2. Logs in, and checks that the login is `root` or has passwordless `sudo`, and that the VM runs
-   systemd
+2. Logs in, and checks that the login is `root` or has passwordless `sudo`, that the VM runs
+   systemd, and that it holds no deployment (with `--replace`, tears that one down)
 3. Uploads `mur`, the manifest, the files it names and the artifacts to a temporary directory in the
    login's home, then installs them as root: `mur` at `/usr/local/bin/mur`, the capsule's files and
    its `.env` (mode `600`) in `/root/mur-<id>/`, the artifacts in `/root/.murmur/artifacts/`.
@@ -697,7 +700,7 @@ starts.
 | Token | Read on the VM with the `door:` line's `ssh … /usr/local/bin/mur token` command; the same after every restart and reboot; sent as `Authorization: Bearer <token>`; no token, `401` |
 | Agent card | `/.well-known/agent-card.json` answers without a token and advertises the bearer scheme |
 | Failed deploy | A deploy that fails, or is stopped with Ctrl-C, removes its files and `.env` from the VM and records nothing; see [A failed or interrupted deploy](../reference/cli.md#deploy-failure) |
-| One host, one deployment | A second deploy to a host is refused with `E-DEPLOY-012`; `--replace` tears the first down |
+| One host, one deployment | A second deploy to a VM is refused with `E-DEPLOY-012`, by whatever name `--host` reaches it; `--replace` tears the first down |
 | List | `mur deploy ls` asks each door now: `running`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
 | Tear down | `mur destroy <id>` stops the service and removes its unit file, copies the session records to `~/.murmur/records/deployments/<id>/`, removes the port forward, the `ufw` rule, `/root/mur-<id>/`, `/root/mur-<id>-state/` and the records, and, as the last deployment on the VM, `/usr/local/bin/mur` and `/root/.murmur/`; then the record. A failed step keeps the record (`E-DEPLOY-013`) |
 | VM deletion | In your provider's console, with the firewall rules |

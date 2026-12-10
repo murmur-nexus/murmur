@@ -33,7 +33,7 @@ use crate::error::{CliError, E_IO_003};
 use super::deploy::{
     deploy_roost_unit_name, deploy_unit_name, dnat_rule, one_line, remote_deploy_dir,
     remote_state_dir, shell_quote, ssh_exec_output, ssh_stream_command, unit_file_path,
-    without_ssh_noise, Elevation, HOST_LEDGER, REMOTE_MUR, STDERR_LINE_CHARS,
+    without_ssh_noise, Elevation, HostDeployment, HOST_LEDGER, REMOTE_MUR, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, record_port, remove_deployment,
@@ -477,6 +477,19 @@ pub(crate) fn build_remove_script(
     script
 }
 
+/// The steps [`build_remove_script`] sends, in order, for a deployment with `port` and a teardown
+/// with or without the `shared` step: without a port the forward and ufw steps are not sent.
+fn remove_steps(port: Option<u16>, shared: bool) -> Vec<TeardownStep> {
+    TeardownStep::REMOVE
+        .into_iter()
+        .filter(|step| match step {
+            TeardownStep::Forward | TeardownStep::Ufw => port.is_some(),
+            TeardownStep::Shared => shared,
+            _ => true,
+        })
+        .collect()
+}
+
 /// `text` cut at a character boundary to [`STDERR_LINE_CHARS`] characters.
 pub(crate) fn clip(text: &str) -> String {
     text.chars().take(STDERR_LINE_CHARS).collect()
@@ -843,7 +856,9 @@ fn remove_tree(path: &Path) -> Result<(), String> {
 /// reaches, in three SSH commands: [`build_stop_script`], then (unless the stop failed or
 /// `plan.copy_records` is false) [`copy_records`], then [`build_remove_script`]. An `ssh` that
 /// exits 255 on any of the three fails every step not yet done with the host unreachable and
-/// sends nothing more. `Err` only when `ssh` cannot be started.
+/// sends nothing more. A step [`remove_steps`] does not send (forward and ufw without a `port`,
+/// shared without `plan.shared`) is [`Outcome::Untouched`]. `Err` only when `ssh` cannot be
+/// started.
 pub(crate) fn tear_down_on(
     login: &Login<'_>,
     deployment_id: &str,
@@ -876,17 +891,15 @@ pub(crate) fn tear_down_on(
         teardown.service,
         Outcome::Changed(_) | Outcome::Removed | Outcome::Absent
     );
-    let steps: &[TeardownStep] = if plan.shared {
-        &TeardownStep::REMOVE
-    } else {
-        &TeardownStep::REMOVE[..5]
-    };
-    if !plan.shared {
-        teardown.shared = Outcome::Untouched;
+    let steps = remove_steps(port, plan.shared);
+    for step in TeardownStep::REMOVE {
+        if !steps.contains(&step) {
+            *teardown.outcome_mut(step) = Outcome::Untouched;
+        }
     }
     // The remove steps, none of which ran, fail with the unreachable host.
     let unreachable = |teardown: &mut Teardown, reason: &str| {
-        for &step in steps {
+        for &step in &steps {
             *teardown.outcome_mut(step) = Outcome::Failed(reason.to_string());
         }
     };
@@ -915,7 +928,7 @@ pub(crate) fn tear_down_on(
         read_steps(
             &String::from_utf8_lossy(&remove.stdout),
             &String::from_utf8_lossy(&remove.stderr),
-            steps,
+            &steps,
             &mut teardown,
         );
     }
@@ -1226,46 +1239,159 @@ pub(crate) fn run_destroy(
     Ok(())
 }
 
-/// Tears down every deployment in `records` (those on the host a `--replace` deploy targets) as
-/// [`run_destroy`] does, records copied first, logging in as `user` with `key`, but keeps what the
-/// deployments on the host share: the deploy that follows needs it. Each is forgotten once nothing
-/// of it is left. `print` receives the same lines `mur destroy` prints. The first deployment that
-/// cannot be taken down entirely, its records copy included, stops it with that `E-DEPLOY-013`.
-pub(crate) fn replace_deployments(
+/// One deployment a `--replace` deploy takes down ([`deployments_to_replace`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Replaced {
+    pub deployment_id: String,
+    /// The port its forward and ufw steps act on: this machine's record's, else the one the host
+    /// reported from root-written files; `None` sends neither step.
+    pub port: Option<u16>,
+    /// This machine's record of it, under whatever `--host` it was deployed.
+    pub record: Option<DeploymentRecord>,
+}
+
+/// What a `--replace` deploy tears down, one per deployment id, in this order: this machine's
+/// records on the literal `--host` (`on_host`), then each deployment the host itself reported
+/// (`on_target`) that `on_host` does not hold. `records` are all of this machine's, so a
+/// deployment recorded here under another `--host` brings its record, and with it its port.
+pub(crate) fn deployments_to_replace(
+    on_host: &[DeploymentRecord],
+    on_target: &[HostDeployment],
     records: &[DeploymentRecord],
-    user: &str,
-    key: Option<&str>,
+) -> Vec<Replaced> {
+    let mut replaced: Vec<Replaced> = on_host
+        .iter()
+        .map(|record| Replaced {
+            deployment_id: record.deployment_id.clone(),
+            port: record_port(record).or_else(|| {
+                on_target
+                    .iter()
+                    .find(|found| found.deployment_id == record.deployment_id)
+                    .and_then(|found| found.port)
+            }),
+            record: Some(record.clone()),
+        })
+        .collect();
+    for found in on_target {
+        let id = &found.deployment_id;
+        if replaced.iter().any(|r| &r.deployment_id == id) {
+            continue;
+        }
+        let record = records.iter().find(|record| &record.deployment_id == id);
+        replaced.push(Replaced {
+            deployment_id: id.clone(),
+            port: record.and_then(record_port).or(found.port),
+            record: record.cloned(),
+        });
+    }
+    replaced
+}
+
+/// Tears down every deployment in `replaced` on the host `login` reaches (the login a `--replace`
+/// deploy has just checked, whatever host name or login a record holds) as [`run_destroy`] does,
+/// records copied first to `~/.murmur/records/deployments/<id>/`, but keeps what the deployments
+/// on the host share: the deploy that follows needs it. A deployment with no known port has its
+/// forward and ufw steps left out, and `print` is told no firewall rule was touched. Each one
+/// recorded here is forgotten once nothing of it is left. `print` receives the same lines `mur
+/// destroy` prints. The first deployment that cannot be taken down entirely, its records copy
+/// included, stops it with `E-DEPLOY-013`.
+pub(crate) fn replace_deployments(
+    login: &Login<'_>,
+    replaced: &[Replaced],
     mut print: impl FnMut(&str),
 ) -> Result<(), CliError> {
     let plan = TeardownPlan {
         copy_records: true,
         shared: false,
     };
-    for record in records {
-        if record.provider != "manual" {
+    for deployment in replaced {
+        let id = deployment.deployment_id.as_str();
+        if let Some(record) = deployment
+            .record
+            .as_ref()
+            .filter(|r| r.provider != "manual")
+        {
             return Err(provider_error(record));
         }
-        let teardown = tear_down(record, user, key, plan)?;
-        let subject = Subject::of(record, false);
+        let teardown = tear_down_on(login, id, deployment.port, plan)?;
+        let subject = Subject {
+            id,
+            host: login.host,
+            port: deployment.port,
+            discard_records: false,
+        };
         for line in teardown_lines(&subject, &teardown) {
             print(&line);
         }
+        if deployment.port.is_none() && teardown.never_ran().is_none() {
+            print(&format!(
+                "the port of {id} is unknown, so no port forwarding or ufw rule on {} was touched",
+                login.host
+            ));
+        }
         if !teardown.failures().is_empty() {
-            let mut error = teardown_failure_error(&subject, &teardown);
-            if matches!(teardown.copy, Outcome::Failed(_)) && teardown.never_ran().is_none() {
-                error.message.push_str(&format!(
-                    "\n  to replace it without keeping its records, run `mur destroy {} \
-                     --discard-records`, then deploy again",
-                    record.deployment_id
-                ));
-            }
+            let copy_failed =
+                matches!(teardown.copy, Outcome::Failed(_)) && teardown.never_ran().is_none();
+            let mut error = match &deployment.record {
+                Some(_) => {
+                    let mut error = teardown_failure_error(&subject, &teardown);
+                    if copy_failed {
+                        error.message.push_str(&format!(
+                            "\n  to replace it without keeping its records, run `mur destroy \
+                             {id} --discard-records`, then deploy again"
+                        ));
+                    }
+                    error
+                }
+                None => {
+                    let mut message =
+                        format!("could not tear down deployment {id} on {}:", login.host);
+                    // `mur destroy` cannot name a deployment this machine has no record of.
+                    let lines = match (&teardown.copy, copy_failed) {
+                        (Outcome::Failed(reason), true) => {
+                            let mut lines = vec![format!(
+                                "could not copy the deployment's records to {}: {reason}; they \
+                                 stay on {}",
+                                subject.local_dir(),
+                                login.host
+                            )];
+                            let mut rest = teardown.clone();
+                            rest.copy = Outcome::Untouched;
+                            lines.extend(failure_lines(&subject, &rest));
+                            lines
+                        }
+                        _ => failure_lines(&subject, &teardown),
+                    };
+                    for line in lines {
+                        message.push_str("\n  ");
+                        message.push_str(&line);
+                    }
+                    message.push_str(
+                        "\n  this machine holds no record of it: fix the cause and deploy again \
+                         with --replace",
+                    );
+                    if copy_failed {
+                        message.push_str(&format!(
+                            "\n  to replace it without keeping its records, remove them first \
+                             with: ssh {user}@{host} {sudo}rm -rf {group}",
+                            user = login.user,
+                            host = login.host,
+                            sudo = login.elevation.person_prefix(),
+                            group = remote_records_group(id),
+                        ));
+                    }
+                    CliError::new(E_DEPLOY_013, message)
+                }
+            };
             error
                 .message
                 .push_str("\n  the deploy stopped before uploading anything");
             return Err(error);
         }
-        forget_deployment(&record.deployment_id)?;
-        print(&format!("removed record {}", record.deployment_id));
+        if deployment.record.is_some() {
+            forget_deployment(id)?;
+            print(&format!("removed record {id}"));
+        }
     }
     Ok(())
 }
@@ -1435,6 +1561,30 @@ mod tests {
         let portless = build_remove_script(ID, None, all);
         assert!(!portless.contains("iptables") && !portless.contains("ufw"));
         assert!(portless.contains("files=") && portless.contains("shared="));
+        // ...so the teardown reads only the steps it sent, and a port-unknown --replace that
+        // removed everything else fails nothing.
+        use TeardownStep::{Files, Forward, Records, Sessions, Shared, Ufw};
+        assert_eq!(remove_steps(None, false), [Files, Sessions, Records]);
+        assert_eq!(remove_steps(None, true), [Files, Sessions, Records, Shared]);
+        assert_eq!(remove_steps(Some(9000), true), TeardownStep::REMOVE);
+        assert_eq!(
+            remove_steps(Some(9000), false),
+            [Forward, Ufw, Files, Sessions, Records]
+        );
+        let mut teardown = Teardown::all_failed("");
+        teardown.service = Outcome::Changed(1);
+        teardown.roost = Outcome::Absent;
+        teardown.copy = Outcome::Absent;
+        for step in [Forward, Ufw, Shared] {
+            *teardown.outcome_mut(step) = Outcome::Untouched;
+        }
+        read_steps(
+            "files=removed\nsessions=absent\nrecords=absent\n",
+            "",
+            &remove_steps(None, false),
+            &mut teardown,
+        );
+        assert_eq!(teardown.failures(), []);
 
         // A service still running: nothing of its sessions, records or shared things is touched.
         let running = build_remove_script(
