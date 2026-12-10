@@ -24,6 +24,9 @@ use crate::{
 };
 
 use super::deploy_state::{append_deployment, deployments_on_host, DeploymentRecord};
+use super::destroy::{
+    build_teardown_script, last_ssh_error, read_teardown_script, Outcome, Teardown,
+};
 use super::precompile::PrecompileReport;
 
 // ─── error codes ─────────────────────────────────────────────────────────────
@@ -47,6 +50,9 @@ const E_DEPLOY_011: &str = "E-DEPLOY-011";
 /// `deployments.json` already holds a deployment on `--host`, and the deploy was not given
 /// `--replace`; nothing was sent to the host.
 const E_DEPLOY_012: &str = "E-DEPLOY-012";
+/// The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the
+/// host; it removed what it had put there, or names what it could not, and recorded nothing.
+const E_DEPLOY_014: &str = "E-DEPLOY-014";
 
 // ─── reaching the target ─────────────────────────────────────────────────────
 
@@ -843,7 +849,8 @@ fn build_place_command(staging: &str, remote_deploy_dir: &str, short_id: &str) -
 }
 
 /// Removes the staging directory as the login user when dropped, unless disarmed: every failure
-/// after the directory was created leaves nothing of it behind.
+/// after the directory was created leaves nothing of it behind. It holds a copy of the `.env`
+/// until the uploads are placed.
 struct RemoteStagingGuard<'a> {
     target: &'a Target<'a>,
     path: String,
@@ -851,14 +858,54 @@ struct RemoteStagingGuard<'a> {
 }
 
 impl RemoteStagingGuard<'_> {
-    /// Removes the directory now, once; a later drop does nothing.
+    /// Removes the directory now; once it is gone, later calls and the drop do nothing. A removal
+    /// that fails stays armed.
     fn remove(&mut self) -> Result<(), CliError> {
-        if std::mem::take(&mut self.armed) {
+        if self.armed {
             self.target
                 .exec_as_login(&format!("rm -rf {}", self.path))?;
+            self.armed = false;
         }
         Ok(())
     }
+
+    /// For a failed deploy: removes the directory if it is still there and says so, or names it as
+    /// left with the command that removes it. `None` when there was nothing to remove.
+    fn clean_up(&mut self) -> Option<String> {
+        if !self.armed {
+            return None;
+        }
+        let target = self.target;
+        let line = match self.remove() {
+            Ok(()) => format!(
+                "removed {} from {} (the uploads, with a copy of the .env)",
+                self.path, target.host
+            ),
+            Err(error) => format!(
+                "left {path} on {host}, which holds a copy of this deploy's .env: {reason}\n    \
+                 remove it with: ssh {user}@{host} rm -rf {path}",
+                path = self.path,
+                host = target.host,
+                user = target.user,
+                reason = one_line(&error.message),
+            ),
+        };
+        self.armed = false;
+        Some(line)
+    }
+}
+
+/// `text`'s non-empty lines joined by ` | `, cut at a character boundary to
+/// [`STDERR_LINE_CHARS`] characters.
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .take(STDERR_LINE_CHARS)
+        .collect()
 }
 
 impl Drop for RemoteStagingGuard<'_> {
@@ -1850,13 +1897,12 @@ fn exposure_failure_message(
     step: ExposureStep,
     line: &str,
     port: u16,
-    unit: &str,
     target: &Target<'_>,
 ) -> String {
     format!(
         "opening port {port} on {host} failed at the {word} step: {line}\n  without it the capsule \
-         cannot be reached on {host}:{port}; the unit {unit} was stopped and no deployment was \
-         recorded\n  see why on the target: ssh {user}@{host} {sudo}{command}",
+         cannot be reached on {host}:{port}\n  see why on the target: ssh {user}@{host} \
+         {sudo}{command}",
         host = target.host,
         word = step.word(),
         user = target.user,
@@ -1900,19 +1946,11 @@ enum NotUp {
     DoorDidNotAnswer,
 }
 
-/// The message of a deploy that stopped `unit` because the capsule is not up: `what` happened,
-/// then the capsule's own last stderr lines, the command that reads the whole file, and that
-/// nothing was recorded.
-fn not_up_message(
-    what: &str,
-    unit: &str,
-    stderr_lines: &[String],
-    remote_deploy_dir: &str,
-    target: &Target<'_>,
-) -> String {
+/// The message of a deploy whose capsule is not up: `what` happened, then the capsule's own last
+/// stderr lines, read from `remote_deploy_dir` before the cleanup removed it.
+fn not_up_message(what: &str, stderr_lines: &[String], remote_deploy_dir: &str) -> String {
     let mut message = format!(
-        "{what}; the unit {unit} was stopped and no deployment was recorded\n  capsule stderr \
-         (last {} line{} of {remote_deploy_dir}/{CAPSULE_STDERR}):",
+        "{what}\n  capsule stderr (last {} line{} of {remote_deploy_dir}/{CAPSULE_STDERR}):",
         stderr_lines.len(),
         if stderr_lines.len() == 1 { "" } else { "s" }
     );
@@ -1923,38 +1961,213 @@ fn not_up_message(
         message.push_str("\n    ");
         message.push_str(line);
     }
-    message.push_str(&format!(
-        "\n  read the whole file: ssh {}@{} {}cat {remote_deploy_dir}/{CAPSULE_STDERR}",
-        target.user,
-        target.host,
-        target.elevation.person_prefix()
-    ));
     message
 }
 
-/// Stops the capsule's unit on the target when dropped, unless disarmed: every failure after the
-/// start, however it returns, leaves no capsule running unrecorded.
-struct UnitGuard<'a> {
+/// What a failed deploy takes off the host, the way `mur destroy` does: the capsule's unit, the
+/// port forwarding and `ufw` rule once the deploy opened its port, and `/root/mur-<id>/` with its
+/// `.env`. Armed just before the uploads are placed and disarmed once the deployment is recorded.
+/// [`Self::clean_up`] runs [`build_teardown_script`] once and says what it removed or left; a drop
+/// while still armed (a panic) runs it silently.
+struct HostCleanup<'a> {
     target: &'a Target<'a>,
+    /// `mur-<deployment id>.service`.
     unit: String,
+    /// `/root/mur-<id>`.
+    dir: String,
+    /// Set once the exposure script may have added the port's forwarding rule; until then the
+    /// teardown sends no `iptables` or `ufw` command.
+    port: Option<u16>,
+    /// Whether the start command was sent, so the unit can be running.
+    started: bool,
+    /// Whether [`Self::stop_unit`] saw the unit not running.
+    stopped: bool,
     armed: bool,
 }
 
-impl UnitGuard<'_> {
-    /// Stops the unit now, once; a later drop does nothing.
-    fn stop(&mut self) {
-        if std::mem::take(&mut self.armed) {
-            let _ = self
-                .target
-                .exec_output(&format!("systemctl stop {}", self.unit));
+impl HostCleanup<'_> {
+    /// Stops the unit ahead of the teardown, so the capsule's stderr is complete before it is
+    /// read, and notes whether the unit is not running afterwards.
+    fn stop_unit(&mut self) {
+        let unit = &self.unit;
+        self.stopped = self
+            .target
+            .exec_output(&format!(
+                "systemctl stop {unit} 2>/dev/null; ! systemctl is-active --quiet {unit}"
+            ))
+            .is_ok_and(|output| output.status.success());
+    }
+
+    /// Runs the teardown once, if armed. An `ssh` that fails (exit 255) fails every step with the
+    /// host unreachable.
+    fn tear_down(&mut self) -> Option<Teardown> {
+        if !std::mem::take(&mut self.armed) {
+            return None;
         }
+        let target = self.target;
+        let script = build_teardown_script(&self.unit, self.port, &self.dir);
+        Some(match target.exec_output(&script) {
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if output.status.code() == Some(255) {
+                    Teardown::all_failed(&format!(
+                        "host unreachable: ssh to {}@{} failed: {}",
+                        target.user,
+                        target.host,
+                        last_ssh_error(&stderr)
+                    ))
+                } else {
+                    read_teardown_script(&String::from_utf8_lossy(&output.stdout), &stderr)
+                }
+            }
+            Err(error) => Teardown::all_failed(&one_line(&error.message)),
+        })
+    }
+
+    /// Runs the teardown, if armed, and returns its lines for the deploy's error: what it removed,
+    /// then one line per thing left on the host with the command that removes it.
+    fn clean_up(&mut self) -> Vec<String> {
+        match self.tear_down() {
+            Some(teardown) => self.lines(&teardown),
+            None => Vec::new(),
+        }
+    }
+
+    /// The lines [`Self::clean_up`] reports for `teardown`.
+    fn lines(&self, teardown: &Teardown) -> Vec<String> {
+        let Target {
+            host,
+            user,
+            elevation,
+            ..
+        } = *self.target;
+        let sudo = elevation.person_prefix();
+        let (unit, dir) = (&self.unit, &self.dir);
+        let failures = teardown.failures();
+        let unreachable = failures.len() == 4 && failures.iter().all(|(_, r)| *r == failures[0].1);
+        let because = |reason: &str| {
+            if unreachable {
+                String::new()
+            } else {
+                format!(": {reason}")
+            }
+        };
+        let mut done = Vec::new();
+        let mut left = Vec::new();
+        if unreachable {
+            left.push(format!("could not clean up on {host}: {}", failures[0].1));
+        }
+        if self.started {
+            match &teardown.service {
+                Outcome::Failed(reason) if !self.stopped => left.push(format!(
+                    "left the unit {unit} on {host}, which may still run{}\n    stop it with: \
+                     ssh {user}@{host} {sudo}systemctl stop {unit}",
+                    because(reason)
+                )),
+                _ => done.push(format!("the unit {unit} is stopped")),
+            }
+        }
+        if let Some(port) = self.port {
+            match &teardown.forward {
+                Outcome::Changed(_) => {
+                    done.push(format!("removed the port forwarding for port {port}"))
+                }
+                Outcome::Failed(reason) => left.push(format!(
+                    "left the port forwarding for port {port} on {host}{}\n    remove it with: \
+                     ssh {user}@{host} {sudo}iptables -t nat -D PREROUTING {}",
+                    because(reason),
+                    dnat_rule(port)
+                )),
+                Outcome::Absent | Outcome::NotInstalled => {}
+            }
+            match &teardown.ufw {
+                Outcome::Changed(_) => {
+                    done.push(format!("removed the ufw rule allowing {port}/tcp"))
+                }
+                Outcome::Failed(reason) => left.push(format!(
+                    "left the ufw rule allowing {port}/tcp on {host}{}\n    remove it with: \
+                     ssh {user}@{host} {sudo}ufw delete allow {port}/tcp",
+                    because(reason)
+                )),
+                Outcome::Absent | Outcome::NotInstalled => {}
+            }
+        }
+        match &teardown.files {
+            Outcome::Changed(_) => done.push(format!(
+                "removed {dir} from {host} (the deploy's files and its .env)"
+            )),
+            Outcome::Failed(reason) => left.push(format!(
+                "left {dir} on {host}, which holds this deploy's .env{}\n    remove it with: \
+                 ssh {user}@{host} {sudo}rm -rf {dir}",
+                because(reason)
+            )),
+            Outcome::Absent | Outcome::NotInstalled => {}
+        }
+        done.extend(left);
+        done
     }
 }
 
-impl Drop for UnitGuard<'_> {
+impl Drop for HostCleanup<'_> {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.tear_down();
     }
+}
+
+/// Fails the step when [`catch_launcher_signals`](capsule_runtime::formation_launch) caught a
+/// signal; the deploy's error handling turns it into `E-DEPLOY-014`.
+fn stop_if_interrupted() -> Result<(), CliError> {
+    match capsule_runtime::formation_launch::caught_signal() {
+        Some(signal) => Err(CliError::new(E_DEPLOY_014, signal_name(signal))),
+        None => Ok(()),
+    }
+}
+
+/// `SIGINT`, `SIGTERM` or `SIGHUP`, or `signal <n>` for any other.
+fn signal_name(signal: i32) -> String {
+    match signal {
+        libc::SIGINT => "SIGINT".to_string(),
+        libc::SIGTERM => "SIGTERM".to_string(),
+        libc::SIGHUP => "SIGHUP".to_string(),
+        other => format!("signal {other}"),
+    }
+}
+
+/// The error of a deploy that failed with `error` after it began writing to the host: the
+/// cleanup has run, so its outcome closes the message. A caught signal makes it `E-DEPLOY-014`,
+/// whatever step failed.
+fn failed_deploy_error(
+    error: CliError,
+    cleanup: &mut HostCleanup<'_>,
+    staging: &mut RemoteStagingGuard<'_>,
+) -> CliError {
+    let host = cleanup.target.host;
+    let mut error = match capsule_runtime::formation_launch::caught_signal() {
+        Some(signal) => CliError::new(
+            E_DEPLOY_014,
+            format!(
+                "mur deploy run was interrupted by {} after it began writing to {host}",
+                signal_name(signal)
+            ),
+        ),
+        None => error,
+    };
+    let mut lines = cleanup.clean_up();
+    lines.extend(staging.clean_up());
+    lines.push("no deployment was recorded".to_string());
+    for line in lines {
+        error.message.push_str("\n  ");
+        error.message.push_str(&line);
+    }
+    error
+}
+
+/// What steps 3.3 to 10 of [`run_deploy`] hand to its output: the capsule's port, its URL and the
+/// token hints printed after the result.
+struct Up {
+    port: u16,
+    public_url: String,
+    token_hints: Vec<String>,
 }
 
 /// Where the deploy installs `mur` on the target.
@@ -2447,477 +2660,501 @@ pub(crate) fn run_deploy(
         ));
     }
 
-    // ── 3.3. A fresh staging directory in the login user's home ──────────────
-    // Every upload lands in it, as the login user; one root command then places it. From here on,
-    // any failure removes it.
-    let staging_output = target.exec_as_login(&build_staging_command())?;
-    let Some(remote_staging) = read_staging_command(&staging_output) else {
-        return Err(CliError::new(
-            E_DEPLOY_003,
-            format!(
-                "could not create a staging directory in {ssh_user}'s home on {host}; the target \
-                 printed: {}",
-                staging_output.trim()
-            ),
-        ));
+    // ── 3.25. From the first write to the host, a failure or an interrupt cleans up ─────
+    // `SIGINT`, `SIGTERM` and `SIGHUP` no longer end `mur`: the remote step in flight fails or
+    // ends, the check after it stops the deploy, and the cleanup below runs before it exits.
+    capsule_runtime::formation_launch::catch_launcher_signals().map_err(|error| {
+        CliError::new(
+            E_IO_003,
+            format!("failed to catch SIGINT, SIGTERM and SIGHUP for the deploy: {error}"),
+        )
+    })?;
+    let unit = deploy_unit_name(&deployment_id);
+    let remote_deploy_dir = remote_deploy_dir(&deployment_id);
+    let mut cleanup = HostCleanup {
+        target: &target,
+        unit: unit.clone(),
+        dir: remote_deploy_dir.clone(),
+        port: None,
+        started: false,
+        stopped: false,
+        armed: false,
     };
     let mut staging_guard = RemoteStagingGuard {
         target: &target,
-        path: remote_staging.clone(),
-        armed: true,
+        path: String::new(),
+        armed: false,
     };
-
-    // ── 4. Upload mur binary ──────────────────────────────────────────────────
-    let binary_size = std::fs::metadata(&local_mur_binary)
-        .map(|m| m.len())
-        .unwrap_or(0);
-
-    // Level-1 upload bar with fake ticker (same pattern as artifact uploads).
-    binary_pb.set_style(download_l1.clone());
-    binary_pb.set_length(binary_size);
-    binary_pb.set_message("↑ mur binary");
-    binary_pb.enable_steady_tick(Duration::from_millis(80));
-    let bin_running = Arc::new(AtomicBool::new(true));
-    let bin_running2 = bin_running.clone();
-    let bin_pb_tick = binary_pb.clone();
-    let bin_ticker = std::thread::spawn(move || {
-        let target = (binary_size as f64 * 0.85) as u64;
-        let chunk = (target / 50).max(1024);
-        loop {
-            std::thread::sleep(Duration::from_millis(200));
-            if !bin_running2.load(Ordering::Relaxed) {
-                break;
-            }
-            let pos = bin_pb_tick.position();
-            if pos < target {
-                bin_pb_tick.set_position((pos + chunk).min(target));
-            }
-        }
-    });
-
-    let bin_result = target.upload(&local_mur_binary, &format!("{remote_staging}/mur"), false);
-
-    bin_running.store(false, Ordering::Relaxed);
-    let _ = bin_ticker.join();
-
-    match bin_result {
-        Ok(()) => {
-            binary_pb.set_position(binary_size);
-            finish_step(
-                &binary_pb,
-                &done_style,
+    // Steps 3.3 to 10. Every error they return, `?` included, reaches `failed_deploy_error`,
+    // which cleans up and says what it removed or left.
+    let placed = (|| -> Result<Up, CliError> {
+        // ── 3.3. A fresh staging directory in the login user's home ──────────────
+        // Every upload lands in it, as the login user; one root command then places it. From here on,
+        // any failure removes it.
+        let staging_output = target.exec_as_login(&build_staging_command())?;
+        let Some(remote_staging) = read_staging_command(&staging_output) else {
+            return Err(CliError::new(
+                E_DEPLOY_003,
                 format!(
-                    "{} ↑ mur binary  {}",
-                    style("✓").green().bold(),
-                    format_bytes(binary_size)
+                    "could not create a staging directory in {ssh_user}'s home on {host}; the target \
+                     printed: {}",
+                    staging_output.trim()
                 ),
-            );
+            ));
+        };
+        staging_guard.path = remote_staging.clone();
+        staging_guard.armed = true;
+        stop_if_interrupted()?;
+
+        // ── 4. Upload mur binary ──────────────────────────────────────────────────
+        let binary_size = std::fs::metadata(&local_mur_binary)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // Level-1 upload bar with fake ticker (same pattern as artifact uploads).
+        binary_pb.set_style(download_l1.clone());
+        binary_pb.set_length(binary_size);
+        binary_pb.set_message("↑ mur binary");
+        binary_pb.enable_steady_tick(Duration::from_millis(80));
+        let bin_running = Arc::new(AtomicBool::new(true));
+        let bin_running2 = bin_running.clone();
+        let bin_pb_tick = binary_pb.clone();
+        let bin_ticker = std::thread::spawn(move || {
+            let target = (binary_size as f64 * 0.85) as u64;
+            let chunk = (target / 50).max(1024);
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if !bin_running2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let pos = bin_pb_tick.position();
+                if pos < target {
+                    bin_pb_tick.set_position((pos + chunk).min(target));
+                }
+            }
+        });
+
+        let bin_result = target.upload(&local_mur_binary, &format!("{remote_staging}/mur"), false);
+
+        bin_running.store(false, Ordering::Relaxed);
+        let _ = bin_ticker.join();
+
+        match bin_result {
+            Ok(()) => {
+                binary_pb.set_position(binary_size);
+                finish_step(
+                    &binary_pb,
+                    &done_style,
+                    format!(
+                        "{} ↑ mur binary  {}",
+                        style("✓").green().bold(),
+                        format_bytes(binary_size)
+                    ),
+                );
+            }
+            Err(e) => {
+                abandon_step(
+                    &binary_pb,
+                    &done_style,
+                    format!("{} ↑ mur binary  failed", style("✗").red().bold()),
+                );
+                return Err(e);
+            }
         }
-        Err(e) => {
-            abandon_step(
-                &binary_pb,
-                &done_style,
-                format!("{} ↑ mur binary  failed", style("✗").red().bold()),
-            );
-            return Err(e);
+        stop_if_interrupted()?;
+
+        // ── 5. Upload the capsule's files ─────────────────────────────────────────
+        // Assembled here as `deploy/`: the manifest, the files it references and the `.env`, which is
+        // written owner-only and travels as a file, never on a command line. The workdir follows into
+        // `deploy/workdir`.
+        let manifest_filename = manifest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(MANIFEST_FILENAME);
+        let remote_manifest = format!("{remote_deploy_dir}/{manifest_filename}");
+
+        activate_step(
+            &files_pb,
+            &spinner_style,
+            format!("↑ {manifest_filename}  uploading..."),
+        );
+
+        let local_deploy = staging_dir.join("deploy");
+        let staging_error = |what: &dyn std::fmt::Display, e: std::io::Error| {
+            CliError::new(E_IO_003, format!("staging {what}: {e}"))
+        };
+        std::fs::create_dir_all(&local_deploy)
+            .map_err(|e| staging_error(&local_deploy.display(), e))?;
+        std::fs::copy(&manifest_path, local_deploy.join(manifest_filename))
+            .map_err(|e| staging_error(&manifest_path.display(), e))?;
+        for (local_path, remote_name) in &manifest_files {
+            std::fs::copy(local_path, local_deploy.join(remote_name))
+                .map_err(|e| staging_error(&local_path.display(), e))?;
         }
-    }
+        if !parsed_env.is_empty() {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let env_file_content = parsed_env
+                .iter()
+                .map(|(k, v)| format!("{k}={v}\n"))
+                .collect::<String>();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(local_deploy.join(".env"))
+                .and_then(|mut file| file.write_all(env_file_content.as_bytes()))
+                .map_err(|e| staging_error(&".env", e))?;
+        }
+        target.upload(&local_deploy, &format!("{remote_staging}/deploy"), true)?;
+        if let Some(wd) = workdir_arg {
+            target.upload(wd, &format!("{remote_staging}/deploy/workdir"), true)?;
+        }
+        stop_if_interrupted()?;
 
-    // ── 5. Upload the capsule's files ─────────────────────────────────────────
-    // Assembled here as `deploy/`: the manifest, the files it references and the `.env`, which is
-    // written owner-only and travels as a file, never on a command line. The workdir follows into
-    // `deploy/workdir`.
-    let remote_deploy_dir = remote_deploy_dir(&deployment_id);
-    let manifest_filename = manifest_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(MANIFEST_FILENAME);
-    let remote_manifest = format!("{remote_deploy_dir}/{manifest_filename}");
+        let mut capsule_file_names: Vec<String> = vec![manifest_filename.to_string()];
+        for (_, name) in &manifest_files {
+            capsule_file_names.push(name.clone());
+        }
+        finish_step(
+            &files_pb,
+            &done_style,
+            format!(
+                "{} ↑ {}",
+                style("✓").green().bold(),
+                capsule_file_names.join(" · ")
+            ),
+        );
 
-    activate_step(
-        &files_pb,
-        &spinner_style,
-        format!("↑ {manifest_filename}  uploading..."),
-    );
+        // ── 6. Upload pre-staged artifacts ────────────────────────────────────────
+        // Written here as `artifacts/`, laid out as a store, so each file's staged and placed paths
+        // come from the same builders, and uploaded in one recursive copy.
+        if !staged.is_empty() {
+            if let Some(ref pb) = ul_header_pb {
+                activate_step(
+                    pb,
+                    &spinner_style,
+                    format!("↑ {} artifact{}", staged.len(), s(staged.len())),
+                );
+            }
+            let local_artifacts = staging_dir.join("artifacts");
+            let staging_store = LocalRegistry::new(&local_artifacts);
+            for artifact in &staged {
+                let staged_zip = artifact.payload_path_in(&staging_store);
+                if let Some(parent) = staged_zip.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| staging_error(&artifact.name, e))?;
+                }
+                std::fs::write(&staged_zip, &artifact.bytes)
+                    .map_err(|e| staging_error(&artifact.name, e))?;
+                std::fs::write(
+                    artifact.sha256_path_in(&staging_store),
+                    artifact.sha256.as_bytes(),
+                )
+                .map_err(|e| staging_error(&format!("sha256 {}", artifact.name), e))?;
+            }
+            let result = target.upload(
+                &local_artifacts,
+                &format!("{remote_staging}/artifacts"),
+                true,
+            );
+            if let Some(ref pb) = ul_header_pb {
+                match &result {
+                    Ok(()) => {
+                        let total: u64 = staged.iter().map(|a| a.bytes.len() as u64).sum();
+                        finish_step(
+                            pb,
+                            &done_style,
+                            format!(
+                                "{} ↑ {} artifact{}  {}",
+                                style("✓").green().bold(),
+                                staged.len(),
+                                s(staged.len()),
+                                format_bytes(total)
+                            ),
+                        );
+                    }
+                    Err(_) => abandon_step(
+                        pb,
+                        &done_style,
+                        format!("{} ↑ artifacts  upload failed", style("✗").red().bold()),
+                    ),
+                }
+            }
+            result?;
+            stop_if_interrupted()?;
+        }
 
-    let local_deploy = staging_dir.join("deploy");
-    let staging_error = |what: &dyn std::fmt::Display, e: std::io::Error| {
-        CliError::new(E_IO_003, format!("staging {what}: {e}"))
-    };
-    std::fs::create_dir_all(&local_deploy)
-        .map_err(|e| staging_error(&local_deploy.display(), e))?;
-    std::fs::copy(&manifest_path, local_deploy.join(manifest_filename))
-        .map_err(|e| staging_error(&manifest_path.display(), e))?;
-    for (local_path, remote_name) in &manifest_files {
-        std::fs::copy(local_path, local_deploy.join(remote_name))
-            .map_err(|e| staging_error(&local_path.display(), e))?;
-    }
-    if !parsed_env.is_empty() {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let env_file_content = parsed_env
-            .iter()
-            .map(|(k, v)| format!("{k}={v}\n"))
-            .collect::<String>();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(local_deploy.join(".env"))
-            .and_then(|mut file| file.write_all(env_file_content.as_bytes()))
-            .map_err(|e| staging_error(&".env", e))?;
-    }
-    target.upload(&local_deploy, &format!("{remote_staging}/deploy"), true)?;
-    if let Some(wd) = workdir_arg {
-        target.upload(wd, &format!("{remote_staging}/deploy/workdir"), true)?;
-    }
+        // ── 7. Place the uploads as root, then remove the staging directory ───────
+        // Armed before the place command, which can fail half way with the `.env` already placed:
+        // from here on, any failure tears down what this deploy put on the host.
+        cleanup.armed = true;
+        target.exec(&build_place_command(
+            &remote_staging,
+            &remote_deploy_dir,
+            &deploy_short_id(&deployment_id),
+        ))?;
+        staging_guard.remove()?;
+        stop_if_interrupted()?;
 
-    let mut capsule_file_names: Vec<String> = vec![manifest_filename.to_string()];
-    for (_, name) in &manifest_files {
-        capsule_file_names.push(name.clone());
-    }
-    finish_step(
-        &files_pb,
-        &done_style,
-        format!(
-            "{} ↑ {}",
-            style("✓").green().bold(),
-            capsule_file_names.join(" · ")
-        ),
-    );
-
-    // ── 6. Upload pre-staged artifacts ────────────────────────────────────────
-    // Written here as `artifacts/`, laid out as a store, so each file's staged and placed paths
-    // come from the same builders, and uploaded in one recursive copy.
-    if !staged.is_empty() {
-        if let Some(ref pb) = ul_header_pb {
+        // ── 7.1. Compile the uploaded artifacts on the target ─────────────────────
+        // After the `.env` is placed and under its prefix, so the forms are keyed under the ceiling the capsule
+        // launches with. Nothing here fails the deploy: a form the target did not store is compiled
+        // on the capsule's first launch.
+        if let Some(ref pb) = compile_pb {
             activate_step(
                 pb,
                 &spinner_style,
-                format!("↑ {} artifact{}", staged.len(), s(staged.len())),
+                format!("⚙ compile {} artifact{}", n_arts, s(n_arts)),
             );
-        }
-        let local_artifacts = staging_dir.join("artifacts");
-        let staging_store = LocalRegistry::new(&local_artifacts);
-        for artifact in &staged {
-            let staged_zip = artifact.payload_path_in(&staging_store);
-            if let Some(parent) = staged_zip.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| staging_error(&artifact.name, e))?;
-            }
-            std::fs::write(&staged_zip, &artifact.bytes)
-                .map_err(|e| staging_error(&artifact.name, e))?;
-            std::fs::write(
-                artifact.sha256_path_in(&staging_store),
-                artifact.sha256.as_bytes(),
-            )
-            .map_err(|e| staging_error(&format!("sha256 {}", artifact.name), e))?;
-        }
-        let result = target.upload(
-            &local_artifacts,
-            &format!("{remote_staging}/artifacts"),
-            true,
-        );
-        if let Some(ref pb) = ul_header_pb {
-            match &result {
-                Ok(()) => {
-                    let total: u64 = staged.iter().map(|a| a.bytes.len() as u64).sum();
+            let remote_zips: Vec<String> = staged.iter().map(remote_payload_path).collect();
+            let command = build_precompile_command(&remote_deploy_dir, &remote_zips);
+            let compile_start = Instant::now();
+            let (report, stderr) = match target.exec_output(&command) {
+                Ok(output) => (
+                    read_precompile_report(&String::from_utf8_lossy(&output.stdout)),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ),
+                Err(e) => (None, e.message),
+            };
+            let elapsed = compile_start.elapsed().as_secs_f64();
+            let warnings = precompile_warnings(
+                report.as_ref(),
+                &stderr,
+                murmur_artifact::max_artifact_decompressed_bytes(),
+            );
+            match &report {
+                Some(report) => {
+                    let count = |outcome| {
+                        report
+                            .artifacts
+                            .iter()
+                            .filter(|file| file.outcome == outcome)
+                            .count()
+                    };
+                    let failed = count(Precompiled::Failed);
+                    let mark = if failed == 0 {
+                        style("✓").green().bold()
+                    } else {
+                        style("!").yellow().bold()
+                    };
                     finish_step(
                         pb,
                         &done_style,
                         format!(
-                            "{} ↑ {} artifact{}  {}",
-                            style("✓").green().bold(),
-                            staged.len(),
-                            s(staged.len()),
-                            format_bytes(total)
+                            "{mark} ⚙ compile {} artifact{}  {} compiled · {} stored · {} not wasm · {failed} failed  {elapsed:.1}s",
+                            n_arts,
+                            s(n_arts),
+                            count(Precompiled::Compiled),
+                            count(Precompiled::AlreadyStored),
+                            count(Precompiled::NotWasm),
                         ),
                     );
                 }
-                Err(_) => abandon_step(
-                    pb,
-                    &done_style,
-                    format!("{} ↑ artifacts  upload failed", style("✗").red().bold()),
-                ),
-            }
-        }
-        result?;
-    }
-
-    // ── 7. Place the uploads as root, then remove the staging directory ───────
-    target.exec(&build_place_command(
-        &remote_staging,
-        &remote_deploy_dir,
-        &deploy_short_id(&deployment_id),
-    ))?;
-    staging_guard.remove()?;
-
-    // ── 7.1. Compile the uploaded artifacts on the target ─────────────────────
-    // After the `.env` is placed and under its prefix, so the forms are keyed under the ceiling the capsule
-    // launches with. Nothing here fails the deploy: a form the target did not store is compiled
-    // on the capsule's first launch.
-    if let Some(ref pb) = compile_pb {
-        activate_step(
-            pb,
-            &spinner_style,
-            format!("⚙ compile {} artifact{}", n_arts, s(n_arts)),
-        );
-        let remote_zips: Vec<String> = staged.iter().map(remote_payload_path).collect();
-        let command = build_precompile_command(&remote_deploy_dir, &remote_zips);
-        let compile_start = Instant::now();
-        let (report, stderr) = match target.exec_output(&command) {
-            Ok(output) => (
-                read_precompile_report(&String::from_utf8_lossy(&output.stdout)),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ),
-            Err(e) => (None, e.message),
-        };
-        let elapsed = compile_start.elapsed().as_secs_f64();
-        let warnings = precompile_warnings(
-            report.as_ref(),
-            &stderr,
-            murmur_artifact::max_artifact_decompressed_bytes(),
-        );
-        match &report {
-            Some(report) => {
-                let count = |outcome| {
-                    report
-                        .artifacts
-                        .iter()
-                        .filter(|file| file.outcome == outcome)
-                        .count()
-                };
-                let failed = count(Precompiled::Failed);
-                let mark = if failed == 0 {
-                    style("✓").green().bold()
-                } else {
-                    style("!").yellow().bold()
-                };
-                finish_step(
+                None => abandon_step(
                     pb,
                     &done_style,
                     format!(
-                        "{mark} ⚙ compile {} artifact{}  {} compiled · {} stored · {} not wasm · {failed} failed  {elapsed:.1}s",
-                        n_arts,
-                        s(n_arts),
-                        count(Precompiled::Compiled),
-                        count(Precompiled::AlreadyStored),
-                        count(Precompiled::NotWasm),
+                        "{} ⚙ compile  skipped  {elapsed:.1}s",
+                        style("!").yellow().bold()
                     ),
-                );
-            }
-            None => abandon_step(
-                pb,
-                &done_style,
-                format!(
-                    "{} ⚙ compile  skipped  {elapsed:.1}s",
-                    style("!").yellow().bold()
                 ),
-            ),
+            }
+            // Bar text is drawn only on a terminal; a warning must reach a pipe or a log too.
+            multi.suspend(|| {
+                for warning in &warnings {
+                    capsule_runtime::report_eprintln!("{warning}");
+                }
+            });
+            stop_if_interrupted()?;
         }
-        // Bar text is drawn only on a terminal; a warning must reach a pipe or a log too.
-        multi.suspend(|| {
-            for warning in &warnings {
-                capsule_runtime::report_eprintln!("{warning}");
+
+        // ── 8. Start capsule ──────────────────────────────────────────────────────
+        activate_step(&start_pb, &spinner_style, "→ starting capsule...");
+
+        // Fail closed: the probe always exits 0 on the target, so a non-zero status is ssh itself
+        // failing, and it stops the deploy here. Reading it as `refused` would start a `mur` that
+        // knows the flag without it, unconfined if the target's global config says so.
+        let accepts_contained_launch =
+            read_mur_run_probe(&target.exec(&build_contained_launch_probe(REMOTE_MUR))?);
+        stop_if_interrupted()?;
+        // Asked only for `--port`, and failing closed the same way: a target `mur` without
+        // `mur run --port` would exit on the unknown flag, so it is refused before anything starts.
+        if let Some(port) = port_arg {
+            if !read_mur_run_probe(&target.exec(&build_port_probe(REMOTE_MUR))?) {
+                abandon_step(
+                    &start_pb,
+                    &done_style,
+                    format!("{} → capsule  not started", style("✗").red().bold()),
+                );
+                let which = match mur_binary_arg {
+                    Some(path) => format!("--mur-binary {}", path.display()),
+                    None => format!("mur v{mur_version} for {target_platform}, downloaded"),
+                };
+                return Err(CliError::with_hint(
+                    E_DEPLOY_011,
+                    format!(
+                        "the target's mur ({which}) does not accept `mur run --port`, so the capsule \
+                         cannot be published on port {port}; nothing was started"
+                    ),
+                    format!(
+                        "pass a --mur-binary whose `mur run` takes --port, or deploy without --port \
+                         and set network.internal_port: {port} in the manifest"
+                    ),
+                ));
             }
-        });
-    }
+        }
+        stop_if_interrupted()?;
+        let start_command = build_start_command(
+            &remote_deploy_dir,
+            &remote_manifest,
+            &unit,
+            accepts_contained_launch,
+            port_arg,
+        );
+        // Set before the start: from here on, the cleanup names the unit.
+        cleanup.started = true;
+        target.exec(&start_command)?;
+        stop_if_interrupted()?;
 
-    // ── 8. Start capsule ──────────────────────────────────────────────────────
-    activate_step(&start_pb, &spinner_style, "→ starting capsule...");
-
-    // Fail closed: the probe always exits 0 on the target, so a non-zero status is ssh itself
-    // failing, and it stops the deploy here. Reading it as `refused` would start a `mur` that
-    // knows the flag without it, unconfined if the target's global config says so.
-    let accepts_contained_launch =
-        read_mur_run_probe(&target.exec(&build_contained_launch_probe(REMOTE_MUR))?);
-    // Asked only for `--port`, and failing closed the same way: a target `mur` without
-    // `mur run --port` would exit on the unknown flag, so it is refused before anything starts.
-    if let Some(port) = port_arg {
-        if !read_mur_run_probe(&target.exec(&build_port_probe(REMOTE_MUR))?) {
-            abandon_step(
-                &start_pb,
-                &done_style,
-                format!("{} → capsule  not started", style("✗").red().bold()),
-            );
-            let which = match mur_binary_arg {
-                Some(path) => format!("--mur-binary {}", path.display()),
-                None => format!("mur v{mur_version} for {target_platform}, downloaded"),
+        // The unit is stopped and the capsule's stderr read before the cleanup removes the directory.
+        let not_up =
+            |cleanup: &mut HostCleanup<'_>, code: &'static str, what: String| -> CliError {
+                cleanup.stop_unit();
+                let tail = target
+                    .exec_output(&build_stderr_tail(&remote_deploy_dir))
+                    .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
+                    .unwrap_or_default();
+                abandon_step(
+                    &start_pb,
+                    &done_style,
+                    format!("{} → capsule  not up", style("✗").red().bold()),
+                );
+                CliError::new(code, not_up_message(&what, &tail, &remote_deploy_dir))
             };
-            return Err(CliError::with_hint(
-                E_DEPLOY_011,
-                format!(
-                    "the target's mur ({which}) does not accept `mur run --port`, so the capsule \
-                     cannot be published on port {port}; nothing was started"
-                ),
-                format!(
-                    "pass a --mur-binary whose `mur run` takes --port, or deploy without --port \
-                     and set network.internal_port: {port} in the manifest"
-                ),
+
+        activate_step(
+            &start_pb,
+            &spinner_style,
+            "→ waiting for the capsule's startup line...",
+        );
+        let startup = read_startup_wait(
+            &target
+                .exec_output(&build_startup_wait(&remote_deploy_dir, &unit))
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_default(),
+        );
+        stop_if_interrupted()?;
+        let json_line = match startup {
+            StartupWait::Line(line) => line,
+            StartupWait::Exited => {
+                return Err(not_up(
+                    &mut cleanup,
+                    E_DEPLOY_007,
+                    describe_not_up(NotUp::ExitedBeforeStartupLine, ""),
+                ))
+            }
+            StartupWait::Timeout => {
+                return Err(not_up(
+                    &mut cleanup,
+                    E_DEPLOY_004,
+                    format!(
+                        "the capsule is still running but printed no startup line within {} s",
+                        START_LINE_TIMEOUT.as_secs()
+                    ),
+                ))
+            }
+        };
+
+        // ── 9. Parse JSON ─────────────────────────────────────────────────────────
+        let start_info: serde_json::Value = match serde_json::from_str(&json_line) {
+            Ok(value) => value,
+            Err(e) => {
+                return Err(not_up(
+                    &mut cleanup,
+                    E_DEPLOY_004,
+                    format!("could not parse capsule startup JSON '{json_line}': {e}"),
+                ))
+            }
+        };
+        let Some(url_field) = start_info["url"].as_str() else {
+            return Err(not_up(
+                &mut cleanup,
+                E_DEPLOY_004,
+                "startup JSON missing 'url' field".to_string(),
+            ));
+        };
+        let Some(port) = url_field
+            .rsplit(':')
+            .next()
+            .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|port| port.parse::<u16>().ok())
+        else {
+            return Err(not_up(
+                &mut cleanup,
+                E_DEPLOY_004,
+                format!("unexpected url shape '{url_field}'"),
+            ));
+        };
+
+        // ── 9.1. The capsule stays up and its door answers ────────────────────────
+        activate_step(
+            &start_pb,
+            &spinner_style,
+            format!("→ capsule settling  {} s...", SETTLE.as_secs()),
+        );
+        let settled = target
+            .exec_output(&build_settle_check(&unit))
+            .map(|output| read_settle_check(&String::from_utf8_lossy(&output.stdout)))
+            .unwrap_or(false);
+        stop_if_interrupted()?;
+        if !settled {
+            return Err(not_up(
+                &mut cleanup,
+                E_DEPLOY_007,
+                describe_not_up(NotUp::ExitedWhileSettling, &port.to_string()),
             ));
         }
-    }
-    let unit = deploy_unit_name(&deployment_id);
-    let start_command = build_start_command(
-        &remote_deploy_dir,
-        &remote_manifest,
-        &unit,
-        accepts_contained_launch,
-        port_arg,
-    );
-    // Armed before the start: from here on, any failure stops the unit.
-    let mut unit_guard = UnitGuard {
-        target: &target,
-        unit: unit.clone(),
-        armed: true,
-    };
-    target.exec(&start_command)?;
-
-    let not_up = |guard: &mut UnitGuard<'_>, code: &'static str, what: String| -> CliError {
-        guard.stop();
-        let tail = target
-            .exec_output(&build_stderr_tail(&remote_deploy_dir))
-            .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
-            .unwrap_or_default();
-        abandon_step(
+        activate_step(
             &start_pb,
-            &done_style,
-            format!("{} → capsule  not up", style("✗").red().bold()),
+            &spinner_style,
+            format!("→ probing the door  port {port}..."),
         );
-        CliError::new(
-            code,
-            not_up_message(&what, &unit, &tail, &remote_deploy_dir, &target),
-        )
-    };
-
-    activate_step(
-        &start_pb,
-        &spinner_style,
-        "→ waiting for the capsule's startup line...",
-    );
-    let startup = read_startup_wait(
-        &target
-            .exec_output(&build_startup_wait(&remote_deploy_dir, &unit))
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default(),
-    );
-    let json_line = match startup {
-        StartupWait::Line(line) => line,
-        StartupWait::Exited => {
+        let answered = target
+            .exec_output(&build_door_probe(&port.to_string()))
+            .map(|output| read_door_probe(&String::from_utf8_lossy(&output.stdout)))
+            .unwrap_or(false);
+        stop_if_interrupted()?;
+        if !answered {
             return Err(not_up(
-                &mut unit_guard,
+                &mut cleanup,
                 E_DEPLOY_007,
-                describe_not_up(NotUp::ExitedBeforeStartupLine, ""),
-            ))
+                describe_not_up(NotUp::DoorDidNotAnswer, &port.to_string()),
+            ));
         }
-        StartupWait::Timeout => {
-            return Err(not_up(
-                &mut unit_guard,
-                E_DEPLOY_004,
-                format!(
-                    "the capsule is still running but printed no startup line within {} s",
-                    START_LINE_TIMEOUT.as_secs()
-                ),
-            ))
-        }
-    };
 
-    // ── 9. Parse JSON ─────────────────────────────────────────────────────────
-    let start_info: serde_json::Value = match serde_json::from_str(&json_line) {
-        Ok(value) => value,
-        Err(e) => {
-            return Err(not_up(
-                &mut unit_guard,
-                E_DEPLOY_004,
-                format!("could not parse capsule startup JSON '{json_line}': {e}"),
-            ))
-        }
-    };
-    let Some(url_field) = start_info["url"].as_str() else {
-        return Err(not_up(
-            &mut unit_guard,
-            E_DEPLOY_004,
-            "startup JSON missing 'url' field".to_string(),
-        ));
-    };
-    let Some(port) = url_field
-        .rsplit(':')
-        .next()
-        .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|port| port.parse::<u16>().ok())
-    else {
-        return Err(not_up(
-            &mut unit_guard,
-            E_DEPLOY_004,
-            format!("unexpected url shape '{url_field}'"),
-        ));
-    };
-
-    // ── 9.1. The capsule stays up and its door answers ────────────────────────
-    activate_step(
-        &start_pb,
-        &spinner_style,
-        format!("→ capsule settling  {} s...", SETTLE.as_secs()),
-    );
-    let settled = target
-        .exec_output(&build_settle_check(&unit))
-        .map(|output| read_settle_check(&String::from_utf8_lossy(&output.stdout)))
-        .unwrap_or(false);
-    if !settled {
-        return Err(not_up(
-            &mut unit_guard,
-            E_DEPLOY_007,
-            describe_not_up(NotUp::ExitedWhileSettling, &port.to_string()),
-        ));
-    }
-    activate_step(
-        &start_pb,
-        &spinner_style,
-        format!("→ probing the door  port {port}..."),
-    );
-    let answered = target
-        .exec_output(&build_door_probe(&port.to_string()))
-        .map(|output| read_door_probe(&String::from_utf8_lossy(&output.stdout)))
-        .unwrap_or(false);
-    if !answered {
-        return Err(not_up(
-            &mut unit_guard,
-            E_DEPLOY_007,
-            describe_not_up(NotUp::DoorDidNotAnswer, &port.to_string()),
-        ));
-    }
-
-    // ── 9.2. Make the capsule reachable from outside the target ──────────────
-    // `mur run` binds the door on 127.0.0.1; a DNAT rule forwards the port to it, which needs
-    // `route_localnet`, and `ufw allow` opens it in a host firewall. Each step reports.
-    activate_step(
-        &start_pb,
-        &spinner_style,
-        format!("→ opening port {port}..."),
-    );
-    let exposure = match target.exec(&build_exposure_script(port)) {
-        Ok(stdout) => read_exposure_script(&stdout),
-        Err(error) => {
-            unit_guard.stop();
-            abandon_step(
-                &start_pb,
-                &done_style,
-                format!(
-                    "{} → capsule  port {port} not opened",
-                    style("✗").red().bold()
-                ),
-            );
-            return Err(error);
-        }
-    };
-    let mut warnings = Vec::new();
-    for (step, result) in exposure {
-        match (step, result) {
-            (_, StepResult::Ok) | (_, StepResult::Absent) => {}
-            (ExposureStep::Ufw, StepResult::Failed(line)) => {
-                warnings.push(ufw_warning(&line, port, host));
+        // ── 9.2. Make the capsule reachable from outside the target ──────────────
+        // `mur run` binds the door on 127.0.0.1; a DNAT rule forwards the port to it, which needs
+        // `route_localnet`, and `ufw allow` opens it in a host firewall. Each step reports.
+        activate_step(
+            &start_pb,
+            &spinner_style,
+            format!("→ opening port {port}..."),
+        );
+        let exposure = match target.exec(&build_exposure_script(port)) {
+            Ok(stdout) => {
+                let exposure = read_exposure_script(&stdout);
+                // A forwarding rule exists only once the iptables step went through.
+                if exposure.iter().any(|(step, result)| {
+                    *step == ExposureStep::Iptables && *result == StepResult::Ok
+                }) {
+                    cleanup.port = Some(port);
+                }
+                exposure
             }
-            (step, StepResult::Failed(line)) => {
-                unit_guard.stop();
+            Err(error) => {
+                // The script may have stopped anywhere: tear the port's rules down too.
+                cleanup.port = Some(port);
                 abandon_step(
                     &start_pb,
                     &done_style,
@@ -2926,69 +3163,105 @@ pub(crate) fn run_deploy(
                         style("✗").red().bold()
                     ),
                 );
-                return Err(CliError::new(
-                    E_DEPLOY_010,
-                    exposure_failure_message(step, &line, port, &unit, &target),
-                ));
+                return Err(error);
+            }
+        };
+        stop_if_interrupted()?;
+        let mut warnings = Vec::new();
+        for (step, result) in exposure {
+            match (step, result) {
+                (_, StepResult::Ok) | (_, StepResult::Absent) => {}
+                (ExposureStep::Ufw, StepResult::Failed(line)) => {
+                    warnings.push(ufw_warning(&line, port, host));
+                }
+                (step, StepResult::Failed(line)) => {
+                    abandon_step(
+                        &start_pb,
+                        &done_style,
+                        format!(
+                            "{} → capsule  port {port} not opened",
+                            style("✗").red().bold()
+                        ),
+                    );
+                    return Err(CliError::new(
+                        E_DEPLOY_010,
+                        exposure_failure_message(step, &line, port, &target),
+                    ));
+                }
             }
         }
-    }
 
-    let public_url = format!("http://{host}:{port}");
+        let public_url = format!("http://{host}:{port}");
 
-    finish_step(
-        &start_pb,
-        &done_style,
-        format!(
-            "{} → capsule  started · port {port}",
-            style("✓").green().bold()
-        ),
-    );
-    // The port is on the network now, whatever the capsule bound: say who may call it. Warnings go
-    // to stderr now; the token hint follows the deploy's output, once the record is written.
-    let mut token_hints = Vec::new();
-    for line in door_lines(
-        &runtime_manifest,
-        &start_info,
-        &public_url,
-        ssh_user,
-        host,
-        elevation,
-    ) {
-        match line {
-            DoorLine::Warning(warning) => warnings.push(warning),
-            DoorLine::TokenHint(hint) => token_hints.push(hint),
+        finish_step(
+            &start_pb,
+            &done_style,
+            format!(
+                "{} → capsule  started · port {port}",
+                style("✓").green().bold()
+            ),
+        );
+        // The port is on the network now, whatever the capsule bound: say who may call it. Warnings go
+        // to stderr now; the token hint follows the deploy's output, once the record is written.
+        let mut token_hints = Vec::new();
+        for line in door_lines(
+            &runtime_manifest,
+            &start_info,
+            &public_url,
+            ssh_user,
+            host,
+            elevation,
+        ) {
+            match line {
+                DoorLine::Warning(warning) => warnings.push(warning),
+                DoorLine::TokenHint(hint) => token_hints.push(hint),
+            }
         }
-    }
-    multi.suspend(|| {
-        for warning in &warnings {
-            capsule_runtime::report_eprintln!("{warning}");
-        }
-    });
+        multi.suspend(|| {
+            for warning in &warnings {
+                capsule_runtime::report_eprintln!("{warning}");
+            }
+        });
 
-    // ── 10. Persist deployment record ─────────────────────────────────────────
-    let record = DeploymentRecord {
-        deployment_id: deployment_id.clone(),
-        provider: "manual".to_string(),
-        provider_vm_id: String::new(),
-        provider_key_id: String::new(),
-        region: String::new(),
-        ip: host.to_string(),
-        url: public_url.clone(),
-        manifest_path: manifest_path.to_string_lossy().into_owned(),
-        started_at: Utc::now().to_rfc3339(),
-        status: "running".to_string(),
-        ssh_user: ssh_user.to_string(),
-        ssh_key: ssh_key_arg.map(|key| {
-            std::path::absolute(key)
-                .unwrap_or_else(|_| key.to_path_buf())
-                .to_string_lossy()
-                .into_owned()
-        }),
+        // ── 10. Persist deployment record ─────────────────────────────────────────
+        // The last check: a signal after the record is written changes nothing.
+        stop_if_interrupted()?;
+        let record = DeploymentRecord {
+            deployment_id: deployment_id.clone(),
+            provider: "manual".to_string(),
+            provider_vm_id: String::new(),
+            provider_key_id: String::new(),
+            region: String::new(),
+            ip: host.to_string(),
+            url: public_url.clone(),
+            manifest_path: manifest_path.to_string_lossy().into_owned(),
+            started_at: Utc::now().to_rfc3339(),
+            status: "running".to_string(),
+            ssh_user: ssh_user.to_string(),
+            ssh_key: ssh_key_arg.map(|key| {
+                std::path::absolute(key)
+                    .unwrap_or_else(|_| key.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+        };
+        append_deployment(record)?;
+        // Recorded: the capsule stays up now, whatever happens to this process.
+        cleanup.armed = false;
+        Ok(Up {
+            port,
+            public_url,
+            token_hints,
+        })
+    })();
+    let Up {
+        port,
+        public_url,
+        token_hints,
+    } = match placed {
+        Ok(up) => up,
+        Err(error) => return Err(failed_deploy_error(error, &mut cleanup, &mut staging_guard)),
     };
-    append_deployment(record)?;
-    // Recorded: the capsule stays up now, whatever happens to this process.
-    unit_guard.armed = false;
 
     // ── 11. Where the capsule is ──────────────────────────────────────────────
     // Every bar is finished; dropping the progress clears its line before stdout is written.

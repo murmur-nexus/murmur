@@ -85,7 +85,7 @@ pub(crate) struct Teardown {
 
 impl Teardown {
     /// Every step failed with `reason`: the script never ran.
-    fn all_failed(reason: &str) -> Self {
+    pub(crate) fn all_failed(reason: &str) -> Self {
         let failed = || Outcome::Failed(reason.to_string());
         Teardown {
             service: failed(),
@@ -262,7 +262,7 @@ fn missing_line(key: &str, stdout: &str, stderr: &str) -> String {
 }
 
 /// The last line `ssh` printed on stderr, without its known-hosts notice.
-fn last_ssh_error(stderr: &str) -> String {
+pub(crate) fn last_ssh_error(stderr: &str) -> String {
     without_ssh_noise(stderr)
         .map(str::trim)
         .rfind(|line| !line.is_empty())

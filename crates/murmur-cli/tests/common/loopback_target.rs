@@ -515,6 +515,36 @@ impl LoopbackTarget {
         }
     }
 
+    /// What a failed or interrupted deploy must not leave on the target: every `mur-*` directory
+    /// under [`Self::root`], every `.mur-deploy-*` staging directory in a login's home, and every
+    /// file named `.env` anywhere under `T`. Symbolic links are not followed.
+    pub fn leftover_secrets(&self) -> Vec<PathBuf> {
+        let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut homes = vec![self.root()];
+        homes.extend(entries(self.path().join("home")).map(|entry| entry.path()));
+        let mut found: Vec<PathBuf> = homes
+            .into_iter()
+            .flat_map(entries)
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let deploy_dir = name.starts_with("mur-") || name.starts_with(".mur-deploy-");
+                deploy_dir && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            })
+            .map(|entry| entry.path())
+            .collect();
+        let mut dirs = vec![self.path().to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in entries(dir) {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+                    Ok(_) if entry.file_name() == ".env" => found.push(entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
     /// The remote path of every `scp`, in the order they ran; none when nothing was uploaded.
     pub fn scp_destinations(&self) -> Vec<String> {
         fs::read_to_string(self.path().join("scp.log"))

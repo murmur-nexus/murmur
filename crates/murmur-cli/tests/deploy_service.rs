@@ -280,8 +280,137 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             "{row}: {} is active",
             units[0]
         );
+        let left = target.leftover_secrets();
+        assert!(
+            left.is_empty(),
+            "{row}: left on the target: {left:?}\n{stderr}"
+        );
         target.await_no_processes(Duration::from_secs(10));
     }
+}
+
+/// The cleanup's `ssh` is refused, so the failed deploy cannot remove its directory: the error
+/// still carries the capsule's own line, and names the directory it left on the host.
+#[test]
+fn a_failed_deploy_that_cannot_clean_up_names_what_it_left() {
+    const NAME: &str = "a_failed_deploy_that_cannot_clean_up_names_what_it_left";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::new();
+    let target = LoopbackTarget::new();
+    let scripts = TempDir::new().unwrap();
+    let mur = target_mur(
+        scripts.path(),
+        "  echo 'sentinel: the capsule could not start' >&2\n  exit 3",
+    );
+    let wrapper = TempDir::new().unwrap();
+    write_script(
+        wrapper.path(),
+        "ssh",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'echo files='*)\n    \
+             echo 'ssh: connect to host 127.0.0.1 port 22: Connection refused' >&2\n    \
+             exit 255 ;;\nesac\nexec '{}' \"$@\"\n",
+            target.path().join("shim/ssh").display()
+        ),
+    );
+    let path_env = format!("{}:{}", wrapper.path().display(), target.path_env());
+    let output = deployer
+        .deploy_command(&path_env, &mur, &[])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("E-DEPLOY-007"), "{stderr}");
+    assert!(
+        stderr.contains("sentinel: the capsule could not start"),
+        "{stderr}"
+    );
+    let left: Vec<String> = fs::read_dir(target.root())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("mur-"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    // Named with the command that removes it, which only a reported cleanup prints.
+    let remove = format!("rm -rf /root/{}", left[0]);
+    assert!(stderr.contains(&remove), "{stderr}");
+    assert!(deployer.records().is_empty(), "{:?}", deployer.records());
+    let units = target.units();
+    assert_eq!(units.len(), 1, "{units:?}");
+    assert!(!target.unit_active(&units[0]), "{} is active", units[0]);
+}
+
+/// Ctrl-C while the deploy waits for the capsule's startup line: the deploy stops the unit,
+/// removes what it put on the host and fails with `E-DEPLOY-014`, recording nothing.
+#[test]
+fn an_interrupted_deploy_removes_what_it_put_on_the_host() {
+    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+
+    const NAME: &str = "an_interrupted_deploy_removes_what_it_put_on_the_host";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::new();
+    let target = LoopbackTarget::new();
+    let scripts = TempDir::new().unwrap();
+    let mur = target_mur(scripts.path(), "  while :; do sleep 1; done");
+    let mut child = deployer
+        .deploy_process(&target.path_env(), &mur, &[])
+        .process_group(0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = pipe.read_to_string(&mut text);
+        text
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let unit = loop {
+        if let Some(unit) = target
+            .units()
+            .into_iter()
+            .find(|unit| target.unit_active(unit))
+        {
+            break unit;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "the deploy ended before its unit was active: {status}\n{}",
+                reader.join().unwrap()
+            );
+        }
+        assert!(Instant::now() < deadline, "no unit became active");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // SAFETY: `kill` takes no pointers; the group is the deploy's own, led by the child.
+    assert_eq!(unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) }, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the interrupted deploy did not exit within 60 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = reader.join().unwrap();
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("E-DEPLOY-014"), "{stderr}");
+    assert!(deployer.records().is_empty(), "{:?}", deployer.records());
+    assert!(!target.unit_active(&unit), "{unit} is active\n{stderr}");
+    let left = target.leftover_secrets();
+    assert!(left.is_empty(), "left on the target: {left:?}\n{stderr}");
+    target.await_no_processes(Duration::from_secs(30));
 }
 
 /// The target answers the systemd probe as a host without systemd would: deploy stops there with

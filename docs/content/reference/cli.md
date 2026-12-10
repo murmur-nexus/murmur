@@ -3465,7 +3465,7 @@ for people.
 3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
 5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemd-run` and `systemctl` are on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded
-6. Upload the `mur` binary, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by an interrupted deploy more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source
+6. Upload the `mur` binary, the manifest, the files it references, the optional workdir and every artifact into a fresh directory `~/.mur-deploy-<random>` in the login user's home. The directory is removed when the deploy ends, and one left by a deploy that was killed more than a day ago is removed by the next. A declared `local/` artifact missing from the local stores is refused without asking a source
 7. Install the upload as root: the binary at `/usr/local/bin/mur`, the capsule's files in `/root/mur-<id>/` (`<id>` being the last six hex characters of the deployment ID), and the artifacts in the VM's global store, `/root/.murmur/artifacts/<scope>/<name>/<version>/`
 8. Write the environment variables to `/root/mur-<id>/.env`, mode `600`, when there are any; they travel as a file, never on a command line
 9. Run [`mur precompile --json --workdir /root/mur-<id>`](#mur-precompile) on the VM over every uploaded artifact, with the `.env` exported; skipped under `--no-precompile` or when the capsule declares no artifacts
@@ -3478,7 +3478,7 @@ for people.
     | The unit stays active after that line | 5 s |
     | The door answers an HTTP request on `127.0.0.1:<port>` on the VM; any status line counts | 5 s |
 
-12. Parse the port from the startup line and open it with three steps, each reporting one status line. A step that fails stops the unit, as in [The capsule's service](#deploy-service), unless it is `ufw`:
+12. Parse the port from the startup line and open it with three steps, each reporting one status line. A step that fails stops the deploy, as in [A failed or interrupted deploy](#deploy-failure), unless it is `ufw`:
 
     | Step | Command on the VM | When it fails |
     |---|---|---|
@@ -3525,7 +3525,7 @@ The capsule runs as a transient service of the VM's systemd system manager, so i
 
 `systemctl status mur-<deployment ID>.service` on the VM shows the capsule's processes; `systemctl stop` ends every one of them.
 
-A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to the last 20 lines of `capsule.stderr`, names the `ssh … cat` command that reads the whole file, adds no port forwarding and writes no record:
+A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to the last 20 lines of `capsule.stderr`, then cleans up as in [A failed or interrupted deploy](#deploy-failure); the rest of the file is removed with its directory:
 
 | What happened | Code |
 |---|---|
@@ -3533,6 +3533,27 @@ A capsule that is not up fails the deploy. Deploy stops the unit, quotes up to t
 | The capsule exited within the 5 s settle time | `E-DEPLOY-007` |
 | The capsule runs, but its door did not answer within 5 s | `E-DEPLOY-007` |
 | The capsule runs, but printed no startup line within 120 s, or an unusable one | `E-DEPLOY-004` |
+
+### A failed or interrupted deploy { #deploy-failure }
+
+From step 6 on, a deploy that fails, or is interrupted by `SIGINT` (Ctrl-C), `SIGTERM` or `SIGHUP`, removes what it put on the VM before it exits, and writes no record. The error keeps the failure's own code, or is `E-DEPLOY-014` for an interrupt, and ends with one line per thing removed or left:
+
+| Failed or interrupted | Removed from the VM |
+|---|---|
+| Steps 6 and 7, before the install | `~/.mur-deploy-<random>`, which holds a copy of the `.env` |
+| From step 7 on | `/root/mur-<id>/` with its `.env`, as the files step of [`mur destroy`](#mur-destroy) does; the unit, stopped, once step 10 started it |
+| From step 12's `iptables` step on | Also the port forwarding rule and the `ufw` rule, as `mur destroy` removes them |
+
+When the VM cannot be reached for the cleanup, each line names what is left there and the command that removes it, such as `ssh <user>@<host> sudo rm -rf /root/mur-<id>` or `ssh <user>@<host> sudo systemctl stop mur-<deployment ID>.service` (no `sudo` for a root login).
+
+An interrupt is acted on when the command in flight on the VM ends. Ctrl-C in a terminal ends that command at once; a `SIGTERM` sent to `mur` alone waits for it, at most the 120 s startup wait. What the cleanup cannot cover:
+
+| Event | Left on the VM |
+|---|---|
+| Ctrl-C before step 6 | Nothing of this deploy; `mur` ends at once |
+| `SIGKILL`, power loss, or a connection lost for good, during steps 6 and 7 | `~/.mur-deploy-<random>`, mode `700`, with a copy of the `.env`; the next deploy by that login removes it once it is a day old |
+| The same, from step 7 on | `/root/mur-<id>/` with its `.env`, and the unit if it was started; remove them with the commands above |
+| A second Ctrl-C during the cleanup | What the cleanup had not yet removed, named in the error |
 
 ### Precompile on the target { #deploy-precompile }
 
@@ -3567,15 +3588,16 @@ mur deploy run \
 | `E-IO-001` | `--manifest`, `--workdir`, or `--mur-binary` path not found |
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` |
 | `E-DEPLOY-003` | SSH connection or remote command failed |
-| `E-DEPLOY-004` | The capsule printed no usable startup line within 120 s; its unit was stopped |
+| `E-DEPLOY-004` | The capsule printed no usable startup line within 120 s; its unit was stopped and its files removed |
 | `E-DEPLOY-006` | There is no `mur` binary to upload: it could not be downloaded from GitHub. See [Getting the `mur` binary](#deploy-mur-binary) |
-| `E-DEPLOY-007` | The capsule was not up after its start: it exited before its startup line, exited during the 5 s settle time, or its door did not answer; its unit was stopped |
+| `E-DEPLOY-007` | The capsule was not up after its start: it exited before its startup line, exited during the 5 s settle time, or its door did not answer; its unit was stopped and its files removed |
 | `E-DEPLOY-008` | The VM has no systemd system manager; nothing was uploaded |
 | `E-DEPLOY-009` | The login user is neither root nor allowed passwordless `sudo`; nothing was uploaded |
-| `E-DEPLOY-010` | Opening the port failed at `route_localnet` or `iptables`; its unit was stopped and nothing was recorded |
+| `E-DEPLOY-010` | Opening the port failed at `route_localnet` or `iptables`; its unit was stopped, its files removed and nothing was recorded |
 | `E-DEPLOY-011` | `--port` was given, but the VM's `mur` does not accept `mur run --port`; nothing was started |
 | `E-DEPLOY-012` | `~/.murmur/deployments.json` already holds a deployment on `--host`, and `--replace` was not given; nothing was sent to the host |
 | `E-DEPLOY-013` | `--replace` could not tear down a deployment on the host; nothing was uploaded |
+| `E-DEPLOY-014` | The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the VM; see [A failed or interrupted deploy](#deploy-failure) |
 
 **Warnings** (the deploy continues and exits `0`):
 
