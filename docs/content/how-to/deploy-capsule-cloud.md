@@ -166,9 +166,29 @@ In your provider's firewall, allow inbound TCP on two ports:
 Allow only the addresses that need each port, such as your own address as `<your IP>/32`. The token
 decides who may use the capsule; the firewall decides who may reach it.
 
-Do this before deploying. The firewall on the VM itself is handled by deploy: it runs
+Do this before deploying, and always pass `--port`: a port the OS picks is known only once the
+capsule starts, too late to open it. The firewall on the VM itself is handled by deploy: it runs
 `ufw allow 8080/tcp` there when `ufw` is installed, and `mur destroy` removes that rule. The cloud
 firewall is outside the VM, where deploy cannot reach.
+
+Deploy checks the result: once the port is open, it fetches the agent card from
+`http://<host>:<port>` on this machine, for up to 15 s. A port the cloud firewall does not open to
+your address fails the deploy with `E-DEPLOY-015`, naming the port; the capsule is stopped and
+nothing is recorded. Open the port and deploy again.
+
+A capsule served only on a private network, which this machine does not reach, is checked with
+`--reach-check` instead. Deploy runs the command on this machine with `MUR_DEPLOY_URL`,
+`MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT` set, and exit `0` means the capsule is reachable. For
+example, through a host on that network:
+
+```bash
+mur deploy run --host 10.0.4.17 --port 8080 \
+  --reach-check 'ssh bastion.internal curl -s -o /dev/null --max-time 5 "$MUR_DEPLOY_URL/.well-known/agent-card.json"'
+```
+
+`curl` without `-f` exits `0` on any HTTP answer, a `401` included, so a door that asks for a token
+still counts as reachable. Any other exit, or none within 60 s, fails the deploy with
+`E-DEPLOY-015`.
 
 ---
 
@@ -217,7 +237,7 @@ door: bearer — read a token on the target: ssh ubuntu@203.0.113.10 sudo -H /us
 | `↓ mur vX.Y.Z` | The `mur` release for the VM, matching yours. The first deploy downloads it and shows its size; later deploys use the copy cached in `~/.murmur/bin/` |
 | `↑ …` | The `mur` binary, the manifest and the artifacts, uploaded to the VM |
 | `⚙ compile` | The VM's `mur` compiling the artifacts, so the capsule's first launch does not |
-| `→ capsule` | The capsule started and answered on its port |
+| `→ capsule` | The capsule started, answered on its port on the VM, and answered at its URL from this machine |
 | `door:` | The command that reads a token on the VM; Step 7 uses it |
 
 Save the deployment ID: `mur destroy` takes it.
@@ -261,7 +281,9 @@ One host holds one deployment. A second `mur deploy run` to the same `--host` is
 5. Starts the capsule as the systemd service `mur-<deployment ID>.service`, and waits until it
    answers on its port
 6. Opens the port: a port forward from the VM's public address, and `ufw allow <port>/tcp`
-7. Records the deployment in `~/.murmur/deployments.json`
+7. Checks that the capsule answers at its URL from this machine, or runs `--reach-check`; when it
+   does not, the deploy fails with `E-DEPLOY-015` and removes what it put on the VM
+8. Records the deployment in `~/.murmur/deployments.json`
 
 `<id>` is the last six hex characters of the deployment ID. The service belongs to no login, so the
 capsule keeps running after every SSH connection ends; `systemctl status mur-<deployment ID>.service`
@@ -577,7 +599,8 @@ starts.
 |---|---|
 | Getting it | A release after 0.14.0 includes `mur deploy`; `mur beta list` shows `mur-deploy` as `built in`; `mur beta enable mur-deploy` turns it on |
 | VM | Ubuntu 22.04 or 24.04 LTS on x86_64 with systemd, created by you; login `root` or a passwordless-`sudo` user such as AWS's `ubuntu` (`--ssh-user ubuntu`), with a key |
-| Cloud firewall | Open TCP 22 and the `--port` port before deploying; deploy handles `ufw` on the VM |
+| Cloud firewall | Open TCP 22 and the `--port` port before deploying; deploy handles `ufw` on the VM, and fails with `E-DEPLOY-015` when the port does not answer from this machine |
+| Private network | `--reach-check '<command>'` checks the URL from where it is served; exit `0` means reachable |
 | Manifest | `lifecycle` `queue` + `sleep` keeps the capsule up (else `W-DEPLOY-003`); `network.authentication` makes the door ask for a token (else `W-SEC-032`) |
 | Command | `mur deploy run --host <ip> --port <port> [--ssh-user ubuntu] --env KEY=VALUE` |
 | Output | Progress on stderr in a terminal; on stdout the box, or three plain lines when piped, then the `door:` line; `--json` for scripts |
