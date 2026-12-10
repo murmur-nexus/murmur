@@ -916,11 +916,24 @@ fn read_staging_command(stdout: &str) -> Option<String> {
         .then(|| line.to_string())
 }
 
+/// Where the `mur` the capsule runs comes from in [`build_place_command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacedBinary<'a> {
+    /// Uploaded as `<staging>/mur`, and installed as [`REMOTE_MUR`].
+    Staged,
+    /// Not uploaded: [`REMOTE_MUR`] already had this lowercase hex SHA-256 when
+    /// [`build_binary_probe`] asked, and is kept as it is.
+    Kept { sha256: &'a str },
+}
+
 /// The command, run as root, that places what the staging directory `staging` holds:
 ///
-/// - `mur` is copied to `/usr/local/bin/.mur-<short id>.new`, made `0755` and renamed over
-///   [`REMOTE_MUR`] (atomic, and safe while an older capsule's `mur` runs); `/usr/local/bin` is
-///   created `0755` when missing;
+/// - with [`PlacedBinary::Staged`], `mur` is copied to `/usr/local/bin/.mur-<short id>.new`, made
+///   `0755` and renamed over [`REMOTE_MUR`] (atomic, and safe while an older capsule's `mur`
+///   runs); `/usr/local/bin` is created `0755` when missing;
+/// - with [`PlacedBinary::Kept`], [`REMOTE_MUR`] is left untouched, but first checked once more:
+///   when it is a symlink or its SHA-256 is no longer the one given, the command says so on
+///   stderr and exits 1 before placing anything, so the capsule never starts on another binary;
 /// - `deploy/` is copied into `remote_deploy_dir`, and `.env`, when there is one, ends `0600`;
 /// - `remote_state_dir` ([`remote_state_dir`]) is created `0700`, empty;
 /// - `artifacts/`, when there is one, is copied into the target's store.
@@ -931,12 +944,26 @@ fn build_place_command(
     remote_deploy_dir: &str,
     remote_state_dir: &str,
     short_id: &str,
+    binary: PlacedBinary<'_>,
 ) -> String {
     let store = remote_store().root().display().to_string();
-    let new = format!("/usr/local/bin/.mur-{short_id}.new");
+    let binary_step = match binary {
+        PlacedBinary::Staged => {
+            let new = format!("/usr/local/bin/.mur-{short_id}.new");
+            format!(
+                "mkdir -p -m 0755 /usr/local/bin; cp {staging}/mur {new}; chmod 0755 {new}; \
+                 mv -f {new} {REMOTE_MUR}"
+            )
+        }
+        PlacedBinary::Kept { sha256 } => format!(
+            "if [ -L {REMOTE_MUR} ] || ! printf '%s  %s\\n' {sha256} {REMOTE_MUR} \
+             | sha256sum -c --status; then \
+             echo '{REMOTE_MUR} on the target changed since deploy checked it; nothing was \
+             placed' >&2; exit 1; fi"
+        ),
+    };
     format!(
-        "set -e; mkdir -p -m 0755 /usr/local/bin; cp {staging}/mur {new}; chmod 0755 {new}; \
-         mv -f {new} {REMOTE_MUR}; mkdir -p {remote_deploy_dir}; \
+        "set -e; {binary_step}; mkdir -p {remote_deploy_dir}; \
          mkdir -p -m 0700 {remote_state_dir}; chmod 0700 {remote_state_dir}; \
          cp -R {staging}/deploy/. {remote_deploy_dir}/; \
          if [ -f {remote_deploy_dir}/.env ]; then chmod 0600 {remote_deploy_dir}/.env; fi; \
@@ -1722,6 +1749,28 @@ fn read_systemd_probe(stdout: &str) -> bool {
         .rev()
         .find(|line| !line.trim().is_empty())
         .is_some_and(|line| line.trim() == "systemd")
+}
+
+/// The command, run as root, that asks the target whether [`REMOTE_MUR`] can be kept as it is.
+/// It prints `mur-sha256 <hex>` when the file is a regular file and not a symlink, owned by the
+/// user the command runs as, of mode exactly `755`, and `sha256sum` gave its digest; otherwise
+/// `mur-sha256 none`. It changes nothing on the target and always exits 0.
+fn build_binary_probe() -> String {
+    format!(
+        "f={REMOTE_MUR}; if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -O \"$f\" ] \
+         && [ \"$(stat -c %a \"$f\" 2>/dev/null)\" = 755 ] \
+         && s=$(sha256sum \"$f\" 2>/dev/null) && [ -n \"$s\" ]; \
+         then printf 'mur-sha256 %s\\n' \"${{s%% *}}\"; else echo 'mur-sha256 none'; fi"
+    )
+}
+
+/// The SHA-256 the last non-empty line of [`build_binary_probe`]'s stdout gives for
+/// [`REMOTE_MUR`]: `Some` only for `mur-sha256 ` followed by exactly 64 lowercase hex characters.
+fn read_binary_probe(stdout: &str) -> Option<String> {
+    let line = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
+    let hex = line.trim().strip_prefix("mur-sha256 ")?;
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| hex.to_string())
 }
 
 /// What the capsule's `mur run` is given in its unit's `ExecStart=`.
@@ -3027,6 +3076,18 @@ pub(crate) fn run_deploy(
         path
     };
 
+    // ── 2.1. The SHA-256 of that binary ───────────────────────────────────────
+    // Compared, in step 3.21, with the target's `mur`, which is kept when it is the same file.
+    let local_mur_sha256 = std::fs::File::open(&local_mur_binary)
+        .and_then(|mut file| murmur_artifact::sha256_hex_of_reader(&mut file))
+        .map(|(_, digest)| digest)
+        .map_err(|e| {
+            CliError::new(
+                E_IO_003,
+                format!("reading {}: {e}", local_mur_binary.display()),
+            )
+        })?;
+
     // ── 2.9. --replace: tear down what this machine deployed on the host ──────
     // After every local step that can fail, so a deploy that would fail anyway leaves the old
     // deployment running; before the first upload, so a failed teardown uploads nothing.
@@ -3096,6 +3157,16 @@ pub(crate) fn run_deploy(
         ));
     }
 
+    // ── 3.21. Is the target's mur already this binary? ────────────────────────
+    // Read-only, and after every refusal and the --replace teardown. Any doubt (a failed `ssh`, a
+    // non-zero exit, an answer that is not a digest, another digest) uploads it as usual.
+    let binary_unchanged = target
+        .exec_output(&build_binary_probe())
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| read_binary_probe(&String::from_utf8_lossy(&output.stdout)))
+        .is_some_and(|remote| remote == local_mur_sha256);
+
     // ── 3.25. From the first write to the host, a failure or an interrupt cleans up ─────
     // From here `SIGINT`, `SIGTERM` and `SIGHUP` do not end `mur`: the remote step in flight
     // fails or ends, the check after it stops the deploy, and the cleanup below runs before it
@@ -3146,59 +3217,80 @@ pub(crate) fn run_deploy(
         staging_guard.armed = true;
         stop_if_interrupted()?;
 
-        // ── 4. Upload mur binary ──────────────────────────────────────────────────
-        let binary_size = std::fs::metadata(&local_mur_binary)
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        // Level-1 upload bar with fake ticker (same pattern as artifact uploads).
-        binary_pb.set_style(download_l1.clone());
-        binary_pb.set_length(binary_size);
-        binary_pb.set_message("↑ mur binary");
-        binary_pb.enable_steady_tick(Duration::from_millis(80));
-        let bin_running = Arc::new(AtomicBool::new(true));
-        let bin_running2 = bin_running.clone();
-        let bin_pb_tick = binary_pb.clone();
-        let bin_ticker = std::thread::spawn(move || {
-            let target = (binary_size as f64 * 0.85) as u64;
-            let chunk = (target / 50).max(1024);
-            loop {
-                std::thread::sleep(Duration::from_millis(200));
-                if !bin_running2.load(Ordering::Relaxed) {
-                    break;
-                }
-                let pos = bin_pb_tick.position();
-                if pos < target {
-                    bin_pb_tick.set_position((pos + chunk).min(target));
-                }
+        // ── 4. Upload mur binary, unless the target already has it ─────────────────
+        if binary_unchanged {
+            finish_step(
+                &binary_pb,
+                &done_style,
+                format!(
+                    "{} ↑ mur binary  unchanged, not uploaded",
+                    style("✓").green().bold()
+                ),
+            );
+            // Bar text is drawn only on a terminal; a pipe or a log gets the same news as a line.
+            if multi.is_hidden() {
+                multi.suspend(|| {
+                    capsule_runtime::report_eprintln!(
+                        "{host}: {REMOTE_MUR} is unchanged (sha256 {}), not uploaded",
+                        &local_mur_sha256[..12]
+                    );
+                });
             }
-        });
+        } else {
+            let binary_size = std::fs::metadata(&local_mur_binary)
+                .map(|m| m.len())
+                .unwrap_or(0);
 
-        let bin_result = target.upload(&local_mur_binary, &format!("{remote_staging}/mur"), false);
+            // Level-1 upload bar with fake ticker (same pattern as artifact uploads).
+            binary_pb.set_style(download_l1.clone());
+            binary_pb.set_length(binary_size);
+            binary_pb.set_message("↑ mur binary");
+            binary_pb.enable_steady_tick(Duration::from_millis(80));
+            let bin_running = Arc::new(AtomicBool::new(true));
+            let bin_running2 = bin_running.clone();
+            let bin_pb_tick = binary_pb.clone();
+            let bin_ticker = std::thread::spawn(move || {
+                let target = (binary_size as f64 * 0.85) as u64;
+                let chunk = (target / 50).max(1024);
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if !bin_running2.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let pos = bin_pb_tick.position();
+                    if pos < target {
+                        bin_pb_tick.set_position((pos + chunk).min(target));
+                    }
+                }
+            });
 
-        bin_running.store(false, Ordering::Relaxed);
-        let _ = bin_ticker.join();
+            let bin_result =
+                target.upload(&local_mur_binary, &format!("{remote_staging}/mur"), false);
 
-        match bin_result {
-            Ok(()) => {
-                binary_pb.set_position(binary_size);
-                finish_step(
-                    &binary_pb,
-                    &done_style,
-                    format!(
-                        "{} ↑ mur binary  {}",
-                        style("✓").green().bold(),
-                        format_bytes(binary_size)
-                    ),
-                );
-            }
-            Err(e) => {
-                abandon_step(
-                    &binary_pb,
-                    &done_style,
-                    format!("{} ↑ mur binary  failed", style("✗").red().bold()),
-                );
-                return Err(e);
+            bin_running.store(false, Ordering::Relaxed);
+            let _ = bin_ticker.join();
+
+            match bin_result {
+                Ok(()) => {
+                    binary_pb.set_position(binary_size);
+                    finish_step(
+                        &binary_pb,
+                        &done_style,
+                        format!(
+                            "{} ↑ mur binary  {}",
+                            style("✓").green().bold(),
+                            format_bytes(binary_size)
+                        ),
+                    );
+                }
+                Err(e) => {
+                    abandon_step(
+                        &binary_pb,
+                        &done_style,
+                        format!("{} ↑ mur binary  failed", style("✗").red().bold()),
+                    );
+                    return Err(e);
+                }
             }
         }
         stop_if_interrupted()?;
@@ -3334,6 +3426,13 @@ pub(crate) fn run_deploy(
             &remote_deploy_dir,
             &remote_state_dir,
             &deploy_short_id(&deployment_id),
+            if binary_unchanged {
+                PlacedBinary::Kept {
+                    sha256: &local_mur_sha256,
+                }
+            } else {
+                PlacedBinary::Staged
+            },
         ))?;
         staging_guard.remove()?;
         stop_if_interrupted()?;
@@ -4157,6 +4256,26 @@ mod tests {
         assert!(read_systemd_probe("motd\nsystemd\n"));
         assert!(!read_systemd_probe("none\n"));
         assert!(!read_systemd_probe(""));
+
+        assert_eq!(
+            build_binary_probe(),
+            "f=/usr/local/bin/mur; if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -O \"$f\" ] \
+             && [ \"$(stat -c %a \"$f\" 2>/dev/null)\" = 755 ] \
+             && s=$(sha256sum \"$f\" 2>/dev/null) && [ -n \"$s\" ]; \
+             then printf 'mur-sha256 %s\\n' \"${s%% *}\"; else echo 'mur-sha256 none'; fi"
+        );
+        let hex = "0123456789abcdef".repeat(4);
+        for (stdout, read) in [
+            (format!("motd\nmur-sha256 {hex}\n"), Some(hex.as_str())),
+            ("mur-sha256 none\n".to_string(), None),
+            (String::new(), None),
+            (format!("mur-sha256 {}\n", &hex[1..]), None),
+            (format!("mur-sha256 {}\n", hex.to_uppercase()), None),
+            (format!("mur-sha256 {}\n", "g".repeat(64)), None),
+            (format!("mur-sha256 {hex} extra\n"), None),
+        ] {
+            assert_eq!(read_binary_probe(&stdout).as_deref(), read, "{stdout:?}");
+        }
 
         assert_eq!(
             build_startup_wait("/root/mur-abc123", UNIT),
@@ -5352,7 +5471,8 @@ mod tests {
                 "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
                 "/root/mur-abc123",
                 "/root/mur-abc123-state",
-                "abc123"
+                "abc123",
+                PlacedBinary::Staged
             ),
             "set -e; mkdir -p -m 0755 /usr/local/bin; \
              cp /home/ubuntu/.mur-deploy-Ab3dE6gH9j/mur /usr/local/bin/.mur-abc123.new; \
@@ -5365,6 +5485,57 @@ mod tests {
              mkdir -p /root/.murmur/artifacts; \
              cp -R /home/ubuntu/.mur-deploy-Ab3dE6gH9j/artifacts/. /root/.murmur/artifacts/; fi"
         );
+        let sha = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            build_place_command(
+                "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
+                "/root/mur-abc123",
+                "/root/mur-abc123-state",
+                "abc123",
+                PlacedBinary::Kept { sha256: &sha }
+            ),
+            format!(
+                "set -e; if [ -L /usr/local/bin/mur ] || ! printf '%s  %s\\n' {sha} \
+                 /usr/local/bin/mur | sha256sum -c --status; then \
+                 echo '/usr/local/bin/mur on the target changed since deploy checked it; \
+                 nothing was placed' >&2; exit 1; fi; mkdir -p /root/mur-abc123; \
+                 mkdir -p -m 0700 /root/mur-abc123-state; chmod 0700 /root/mur-abc123-state; \
+                 cp -R /home/ubuntu/.mur-deploy-Ab3dE6gH9j/deploy/. /root/mur-abc123/; \
+                 if [ -f /root/mur-abc123/.env ]; then chmod 0600 /root/mur-abc123/.env; fi; \
+                 if [ -d /home/ubuntu/.mur-deploy-Ab3dE6gH9j/artifacts ]; then \
+                 mkdir -p /root/.murmur/artifacts; \
+                 cp -R /home/ubuntu/.mur-deploy-Ab3dE6gH9j/artifacts/. /root/.murmur/artifacts/; fi"
+            )
+        );
+
+        // The kept form, run against a temp dir standing in for the target: a binary that is not
+        // the one checked stops it before anything is placed; the checked one places the files.
+        let host = tempdir().unwrap();
+        let mur = host.path().join("mur");
+        let staging = host.path().join("staging");
+        fs::create_dir_all(staging.join("deploy")).unwrap();
+        fs::write(staging.join("deploy/murmur.yaml"), "name: x\n").unwrap();
+        let checked = murmur_artifact::sha256_hex(b"the checked binary");
+        for (bytes, placed) in [
+            (&b"another binary"[..], false),
+            (b"the checked binary", true),
+        ] {
+            fs::write(&mur, bytes).unwrap();
+            let dir = host.path().join("deploy-dir");
+            let command = build_place_command(
+                staging.to_str().unwrap(),
+                dir.to_str().unwrap(),
+                host.path().join("state").to_str().unwrap(),
+                "abc123",
+                PlacedBinary::Kept { sha256: &checked },
+            )
+            .replace(REMOTE_MUR, mur.to_str().unwrap());
+            let output = Command::new("sh").arg("-c").arg(&command).output().unwrap();
+            assert_eq!(output.status.success(), placed, "{output:?}");
+            assert_eq!(dir.exists(), placed, "{output:?}");
+            assert_eq!(dir.join("murmur.yaml").exists(), placed, "{output:?}");
+            assert_eq!(fs::read(&mur).unwrap(), bytes, "the binary was touched");
+        }
 
         let ssh = ssh_args_base(Some("/k"), "ubuntu", "203.0.113.9");
         assert!(ssh.contains(&"BatchMode=yes".to_string()), "{ssh:?}");

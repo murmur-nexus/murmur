@@ -1,7 +1,8 @@
 //! `mur deploy ls` says whether each deployment's door answers now; `mur destroy` takes a manual
 //! deployment down on its host (service, port forwarding, ufw rule, files) and says what it
 //! changed, keeping the record when it could not change something; `mur deploy run` refuses a host
-//! that already has a deployment unless given `--replace`, which tears that one down first.
+//! that already has a deployment unless given `--replace`, which tears that one down first, and
+//! uploads its `mur` only when the host's `/usr/local/bin/mur` is not already that very file.
 //!
 //! Every host here is a [`LoopbackTarget`], whose `iptables` and `ufw` stand-ins keep their rules
 //! in files and whose system manager is this user's systemd user manager. The one probe that
@@ -14,6 +15,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -625,4 +627,139 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     assert!(!b_dir.exists(), "{} survived destroy", b_dir.display());
     let ls = mur(home, &target, &["deploy", "ls"]);
     assert!(String::from_utf8_lossy(&ls.stdout).contains("no deployments"));
+}
+
+#[test]
+fn a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file() {
+    const NAME: &str = "a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::with_manifest_lines(STAYS_UP);
+    let target = LoopbackTarget::new();
+    let host_mur = target.path().join("usr/local/bin/mur");
+    let real = real_mur();
+    let real_bytes = fs::read(&real).unwrap();
+    // The 12 hex characters of a binary's SHA-256 that a deploy keeping it names on stderr.
+    let prefix = |bytes: &[u8]| murmur_artifact::sha256_hex(bytes)[..12].to_string();
+    let lines_naming =
+        |stderr: &str, prefix: &str| stderr.lines().filter(|line| line.contains(prefix)).count();
+    let mur_uploads_since = |scps: usize| {
+        target.scp_destinations()[scps..]
+            .iter()
+            .filter(|destination| destination.ends_with("/mur"))
+            .count()
+    };
+    let mut tasks = 0;
+
+    // ── A: a fresh host gets the binary ───────────────────────────────────────
+    let a = deployer.deploy(&target, &real, &["--no-precompile"], None);
+    assert_eq!(mur_uploads_since(0), 1, "{:?}", target.scp_destinations());
+    assert_eq!(
+        lines_naming(&a.stderr, &prefix(&real_bytes)),
+        0,
+        "{}",
+        a.stderr
+    );
+    let a_id = deployer.records()[0]["deployment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // ── B: the same binary again is kept, not uploaded or replaced ────────────
+    let kept = fs::metadata(&host_mur).unwrap();
+    let scps = target.scp_destinations().len();
+    let commands = target.commands().len();
+    let b = deployer.deploy(&target, &real, &["--replace", "--no-precompile"], None);
+    assert_eq!(
+        mur_uploads_since(scps),
+        0,
+        "{:?}",
+        target.scp_destinations()
+    );
+    assert_eq!(
+        lines_naming(&b.stderr, &prefix(&real_bytes)),
+        1,
+        "{}",
+        b.stderr
+    );
+    let now = fs::metadata(&host_mur).unwrap();
+    assert_eq!(
+        (now.ino(), now.mtime(), now.mtime_nsec()),
+        (kept.ino(), kept.mtime(), kept.mtime_nsec()),
+        "the host's mur was replaced"
+    );
+    deployer.serve_one_task(&b.url, tasks);
+    tasks += 1;
+    // Asked after A's teardown and the systemd check.
+    let sent = &target.commands()[commands..];
+    let at = |what: &str| sent.iter().rposition(|command| command.contains(what));
+    let probe = at("mur-sha256").expect("B asked for the host's mur");
+    assert!(
+        at(&a_id).is_some_and(|teardown| teardown < probe),
+        "{sent:#?}"
+    );
+    assert!(
+        at("/run/systemd/system").is_some_and(|systemd| systemd < probe),
+        "{sent:#?}"
+    );
+
+    // ── anything but that very file is uploaded and installed ─────────────────
+    let scratch = TempDir::new().unwrap();
+    let longer = scratch.path().join("mur-longer");
+    fs::write(&longer, [real_bytes.as_slice(), b"\0"].concat()).unwrap();
+    fs::set_permissions(&longer, fs::Permissions::from_mode(0o755)).unwrap();
+    let elsewhere = target.path().join("elsewhere/mur");
+    fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    let rows: [(&str, &Path, &dyn Fn()); 6] = [
+        ("another build", &longer, &|| {}),
+        ("as many bytes, other content", &real, &|| {
+            let mut other = real_bytes.clone();
+            let middle = other.len() / 2;
+            other[middle] ^= 0xff;
+            fs::write(&host_mur, other).unwrap();
+        }),
+        ("truncated to half", &real, &|| {
+            let file = fs::OpenOptions::new().write(true).open(&host_mur).unwrap();
+            file.set_len(real_bytes.len() as u64 / 2).unwrap();
+        }),
+        ("a symlink to an identical copy", &real, &|| {
+            fs::copy(&real, &elsewhere).unwrap();
+            fs::remove_file(&host_mur).unwrap();
+            symlink(&elsewhere, &host_mur).unwrap();
+        }),
+        ("identical, mode 644", &real, &|| {
+            fs::set_permissions(&host_mur, fs::Permissions::from_mode(0o644)).unwrap();
+        }),
+        ("removed", &real, &|| fs::remove_file(&host_mur).unwrap()),
+    ];
+    for (row, binary, tamper) in rows {
+        // A running capsule's binary cannot be written to (ETXTBSY).
+        target.stop_capsules();
+        tamper();
+        let deployed = fs::read(binary).unwrap();
+        let scps = target.scp_destinations().len();
+        let out = deployer.deploy(&target, binary, &["--replace", "--no-precompile"], None);
+        assert_eq!(
+            mur_uploads_since(scps),
+            1,
+            "{row}: {:?}",
+            target.scp_destinations()
+        );
+        assert_eq!(
+            lines_naming(&out.stderr, &prefix(&deployed)),
+            0,
+            "{row}: {}",
+            out.stderr
+        );
+        let placed = fs::symlink_metadata(&host_mur).unwrap();
+        assert!(placed.file_type().is_file(), "{row}: {placed:?}");
+        assert_eq!(placed.permissions().mode() & 0o7777, 0o755, "{row}");
+        assert!(
+            fs::read(&host_mur).unwrap() == deployed,
+            "{row}: other bytes were placed"
+        );
+        deployer.serve_one_task(&out.url, tasks);
+        tasks += 1;
+    }
 }
