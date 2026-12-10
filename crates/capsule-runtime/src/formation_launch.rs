@@ -651,7 +651,7 @@ fn signal_pid(pid: i64, signal: libc::c_int) {
 /// is gone, or `pgid` is outside `2..=pid_t::MAX` and so names no single group.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-pub(crate) fn signal_group(pgid: i64, signal: libc::c_int) -> bool {
+pub fn signal_group(pgid: i64, signal: libc::c_int) -> bool {
     let Ok(pgid) = libc::pid_t::try_from(pgid) else {
         return false;
     };
@@ -667,7 +667,7 @@ pub(crate) fn signal_group(pgid: i64, signal: libc::c_int) -> bool {
 fn signal_pid(_pid: i64, _signal: i32) {}
 
 #[cfg(not(unix))]
-pub(crate) fn signal_group(_pgid: i64, _signal: i32) -> bool {
+pub fn signal_group(_pgid: i64, _signal: i32) -> bool {
     false
 }
 

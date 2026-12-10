@@ -17,13 +17,10 @@ use std::{
 };
 
 use common::{
-    deployer::{capsule_stderr, real_mur, Deployer},
+    deployer::{capsule_stderr, real_mur, Deployer, STAYS_UP},
     loopback_target::{skip_without_user_manager, LoopbackTarget},
 };
 use tempfile::TempDir;
-
-/// A capsule that takes tasks until it is stopped, so a deployed one stays up between tasks.
-const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
 
 /// A port nothing listens on just now: bound on loopback, then released.
 fn free_port() -> u16 {

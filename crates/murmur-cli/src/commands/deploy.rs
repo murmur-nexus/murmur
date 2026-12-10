@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use capsule_runtime::formation_launch::{caught_signal, signal_name};
+use capsule_runtime::formation_launch::{caught_signal, signal_group, signal_name};
 use capsule_runtime::precompile::Precompiled;
 use chrono::Utc;
 use clap::Subcommand;
@@ -24,6 +24,7 @@ use crate::{
     source::Sources,
 };
 
+use super::deploy_ls::{probe_door, Liveness, LIVENESS_PROBE_BOUND};
 use super::deploy_state::{append_deployment, deployments_on_host, DeploymentRecord};
 use super::destroy::{
     build_teardown_script, clip, last_ssh_error, read_teardown_script, Outcome, Teardown,
@@ -54,6 +55,10 @@ const E_DEPLOY_012: &str = "E-DEPLOY-012";
 /// The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the
 /// host; it removed what it had put there, or names what it could not, and recorded nothing.
 const E_DEPLOY_014: &str = "E-DEPLOY-014";
+/// The capsule runs on the host and its door answered there, but it did not answer at the URL the
+/// deploy reports, probed from this machine or by `--reach-check`; the deploy was cleaned up and
+/// nothing was recorded.
+const E_DEPLOY_015: &str = "E-DEPLOY-015";
 
 // ─── reaching the target ─────────────────────────────────────────────────────
 
@@ -83,6 +88,17 @@ const DOOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_TAIL_LINES: usize = 20;
 /// How many characters of each quoted stderr line a failed deploy keeps.
 pub(crate) const STDERR_LINE_CHARS: usize = 300;
+/// How long deploy keeps probing the capsule's URL from this machine, from the first probe, before
+/// it fails with `E-DEPLOY-015`.
+const REACH_BOUND: Duration = Duration::from_secs(15);
+/// The least time between the starts of two reach probes, so a refused connection is not retried
+/// in a tight loop.
+const REACH_RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// How long a `--reach-check` command may run before its process group is killed and the deploy
+/// fails with `E-DEPLOY-015`.
+const REACH_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many bytes of a `--reach-check` command's stderr are kept; its last lines are quoted.
+const REACH_CHECK_STDERR_BYTES: usize = 64 * 1024;
 /// The capsule's stdout and stderr, in the deploy directory on the target.
 const CAPSULE_STDOUT: &str = "capsule.stdout";
 const CAPSULE_STDERR: &str = "capsule.stderr";
@@ -176,6 +192,13 @@ pub(crate) enum DeployCommand {
         /// The capsule is meant to end on its own; skip the W-DEPLOY-003 lifecycle warning.
         #[arg(long)]
         allow_exit: bool,
+
+        /// A command run with `sh -c` on this machine instead of deploy's own probe from here, for
+        /// a capsule served on a network this machine is not on. MUR_DEPLOY_URL, MUR_DEPLOY_HOST
+        /// and MUR_DEPLOY_PORT are set. Exit 0 means the capsule is reachable; anything else, or no
+        /// exit within 60 s, fails the deploy (E-DEPLOY-015)
+        #[arg(long, value_name = "COMMAND", value_parser = non_empty_command)]
+        reach_check: Option<String>,
     },
     /// List every deployment and whether its capsule answers now
     ///
@@ -188,6 +211,15 @@ pub(crate) enum DeployCommand {
         #[arg(long)]
         no_check: bool,
     },
+}
+
+/// Refuses an empty or blank `--reach-check`, which `sh -c` would run as a check that always passes.
+fn non_empty_command(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("the command is empty".to_string())
+    } else {
+        Ok(value.to_string())
+    }
 }
 
 // ─── artifact staging for deploy ─────────────────────────────────────────────
@@ -1997,6 +2029,229 @@ fn not_up_message(what: &str, stderr_lines: &[String], remote_deploy_dir: &str) 
     message
 }
 
+/// Why the capsule did not answer at its URL, as `E-DEPLOY-015` names it.
+enum Unreached<'a> {
+    /// Deploy's own probe from this machine, with what the last probe found.
+    Probe(Liveness),
+    /// The `--reach-check` command as given, how it ended and its last stderr lines.
+    Command {
+        command: &'a str,
+        ended: CheckEnd,
+        stderr: Vec<String>,
+    },
+}
+
+/// How a `--reach-check` command that did not pass ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckEnd {
+    Exit(i32),
+    Signal(i32),
+    /// Killed with its process group after [`REACH_CHECK_TIMEOUT`].
+    TimedOut,
+    /// `sh` could not be started, or waiting on it failed.
+    NotRun(String),
+}
+
+/// Probes `url` from this machine until its door answers with an HTTP status line, for up to
+/// [`REACH_BOUND`] from the first probe; each probe is bounded by [`LIVENESS_PROBE_BOUND`] and
+/// cut to the time left. Returns what the last probe found when none answered. Stops early on a
+/// caught signal, which the caller turns into `E-DEPLOY-014`.
+///
+/// No probe starts with less than [`REACH_RETRY_PAUSE`] left: one cut that short times out and
+/// reads as [`Liveness::Unreachable`] against a host that refuses the connection.
+fn probe_reach(url: &str) -> Result<(), Liveness> {
+    let end = Instant::now() + REACH_BOUND;
+    loop {
+        let probe_start = Instant::now();
+        let seen = probe_door(url, (probe_start + LIVENESS_PROBE_BOUND).min(end));
+        if seen == Liveness::Running {
+            return Ok(());
+        }
+        let next = (probe_start + REACH_RETRY_PAUSE).min(end);
+        if let Some(pause) = next.checked_duration_since(Instant::now()) {
+            std::thread::sleep(pause);
+        }
+        if end.saturating_duration_since(Instant::now()) < REACH_RETRY_PAUSE
+            || caught_signal().is_some()
+        {
+            return Err(seen);
+        }
+    }
+}
+
+/// Runs the `--reach-check` `command` once with `sh -c` on this machine, in a process group of
+/// its own, with `MUR_DEPLOY_URL`, `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT` set and stdin empty.
+/// Its stdout is read and dropped, so it never reaches deploy's stdout; the tail of its stderr is
+/// returned with how it ended when it did not exit 0. After [`REACH_CHECK_TIMEOUT`], or on a
+/// caught signal, the whole group is killed with `SIGKILL` and reaped.
+fn run_reach_check(
+    command: &str,
+    url: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), (CheckEnd, Vec<String>)> {
+    use std::io::Read;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .env("MUR_DEPLOY_URL", url)
+        .env("MUR_DEPLOY_HOST", host)
+        .env("MUR_DEPLOY_PORT", port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| (CheckEnd::NotRun(error.to_string()), Vec::new()))?;
+
+    // Both pipes are drained on threads so a chatty command cannot block on a full pipe. A
+    // background process the command leaves behind may hold them open past its exit, so the
+    // stderr reader is waited on only briefly and its buffer read as it stands.
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
+    }
+    let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let (stderr_done, stderr_closed) = std::sync::mpsc::channel::<()>();
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+                let mut kept = buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                kept.extend_from_slice(&chunk[..n]);
+                let over = kept.len().saturating_sub(REACH_CHECK_STDERR_BYTES);
+                kept.drain(..over);
+            }
+            let _ = stderr_done.send(());
+        });
+    }
+
+    // Signalled before it is reaped, so the child's pid, which is the group's id, cannot have
+    // been reused.
+    let kill_group = |child: &mut std::process::Child| {
+        signal_group(i64::from(child.id()), libc::SIGKILL);
+        child.wait()
+    };
+    let deadline = Instant::now() + REACH_CHECK_TIMEOUT;
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break None,
+            Ok(Some(status)) => {
+                break Some(match (status.code(), status.signal()) {
+                    (Some(code), _) => CheckEnd::Exit(code),
+                    (None, Some(signal)) => CheckEnd::Signal(signal),
+                    (None, None) => CheckEnd::NotRun(status.to_string()),
+                })
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = kill_group(&mut child);
+                break Some(CheckEnd::TimedOut);
+            }
+            Ok(None) if caught_signal().is_some() => {
+                let _ = kill_group(&mut child);
+                break Some(CheckEnd::Signal(libc::SIGKILL));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let _ = kill_group(&mut child);
+                break Some(CheckEnd::NotRun(error.to_string()));
+            }
+        }
+    };
+    let Some(ended) = ended else {
+        return Ok(());
+    };
+    let _ = stderr_closed.recv_timeout(Duration::from_secs(1));
+    let stderr = {
+        let kept = stderr_buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stderr_tail(&String::from_utf8_lossy(&kept))
+    };
+    Err((ended, stderr))
+}
+
+/// `E-DEPLOY-015`'s message: the capsule runs on `host` and answered on `127.0.0.1:<port>` there,
+/// but not at `url`; how that was checked and what was seen, any `warnings` the port step gave,
+/// then the fix.
+fn unreachable_message(
+    host: &str,
+    port: u16,
+    url: &str,
+    unreached: &Unreached<'_>,
+    warnings: &[String],
+) -> String {
+    let mut message = format!(
+        "the capsule is running on {host} (its door answered on 127.0.0.1:{port} there) but did \
+         not answer at {url}"
+    );
+    let reached_from = match unreached {
+        Unreached::Probe(seen) => {
+            let seen = match seen {
+                Liveness::Unreachable => {
+                    "no connection: the port is most likely dropped by a cloud firewall or \
+                     security group, or the host's name does not resolve here"
+                }
+                Liveness::NotAnswering | Liveness::Running => {
+                    "the connection was refused or nothing answered: a firewall rejecting it, or \
+                     the port forwarding on the host not in place"
+                }
+            };
+            message.push_str(&format!(
+                "\n  checked from this machine within {} s: {seen}",
+                REACH_BOUND.as_secs()
+            ));
+            "this machine"
+        }
+        Unreached::Command {
+            command,
+            ended,
+            stderr,
+        } => {
+            let ended = match ended {
+                CheckEnd::Exit(code) => format!("exit {code}"),
+                CheckEnd::Signal(signal) => format!("killed by signal {signal}"),
+                CheckEnd::TimedOut => {
+                    format!("killed after {} s", REACH_CHECK_TIMEOUT.as_secs())
+                }
+                CheckEnd::NotRun(error) => format!("could not be run: {error}"),
+            };
+            message.push_str(&format!(
+                "\n  checked by --reach-check {command}\n  it ended: {ended}"
+            ));
+            if !stderr.is_empty() {
+                message.push_str(&format!(
+                    "\n  its stderr (last {} line{}):",
+                    stderr.len(),
+                    if stderr.len() == 1 { "" } else { "s" }
+                ));
+                for line in stderr {
+                    message.push_str("\n    ");
+                    message.push_str(line);
+                }
+            }
+            "the network the capsule serves"
+        }
+    };
+    for warning in warnings {
+        message.push_str("\n  ");
+        message.push_str(warning);
+    }
+    message.push_str(&format!(
+        "\n  fix: open TCP {port} to {reached_from} in the cloud firewall or security group, and in \
+         any firewall on {host} or between, or deploy with --port <n> to a port that is open"
+    ));
+    if matches!(unreached, Unreached::Probe(_)) {
+        message.push_str(
+            "\n  a capsule meant for a network this machine is not on is checked with \
+             --reach-check '<command>'",
+        );
+    }
+    message
+}
+
 /// What a failed deploy takes off the host, the way `mur destroy` does: the capsule's unit, the
 /// port forwarding and `ufw` rule once the deploy opened its port, and `/root/mur-<id>/` with its
 /// `.env`. Armed just before the uploads are placed and disarmed once the deployment is recorded.
@@ -2213,6 +2468,7 @@ pub(crate) fn run_deploy(
     json: bool,
     replace: bool,
     allow_exit: bool,
+    reach_check: Option<&str>,
 ) -> Result<(), CliError> {
     let deploy_start = Instant::now();
 
@@ -3224,6 +3480,45 @@ pub(crate) fn run_deploy(
         }
 
         let public_url = format!("http://{host}:{port}");
+
+        // ── 9.3. The capsule answers at the URL deploy reports ───────────────────
+        // Checked from outside the host: the door answered on 127.0.0.1 there, but a cloud
+        // firewall, a host firewall or the network between can still drop the port.
+        activate_step(
+            &start_pb,
+            &spinner_style,
+            match reach_check {
+                Some(_) => format!("→ checking {public_url} with --reach-check..."),
+                None => format!("→ checking {public_url} from this machine..."),
+            },
+        );
+        let reached = match reach_check {
+            Some(command) => {
+                run_reach_check(command, &public_url, host, port).map_err(|(ended, stderr)| {
+                    Unreached::Command {
+                        command,
+                        ended,
+                        stderr,
+                    }
+                })
+            }
+            None => probe_reach(&public_url).map_err(Unreached::Probe),
+        };
+        stop_if_interrupted()?;
+        if let Err(unreached) = reached {
+            abandon_step(
+                &start_pb,
+                &done_style,
+                format!(
+                    "{} → capsule  not reachable at {public_url}",
+                    style("✗").red().bold()
+                ),
+            );
+            return Err(CliError::new(
+                E_DEPLOY_015,
+                unreachable_message(host, port, &public_url, &unreached, &warnings),
+            ));
+        }
 
         finish_step(
             &start_pb,

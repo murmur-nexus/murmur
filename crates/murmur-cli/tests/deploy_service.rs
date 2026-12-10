@@ -18,7 +18,7 @@ use std::{
 };
 
 use common::{
-    deployer::{real_mur, Deployer},
+    deployer::{real_mur, Deployer, STAYS_UP},
     loopback_target::{skip_without_user_manager, LoopbackTarget},
 };
 use tempfile::TempDir;
@@ -326,6 +326,125 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             "{row}: left on the target: {left:?}\n{stderr}"
         );
         target.await_no_processes(Duration::from_secs(10));
+    }
+}
+
+/// A deploy succeeds only once the capsule answers at the URL it reports, probed from this machine
+/// or checked by `--reach-check`. `--host 127.0.0.2` stands for a port a cloud firewall drops: the
+/// shims still reach the target and the door answers on 127.0.0.1 there, but nothing listens on
+/// 127.0.0.2. A failed check leaves the host as any other failed deploy does.
+#[test]
+fn a_deploy_succeeds_only_when_its_reach_check_answers() {
+    const NAME: &str = "a_deploy_succeeds_only_when_its_reach_check_answers";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::with_manifest_lines(STAYS_UP);
+
+    struct Row<'a> {
+        row: &'a str,
+        host: &'a str,
+        reach_check: Option<&'a str>,
+        passes: bool,
+        /// A line the failed deploy quotes from the check's stderr, followed by the URL.
+        quoted: Option<&'a str>,
+    }
+    let rows = [
+        Row {
+            row: "unreachable from this machine",
+            host: "127.0.0.2",
+            reach_check: None,
+            passes: false,
+            quoted: None,
+        },
+        Row {
+            row: "stated check fails",
+            host: "127.0.0.1",
+            reach_check: Some(
+                r#"echo "sentinel: the bastion cannot reach $MUR_DEPLOY_URL" >&2; exit 7"#,
+            ),
+            passes: false,
+            quoted: Some("sentinel: the bastion cannot reach "),
+        },
+        Row {
+            row: "stated check passes",
+            host: "127.0.0.2",
+            reach_check: Some(
+                r#"echo sentinel-check-stdout; bash -c "exec 3<>/dev/tcp/127.0.0.1/$MUR_DEPLOY_PORT""#,
+            ),
+            passes: true,
+            quoted: None,
+        },
+    ];
+    for Row {
+        row,
+        host,
+        reach_check,
+        passes,
+        quoted,
+    } in rows
+    {
+        let target = LoopbackTarget::new();
+        let port = common::free_port().to_string();
+        let url = format!("http://{host}:{port}");
+        let mut extra = vec!["--port", &port, "--no-precompile"];
+        if let Some(check) = reach_check {
+            extra.extend(["--reach-check", check]);
+        }
+        let output = deployer
+            .deploy_command_to(host, &target.path_env(), &real_mur(), &extra)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if passes {
+            assert!(output.status.success(), "{row}: {stderr}");
+            assert!(!stdout.contains("sentinel-check-stdout"), "{row}: {stdout}");
+            let records = deployer.records();
+            assert_eq!(records.len(), 1, "{row}: {records:?}");
+            assert_eq!(records[0]["url"], url.as_str(), "{row}");
+            target.stop_capsules();
+            deployer.forget_records();
+            continue;
+        }
+        assert!(!output.status.success(), "{row}: {stderr}");
+        assert!(stderr.contains("E-DEPLOY-015"), "{row}: {stderr}");
+        assert!(stderr.contains(&url), "{row}: {stderr}");
+        if let Some(quoted) = quoted {
+            assert!(
+                stderr.contains(&format!("{quoted}{url}")),
+                "{row}: {stderr}"
+            );
+        }
+        assert!(stdout.is_empty(), "{row}: {stdout}");
+        assert!(
+            deployer.records().is_empty(),
+            "{row}: {:?}",
+            deployer.records()
+        );
+        let units = target.units();
+        assert_eq!(units.len(), 1, "{row}: {units:?}");
+        assert!(
+            !target.unit_active(&units[0]),
+            "{row}: {} is active",
+            units[0]
+        );
+        let left = target.leftover_secrets();
+        assert!(
+            left.is_empty(),
+            "{row}: left on the target: {left:?}\n{stderr}"
+        );
+        assert!(
+            target.iptables_rules().is_empty(),
+            "{row}: {:?}",
+            target.iptables_rules()
+        );
+        assert!(
+            target.ufw_rules().is_empty(),
+            "{row}: {:?}",
+            target.ufw_rules()
+        );
+        target.await_no_processes(Duration::from_secs(30));
     }
 }
 

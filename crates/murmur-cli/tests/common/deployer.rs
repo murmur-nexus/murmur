@@ -28,6 +28,9 @@ pub const SKILL: &str = "local/echo-skill";
 pub const VERSION: &str = "0.1.0";
 pub const KEY: &str = "sk-loopback-deploy";
 pub const CEILING_ENV: &str = "MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES";
+/// Manifest lines for a capsule that takes tasks until it is stopped, so a deployed one stays up
+/// between tasks.
+pub const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
 
 const END_TURN: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
 
@@ -164,9 +167,35 @@ impl Deployer {
         command
     }
 
+    /// [`Self::deploy_command`] with `--host host`. The target's `ssh` shim ignores the host, so
+    /// the deploy still lands on the loopback target; only the URL it reports names `host`.
+    pub fn deploy_command_to(
+        &self,
+        host: &str,
+        path_env: &str,
+        mur_binary: &Path,
+        extra: &[&str],
+    ) -> Command {
+        let mut command =
+            Command::from_std(self.deploy_process_to(host, path_env, mur_binary, extra));
+        command.timeout(Duration::from_secs(600));
+        command
+    }
+
     /// [`Self::deploy_command`] as a process to spawn, with no timeout.
     pub fn deploy_process(
         &self,
+        path_env: &str,
+        mur_binary: &Path,
+        extra: &[&str],
+    ) -> std::process::Command {
+        self.deploy_process_to("127.0.0.1", path_env, mur_binary, extra)
+    }
+
+    /// [`Self::deploy_process`] with `--host host`.
+    fn deploy_process_to(
+        &self,
+        host: &str,
         path_env: &str,
         mur_binary: &Path,
         extra: &[&str],
@@ -179,7 +208,7 @@ impl Deployer {
             .env("PATH", path_env)
             .env_remove(CEILING_ENV)
             .current_dir(self.project.path())
-            .args(["deploy", "run", "--host", "127.0.0.1", "--mur-binary"])
+            .args(["deploy", "run", "--host", host, "--mur-binary"])
             .arg(mur_binary)
             .args([
                 "--manifest",

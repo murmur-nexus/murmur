@@ -3383,6 +3383,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
                [--manifest <path>] [--workdir <path>] [--mur-binary <path>]
                [--env KEY=VALUE] [--env-file <path>] [--deploy-platform <platform>]
                [--no-precompile] [--port <n>] [--json] [--replace] [--allow-exit]
+               [--reach-check <command>]
 ```
 
 | Flag | Default | Description |
@@ -3401,6 +3402,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--json` | off | Print one JSON object on stdout and draw no progress |
 | `--replace` | off | Tear down every deployment `~/.murmur/deployments.json` holds for `--host` first, as [`mur destroy`](#mur-destroy) does, logging in with this deploy's `--ssh-user` and `--ssh-key`. Without it, a deploy to such a host is refused with `E-DEPLOY-012` |
 | `--allow-exit` | off | The capsule is meant to end on its own: skip the [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) lifecycle warning |
+| `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (`http://<host>:<port>`), `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. It gets no input, so it cannot prompt. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
 
 **Output.** On success, standard output says where the capsule is, in one of three forms. On
 failure it carries nothing; the `error[…]` line goes to stderr. Warnings, `W-SEC-032` among them,
@@ -3487,14 +3489,22 @@ for people.
     | `ufw` | `ufw allow <port>/tcp`; skipped without a word when `ufw` is not installed | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004); the deploy continues, since a VM whose `ufw` is inactive still forwards the port |
 
     `E-DEPLOY-010` names the step, quotes its error, and gives the command to run on the VM to see why
-13. Say who may call the published door:
+13. Check that the capsule answers at `http://<host>:<port>`, the URL the deploy prints, from outside the VM:
+
+    | Check | Passes when |
+    |---|---|
+    | Without `--reach-check`: probe the URL from this machine, `GET /.well-known/agent-card.json`, retried for up to 15 s | Any HTTP status line comes back |
+    | With `--reach-check`: run the command on this machine | It exits `0` within 60 s |
+
+    When it fails, deploy fails with `E-DEPLOY-015`, naming the URL and the port and what the check saw, and cleans up as in [A failed or interrupted deploy](#deploy-failure): the unit is stopped, the port's rules and `/root/mur-<id>/` are removed, and nothing is recorded
+14. Say who may call the published door:
 
     | Manifest | Output |
     |---|---|
     | No [`network.authentication`](manifest.md#field-network-authentication) | [`W-SEC-032`](diagnostics.md#w-sec-032) on stderr, naming the public URL |
     | `network.authentication` | `door: bearer — read a token on the target: ssh <user>@<host> /usr/local/bin/mur token <session_id>` on stdout; for a login that is not root the command is `ssh <user>@<host> sudo -H /usr/local/bin/mur token <session_id>`. No token leaves the VM |
 
-14. Persist to `~/.murmur/deployments.json` with status `running`; print the [output](#mur-deploy-run-output)
+15. Persist to `~/.murmur/deployments.json` with status `running`; print the [output](#mur-deploy-run-output)
 
 Artifacts are pre-staged in step 7, so the remote `mur run` finds them installed and starts without fetching anything. Step 9 compiles them with the VM's own `mur`, so the capsule's first launch loads compiled forms instead of compiling; see [Precompile on the target](#deploy-precompile).
 
@@ -3606,6 +3616,7 @@ mur deploy run \
 | `E-DEPLOY-012` | `~/.murmur/deployments.json` already holds a deployment on `--host`, and `--replace` was not given; nothing was sent to the host |
 | `E-DEPLOY-013` | `--replace` could not tear down a deployment on the host; nothing was uploaded |
 | `E-DEPLOY-014` | The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the VM; see [A failed or interrupted deploy](#deploy-failure) |
+| `E-DEPLOY-015` | The capsule runs on the VM, but did not answer at the URL from this machine within 15 s, or `--reach-check` did not exit `0` within 60 s (step 13); its unit was stopped, its port's rules and files removed and nothing was recorded |
 
 **Warnings** (the deploy continues and exits `0`):
 

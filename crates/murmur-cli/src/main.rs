@@ -1170,6 +1170,7 @@ fn main() {
                 json,
                 replace,
                 allow_exit,
+                reach_check,
             } => run_deploy(
                 &host,
                 ssh_key.as_deref(),
@@ -1185,6 +1186,7 @@ fn main() {
                 json,
                 replace,
                 allow_exit,
+                reach_check.as_deref(),
             ),
             DeployCommand::Ls { no_check } => run_deploy_ls(no_check),
         },
