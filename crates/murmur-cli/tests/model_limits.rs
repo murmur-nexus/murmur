@@ -431,6 +431,58 @@ fn unknown_model_without_cap_is_refused() {
     }
 }
 
+/// A driver declaring `serves_only_listed_models: true` refuses a capsule on a model its table
+/// does not list, whatever `inference.max_tokens` and `context.max_tokens` say, before any session
+/// starts or request leaves; a listed model starts.
+#[test]
+fn unserved_model_is_refused_at_launch() {
+    const FLAG: &str = "serves_only_listed_models: true\n";
+    for (row, table, inference_extra, top_extra, refused) in [
+        (
+            "unlisted, both keys set",
+            OTHER_TABLE,
+            "  max_tokens: 4096\n",
+            "context:\n  max_tokens: 9000\n",
+            true,
+        ),
+        ("listed", TABLE, "", "", false),
+        ("unlisted, no cap: not E-RUN-052", OTHER_TABLE, "", "", true),
+    ] {
+        let home = home_with_driver(&format!("{FLAG}{table}"));
+        let server = common::ScriptedServer::start(script(0));
+        let project = project(&manifest(&server.endpoint, inference_extra, top_extra));
+        let run = run(&home, &project);
+        let context = format!("{row}\n{}", run.context());
+        assert!(run.lines("W-RUN-009").is_empty(), "{context}");
+        assert!(run.lines("E-RUN-052").is_empty(), "{context}");
+        if !refused {
+            assert_eq!(run.output.status.code(), Some(0), "{context}");
+            assert!(run.lines("E-RUN-068").is_empty(), "{context}");
+            assert_eq!(server.requests().len(), 1, "{context}");
+            continue;
+        }
+        assert_ne!(run.output.status.code(), Some(0), "{context}");
+        let refusal = run.lines("error[E-RUN-068]");
+        assert_eq!(refusal.len(), 1, "{context}");
+        for named in [
+            "inference.model",
+            "'test-model'",
+            "local/murmur-driver-anthropic@0.1.0",
+            "other-model",
+        ] {
+            assert!(refusal[0].contains(named), "{named}: {context}");
+        }
+        assert!(
+            run.stderr
+                .lines()
+                .any(|line| line.contains("hint:") && line.contains("set inference.model")),
+            "{context}"
+        );
+        assert!(server.requests().is_empty(), "{context}");
+        assert!(!common::records_root(home.path()).exists(), "{context}");
+    }
+}
+
 /// A stored driver shipping a malformed table refuses the launch, naming the driver and the
 /// field, before any request leaves: an out-of-range limit, and a ceiling above the window.
 #[test]

@@ -198,6 +198,11 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         return;
     }
     let deployer = Deployer::new();
+    // A driver that serves only `other-model`, under a capsule on `test-model`.
+    let unserved = Deployer::with_driver_models(
+        "serves_only_listed_models: true\nmodels:\n  other-model:\n    max_output_tokens: 1000\n    \
+         context_window: 2000\n",
+    );
     let scripts = TempDir::new().unwrap();
     let silent_port = {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -218,6 +223,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
 
     struct Row<'a> {
         row: &'a str,
+        deployer: &'a Deployer,
         mur: PathBuf,
         extra: &'a [&'a str],
         code: &'a str,
@@ -230,6 +236,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
     let rows = [
         Row {
             row: "exits during the settle time",
+            deployer: &deployer,
             mur: real_mur(),
             extra: &["--env", "MURMUR_A2A_TIMEOUT_SECS=1"],
             code: "E-DEPLOY-007",
@@ -239,6 +246,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         },
         Row {
             row: "exits before its startup line",
+            deployer: &deployer,
             mur: exits_at_once,
             extra: &[],
             code: "E-DEPLOY-007",
@@ -248,6 +256,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         },
         Row {
             row: "door does not answer",
+            deployer: &deployer,
             mur: silent_door.clone(),
             extra: &[],
             code: "E-DEPLOY-007",
@@ -257,6 +266,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         },
         Row {
             row: "the start command fails",
+            deployer: &deployer,
             mur: silent_door,
             extra: &[],
             code: "E-DEPLOY-003",
@@ -264,9 +274,20 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             within: None,
             start_fails: true,
         },
+        Row {
+            row: "model the driver does not serve",
+            deployer: &unserved,
+            mur: real_mur(),
+            extra: &[],
+            code: "E-DEPLOY-007",
+            capsule_line: "E-RUN-068",
+            within: Some(Duration::from_secs(30)),
+            start_fails: false,
+        },
     ];
     for Row {
         row,
+        deployer,
         mur,
         extra,
         code,
@@ -308,6 +329,10 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
                 stderr.contains(&format!("127.0.0.1:{silent_port}")),
                 "{row}: {stderr}"
             );
+        }
+        if row == "model the driver does not serve" {
+            assert!(stderr.contains("'test-model'"), "{row}: {stderr}");
+            assert!(deployer.upstream.requests().is_empty(), "{row}: {stderr}");
         }
         if let Some(within) = within {
             assert!(took < within, "{row}: the deploy took {took:?}");
