@@ -300,6 +300,11 @@ fn a_port_the_target_cannot_open_fails_and_a_ufw_that_cannot_warns() {
         let units = target.units();
         assert_eq!(units.len(), 1, "{program}: {units:?}");
         assert!(!target.unit_active(&units[0]), "{program}: {}", units[0]);
+        let left = target.leftover_secrets();
+        assert!(
+            left.is_empty(),
+            "{program}: left on the target: {left:?}\n{stderr}"
+        );
         target.await_no_processes(Duration::from_secs(30));
         if program == "sysctl" {
             let runs = target.firewall_runs();
@@ -357,6 +362,8 @@ fn a_target_mur_without_run_port_is_refused_before_the_start() {
         target.systemd_runs()
     );
     assert!(deployer.records().is_empty());
+    let left = target.leftover_secrets();
+    assert!(left.is_empty(), "left on the target: {left:?}\n{stderr}");
 
     let target = LoopbackTarget::new();
     deployer.deploy(&target, &old_mur, &["--no-precompile"], None);

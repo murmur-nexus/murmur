@@ -85,7 +85,7 @@ pub(crate) struct Teardown {
 
 impl Teardown {
     /// Every step failed with `reason`: the script never ran.
-    fn all_failed(reason: &str) -> Self {
+    pub(crate) fn all_failed(reason: &str) -> Self {
         let failed = || Outcome::Failed(reason.to_string());
         Teardown {
             service: failed(),
@@ -111,6 +111,16 @@ impl Teardown {
             TeardownStep::Ufw => &mut self.ufw,
             TeardownStep::Files => &mut self.files,
         }
+    }
+
+    /// The reason every step failed with, when they all failed with the same one: the script
+    /// never ran.
+    pub(crate) fn never_ran(&self) -> Option<&str> {
+        let failures = self.failures();
+        let (_, first) = *failures.first()?;
+        (failures.len() == TeardownStep::ALL.len()
+            && failures.iter().all(|(_, reason)| *reason == first))
+        .then_some(first)
     }
 
     /// Each step that failed, with its reason, in order.
@@ -189,7 +199,7 @@ pub(crate) fn build_teardown_script(unit: &str, port: Option<u16>, dir: &str) ->
 }
 
 /// `text` cut at a character boundary to [`STDERR_LINE_CHARS`] characters.
-fn clip(text: &str) -> String {
+pub(crate) fn clip(text: &str) -> String {
     text.chars().take(STDERR_LINE_CHARS).collect()
 }
 
@@ -262,7 +272,7 @@ fn missing_line(key: &str, stdout: &str, stderr: &str) -> String {
 }
 
 /// The last line `ssh` printed on stderr, without its known-hosts notice.
-fn last_ssh_error(stderr: &str) -> String {
+pub(crate) fn last_ssh_error(stderr: &str) -> String {
     without_ssh_noise(stderr)
         .map(str::trim)
         .rfind(|line| !line.is_empty())
@@ -356,17 +366,12 @@ pub(crate) fn teardown_lines(record: &DeploymentRecord, teardown: &Teardown) -> 
 /// What could not be changed, one line per failed step, or one line when every step failed for
 /// the same reason (the script never ran).
 fn failure_lines(record: &DeploymentRecord, teardown: &Teardown) -> Vec<String> {
-    let failures = teardown.failures();
-    if failures.len() == TeardownStep::ALL.len()
-        && failures.iter().all(|(_, reason)| *reason == failures[0].1)
-    {
-        return vec![format!(
-            "nothing was changed on {}: {}",
-            record.ip, failures[0].1
-        )];
+    if let Some(reason) = teardown.never_ran() {
+        return vec![format!("nothing was changed on {}: {reason}", record.ip)];
     }
     let port = record_port(record).map_or_else(|| "?".to_string(), |p| p.to_string());
-    failures
+    teardown
+        .failures()
         .into_iter()
         .map(|(step, reason)| {
             let what = match step {

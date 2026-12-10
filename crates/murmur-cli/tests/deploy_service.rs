@@ -177,6 +177,11 @@ fn target_mur(dir: &Path, body: &str) -> PathBuf {
     )
 }
 
+/// A [`target_mur`] body that fails before its startup line. It lives for a second first:
+/// `systemd-run` fails when the process is gone before the start is reported.
+const EXITS_BEFORE_STARTUP_LINE: &str =
+    "  echo 'sentinel: the capsule could not start' >&2\n  sleep 1\n  exit 3";
+
 #[test]
 fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
     const NAME: &str = "a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind";
@@ -192,10 +197,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
     for dir in ["exits", "silent"] {
         fs::create_dir_all(scripts.path().join(dir)).unwrap();
     }
-    let exits_at_once = target_mur(
-        &scripts.path().join("exits"),
-        "  echo 'sentinel: the capsule could not start' >&2\n  exit 3",
-    );
+    let exits_at_once = target_mur(&scripts.path().join("exits"), EXITS_BEFORE_STARTUP_LINE);
     let silent_door = target_mur(
         &scripts.path().join("silent"),
         &format!(
@@ -209,50 +211,88 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         row: &'a str,
         mur: PathBuf,
         extra: &'a [&'a str],
+        code: &'a str,
         capsule_line: &'a str,
         within: Option<Duration>,
+        /// The start command exits 1 once the capsule has written its line, as `systemd-run` does
+        /// for a capsule that ends before it reports.
+        start_fails: bool,
     }
     let rows = [
         Row {
             row: "exits during the settle time",
             mur: real_mur(),
             extra: &["--env", "MURMUR_A2A_TIMEOUT_SECS=1"],
+            code: "E-DEPLOY-007",
             capsule_line: "no A2A message received within 1s",
             within: None,
+            start_fails: false,
         },
         Row {
             row: "exits before its startup line",
             mur: exits_at_once,
             extra: &[],
+            code: "E-DEPLOY-007",
             capsule_line: "sentinel: the capsule could not start",
             within: Some(Duration::from_secs(30)),
+            start_fails: false,
         },
         Row {
             row: "door does not answer",
-            mur: silent_door,
+            mur: silent_door.clone(),
             extra: &[],
+            code: "E-DEPLOY-007",
             capsule_line: "sentinel: listening nowhere",
             within: None,
+            start_fails: false,
+        },
+        Row {
+            row: "the start command fails",
+            mur: silent_door,
+            extra: &[],
+            code: "E-DEPLOY-003",
+            capsule_line: "sentinel: listening nowhere",
+            within: None,
+            start_fails: true,
         },
     ];
     for Row {
         row,
         mur,
         extra,
+        code,
         capsule_line,
         within,
+        start_fails,
     } in rows
     {
         let target = LoopbackTarget::new();
+        let wrapper = TempDir::new().unwrap();
+        let mut path_env = target.path_env();
+        if start_fails {
+            write_script(
+                wrapper.path(),
+                "ssh",
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in\n  *'systemd-run --unit='*)\n    \
+                     '{shim}' \"$@\"\n    \
+                     until grep -q sentinel '{root}'/mur-*/capsule.stderr 2>/dev/null; do \
+                     sleep 0.05; done\n    exit 1 ;;\nesac\nexec '{shim}' \"$@\"\n",
+                    shim = target.path().join("shim/ssh").display(),
+                    root = target.root().display()
+                ),
+            );
+            path_env = format!("{}:{path_env}", wrapper.path().display());
+        }
         let started = Instant::now();
         let output = deployer
-            .deploy_command(&target.path_env(), &mur, extra)
+            .deploy_command(&path_env, &mur, extra)
             .output()
             .unwrap();
         let took = started.elapsed();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{row}: {stderr}");
-        assert!(stderr.contains("E-DEPLOY-007"), "{row}: {stderr}");
+        assert!(stderr.contains(code), "{row}: {stderr}");
         assert!(stderr.contains(capsule_line), "{row}: {stderr}");
         if row == "door does not answer" {
             assert!(
@@ -280,7 +320,194 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             "{row}: {} is active",
             units[0]
         );
+        let left = target.leftover_secrets();
+        assert!(
+            left.is_empty(),
+            "{row}: left on the target: {left:?}\n{stderr}"
+        );
         target.await_no_processes(Duration::from_secs(10));
+    }
+}
+
+/// The cleanup's `ssh` is refused, so the failed deploy cannot remove its directory: the error
+/// still carries the capsule's own line, and names the directory it left on the host.
+#[test]
+fn a_failed_deploy_that_cannot_clean_up_names_what_it_left() {
+    const NAME: &str = "a_failed_deploy_that_cannot_clean_up_names_what_it_left";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::new();
+    let target = LoopbackTarget::new();
+    let scripts = TempDir::new().unwrap();
+    let mur = target_mur(scripts.path(), EXITS_BEFORE_STARTUP_LINE);
+    let wrapper = TempDir::new().unwrap();
+    write_script(
+        wrapper.path(),
+        "ssh",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'echo files='*)\n    \
+             echo 'ssh: connect to host 127.0.0.1 port 22: Connection refused' >&2\n    \
+             exit 255 ;;\nesac\nexec '{}' \"$@\"\n",
+            target.path().join("shim/ssh").display()
+        ),
+    );
+    let path_env = format!("{}:{}", wrapper.path().display(), target.path_env());
+    let output = deployer
+        .deploy_command(&path_env, &mur, &[])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("E-DEPLOY-007"), "{stderr}");
+    assert!(
+        stderr.contains("sentinel: the capsule could not start"),
+        "{stderr}"
+    );
+    let left: Vec<String> = fs::read_dir(target.root())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("mur-"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    // Named with the command that removes it, which only a reported cleanup prints.
+    let remove = format!("rm -rf /root/{}", left[0]);
+    assert!(stderr.contains(&remove), "{stderr}");
+    assert!(deployer.records().is_empty(), "{:?}", deployer.records());
+    let units = target.units();
+    assert_eq!(units.len(), 1, "{units:?}");
+    assert!(!target.unit_active(&units[0]), "{} is active", units[0]);
+}
+
+/// Waits, up to `bound`, for `done` to answer true.
+fn wait_until(what: &str, bound: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Ctrl-C once the `.env` is on the host, in both places it can land: while the install command
+/// runs there and while the deploy waits for the capsule's startup line. The deploy fails with
+/// `E-DEPLOY-014`, records nothing, and leaves no unit running and no file behind.
+#[test]
+fn an_interrupted_deploy_removes_what_it_put_on_the_host() {
+    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+
+    const NAME: &str = "an_interrupted_deploy_removes_what_it_put_on_the_host";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::new();
+    let scripts = TempDir::new().unwrap();
+    let mur = target_mur(scripts.path(), "  while :; do sleep 1; done");
+    for (row, during_install) in [
+        ("while the files are installed", true),
+        ("while the capsule starts", false),
+    ] {
+        let target = LoopbackTarget::new();
+        let gate = TempDir::new().unwrap();
+        let at = |name: &str| gate.path().join(name);
+        let mut path_env = target.path_env();
+        if during_install {
+            // As over a real `ssh`, the install command on the host is not in the deploy's process
+            // group and carries on when its `ssh` client is killed.
+            write_script(
+                gate.path(),
+                "ssh",
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in\n  *'/deploy/. '*)\n    echo $$ > '{client}'\n    \
+                     setsid '{shim}' \"$@\" >/dev/null 2>&1 &\n    wait $!\n    exit $? ;;\nesac\n\
+                     exec '{shim}' \"$@\"\n",
+                    client = at("client").display(),
+                    shim = target.path().join("shim/ssh").display()
+                ),
+            );
+            // Holds the install command before it has created the deploy's directory.
+            write_script(
+                &target.path().join("noop-bin"),
+                "mv",
+                &format!(
+                    "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n\
+                     exec /bin/mv \"$@\"\n",
+                    at("installing").display(),
+                    at("release").display()
+                ),
+            );
+            path_env = format!("{}:{path_env}", gate.path().display());
+        }
+        let mut child = deployer
+            .deploy_process(&path_env, &mur, &[])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        });
+        let group = child.id() as i32;
+
+        wait_until(row, Duration::from_secs(300), || {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{row}: the deploy ended before it was interrupted"
+            );
+            if during_install {
+                at("installing").exists()
+            } else {
+                // The startup wait's `ssh` is running, so the signal reaches it. Sent in the
+                // instant before it starts, the signal is acted on only once the wait times out.
+                let waiting = target
+                    .commands()
+                    .iter()
+                    .any(|command| command.contains("capsule.stdout; end="));
+                waiting && target.units().iter().any(|unit| target.unit_active(unit))
+            }
+        });
+        // Whether the signal also ends the install command's `ssh`: if it does, the host's
+        // command is let go only after the deploy and its cleanup are over.
+        let client_signalled = during_install && {
+            let client = fs::read_to_string(at("client")).unwrap();
+            // SAFETY: `getpgid` takes no pointers.
+            unsafe { libc::getpgid(client.trim().parse().unwrap()) == group }
+        };
+        // SAFETY: `kill` takes no pointers; the group is the deploy's own, led by the child.
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+        if during_install && !client_signalled {
+            fs::write(at("release"), "").unwrap();
+        }
+
+        let mut status = None;
+        let exits = format!("{row}: the interrupted deploy exits");
+        wait_until(&exits, Duration::from_secs(60), || {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        });
+        if client_signalled {
+            fs::write(at("release"), "").unwrap();
+        }
+        let stderr = reader.join().unwrap();
+        assert!(!status.unwrap().success(), "{row}: {stderr}");
+        assert!(stderr.contains("E-DEPLOY-014"), "{row}: {stderr}");
+        assert!(deployer.records().is_empty(), "{:?}", deployer.records());
+        target.await_no_processes(Duration::from_secs(30));
+        for unit in target.units() {
+            assert!(
+                !target.unit_active(&unit),
+                "{row}: {unit} is active\n{stderr}"
+            );
+        }
+        let left = target.leftover_secrets();
+        assert!(
+            left.is_empty(),
+            "{row}: left on the target: {left:?}\n{stderr}"
+        );
     }
 }
 
