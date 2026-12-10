@@ -1737,11 +1737,12 @@ fn fix_parent(parent_path: &str) -> String {
 }
 
 /// The fix for a system unit whose cgroup is not delegated, for the cgroup2 hierarchy at `mount`:
-/// a new transient unit with `Delegate=yes`. `systemd-run` without `--scope` puts the command in
-/// the service's `ExecStart`, and systemd turns each `$$` there into `$` and each `$NAME` into the
-/// unit's own value of `NAME`, so every `$` in the `sh -c` body is doubled to reach `sh` as the
-/// body [`burst_command_for`] hands it. The `$(id -u)`, `$(id -g)`, `$HOME` and `$PATH` before the
-/// body are unquoted: the operator's shell expands them before `systemd-run` sees the line.
+/// a new transient unit with `Delegate=yes`.
+///
+/// Every `$` in the `sh -c` body must be doubled. `systemd-run` without `--scope` puts the command
+/// in the service's `ExecStart`, where systemd turns `$$` into `$` and `${NAME}` into the unit's
+/// value of `NAME`, so a single `$$` reaches `sh` as `$` instead of its pid. The `$` signs before
+/// the body stay single: the operator's shell expands them before `systemd-run` sees the line.
 #[cfg(target_os = "linux")]
 fn fix_system_unit(mount: &str) -> String {
     let leaf = launcher_leaf_sh(mount, NAMED_CONTROLLERS).replace('$', "$$");
@@ -2654,9 +2655,9 @@ mod tests {
         );
     }
 
-    /// The `sh -c` body of the system-unit fix reaches `sh`, after `systemd-run` in service mode
-    /// turns each `$$` into `$`, as the body the `--scope` burst command hands `sh` unchanged. An
-    /// odd run of `$` would leave a `$NAME` for systemd to substitute from the unit's environment.
+    /// After `systemd-run` in service mode turns each `$$` into `$`, the `sh -c` body of the
+    /// system-unit fix is the body the `--scope` burst command hands `sh`. Every run of `$` in the
+    /// printed body must be even, or part of it reaches `sh` undoubled.
     #[test]
     fn the_system_unit_fix_survives_systemd_runs_dollar_rewriting() {
         fn sh_body(line: &str) -> &str {

@@ -330,8 +330,10 @@ and `$HOME` by then, and the `$` signs in `delegated-launch.sh` sit in the file,
   `<launcher command>`.
 - In a system unit without `Delegate=yes`, the `fix:` of `mur doctor` prints this setup as one
   `sh -c '…'` line with every `$` in the body doubled: `systemd-run` turns each `$$` back into the
-  `$` that `sh` needs, so paste the line as printed. `delegated-launch.sh` is the same setup kept
-  in a file.
+  `$` that `sh` needs, so paste the line as printed and replace `<launcher command>`.
+  `delegated-launch.sh` is the same setup kept in a file. The printed line sets no working folder,
+  so the launcher starts in `/`: add `--working-directory=$PWD` after `--pipe` to start it in your
+  project folder.
 
 ### Run the launcher { #run-the-launcher }
 
