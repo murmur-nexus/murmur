@@ -329,9 +329,9 @@ and `$HOME` by then, and the `$` signs in `delegated-launch.sh` sit in the file,
 - Put a launcher that uses shell variables in a script file, and pass the file as
   `<launcher command>`.
 - In a system unit without `Delegate=yes`, the `fix:` of `mur doctor` prints this setup as one
-  `sh -c '…'` line. Use `delegated-launch.sh` instead: in the one-line form `systemd-run` turns
-  `echo $$` into `echo $`, so the line stops with `sh: 1: echo: echo: I/O error` and the launcher
-  never starts.
+  `sh -c '…'` line with every `$` in the body doubled: `systemd-run` turns each `$$` back into the
+  `$` that `sh` needs, so paste the line as printed. `delegated-launch.sh` is the same setup kept
+  in a file.
 
 ### Run the launcher { #run-the-launcher }
 
