@@ -2134,14 +2134,12 @@ pub(crate) struct HostDeployment {
 #[derive(serde::Deserialize)]
 struct HostMarker {
     deployment_id: String,
-    #[serde(default)]
     host: Option<String>,
-    #[serde(default)]
     port: Option<u16>,
 }
 
 /// Whether `id` is a deployment id as deploy makes them: `dep_` and 32 lowercase hex characters.
-pub(crate) fn is_deployment_id(id: &str) -> bool {
+fn is_deployment_id(id: &str) -> bool {
     id.strip_prefix("dep_").is_some_and(|hex| {
         hex.len() == 32
             && hex

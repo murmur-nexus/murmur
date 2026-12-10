@@ -1421,7 +1421,6 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
     await_inactive(&target, &a_unit);
     let before = untouched_by_a_refusal(&target, &a_unit);
     let stderr = refused_by("localhost", &[]);
-    eprintln!("the refusal of a stopped deployment:\n{stderr}");
     assert!(stderr.contains("E-DEPLOY-012"), "{stderr}");
     assert!(stderr.contains(&a_id), "{stderr}");
     assert_eq!(untouched_by_a_refusal(&target, &a_unit), before);

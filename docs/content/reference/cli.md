@@ -3591,7 +3591,7 @@ The unit file names paths only, never a token, a key or a `.env` value. `systemc
 | A stop systemd asked for: `systemctl stop`, a shutdown or reboot | No | Started |
 | A `SIGTERM` or `mur stop` while a task runs: the session ends `canceled`, exit `1` | Yes, as a non-zero exit | Started |
 
-A crashed capsule is back once `RestartSec` and its own startup have passed. After the fifth start in 300 s the unit stays `failed` until a person runs `systemctl reset-failed` and `systemctl start`, or redeploys; [`mur deploy ls`](#mur-deploy-ls) lists it as `not answering`. To simulate a crash, send `kill -9` to the unit's main process (`systemctl show -p MainPID --value mur-<deployment ID>.service`); a plain `kill` is a clean end. To start an ended capsule again, remove `/root/mur-<id>-state/ended` and run `systemctl start mur-<deployment ID>.service`, or redeploy with `--replace`.
+A crashed capsule is back once `RestartSec` and its own startup have passed. After the fifth start in 300 s the unit stays `failed` until a person runs `systemctl reset-failed` and `systemctl start`, or redeploys with `--replace`; [`mur deploy ls`](#mur-deploy-ls) lists it as `not answering`. To simulate a crash, send `kill -9` to the unit's main process (`systemctl show -p MainPID --value mur-<deployment ID>.service`); a plain `kill` is a clean end. To start an ended capsule again, remove `/root/mur-<id>-state/ended` and run `systemctl start mur-<deployment ID>.service`, or redeploy with `--replace`.
 
 **The state directory** `/root/mur-<id>-state/`, mode `700`, owned by root, lies outside the capsule's work folder `/root/mur-<id>/`, so the commands of a capsule contained as [`scoped` or `sealed`](containment.md) cannot read or change what it holds:
 {: #deploy-state-dir }
@@ -3831,7 +3831,8 @@ key and staging directories under `~/.murmur/`, and exits `0`. When a step could
 change its thing, the records could not be copied, or the host could not be reached, it fails with
 `E-DEPLOY-013`, naming each such step with the reason, and keeps the record so a second
 `mur destroy` can finish the job. With `--forget` it removes the record anyway, says the host was
-not fully cleaned, and exits `0`.
+not fully cleaned, and exits `0`. While the host still holds that deployment,
+[`mur deploy run`](#mur-deploy-run) to it is refused with `E-DEPLOY-012` unless given `--replace`.
 
 **A provider deployment** (a record whose `provider` is not `manual`): `mur` has no client for any
 provider, so destroy sends nothing and does not terminate the VM. It fails with `E-DEPLOY-013`,
