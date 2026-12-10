@@ -665,9 +665,12 @@ enum Commands {
     #[cfg(feature = "beta-mur-deploy")]
     /// Take a deployment down on its host and remove it from the deployment list
     ///
-    /// For a manual deployment (`mur deploy run --host`) it logs in to the host and stops the
-    /// capsule's service, removes its port forwarding and ufw rule, and deletes its files and
-    /// .env, then removes the record; the shared /usr/local/bin/mur and /root/.murmur stay. A provider deployment's VM is not
+    /// For a manual deployment (`mur deploy run --host`) it logs in to the host, stops the
+    /// capsule's service, copies the deployment's session records to
+    /// ~/.murmur/records/deployments/<id>/ on this machine, removes its port forwarding, ufw rule,
+    /// files, .env and session records, and, when it is the last deployment on the host, what
+    /// deploy installed there (/usr/local/bin/mur, /root/.murmur, route_localnet), then removes
+    /// the record. A provider deployment's VM is not
     /// terminated by this build: destroy refuses it (E-DEPLOY-013) and keeps its record. Anything
     /// it could not change is E-DEPLOY-013, and the record is kept so a retry can finish the job
     Destroy {
@@ -684,6 +687,10 @@ enum Commands {
         /// not terminated
         #[arg(long)]
         forget: bool,
+        /// Remove the deployment's session records from the host without copying them to this
+        /// machine
+        #[arg(long)]
+        discard_records: bool,
     },
     /// Manage opt-in beta features
     Beta {
@@ -1206,11 +1213,13 @@ fn main() {
             ssh_user,
             ssh_key,
             forget,
+            discard_records,
         } => run_destroy(
             &deployment_id,
             ssh_user.as_deref(),
             ssh_key.as_deref(),
             forget,
+            discard_records,
         ),
         Commands::Beta { command } => run_beta(&command),
         Commands::Config { command } => run_config(&command),

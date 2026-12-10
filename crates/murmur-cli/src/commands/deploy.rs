@@ -27,7 +27,8 @@ use crate::{
 use super::deploy_ls::{probe_door, Liveness, LIVENESS_PROBE_BOUND};
 use super::deploy_state::{append_deployment, deployments_on_host, DeploymentRecord};
 use super::destroy::{
-    build_teardown_script, clip, last_ssh_error, read_teardown_script, Outcome, Teardown,
+    clip, remote_records_group, step_lines, tear_down_on, Login, Outcome, Subject, Teardown,
+    TeardownPlan, TeardownStep,
 };
 use super::precompile::PrecompileReport;
 
@@ -674,6 +675,19 @@ fn ssh_command(
     ssh
 }
 
+/// The `ssh` that runs `command` as `user` on `ip`, its stdout and stderr piped, for a caller that
+/// streams what the command prints instead of holding it in memory.
+pub(crate) fn ssh_stream_command(
+    ip: &str,
+    key_path: Option<&str>,
+    user: &str,
+    command: &str,
+) -> Command {
+    let mut ssh = ssh_command(ip, key_path, user, command, &[]);
+    ssh.stdout(Stdio::piped()).stderr(Stdio::piped());
+    ssh
+}
+
 fn run_ssh(mut ssh: Command) -> Result<std::process::Output, CliError> {
     ssh.output()
         .map_err(|e| CliError::new(E_IO_003, format!("ssh exec: {e}")))
@@ -928,12 +942,18 @@ enum PlacedBinary<'a> {
 
 /// The command, run as root, that places what the staging directory `staging` holds:
 ///
+/// - first, before anything else is created, the [`HOST_LEDGER`] notes what this deploy is about
+///   to create: `<ledger>/<deployment id>/` marks the deployment, and the empty markers
+///   `host/mur` and `host/murmur-home` say that [`REMOTE_MUR`] and `/root/.murmur` were absent
+///   (each written only when its thing is absent and the marker is not there yet), so the last
+///   `mur destroy` on the host removes them and nothing that was there before;
 /// - with [`PlacedBinary::Staged`], `mur` is copied to `/usr/local/bin/.mur-<short id>.new`, made
 ///   `0755` and renamed over [`REMOTE_MUR`] (atomic, and safe while an older capsule's `mur`
 ///   runs); `/usr/local/bin` is created `0755` when missing;
 /// - with [`PlacedBinary::Kept`], [`REMOTE_MUR`] is left untouched, but first checked once more:
 ///   when it is a symlink or its SHA-256 is no longer the one given, the command says so on
-///   stderr and exits 1 before placing anything, so the capsule never starts on another binary;
+///   stderr and exits 1 with nothing but the ledger notes written, so the capsule never starts on
+///   another binary;
 /// - `deploy/` is copied into `remote_deploy_dir`, and `.env`, when there is one, ends `0600`;
 /// - `remote_state_dir` ([`remote_state_dir`]) is created `0700`, empty;
 /// - `artifacts/`, when there is one, is copied into the target's store.
@@ -943,13 +963,14 @@ fn build_place_command(
     staging: &str,
     remote_deploy_dir: &str,
     remote_state_dir: &str,
-    short_id: &str,
+    deployment_id: &str,
     binary: PlacedBinary<'_>,
 ) -> String {
     let store = remote_store().root().display().to_string();
+    let ledger = HOST_LEDGER;
     let binary_step = match binary {
         PlacedBinary::Staged => {
-            let new = format!("/usr/local/bin/.mur-{short_id}.new");
+            let new = format!("/usr/local/bin/.mur-{}.new", deploy_short_id(deployment_id));
             format!(
                 "mkdir -p -m 0755 /usr/local/bin; cp {staging}/mur {new}; chmod 0755 {new}; \
                  mv -f {new} {REMOTE_MUR}"
@@ -963,7 +984,10 @@ fn build_place_command(
         ),
     };
     format!(
-        "set -e; {binary_step}; mkdir -p {remote_deploy_dir}; \
+        "set -e; mkdir -p -m 0700 {ledger} {ledger}/host {ledger}/{deployment_id}; \
+         [ -e {REMOTE_MUR} ] || [ -e {ledger}/host/mur ] || : > {ledger}/host/mur; \
+         [ -e /root/.murmur ] || [ -e {ledger}/host/murmur-home ] || : > {ledger}/host/murmur-home; \
+         {binary_step}; mkdir -p {remote_deploy_dir}; \
          mkdir -p -m 0700 {remote_state_dir}; chmod 0700 {remote_state_dir}; \
          cp -R {staging}/deploy/. {remote_deploy_dir}/; \
          if [ -f {remote_deploy_dir}/.env ]; then chmod 0600 {remote_deploy_dir}/.env; fi; \
@@ -1020,7 +1044,7 @@ impl RemoteStagingGuard<'_> {
 }
 
 /// `text`'s non-empty lines joined by ` | `, [`clip`]ped.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -2065,30 +2089,54 @@ enum StepResult {
     Failed(String),
     /// `ufw` is not installed on the target.
     Absent,
+    /// `ufw status` does not say `Status: active`: no rule was added, since an inactive `ufw`
+    /// filters nothing.
+    Inactive,
+    /// `ufw` already allowed the port, so the rule is not this deployment's and destroy leaves it.
+    Existing,
 }
 
 /// The script that makes the capsule's loopback door reachable on `port` from outside the target,
 /// one step at a time: `route_localnet`, the DNAT rule, then `ufw`. Each step prints one line,
-/// `<step> ok` or `<step> failed <first line of its output>`; `ufw` prints `ufw absent` when
-/// `command -v ufw` finds nothing. A failed `route_localnet` or `iptables` step ends the script, so
-/// no later step runs. The DNAT rule is added only when `iptables -C` finds no identical rule, so
-/// redeploying on one port does not stack rules. Always exits 0; read by [`read_exposure_script`].
-fn build_exposure_script(port: u16) -> String {
+/// `<step> ok` or `<step> failed <first line of its output>`. A failed `route_localnet` or
+/// `iptables` step ends the script, so no later step runs. Always exits 0; read by
+/// [`read_exposure_script`].
+///
+/// - `route_localnet`: its value is read first, and when it is not 1 and the [`HOST_LEDGER`] holds
+///   no earlier value, written to `host/route_localnet`, so the last destroy sets it back.
+/// - `iptables`: the DNAT rule is added only when `iptables -C` finds no identical rule, so
+///   redeploying on one port does not stack rules.
+/// - `ufw`: `ufw absent` when `command -v ufw` finds nothing; `ufw inactive` when the first line of
+///   `ufw status` is not `Status: active` (nothing is added); otherwise `ufw allow <port>/tcp`,
+///   `ufw existing` when ufw answers that it skipped an existing rule, else `ufw ok` with the port
+///   written to `<ledger>/<deployment id>/ufw-port`, which tells destroy the rule is this
+///   deployment's.
+fn build_exposure_script(port: u16, deployment_id: &str) -> String {
     let rule = dnat_rule(port);
+    let ledger = HOST_LEDGER;
     let failed = |word: &str| {
         format!("printf \"{word} failed %s\\n\" \"$(printf \"%s\\n\" \"$out\" | head -n 1)\"")
     };
     format!(
-        "out=$(sysctl -w net.ipv4.conf.all.route_localnet=1 2>&1) && echo route_localnet ok \
+        "v=$(sysctl -n net.ipv4.conf.all.route_localnet 2>/dev/null); \
+         case \"$v\" in ''|1|*[!0-9]*) ;; *) [ -e {ledger}/host/route_localnet ] \
+         || printf '%s\\n' \"$v\" > {ledger}/host/route_localnet 2>/dev/null ;; esac; \
+         out=$(sysctl -w net.ipv4.conf.all.route_localnet=1 2>&1) && echo route_localnet ok \
          || {{ {}; exit 0; }}; \
          out=$(iptables -t nat -C PREROUTING {rule} 2>/dev/null \
          || iptables -t nat -A PREROUTING {rule} 2>&1) && echo iptables ok \
          || {{ {}; exit 0; }}; \
-         if command -v ufw >/dev/null 2>&1; then \
-         out=$(ufw allow {port}/tcp 2>&1) && echo ufw ok || {}; \
-         else echo ufw absent; fi; exit 0",
+         if ! command -v ufw >/dev/null 2>&1; then echo ufw absent; \
+         elif ! out=$(LC_ALL=C ufw status 2>&1); then {}; \
+         elif [ \"$(printf '%s\\n' \"$out\" | head -n 1)\" != 'Status: active' ]; then \
+         echo ufw inactive; \
+         elif out=$(LC_ALL=C ufw allow {port}/tcp 2>&1); then \
+         case \"$out\" in *'Skipping adding existing rule'*) echo ufw existing ;; \
+         *) printf '%s\\n' {port} > {ledger}/{deployment_id}/ufw-port; echo ufw ok ;; esac; \
+         else {}; fi; exit 0",
         failed("route_localnet"),
         failed("iptables"),
+        failed("ufw"),
         failed("ufw"),
     )
 }
@@ -2112,6 +2160,8 @@ fn read_exposure_script(stdout: &str) -> Vec<(ExposureStep, StepResult)> {
         let result = match line.map(|line| line[word.len()..].trim()) {
             Some("ok") => StepResult::Ok,
             Some("absent") if step == ExposureStep::Ufw => StepResult::Absent,
+            Some("inactive") if step == ExposureStep::Ufw => StepResult::Inactive,
+            Some("existing") if step == ExposureStep::Ufw => StepResult::Existing,
             Some(rest) if rest == "failed" || rest.starts_with("failed ") => {
                 let quoted = rest["failed".len()..].trim();
                 StepResult::Failed(if quoted.is_empty() {
@@ -2447,12 +2497,15 @@ fn unreachable_message(
 
 /// What a failed deploy takes off the host, the way `mur destroy` does: the capsule's unit and its
 /// unit file, which a boot would otherwise start, the port forwarding and `ufw` rule once the
-/// deploy opened its port, `/root/mur-<id>/` with its `.env`, and the state directory with its door
-/// key. Armed just before the uploads are placed and disarmed once the deployment is recorded.
-/// [`Self::clean_up`] runs [`build_teardown_script`] once and says what it removed or left; a drop
-/// while still armed (a panic) runs it silently.
+/// deploy opened its port, `/root/mur-<id>/` with its `.env`, the state directory with its door
+/// key, the deployment's [`HOST_LEDGER`] entry, its sessions' records (copied to this machine
+/// first once the capsule had started) and, when no other deployment is on the host, what the
+/// ledger says deploy created there. Armed just before the uploads are placed and disarmed once
+/// the deployment is recorded. [`Self::clean_up`] runs [`tear_down_on`] once and says what it
+/// removed or left; a drop while still armed (a panic) runs it silently.
 struct HostCleanup<'a> {
     target: &'a Target<'a>,
+    deployment_id: String,
     /// `mur-<deployment id>.service`.
     unit: String,
     /// `/root/mur-<id>`.
@@ -2462,7 +2515,8 @@ struct HostCleanup<'a> {
     /// Set once the exposure script may have added the port's forwarding rule; until then the
     /// teardown sends no `iptables` or `ufw` command.
     port: Option<u16>,
-    /// Whether the start command was sent, so the unit file can be there and the unit running.
+    /// Whether the start command was sent, so the unit file can be there, the unit running, and
+    /// its sessions can have written records.
     started: bool,
     /// Whether [`Self::stop_unit`] saw the unit not running.
     stopped: bool,
@@ -2489,23 +2543,20 @@ impl HostCleanup<'_> {
             return None;
         }
         let target = self.target;
-        let script = build_teardown_script(&self.unit, self.port, &self.dir, &self.state_dir);
-        Some(match target.exec_output(&script) {
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if output.status.code() == Some(255) {
-                    Teardown::all_failed(&format!(
-                        "host unreachable: ssh to {}@{} failed: {}",
-                        target.user,
-                        target.host,
-                        last_ssh_error(&stderr)
-                    ))
-                } else {
-                    read_teardown_script(&String::from_utf8_lossy(&output.stdout), &stderr)
-                }
-            }
-            Err(error) => Teardown::all_failed(&one_line(&error.message)),
-        })
+        let login = Login {
+            host: target.host,
+            user: target.user,
+            key: target.key,
+            elevation: target.elevation,
+        };
+        let plan = TeardownPlan {
+            copy_records: self.started,
+            shared: true,
+        };
+        Some(
+            tear_down_on(&login, &self.deployment_id, self.port, plan)
+                .unwrap_or_else(|error| Teardown::all_failed(&one_line(&error.message))),
+        )
     }
 
     /// Runs the teardown, if armed, and returns its lines for the deploy's error: what it removed,
@@ -2570,7 +2621,7 @@ impl HostCleanup<'_> {
                     because(reason),
                     dnat_rule(port)
                 )),
-                Outcome::Absent | Outcome::Removed | Outcome::NotInstalled => {}
+                _ => {}
             }
             match &teardown.ufw {
                 Outcome::Changed(_) => {
@@ -2581,7 +2632,7 @@ impl HostCleanup<'_> {
                      ssh {user}@{host} {sudo}ufw delete allow {port}/tcp",
                     because(reason)
                 )),
-                Outcome::Absent | Outcome::Removed | Outcome::NotInstalled => {}
+                _ => {}
             }
         }
         match &teardown.files {
@@ -2594,7 +2645,45 @@ impl HostCleanup<'_> {
                  key{}\n    remove them with: ssh {user}@{host} {sudo}rm -rf {dir} {state_dir}",
                 because(reason)
             )),
-            Outcome::Absent | Outcome::Removed | Outcome::NotInstalled => {}
+            _ => {}
+        }
+        let subject = Subject {
+            id: &self.deployment_id,
+            host,
+            port: self.port,
+            discard_records: false,
+        };
+        for (step, outcome) in teardown.steps() {
+            let group = || remote_records_group(&self.deployment_id);
+            match (step, outcome) {
+                (TeardownStep::Copy | TeardownStep::Sessions | TeardownStep::Records, _)
+                | (TeardownStep::Shared, _)
+                    if !matches!(outcome, Outcome::Failed(_)) =>
+                {
+                    done.extend(step_lines(&subject, step, outcome));
+                }
+                (_, Outcome::Failed(_)) if never_ran.is_some() => {}
+                (TeardownStep::Records, Outcome::Failed(reason)) => {
+                    let reason = match &teardown.copy {
+                        Outcome::Failed(copy) => format!("they could not be copied here: {copy}"),
+                        _ => reason.clone(),
+                    };
+                    left.push(format!(
+                        "left {} on {host} (the capsule's session records): {reason}\n    \
+                         remove them with: ssh {user}@{host} {sudo}rm -rf {}",
+                        group(),
+                        group()
+                    ));
+                }
+                (TeardownStep::Sessions, Outcome::Failed(reason)) => left.push(format!(
+                    "left running-session records of the capsule in /root/.murmur/running on \
+                     {host}: {reason}"
+                )),
+                (TeardownStep::Shared, Outcome::Failed(reason)) => left.push(format!(
+                    "left {REMOTE_MUR}, /root/.murmur and {HOST_LEDGER} on {host}: {reason}"
+                )),
+                _ => {}
+            }
         }
         done.extend(left);
         done
@@ -2654,7 +2743,21 @@ struct Up {
 }
 
 /// Where the deploy installs `mur` on the target.
-const REMOTE_MUR: &str = "/usr/local/bin/mur";
+pub(crate) const REMOTE_MUR: &str = "/usr/local/bin/mur";
+
+/// The root-only folder (`0700`) where deploy notes on the target what it created, so `mur
+/// destroy` removes exactly that:
+///
+/// - `<deployment id>/` marks a deployment on the host; it holds `ufw-port` (the port, one line)
+///   when this deploy itself added `ufw allow <port>/tcp`;
+/// - `host/mur` and `host/murmur-home`, empty: [`REMOTE_MUR`] and `/root/.murmur` were absent
+///   when a deploy first placed them;
+/// - `host/route_localnet`: the value `net.ipv4.conf.all.route_localnet` had before a deploy set
+///   it to 1, one line, written only when it was not 1.
+///
+/// Each marker is written once, by the first deploy that finds the thing absent (or different);
+/// the last deployment out removes what the markers name, then the whole folder.
+pub(crate) const HOST_LEDGER: &str = "/root/.murmur-deploy";
 
 // ─── run_deploy ───────────────────────────────────────────────────────────────
 
@@ -3182,6 +3285,7 @@ pub(crate) fn run_deploy(
     let remote_state_dir = remote_state_dir(&deployment_id);
     let mut cleanup = HostCleanup {
         target: &target,
+        deployment_id: deployment_id.clone(),
         unit: unit.clone(),
         dir: remote_deploy_dir.clone(),
         state_dir: remote_state_dir.clone(),
@@ -3424,7 +3528,7 @@ pub(crate) fn run_deploy(
             &remote_staging,
             &remote_deploy_dir,
             &remote_state_dir,
-            &deploy_short_id(&deployment_id),
+            &deployment_id,
             if binary_unchanged {
                 PlacedBinary::Kept {
                     sha256: &local_mur_sha256,
@@ -3736,7 +3840,8 @@ pub(crate) fn run_deploy(
             &spinner_style,
             format!("→ opening port {port}..."),
         );
-        let exposure = match target.exec_to_completion(&build_exposure_script(port)) {
+        let exposure = match target.exec_to_completion(&build_exposure_script(port, &deployment_id))
+        {
             Ok(stdout) => {
                 let exposure = read_exposure_script(&stdout);
                 // A forwarding rule exists only once the iptables step went through.
@@ -3765,7 +3870,13 @@ pub(crate) fn run_deploy(
         let mut warnings = Vec::new();
         for (step, result) in exposure {
             match (step, result) {
-                (_, StepResult::Ok) | (_, StepResult::Absent) => {}
+                (
+                    _,
+                    StepResult::Ok
+                    | StepResult::Absent
+                    | StepResult::Inactive
+                    | StepResult::Existing,
+                ) => {}
                 (ExposureStep::Ufw, StepResult::Failed(line)) => {
                     warnings.push(ufw_warning(&line, port, host));
                 }
@@ -4439,25 +4550,36 @@ mod tests {
             format!("printf \"{word} failed %s\\n\" \"$(printf \"%s\\n\" \"$out\" | head -n 1)\"")
         };
         let rule = "-p tcp --dport 9000 -j DNAT --to-destination 127.0.0.1:9000";
+        let ledger = "/root/.murmur-deploy";
+        let id = "dep_0193ab00000000000000000000abc123";
         assert_eq!(
-            build_exposure_script(9000),
+            build_exposure_script(9000, id),
             format!(
-                "out=$(sysctl -w net.ipv4.conf.all.route_localnet=1 2>&1) && echo route_localnet ok \
+                "v=$(sysctl -n net.ipv4.conf.all.route_localnet 2>/dev/null); \
+                 case \"$v\" in ''|1|*[!0-9]*) ;; *) [ -e {ledger}/host/route_localnet ] \
+                 || printf '%s\\n' \"$v\" > {ledger}/host/route_localnet 2>/dev/null ;; esac; \
+                 out=$(sysctl -w net.ipv4.conf.all.route_localnet=1 2>&1) && echo route_localnet ok \
                  || {{ {}; exit 0; }}; \
                  out=$(iptables -t nat -C PREROUTING {rule} 2>/dev/null \
                  || iptables -t nat -A PREROUTING {rule} 2>&1) && echo iptables ok \
                  || {{ {}; exit 0; }}; \
-                 if command -v ufw >/dev/null 2>&1; then \
-                 out=$(ufw allow 9000/tcp 2>&1) && echo ufw ok || {}; \
-                 else echo ufw absent; fi; exit 0",
+                 if ! command -v ufw >/dev/null 2>&1; then echo ufw absent; \
+                 elif ! out=$(LC_ALL=C ufw status 2>&1); then {}; \
+                 elif [ \"$(printf '%s\\n' \"$out\" | head -n 1)\" != 'Status: active' ]; then \
+                 echo ufw inactive; \
+                 elif out=$(LC_ALL=C ufw allow 9000/tcp 2>&1); then \
+                 case \"$out\" in *'Skipping adding existing rule'*) echo ufw existing ;; \
+                 *) printf '%s\\n' 9000 > {ledger}/{id}/ufw-port; echo ufw ok ;; esac; \
+                 else {}; fi; exit 0",
                 first_line("route_localnet"),
                 first_line("iptables"),
+                first_line("ufw"),
                 first_line("ufw"),
             )
         );
 
         use ExposureStep::{Iptables, RouteLocalnet, Ufw};
-        use StepResult::{Absent, Failed, Ok};
+        use StepResult::{Absent, Existing, Failed, Inactive, Ok};
         let failed = |line: &str| Failed(line.to_string());
         for (stdout, expected) in [
             (
@@ -4486,6 +4608,21 @@ mod tests {
             (
                 "route_localnet ok\niptables ok\nufw absent\n",
                 vec![(RouteLocalnet, Ok), (Iptables, Ok), (Ufw, Absent)],
+            ),
+            (
+                "route_localnet ok\niptables ok\nufw inactive\n",
+                vec![(RouteLocalnet, Ok), (Iptables, Ok), (Ufw, Inactive)],
+            ),
+            (
+                "route_localnet ok\niptables ok\nufw existing\n",
+                vec![(RouteLocalnet, Ok), (Iptables, Ok), (Ufw, Existing)],
+            ),
+            (
+                "route_localnet inactive\n",
+                vec![(
+                    RouteLocalnet,
+                    failed("unreadable answer: route_localnet inactive"),
+                )],
             ),
             (
                 "",
@@ -5470,10 +5607,16 @@ mod tests {
                 "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
                 "/root/mur-abc123",
                 "/root/mur-abc123-state",
-                "abc123",
+                "dep_0193ab00000000000000000000abc123",
                 PlacedBinary::Staged
             ),
-            "set -e; mkdir -p -m 0755 /usr/local/bin; \
+            "set -e; mkdir -p -m 0700 /root/.murmur-deploy /root/.murmur-deploy/host \
+             /root/.murmur-deploy/dep_0193ab00000000000000000000abc123; \
+             [ -e /usr/local/bin/mur ] || [ -e /root/.murmur-deploy/host/mur ] \
+             || : > /root/.murmur-deploy/host/mur; \
+             [ -e /root/.murmur ] || [ -e /root/.murmur-deploy/host/murmur-home ] \
+             || : > /root/.murmur-deploy/host/murmur-home; \
+             mkdir -p -m 0755 /usr/local/bin; \
              cp /home/ubuntu/.mur-deploy-Ab3dE6gH9j/mur /usr/local/bin/.mur-abc123.new; \
              chmod 0755 /usr/local/bin/.mur-abc123.new; \
              mv -f /usr/local/bin/.mur-abc123.new /usr/local/bin/mur; mkdir -p /root/mur-abc123; \
@@ -5490,11 +5633,17 @@ mod tests {
                 "/home/ubuntu/.mur-deploy-Ab3dE6gH9j",
                 "/root/mur-abc123",
                 "/root/mur-abc123-state",
-                "abc123",
+                "dep_0193ab00000000000000000000abc123",
                 PlacedBinary::Kept { sha256: &sha }
             ),
             format!(
-                "set -e; if [ -L /usr/local/bin/mur ] || ! printf '%s  %s\\n' {sha} \
+                "set -e; mkdir -p -m 0700 /root/.murmur-deploy /root/.murmur-deploy/host \
+                 /root/.murmur-deploy/dep_0193ab00000000000000000000abc123; \
+                 [ -e /usr/local/bin/mur ] || [ -e /root/.murmur-deploy/host/mur ] \
+                 || : > /root/.murmur-deploy/host/mur; \
+                 [ -e /root/.murmur ] || [ -e /root/.murmur-deploy/host/murmur-home ] \
+                 || : > /root/.murmur-deploy/host/murmur-home; \
+                 if [ -L /usr/local/bin/mur ] || ! printf '%s  %s\\n' {sha} \
                  /usr/local/bin/mur | sha256sum -c --status; then \
                  echo '/usr/local/bin/mur on the target changed since deploy checked it; \
                  nothing was placed' >&2; exit 1; fi; mkdir -p /root/mur-abc123; \
@@ -5525,10 +5674,15 @@ mod tests {
                 staging.to_str().unwrap(),
                 dir.to_str().unwrap(),
                 host.path().join("state").to_str().unwrap(),
-                "abc123",
+                "dep_0193ab00000000000000000000abc123",
                 PlacedBinary::Kept { sha256: &checked },
             )
-            .replace(REMOTE_MUR, mur.to_str().unwrap());
+            .replace(REMOTE_MUR, mur.to_str().unwrap())
+            // The ledger and the global store, which share this prefix.
+            .replace(
+                "/root/.murmur",
+                host.path().join(".murmur").to_str().unwrap(),
+            );
             let output = Command::new("sh").arg("-c").arg(&command).output().unwrap();
             assert_eq!(output.status.success(), placed, "{output:?}");
             assert_eq!(dir.exists(), placed, "{output:?}");

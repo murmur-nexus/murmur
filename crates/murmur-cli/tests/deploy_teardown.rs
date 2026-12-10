@@ -289,6 +289,160 @@ fn seed_manual_deployment(
     }
 }
 
+/// What [`seed_ledger_and_records`] added for a seeded deployment, by its paths under `T`.
+struct Leftovers {
+    ledger_entry: std::path::PathBuf,
+    group: std::path::PathBuf,
+    running: std::path::PathBuf,
+    control: std::path::PathBuf,
+    runtime: std::path::PathBuf,
+}
+
+/// The records group the runtime files the sessions of the seeded deployment `seeded` under:
+/// `T/root/.murmur/records` followed by its directory, canonical, without the leading `/`.
+fn records_group(target: &LoopbackTarget, dir: &Path) -> std::path::PathBuf {
+    let canonical = fs::canonicalize(dir.parent().unwrap())
+        .unwrap()
+        .join(dir.file_name().unwrap());
+    target
+        .root()
+        .join(".murmur/records")
+        .join(canonical.strip_prefix("/").unwrap())
+}
+
+/// Seeds what a deployment with a host ledger leaves beside [`seed_manual_deployment`]'s: its
+/// ledger entry noting the `ufw` rule it added, a records group with one session (whose scratch
+/// `home/` and `tmp/` hold files), that session's running record, control token and runtime
+/// folder, as a killed capsule leaves them, and the host's record-seal public key.
+fn seed_ledger_and_records(target: &LoopbackTarget, seeded: &Seeded) -> Leftovers {
+    let ledger_entry = target.root().join(".murmur-deploy").join(&seeded.id);
+    fs::create_dir_all(&ledger_entry).unwrap();
+    fs::write(ledger_entry.join("ufw-port"), format!("{}\n", seeded.port)).unwrap();
+    let ses = format!(
+        "ses_019f0000000070008000{}",
+        &seeded.id[seeded.id.len() - 10..]
+    );
+    let group = records_group(target, &seeded.dir);
+    let session = group.join(&ses);
+    for sub in ["logs", "home", "tmp", "out/home"] {
+        fs::create_dir_all(session.join(sub)).unwrap();
+    }
+    // An output folder that happens to be named `home` is the session's result, not scratch.
+    fs::write(session.join("out/home/result"), "result\n").unwrap();
+    fs::write(
+        session.join("trace.jsonl"),
+        "{\"event\":\"session_start\"}\n",
+    )
+    .unwrap();
+    fs::write(session.join("home/scratch"), "scratch\n").unwrap();
+    fs::write(session.join("tmp/scratch"), "scratch\n").unwrap();
+    let murmur = target.root().join(".murmur");
+    for sub in ["running", "keys"] {
+        fs::create_dir_all(murmur.join(sub)).unwrap();
+    }
+    fs::write(murmur.join("keys/record-seal.pub"), "seal public key\n").unwrap();
+    fs::write(murmur.join("keys/record-seal.key"), "seal private key\n").unwrap();
+    let running = murmur.join("running").join(format!("{ses}.json"));
+    fs::write(
+        &running,
+        format!(
+            "{{\n  \"session_id\": \"{ses}\",\n  \"records_dir\": \"{}\"\n}}",
+            session.display()
+        ),
+    )
+    .unwrap();
+    let control = murmur.join("running").join(format!("{ses}.control"));
+    fs::write(&control, "control token\n").unwrap();
+    let runtime = murmur.join("sessions").join(&ses);
+    fs::create_dir_all(&runtime).unwrap();
+    Leftovers {
+        ledger_entry,
+        group,
+        running,
+        control,
+        runtime,
+    }
+}
+
+/// Seeds what the first deploy to a host notes it created there: `/usr/local/bin/mur`,
+/// `/root/.murmur` and a `route_localnet` of 0, now set to 1.
+fn seed_host_markers(target: &LoopbackTarget) {
+    let host = target.root().join(".murmur-deploy/host");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(host.join("mur"), "").unwrap();
+    fs::write(host.join("murmur-home"), "").unwrap();
+    fs::write(host.join("route_localnet"), "0\n").unwrap();
+    fs::write(target.path().join("usr/local/bin/mur"), "#!/bin/sh\n").unwrap();
+    fs::create_dir_all(target.root().join(".murmur/artifacts")).unwrap();
+    let set = target.firewall("sysctl", &["-w", "net.ipv4.conf.all.route_localnet=1"]);
+    assert!(set.status.success());
+}
+
+/// `~/.murmur/records/deployments/<id>` under the deploying machine's `home`.
+fn local_copy(home: &Path, id: &str) -> std::path::PathBuf {
+    home.join(".murmur/records/deployments").join(id)
+}
+
+/// Every path under `dir`, symbolic links not followed.
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            }
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+/// Checks a deployment's local copy at `dir`: at least one session with its trace, the host's
+/// record-seal public key when `sealed` (the host has one once a session ended), no session's
+/// scratch `home/` or `tmp/`, nothing but plain files and folders, and no file holding `secret`.
+fn assert_safe_copy(dir: &Path, sealed: bool, secret: &str) {
+    assert_eq!(
+        dir.join("record-seal.pub").is_file(),
+        sealed,
+        "{}",
+        dir.display()
+    );
+    let sessions: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ses_"))
+        .collect();
+    assert!(!sessions.is_empty(), "no session in {}", dir.display());
+    for session in &sessions {
+        assert!(session.path().join("trace.jsonl").is_file());
+    }
+    for path in walk(dir) {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let parent = path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(
+            !(parent.starts_with("ses_") && (name == "home" || name == "tmp")),
+            "{} was copied",
+            path.display()
+        );
+        let kind = fs::symlink_metadata(&path).unwrap().file_type();
+        assert!(kind.is_dir() || kind.is_file(), "{}", path.display());
+        if kind.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(secret),
+                "{} holds the secret",
+                path.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
     const NAME: &str = "destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change";
@@ -306,8 +460,30 @@ fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
         true,
     );
     assert_eq!(target.unit_enabled_state(&seeded.unit), "enabled-runtime");
+    let mine = seed_ledger_and_records(&target, &seeded);
+    // A second deployment on the host, with a ledger entry too, and the host's shared things.
+    let second = seed_manual_deployment(
+        &target,
+        home.path(),
+        "dep_019f11110000700080000000004d5e6f",
+        1,
+        true,
+    );
+    let theirs = seed_ledger_and_records(&target, &second);
+    seed_host_markers(&target);
+    // The first capsule's commands can write its `home/`: a folder there that is named like the
+    // other deployment's session must not get that session's runtime folder removed.
+    let decoy = mine
+        .group
+        .join(mine.runtime.file_name().unwrap())
+        .join("home")
+        .join(theirs.runtime.file_name().unwrap());
+    fs::create_dir_all(decoy).unwrap();
     // Another port's rule, which destroy must leave alone.
-    let other = seeded.port.wrapping_add(1).max(1);
+    let other = (1..)
+        .map(|step| seeded.port.wrapping_add(step))
+        .find(|port| *port != 0 && *port != second.port)
+        .unwrap();
     let other_rule = format!("127.0.0.1:{other}");
     let other_port = other.to_string();
     target.firewall(
@@ -327,24 +503,58 @@ fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
             &other_rule,
         ],
     );
-    assert_eq!(target.iptables_rules().len(), 3);
+    assert_eq!(target.iptables_rules().len(), 4);
+    let shared = [
+        target.path().join("usr/local/bin/mur"),
+        target.root().join(".murmur-deploy/host"),
+    ];
+    let theirs_paths = [
+        second.dir.join(".env"),
+        second.state.join("door.key"),
+        target.unit_file(&second.unit),
+        theirs.ledger_entry.join("ufw-port"),
+        theirs.group.clone(),
+        theirs.running.clone(),
+        theirs.control.clone(),
+        theirs.runtime.clone(),
+    ];
     let commands_before = target.commands().len();
 
     let out = mur(home.path(), &target, &["destroy", &seeded.id[..12]]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}\n{stderr}");
-    // Service, two forwarding rules, ufw rule, directory, record: one line per change.
-    assert_eq!(stdout.lines().count(), 5, "{stdout}");
+    // Service, copy, two forwarding rules, ufw rule, directory, leftover running records, records
+    // group, the shared things kept, record: one line per change.
+    assert_eq!(stdout.lines().count(), 9, "{stdout}");
+    // One killed session, with its running record, control token and runtime folder.
+    assert!(
+        stdout.contains("removed 1 leftover running-session record on"),
+        "{stdout}"
+    );
     assert_eq!(
         target.commands().len(),
-        commands_before + 1,
-        "one teardown ssh command"
+        commands_before + 3,
+        "stop, copy and remove: three ssh commands"
+    );
+    let kept = stdout
+        .lines()
+        .find(|line| line.contains("other deployments are there"))
+        .unwrap_or_else(|| panic!("no kept line in {stdout}"));
+    assert!(
+        kept.contains(&format!("mur-{}", &second.id[second.id.len() - 6..])),
+        "{kept}"
     );
     await_inactive(&target, &seeded.unit);
-    target.await_no_processes(Duration::from_secs(30));
-    assert_eq!(target.iptables_rules(), [dnat_line(other)]);
-    assert!(target.ufw_rules().is_empty(), "{:?}", target.ufw_rules());
+    assert!(
+        target.unit_active(&second.unit),
+        "the other deployment's unit stopped"
+    );
+    assert_eq!(
+        target.iptables_rules(),
+        [dnat_line(second.port), dnat_line(other)]
+    );
+    assert_eq!(target.ufw_rules(), [format!("{}/tcp", second.port)]);
     assert!(!seeded.dir.exists(), "{} survived", seeded.dir.display());
     assert!(
         !seeded.state.exists(),
@@ -354,14 +564,72 @@ fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
     assert!(!target.unit_file(&seeded.unit).exists());
     let enabled = target.unit_enabled_state(&seeded.unit);
     assert!(!enabled.starts_with("enabled"), "{enabled}");
-    assert!(read_deployments(home.path()).is_empty());
+    assert_eq!(target.unit_enabled_state(&second.unit), "enabled-runtime");
+    for gone in [
+        &mine.ledger_entry,
+        &mine.group,
+        &mine.running,
+        &mine.control,
+        &mine.runtime,
+    ] {
+        assert!(!gone.exists(), "{} survived", gone.display());
+    }
+    for kept in theirs_paths.iter().chain(&shared) {
+        assert!(kept.exists(), "{} was removed", kept.display());
+    }
+    assert_eq!(target.sysctl("net.ipv4.conf.all.route_localnet"), "1");
+    let copy = local_copy(home.path(), &seeded.id);
+    assert_safe_copy(&copy, true, "seal private key");
+    let session = fs::read_dir(&copy)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("ses_"))
+        .unwrap();
+    assert!(
+        session.path().join("out/home/result").is_file(),
+        "the session's out/home was not copied"
+    );
+    assert_eq!(read_deployments(home.path()).len(), 1);
     assert!(!deploy_keys_dir(home.path(), &seeded.id).exists());
     assert!(!deploy_staging_dir(home.path(), &seeded.id).exists());
+
+    // ── the last deployment out takes what they shared ────────────────────────
+    let stray_state = target.root().join("mur-0a0b0c-state");
+    fs::create_dir_all(&stray_state).unwrap();
+    let out = mur(home.path(), &target, &["destroy", &second.id]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    target.await_no_processes(Duration::from_secs(30));
+    assert_eq!(target.iptables_rules(), [dnat_line(other)]);
+    assert!(target.ufw_rules().is_empty(), "{:?}", target.ufw_rules());
+    for gone in [
+        target.path().join("usr/local/bin/mur"),
+        target.root().join(".murmur"),
+        target.root().join(".murmur-deploy"),
+        second.dir.clone(),
+        second.state.clone(),
+        target.unit_file(&second.unit),
+    ] {
+        assert!(!gone.exists(), "{} survived: {stdout}", gone.display());
+    }
+    // A state directory left by no deployment is not another deployment: the shared things went.
+    assert!(stray_state.is_dir(), "destroy removed a folder not its own");
+    assert_eq!(target.sysctl("net.ipv4.conf.all.route_localnet"), "0");
+    assert_safe_copy(
+        &local_copy(home.path(), &second.id),
+        true,
+        "seal private key",
+    );
+    assert!(read_deployments(home.path()).is_empty());
 
     let again = mur(home.path(), &target, &["destroy", &seeded.id]);
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("E-IO-003"));
-    assert_eq!(target.commands().len(), commands_before + 1);
+    assert_eq!(target.commands().len(), commands_before + 6);
 }
 
 #[test]
@@ -378,6 +646,8 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
         "ssh refused",
         "ssh refused, --forget",
         "provider",
+        "tar fails",
+        "ssh refused on the copy",
     ] {
         let home = TempDir::new().unwrap();
         enable_deploy_beta(home.path());
@@ -389,6 +659,13 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
             2,
             false,
         );
+        let leftovers = matches!(row, "tar fails" | "ssh refused on the copy").then(|| {
+            seed_host_markers(&target);
+            let leftovers = seed_ledger_and_records(&target, &seeded);
+            // This deployment added no `ufw` rule: the one on the host is the operator's.
+            fs::remove_file(leftovers.ledger_entry.join("ufw-port")).unwrap();
+            leftovers
+        });
         let rules_before = target.iptables_rules();
         let commands_before = target.commands().len();
         let mut args = vec!["destroy", seeded.id.as_str()];
@@ -411,6 +688,8 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
                 provisioned["provider_vm_id"] = "4711".into();
                 write_records(home.path(), &[provisioned]);
             }
+            "tar fails" => target.fail_on_target("tar", SENTINEL),
+            "ssh refused on the copy" => target.refuse_ssh_for("exec tar -cf -"),
             other => unreachable!("{other}"),
         }
 
@@ -493,6 +772,72 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
                 assert!(target.unit_active(&seeded.unit), "{row}");
                 kept();
             }
+            // Nothing is deleted before the copy lands: the records and what the deployments
+            // share stay on the host, and nothing half-copied stays here.
+            "tar fails" => {
+                let leftovers = leftovers.as_ref().unwrap();
+                assert!(!out.status.success(), "{row}");
+                assert!(stderr.contains("E-DEPLOY-013"), "{row}: {stderr}");
+                assert!(stderr.contains(SENTINEL), "{row}: {stderr}");
+                assert!(stderr.contains("--discard-records"), "{row}: {stderr}");
+                await_inactive(&target, &seeded.unit);
+                assert!(!seeded.dir.exists(), "{row}");
+                assert!(target.iptables_rules().is_empty(), "{row}");
+                assert!(leftovers.group.exists(), "{row}");
+                assert!(target.path().join("usr/local/bin/mur").exists(), "{row}");
+                assert!(target.root().join(".murmur-deploy/host").exists(), "{row}");
+                // The ledger entry stays while anything of the deployment is on the host.
+                assert!(leftovers.ledger_entry.exists(), "{row}");
+                kept();
+                let deployments = home.path().join(".murmur/records/deployments");
+                let local: Vec<_> = fs::read_dir(&deployments)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.file_name())
+                    .collect();
+                assert!(local.is_empty(), "{row}: {local:?}");
+
+                let discard = mur(
+                    home.path(),
+                    &target,
+                    &["destroy", &seeded.id, "--discard-records"],
+                );
+                let stdout = String::from_utf8_lossy(&discard.stdout);
+                assert!(
+                    discard.status.success(),
+                    "{row}: --discard-records: {stdout}\n{}",
+                    String::from_utf8_lossy(&discard.stderr)
+                );
+                assert!(stdout.contains("without copying it"), "{row}: {stdout}");
+                assert!(!leftovers.group.exists(), "{row}");
+                assert!(!target.root().join(".murmur").exists(), "{row}");
+                assert!(!target.root().join(".murmur-deploy").exists(), "{row}");
+                assert_eq!(
+                    target.ufw_rules(),
+                    [format!("{}/tcp", seeded.port)],
+                    "{row}: the retry removed the operator's ufw rule"
+                );
+                assert!(read_deployments(home.path()).is_empty(), "{row}");
+            }
+            // The host stopped answering after the stop: nothing more is sent, nothing removed.
+            "ssh refused on the copy" => {
+                let leftovers = leftovers.as_ref().unwrap();
+                assert!(!out.status.success(), "{row}");
+                assert!(stderr.contains("E-DEPLOY-013"), "{row}: {stderr}");
+                assert!(stderr.contains("unreachable"), "{row}: {stderr}");
+                assert_eq!(
+                    target.commands().len(),
+                    commands_before + 2,
+                    "{row}: stop and copy, nothing after"
+                );
+                await_inactive(&target, &seeded.unit);
+                assert_eq!(target.iptables_rules(), rules_before, "{row}");
+                assert!(seeded.dir.join(".env").exists(), "{row}");
+                assert!(leftovers.group.exists(), "{row}");
+                assert!(leftovers.ledger_entry.exists(), "{row}");
+                kept();
+            }
             other => unreachable!("{other}"),
         }
     }
@@ -508,6 +853,7 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     let target = LoopbackTarget::new();
     let home = deployer.home.path();
     fs::write(deployer.project.path().join("id_test"), "not a key\n").unwrap();
+    let host_before = target.host_state();
 
     // ── A, deployed with a relative --ssh-key ─────────────────────────────────
     let a = deployer.deploy(
@@ -565,6 +911,26 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     );
     assert_eq!(deployer.records().len(), 1);
 
+    // A's records group is on the host, and a running record when its session had no time to
+    // end; the record-seal key once a session was sealed.
+    let a_group = records_group(&target, &a_dir);
+    assert!(a_group.is_dir(), "{} missing", a_group.display());
+    let a_sealed = target.root().join(".murmur/keys/record-seal.pub").exists();
+    let running_of = |group: &Path| -> Vec<std::path::PathBuf> {
+        let needle = format!("{}/", group.display());
+        fs::read_dir(target.root().join(".murmur/running"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|x| x == "json")
+                    && fs::read_to_string(p).is_ok_and(|text| text.contains(&needle))
+            })
+            .collect()
+    };
+    let a_running = running_of(&a_group);
+
     // ── --replace tears A down first ──────────────────────────────────────────
     let b = deployer.deploy(
         &target,
@@ -589,6 +955,19 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         "A's port was {a_port}"
     );
     assert!(!a_dir.exists(), "{} survived --replace", a_dir.display());
+    for gone in a_running
+        .iter()
+        .flat_map(|record| [record.clone(), record.with_extension("control")])
+        .chain([a_group.clone()])
+    {
+        assert!(!gone.exists(), "{} survived --replace", gone.display());
+    }
+    assert!(
+        target.path().join("usr/local/bin/mur").is_file(),
+        "--replace removed the shared mur"
+    );
+    assert!(b.stdout.contains("copied the records of"), "{}", b.stdout);
+    assert_safe_copy(&local_copy(home, &a_id), a_sealed, common::deployer::KEY);
     assert!(
         b.stdout
             .contains(&format!("removed the stopped service {a_unit}")),
@@ -609,13 +988,17 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     let b_dir = target
         .root()
         .join(format!("mur-{}", &b_id[b_id.len() - 6..]));
+    assert!(target.unit_active(&b_unit), "--replace stopped B");
+    assert!(b_dir.is_dir(), "--replace removed B's directory");
     let out = mur(home, &target, &["destroy", &b_id]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
+        "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(stdout.contains("copied the records of"), "{stdout}");
+    assert!(stdout.contains("removed /usr/local/bin/mur"), "{stdout}");
     await_inactive(&target, &b_unit);
     target.await_no_processes(Duration::from_secs(30));
     assert!(
@@ -627,6 +1010,32 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     assert!(!b_dir.exists(), "{} survived destroy", b_dir.display());
     let ls = mur(home, &target, &["deploy", "ls"]);
     assert!(String::from_utf8_lossy(&ls.stdout).contains("no deployments"));
+    // The host is as it was before A was deployed.
+    assert_eq!(target.host_state(), host_before);
+
+    // B's records stay readable here, from any directory.
+    let b_copy = local_copy(home, &b_id);
+    assert_safe_copy(&b_copy, true, common::deployer::KEY);
+    let b_session = fs::read_dir(&b_copy)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("ses_"))
+        .unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let shown = assert_cmd::Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", home)
+        .current_dir(elsewhere.path())
+        .args(["trace", "show", &b_session])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(
+        shown.status.success() && !shown.stdout.is_empty(),
+        "trace show {b_session}: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
 }
 
 #[test]

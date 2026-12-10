@@ -1,19 +1,38 @@
-//! `mur destroy`: takes a deployment down on its host, then forgets it.
+//! `mur destroy`: takes a deployment down on its host, keeps its session records on this machine,
+//! then forgets it.
 //!
-//! For a `manual` deployment one SSH command runs [`build_teardown_script`] on the host: it stops
-//! the capsule's service and removes its unit file, deletes the DNAT rule deploy added for its
-//! port, deletes the `ufw` rule, and removes the deployment's directory and its state directory.
-//! Nothing of it comes back at the next boot. Shared state stays: `/usr/local/bin/mur`,
-//! `/root/.murmur/` and the host-wide `route_localnet` sysctl, which other deployments may need.
-//! Only when every step changed its thing or found it already gone is the record removed.
+//! For a `manual` deployment three SSH commands run on the host as root, in this order:
+//!
+//! 1. [`build_stop_script`] stops the capsule's service and removes its unit file, so nothing of
+//!    it comes back at the next boot.
+//! 2. [`build_copy_command`] sends the deployment's session records (each session without its
+//!    scratch `home/` and `tmp/`) and the host's record-seal public key as one tar stream, which
+//!    [`copy_records`] unpacks into `~/.murmur/records/deployments/<deployment id>/` here, so
+//!    `mur trace show` and `mur trace verify --public-key` work once the host is gone. Skipped
+//!    with `--discard-records`, and when the stop failed.
+//! 3. [`build_remove_script`] removes the port forwarding, the `ufw` rule the deployment added, its
+//!    directory, its state directory (which holds its door key) and its [`HOST_LEDGER`] entry, the running-session records its sessions left, its
+//!    records group, and, when no other deployment is on the host, what the ledger says deploy
+//!    created there: `/usr/local/bin/mur`, `/root/.murmur/`, the earlier `route_localnet` value,
+//!    and the ledger itself.
+//!
+//! Nothing is deleted before the copy has landed, and only when every step changed its thing or
+//! found it already gone is the record removed.
 
-use std::path::Path;
+use std::{
+    fs,
+    io::Read,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 use crate::error::{CliError, E_IO_003};
 
 use super::deploy::{
-    deploy_unit_name, dnat_rule, remote_deploy_dir, remote_state_dir, shell_quote, ssh_exec_output,
-    unit_file_path, without_ssh_noise, Elevation, STDERR_LINE_CHARS,
+    deploy_unit_name, dnat_rule, one_line, remote_deploy_dir, remote_state_dir, shell_quote,
+    ssh_exec_output, ssh_stream_command, unit_file_path, without_ssh_noise, Elevation, HOST_LEDGER,
+    REMOTE_MUR, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, record_port, remove_deployment,
@@ -21,43 +40,81 @@ use super::deploy_state::{
 };
 
 /// Destroy could not take everything of a deployment down: a teardown step failed on the host, the
-/// host could not be reached, or the deployment belongs to a provider this `mur` has no client
-/// for. The record is kept unless `--forget` was given.
+/// host could not be reached, its records could not be copied to this machine, or the deployment
+/// belongs to a provider this `mur` has no client for. The record is kept unless `--forget` was
+/// given.
 pub(crate) const E_DEPLOY_013: &str = "E-DEPLOY-013";
 
 /// The most copies of one port's DNAT rule the teardown deletes; a host can hold several, and past
 /// this many the rule is reported as not removed.
 pub(crate) const MAX_FORWARD_DELETES: u32 = 16;
 
-/// One step of [`build_teardown_script`], in the order it runs.
+/// The exit status of [`build_copy_command`] when the host holds no records of the deployment.
+const NO_RECORDS_EXIT: i32 = 3;
+
+/// The folder under `~/.murmur/records` on this machine that holds each destroyed deployment's
+/// records, one `<deployment id>/` each.
+const DEPLOYMENTS_RECORDS: &str = "deployments";
+
+/// The records reason [`build_remove_script`] prints when the copy did not land.
+const NOT_COPIED: &str = "the records were not copied";
+
+/// One step of a teardown, in the order it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TeardownStep {
-    /// Stop `mur-<deployment id>.service`, disable it and remove its unit file.
+    /// Stop `mur-<deployment id>.service`, disable it and remove its unit file
+    /// ([`build_stop_script`]).
     Service,
+    /// Copy the deployment's session records to this machine ([`copy_records`]).
+    Copy,
     /// Delete every copy of the DNAT rule for the deployment's port.
     Forward,
-    /// `ufw delete allow <port>/tcp`, when `ufw` is installed.
+    /// `ufw delete allow <port>/tcp`, when the deployment added that rule.
     Ufw,
-    /// Remove the deployment's directory on the host, which holds its `.env`, and its state
-    /// directory, which holds its door key.
+    /// Remove the deployment's directory on the host, which holds its `.env`, its state directory,
+    /// which holds its door key, and, once every step succeeded, its ledger entry.
     Files,
+    /// Remove the running-session records and runtime folders the deployment's sessions left.
+    Sessions,
+    /// Remove the deployment's records group under `/root/.murmur/records`.
+    Records,
+    /// Remove what the deployments on the host share, when this one is the last.
+    Shared,
 }
 
 impl TeardownStep {
-    const ALL: [TeardownStep; 4] = [
+    const ALL: [TeardownStep; 8] = [
         TeardownStep::Service,
+        TeardownStep::Copy,
         TeardownStep::Forward,
         TeardownStep::Ufw,
         TeardownStep::Files,
+        TeardownStep::Sessions,
+        TeardownStep::Records,
+        TeardownStep::Shared,
     ];
 
-    /// The key that heads the step's `<key>=<status>` line in the script's output.
+    /// The steps [`build_remove_script`] prints, in order.
+    const REMOVE: [TeardownStep; 6] = [
+        TeardownStep::Forward,
+        TeardownStep::Ufw,
+        TeardownStep::Files,
+        TeardownStep::Sessions,
+        TeardownStep::Records,
+        TeardownStep::Shared,
+    ];
+
+    /// The key that heads the step's `<key>=<status>` line in a script's output.
     fn key(self) -> &'static str {
         match self {
             TeardownStep::Service => "service",
+            TeardownStep::Copy => "copy",
             TeardownStep::Forward => "forward",
             TeardownStep::Ufw => "ufw",
             TeardownStep::Files => "files",
+            TeardownStep::Sessions => "sessions",
+            TeardownStep::Records => "records",
+            TeardownStep::Shared => "shared",
         }
     }
 }
@@ -65,62 +122,87 @@ impl TeardownStep {
 /// How one [`TeardownStep`] went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// The step changed the host: the service stopped, `n` forwarding rules deleted (`n` is 1 for
-    /// every other step).
+    /// The step changed the host: the service stopped, `n` forwarding rules deleted, `n` sessions'
+    /// records copied, `n` leftover running-session records removed (`n` is 1 for every other
+    /// step).
     Changed(u32),
+    /// The `ufw` rule was removed while `ufw` is inactive, so it had no effect.
+    ChangedInactive,
     /// There was nothing to change: the service was not running and had no unit file, no rule, no
-    /// directory.
+    /// directory, no records.
     Absent,
     /// The service was not running, and its unit file was disabled and removed: an ended or
     /// crash-looped capsule. Only the service step reports it.
     Removed,
-    /// `ufw` is not installed on the host. Never printed.
-    NotInstalled,
+    /// The step had nothing of this deployment's to act on: no `ufw`, a `ufw` rule the deployment
+    /// did not add, no ledger, records not copied by choice, a step not sent. Never printed.
+    Untouched,
+    /// What the deployments share was kept: the other deployments' paths on the host, as the
+    /// script printed them.
+    Kept(String),
+    /// What the deployments share was removed: `mur`, `home`, `route_localnet:<value>` and
+    /// `ledger`, those that applied, in that order.
+    SharedRemoved(Vec<String>),
     /// The step could not change its thing; the reason, as the host said it.
     Failed(String),
 }
 
-/// What [`build_teardown_script`] did on the host, step by step.
+/// What a teardown did, step by step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Teardown {
     pub service: Outcome,
+    pub copy: Outcome,
     pub forward: Outcome,
     pub ufw: Outcome,
     pub files: Outcome,
+    pub sessions: Outcome,
+    pub records: Outcome,
+    pub shared: Outcome,
 }
 
 impl Teardown {
-    /// Every step failed with `reason`: the script never ran.
+    /// Every step failed with `reason`: nothing ran.
     pub(crate) fn all_failed(reason: &str) -> Self {
         let failed = || Outcome::Failed(reason.to_string());
         Teardown {
             service: failed(),
+            copy: failed(),
             forward: failed(),
             ufw: failed(),
             files: failed(),
+            sessions: failed(),
+            records: failed(),
+            shared: failed(),
         }
     }
 
-    fn steps(&self) -> [(TeardownStep, &Outcome); 4] {
+    pub(crate) fn steps(&self) -> [(TeardownStep, &Outcome); 8] {
         [
             (TeardownStep::Service, &self.service),
+            (TeardownStep::Copy, &self.copy),
             (TeardownStep::Forward, &self.forward),
             (TeardownStep::Ufw, &self.ufw),
             (TeardownStep::Files, &self.files),
+            (TeardownStep::Sessions, &self.sessions),
+            (TeardownStep::Records, &self.records),
+            (TeardownStep::Shared, &self.shared),
         ]
     }
 
     fn outcome_mut(&mut self, step: TeardownStep) -> &mut Outcome {
         match step {
             TeardownStep::Service => &mut self.service,
+            TeardownStep::Copy => &mut self.copy,
             TeardownStep::Forward => &mut self.forward,
             TeardownStep::Ufw => &mut self.ufw,
             TeardownStep::Files => &mut self.files,
+            TeardownStep::Sessions => &mut self.sessions,
+            TeardownStep::Records => &mut self.records,
+            TeardownStep::Shared => &mut self.shared,
         }
     }
 
-    /// The reason every step failed with, when they all failed with the same one: the script
-    /// never ran.
+    /// The reason every step failed with, when they all failed with the same one: nothing ran.
     pub(crate) fn never_ran(&self) -> Option<&str> {
         let failures = self.failures();
         let (_, first) = *failures.first()?;
@@ -141,8 +223,16 @@ impl Teardown {
     }
 }
 
-/// The teardown's service step for `unit`, a script run as root that prints one `service=` line
-/// and always exits 0.
+/// `one`: prints its argument on one line, newlines turned to spaces.
+const ONE: &str = "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ";
+
+/// The records group of the deployment directory `$d`, derived on the host, never sent as a
+/// literal: `/root/.murmur/records` followed by `$d` made absolute and canonical, as the runtime
+/// files a session's records.
+const GROUP: &str = "g=\"/root/.murmur/records$(realpath -m \"$d\")\"; ";
+
+/// The script, run as root on the host, that stops the deployment's service `unit` and removes
+/// its unit file. Prints one `service=` line and always exits 0:
 ///
 /// 1. When `unit`'s `ActiveState` is `active`, `activating`, `reloading` or `deactivating`,
 ///    `systemctl stop` it; `systemctl show` itself failing is `failed <text>`, since the state is
@@ -152,10 +242,11 @@ impl Teardown {
 /// 3. `systemctl reset-failed`, silenced, so no failed leftover stays listed.
 ///
 /// The status: `stopped` (it was running), `removed` (not running, unit file removed), `absent`
-/// (neither: also every deployment whose unit was transient), or `failed <text>`.
-fn build_service_step(unit: &str) -> String {
+/// (neither: also every deployment whose unit was transient), or `failed <text>`. Read by
+/// [`read_steps`].
+pub(crate) fn build_stop_script(unit: &str) -> String {
     format!(
-        "one() {{ printf '%s' \"$1\" | tr '\\n' ' '; }}; u={}; uf={}; \
+        "u={}; uf={}; {ONE}\
          if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then \
          case \"$st\" in active|activating|reloading|deactivating) \
          if out=$(systemctl stop \"$u\" 2>&1); then ss=stopped; \
@@ -168,36 +259,95 @@ fn build_service_step(unit: &str) -> String {
          if out=$(systemctl disable \"$u\" 2>&1) && out=$(rm -f \"$uf\" 2>&1); then \
          if [ \"$ss\" = absent ]; then ss=removed; fi; systemctl daemon-reload >/dev/null 2>&1; \
          else ss=\"failed $(one \"$out\")\"; fi; fi ;; esac; \
-         echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
+         echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; exit 0",
         shell_quote(unit),
         shell_quote(&unit_file_path(unit)),
     )
 }
 
-/// The script, run as root on the host, that takes down the deployment whose service is `unit`,
-/// whose door is on `port`, whose files are in `dir` and whose door key and markers are in
-/// `state_dir`. It always exits 0 and prints one `<key>=<status>` line per step, each on one line,
-/// in this order:
+/// The command, run as root on the host, that writes the records of the deployment whose
+/// directory is `dir` to stdout as one tar stream: every entry of its records group but each
+/// session's (and each delegated child session's) `home/` and `tmp/`, then the host's
+/// `record-seal.pub` when there is one. `--no-wildcards-match-slash` keeps `ses_*` from matching
+/// across a `/`, so `out/home` or `blobs/tmp` inside a session are sent. Exits
+/// [`NO_RECORDS_EXIT`] when the group does not exist. Nothing secret is sent: no `.env`, no
+/// `record-seal.key`, no running-session record or control token.
+pub(crate) fn build_copy_command(dir: &str) -> String {
+    format!(
+        "d={}; {GROUP}[ -d \"$g\" ] || exit {NO_RECORDS_EXIT}; \
+         set --; [ -f /root/.murmur/keys/record-seal.pub ] \
+         && set -- -C /root/.murmur/keys record-seal.pub; \
+         exec tar -cf - -C \"$g\" --no-wildcards-match-slash \
+         --exclude='ses_*/home' --exclude='ses_*/tmp' . \"$@\"",
+        shell_quote(dir),
+    )
+}
+
+/// What [`build_remove_script`] is asked to do beyond the steps it always sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemovePlan {
+    /// The service stopped (or was not running, its unit file removed). When false, `sessions`, `records` and `shared`
+    /// print `failed <unit> is still running` and change nothing.
+    pub stopped: bool,
+    /// The records group may go: its copy landed, found nothing, or was declined. When false,
+    /// `records` prints `failed the records were not copied`.
+    pub remove_records: bool,
+    /// Send the `shared` step. `--replace` does not: the deployment it places next needs them.
+    pub shared: bool,
+}
+
+/// The script, run as root on the host, that removes what the deployment `deployment_id` put on
+/// it after its service stopped and its records were copied. It always exits 0 and prints one
+/// `<key>=<status>` line per step, each on one line, in this order:
 ///
-/// 1. `service=`: [`build_service_step`].
-/// 2. `forward=`: while `iptables -C` finds the DNAT rule, `-D` it, at most
+/// 1. `forward=`: while `iptables -C` finds the DNAT rule for `port`, `-D` it, at most
 ///    [`MAX_FORWARD_DELETES`] times → `removed <n>`, `absent`, or `failed <text>` (a `-D` failed,
 ///    the rule still checks present after the bound, or `-C` exited with anything but 0 or 1:
 ///    only 1 means the rule is missing, a lock or permission error exits 4). No `iptables` →
 ///    `absent`.
-/// 3. `ufw=`: `ufw delete allow <port>/tcp` → `removed`, `absent` (ufw's `Could not delete
-///    non-existent rule`), or `failed <text>`; no `ufw` on the `PATH` → `none`.
-/// 4. `files=`: removes `dir` and `state_dir` recursively → `removed` when either was there,
-///    `absent` when neither was, or `failed <path>: <text>` for each that could not be removed.
+/// 2. `ufw=`: no `ufw` on the `PATH`, or a ledger entry without `ufw-port` (this deploy added no
+///    rule) → `none`. Otherwise `ufw delete allow <port>/tcp` → `removed`, `absent` (ufw's `Could
+///    not delete non-existent rule`), or `failed <text>`; a deployment with no ledger entry reads
+///    `ufw status` first and prints `removed-inactive` for a rule removed while ufw is not
+///    active.
+/// 3. `files=`: `rm -rf` of the deployment directory and its state directory
+///    ([`remote_state_dir`]) → `removed` when either was there, `absent` when neither was, or
+///    `failed <path>: <text>` for each that could not be removed. The line is printed last, since
+///    removing the ledger entry (below) can still fail it.
+/// 4. `sessions=`: every `/root/.murmur/running/*.json` naming a records directory in the
+///    deployment's records group, with its `.control` token, and every
+///    `/root/.murmur/sessions/<ses id>/` of a session directly in the group → `removed <n>` (`n`
+///    sessions had one or both), `absent`, or `failed <text>`. Only the group's own entries name
+///    sessions: the capsule's commands can create any name deeper down, in `home/` and `tmp/`.
+/// 5. `records=`: `rm -rf` of the records group, then each emptied parent up to but not
+///    including `/root/.murmur/records`, never a `ses_*` one → `removed`, `absent`, or `failed
+///    <text>`.
+/// 6. `shared=` (only with [`RemovePlan::shared`]): `failed held back: <step> did not finish`
+///    when an earlier step failed. Else, when another deployment is on the host (a
+///    `/root/mur-<six lowercase hex>` directory, so never a `-state` one, or a `<ledger>/dep_*` entry other than this
+///    one's) → `kept <their paths>`; no ledger → `none`; otherwise removes [`REMOTE_MUR`] when
+///    the ledger's `host/mur` is there, `/root/.murmur` when `host/murmur-home` is, sets
+///    `route_localnet` back to the value in `host/route_localnet`, then removes the ledger →
+///    `removed <items>` or `failed <what was removed; what failed>`.
 ///
-/// Without a `port` the forward and ufw steps are left out. Read by [`read_teardown_script`].
-pub(crate) fn build_teardown_script(
-    unit: &str,
+/// The deployment's ledger entry is removed only when no step failed. While it stays, a retry
+/// leaves a `ufw` rule the deployment did not add, and no other deployment's teardown takes the
+/// host to be empty and removes records that were never copied.
+///
+/// Without a `port` the forward and ufw steps are left out. Read by [`read_steps`].
+pub(crate) fn build_remove_script(
+    deployment_id: &str,
     port: Option<u16>,
-    dir: &str,
-    state_dir: &str,
+    plan: RemovePlan,
 ) -> String {
-    let mut script = build_service_step(unit);
+    let mut script = format!(
+        "u={}; d={}; sd={}; L={}; e=\"$L\"/{}; {GROUP}{ONE}h=; ",
+        shell_quote(&deploy_unit_name(deployment_id)),
+        shell_quote(&remote_deploy_dir(deployment_id)),
+        shell_quote(&remote_state_dir(deployment_id)),
+        shell_quote(HOST_LEDGER),
+        shell_quote(deployment_id),
+    );
     if let Some(port) = port {
         let rule = dnat_rule(port);
         script.push_str(&format!(
@@ -210,28 +360,101 @@ pub(crate) fn build_teardown_script(
              f=\"the rule was still present after {MAX_FORWARD_DELETES} deletions\"; break; fi; \
              if out=$(iptables -t nat -D PREROUTING {rule} 2>&1); then n=$((n+1)); \
              else f=\"${{out:-iptables -D exited non-zero}}\"; break; fi; done; \
-             if [ -n \"$f\" ]; then echo \"forward=failed $(one \"$f\")\"; \
+             if [ -n \"$f\" ]; then echo \"forward=failed $(one \"$f\")\"; h=${{h:-forward}}; \
              elif [ \"$n\" -gt 0 ]; then echo \"forward=removed $n\"; \
              else echo forward=absent; fi; \
              else echo forward=absent; fi; \
-             if command -v ufw >/dev/null 2>&1; then \
-             if out=$(ufw delete allow {port}/tcp 2>&1); then s=0; else s=$?; fi; \
+             if ! command -v ufw >/dev/null 2>&1; then echo ufw=none; \
+             elif [ -d \"$e\" ] && [ ! -f \"$e/ufw-port\" ]; then echo ufw=none; \
+             else a='Status: active'; \
+             [ -d \"$e\" ] || a=$(LC_ALL=C ufw status 2>/dev/null | head -n 1); \
+             if out=$(LC_ALL=C ufw delete allow {port}/tcp 2>&1); then s=0; else s=$?; fi; \
              case \"$out\" in *\"Could not delete non-existent rule\"*) echo ufw=absent ;; \
-             *) if [ \"$s\" = 0 ]; then echo ufw=removed; \
-             else echo \"ufw=failed $(one \"$out\")\"; fi ;; esac; \
-             else echo ufw=none; fi; "
+             *) if [ \"$s\" != 0 ]; then echo \"ufw=failed $(one \"$out\")\"; h=${{h:-ufw}}; \
+             elif [ \"$a\" = 'Status: active' ]; then echo ufw=removed; \
+             else echo ufw=removed-inactive; fi ;; esac; fi; "
         ));
     }
-    script.push_str(&format!(
-        "fr=; ff=; for p in {} {}; do \
+    script.push_str(
+        "fr=; ff=; for p in \"$d\" \"$sd\"; do \
          if [ -e \"$p\" ] || [ -L \"$p\" ]; then \
          if out=$(rm -rf \"$p\" 2>&1); then fr=1; \
-         else ff=\"${{ff:+$ff; }}$p: $(one \"$out\")\"; fi; fi; done; \
-         if [ -n \"$ff\" ]; then echo \"files=failed $ff\"; \
-         elif [ -n \"$fr\" ]; then echo files=removed; else echo files=absent; fi; exit 0",
-        shell_quote(dir),
-        shell_quote(state_dir),
-    ));
+         else ff=\"${ff:+$ff; }$p: $(one \"$out\")\"; fi; fi; done; \
+         if [ -n \"$ff\" ]; then fs=\"failed $ff\"; elif [ -n \"$fr\" ]; then fs=removed; \
+         else fs=absent; fi; \
+         case \"$fs\" in failed*) h=${h:-files} ;; esac; ",
+    );
+    if !plan.stopped {
+        script.push_str("echo \"files=$fs\"; ");
+        script.push_str("echo \"sessions=failed $u is still running\"; ");
+        script.push_str("echo \"records=failed $u is still running\"; ");
+        if plan.shared {
+            script.push_str("echo \"shared=failed $u is still running\"; ");
+        }
+        script.push_str("exit 0");
+        return script;
+    }
+    script.push_str(
+        "n=0; sf=; c=; for j in /root/.murmur/running/*.json; do \
+         [ -f \"$j\" ] && grep -qF \"$g/\" \"$j\" || continue; \
+         if out=$(rm -f \"$j\" \"${j%.json}.control\" 2>&1); then n=$((n+1)); b=${j##*/}; \
+         c=\"$c ${b%.json}\"; else sf=\"$out\"; fi; done; \
+         for x in \"$g\"/ses_*; do b=${x##*/}; r=\"/root/.murmur/sessions/$b\"; \
+         [ -d \"$x\" ] && [ -e \"$r\" ] || continue; \
+         if out=$(rm -rf \"$r\" 2>&1); then \
+         case \"$c \" in *\" $b \"*) ;; *) n=$((n+1)) ;; esac; else sf=\"$out\"; fi; done; \
+         if [ -n \"$sf\" ]; then echo \"sessions=failed $(one \"$sf\")\"; h=${h:-sessions}; \
+         elif [ \"$n\" -gt 0 ]; then echo \"sessions=removed $n\"; \
+         else echo sessions=absent; fi; ",
+    );
+    if plan.remove_records {
+        script.push_str(
+            "if [ -d \"$g\" ]; then if out=$(rm -rf \"$g\" 2>&1); then echo records=removed; \
+             p=${g%/*}; while [ \"${p#/root/.murmur/records/}\" != \"$p\" ]; do \
+             case \"${p##*/}\" in ses_*) break ;; esac; \
+             rmdir \"$p\" 2>/dev/null || break; p=${p%/*}; done; \
+             else echo \"records=failed $(one \"$out\")\"; h=${h:-records}; fi; \
+             else echo records=absent; fi; ",
+        );
+    } else {
+        script.push_str(&format!(
+            "echo 'records=failed {NOT_COPIED}'; h=${{h:-records}}; "
+        ));
+    }
+    if plan.shared {
+        script.push_str(&format!(
+            "if [ -n \"$h\" ]; then echo \"shared=failed held back: $h did not finish\"; else \
+             o=; for x in /root/mur-*; do [ -d \"$x\" ] && [ \"$x\" != \"$d\" ] || continue; \
+             case \"${{x##*/mur-}}\" in \
+             [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) o=\"$o $x\" ;; esac; done; \
+             for x in \"$L\"/dep_*; do [ -d \"$x\" ] && [ \"$x\" != \"$e\" ] && o=\"$o $x\"; done; \
+             if [ -n \"$o\" ]; then echo \"shared=kept$o\"; \
+             elif [ ! -d \"$L\" ]; then echo shared=none; \
+             else r=; sf=; \
+             if [ -e \"$L/host/mur\" ] && [ -e {REMOTE_MUR} ]; then \
+             if out=$(rm -f {REMOTE_MUR} 2>&1); then r=\"$r mur\"; \
+             else sf=\"could not remove {REMOTE_MUR}: $out\"; fi; fi; \
+             if [ -z \"$sf\" ] && [ -e \"$L/host/murmur-home\" ] && [ -e /root/.murmur ]; then \
+             if out=$(rm -rf /root/.murmur 2>&1); then r=\"$r home\"; \
+             else sf=\"could not remove /root/.murmur: $out\"; fi; fi; \
+             if [ -z \"$sf\" ] && [ -f \"$L/host/route_localnet\" ]; then \
+             v=$(head -n 1 \"$L/host/route_localnet\"); case \"$v\" in ''|*[!0-9]*) ;; \
+             *) if out=$(sysctl -w \"net.ipv4.conf.all.route_localnet=$v\" 2>&1); then \
+             r=\"$r route_localnet:$v\"; \
+             else sf=\"could not set route_localnet back to $v: $out\"; fi ;; esac; fi; \
+             if [ -z \"$sf\" ]; then if out=$(rm -rf \"$L\" 2>&1); then r=\"$r ledger\"; \
+             else sf=\"could not remove $L: $out\"; fi; fi; \
+             if [ -n \"$sf\" ]; then h=shared; \
+             echo \"shared=failed $(one \"${{r:+removed$r; }}$sf\")\"; \
+             else echo \"shared=removed$r\"; fi; fi; fi; "
+        ));
+    }
+    // Last, so that a retry still reads from the ledger whether the `ufw` rule is this
+    // deployment's, and other teardowns count the deployment while anything of it is left.
+    script.push_str(
+        "if [ -z \"$h\" ] && [ -e \"$e\" ] && ! out=$(rm -rf \"$e\" 2>&1); then \
+         fs=\"failed $(one \"$out\")\"; fi; echo \"files=$fs\"; exit 0",
+    );
     script
 }
 
@@ -240,12 +463,11 @@ pub(crate) fn clip(text: &str) -> String {
     text.chars().take(STDERR_LINE_CHARS).collect()
 }
 
-/// The [`Teardown`] [`build_teardown_script`] printed. A step whose line is missing or whose
-/// status is not one the script prints failed, quoting what came back in its place: stdout, then
-/// `stderr` (where a refusing `sudo` speaks).
-pub(crate) fn read_teardown_script(stdout: &str, stderr: &str) -> Teardown {
-    let mut teardown = Teardown::all_failed("");
-    for step in TeardownStep::ALL {
+/// Sets each of `steps` in `teardown` from its `<key>=<status>` line in `stdout`. A step whose
+/// line is missing or whose status is not one the scripts print failed, quoting what came back in
+/// its place: stdout, then `stderr` (where a refusing `sudo` speaks).
+fn read_steps(stdout: &str, stderr: &str, steps: &[TeardownStep], teardown: &mut Teardown) {
+    for &step in steps {
         let key = step.key();
         let line = stdout
             .lines()
@@ -257,11 +479,11 @@ pub(crate) fn read_teardown_script(stdout: &str, stderr: &str) -> Teardown {
         };
         *teardown.outcome_mut(step) = outcome;
     }
-    teardown
 }
 
 /// One step's [`Outcome`] from the status after its `<key>=`.
 fn read_status(step: TeardownStep, status: &str) -> Outcome {
+    use TeardownStep::{Files, Forward, Records, Service, Sessions, Shared, Ufw};
     if status == "failed" || status.starts_with("failed ") {
         let reason = status["failed".len()..].trim();
         return Outcome::Failed(if reason.is_empty() {
@@ -270,19 +492,46 @@ fn read_status(step: TeardownStep, status: &str) -> Outcome {
             clip(reason)
         });
     }
-    match (step, status) {
-        (TeardownStep::Service, "stopped") => Outcome::Changed(1),
-        (TeardownStep::Service, "removed") => Outcome::Removed,
-        (TeardownStep::Ufw | TeardownStep::Files, "removed") => Outcome::Changed(1),
-        (TeardownStep::Ufw, "none") => Outcome::NotInstalled,
-        (_, "absent") => Outcome::Absent,
-        (TeardownStep::Forward, status) => match status
+    let count = |status: &str| {
+        status
             .strip_prefix("removed ")
             .and_then(|n| n.trim().parse::<u32>().ok())
-        {
-            Some(n) if n > 0 => Outcome::Changed(n),
-            _ => unreadable(step, status),
-        },
+            .filter(|n| *n > 0)
+    };
+    match (step, status) {
+        (Service, "stopped") => Outcome::Changed(1),
+        (Service, "removed") => Outcome::Removed,
+        (Ufw | Files | Records, "removed") => Outcome::Changed(1),
+        (Ufw, "removed-inactive") => Outcome::ChangedInactive,
+        (Ufw | Shared, "none") => Outcome::Untouched,
+        (Service | Forward | Ufw | Files | Sessions | Records, "absent") => Outcome::Absent,
+        (Forward | Sessions, status) => {
+            count(status).map_or_else(|| unreadable(step, status), Outcome::Changed)
+        }
+        (Shared, status) => {
+            if let Some(paths) = status.strip_prefix("kept ").map(str::trim) {
+                if !paths.is_empty() {
+                    return Outcome::Kept(paths.to_string());
+                }
+            }
+            let items: Vec<String> = status
+                .strip_prefix("removed ")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            let known = |item: &String| {
+                matches!(item.as_str(), "mur" | "home" | "ledger")
+                    || item
+                        .strip_prefix("route_localnet:")
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            };
+            if !items.is_empty() && items.iter().all(known) {
+                Outcome::SharedRemoved(items)
+            } else {
+                unreadable(step, status)
+            }
+        }
         (step, status) => unreadable(step, status),
     }
 }
@@ -328,33 +577,346 @@ fn elevation_for(user: &str) -> Elevation {
     }
 }
 
-/// Runs [`build_teardown_script`] for the `manual` deployment `record` on its host in one SSH
-/// command, logging in as `user` with `key` (the agent and default keys when `None`). An SSH
-/// failure (exit 255) fails every step with the host unreachable; a URL with no port fails the
-/// forward and ufw steps without sending them. `Err` only when `ssh` cannot be started.
+/// How a teardown reaches the host: its address, the login, its key (the agent and default keys
+/// when `None`) and how root commands run for that login.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Login<'a> {
+    pub host: &'a str,
+    pub user: &'a str,
+    pub key: Option<&'a str>,
+    pub elevation: Elevation,
+}
+
+impl Login<'_> {
+    /// The reason of every step an `ssh` that exited 255 could not run.
+    fn unreachable(&self, stderr: &[u8]) -> String {
+        format!(
+            "host unreachable: ssh to {}@{} failed: {}",
+            self.user,
+            self.host,
+            last_ssh_error(&String::from_utf8_lossy(stderr))
+        )
+    }
+}
+
+/// What a teardown does beyond stopping the service and removing the deployment's own things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TeardownPlan {
+    /// Copy the records to this machine before they are removed; false removes them uncopied
+    /// (`--discard-records`).
+    pub copy_records: bool,
+    /// Remove what the deployments on the host share when this one is the last.
+    pub shared: bool,
+}
+
+/// `~/.murmur/records/deployments/<deployment_id>`, where [`copy_records`] puts a deployment's
+/// records on this machine.
+pub(crate) fn local_records_dir(deployment_id: &str) -> Result<PathBuf, CliError> {
+    Ok(capsule_runtime::records_dir_root()?
+        .join(DEPLOYMENTS_RECORDS)
+        .join(deployment_id))
+}
+
+/// The records group of the deployment `deployment_id` on a host, as a person finds it there.
+pub(crate) fn remote_records_group(deployment_id: &str) -> String {
+    format!("/root/.murmur/records{}", remote_deploy_dir(deployment_id))
+}
+
+/// Copies the records of the deployment `deployment_id` from its host into
+/// [`local_records_dir`]: [`build_copy_command`]'s tar stream, never held in memory, is unpacked
+/// by this machine's `tar` into `deployments/.<id>.partial`. When both exit 0, every entry that is
+/// neither a regular file nor a directory is deleted, folders are made `0700` and files `0600`, and
+/// the partial copy is renamed over an earlier copy. Otherwise the partial copy is removed and an
+/// earlier copy kept. [`Outcome::Changed`] with the number of sessions copied, [`Outcome::Absent`]
+/// when the host holds none, or [`Outcome::Failed`]; [`Unreachable`] when `ssh` exited 255.
+pub(crate) fn copy_records(login: &Login<'_>, deployment_id: &str) -> Result<Outcome, Unreachable> {
+    match copy_records_inner(login, deployment_id) {
+        Ok(outcome) => Ok(outcome),
+        Err(CopyError::Failed(reason)) => Ok(Outcome::Failed(clip(&reason))),
+        Err(CopyError::Unreachable(reason)) => Err(Unreachable(reason)),
+    }
+}
+
+/// The host could not be reached: `ssh` exited 255. The reason every step not yet done fails
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unreachable(pub(crate) String);
+
+/// Why [`copy_records_inner`] landed no copy.
+enum CopyError {
+    /// `ssh` exited 255.
+    Unreachable(String),
+    /// Anything else, on either machine.
+    Failed(String),
+}
+
+impl From<String> for CopyError {
+    fn from(reason: String) -> Self {
+        CopyError::Failed(reason)
+    }
+}
+
+fn copy_records_inner(login: &Login<'_>, deployment_id: &str) -> Result<Outcome, CopyError> {
+    let dest = local_records_dir(deployment_id).map_err(|e| e.message)?;
+    let deployments = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&deployments)
+        .map_err(|e| format!("cannot create {}: {e}", deployments.display()))?;
+    let partial = deployments.join(format!(".{deployment_id}.partial"));
+    remove_tree(&partial)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&partial)
+        .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
+
+    let unpacked = stream_into(login, deployment_id, &partial);
+    let outcome = match unpacked {
+        Ok(Streamed::NoRecords) => Ok(Outcome::Absent),
+        Ok(Streamed::Unpacked) => settle_copy(&partial, &dest)
+            .map(Outcome::Changed)
+            .map_err(CopyError::Failed),
+        Err(error) => Err(error),
+    };
+    if partial.exists() {
+        let _ = remove_tree(&partial);
+    }
+    outcome
+}
+
+enum Streamed {
+    NoRecords,
+    Unpacked,
+}
+
+/// Runs [`build_copy_command`] on the host and pipes its stdout into `tar -xf - -C <partial>`.
+fn stream_into(
+    login: &Login<'_>,
+    deployment_id: &str,
+    partial: &Path,
+) -> Result<Streamed, CopyError> {
+    let command = login
+        .elevation
+        .apply(&build_copy_command(&remote_deploy_dir(deployment_id)));
+    let mut ssh = ssh_stream_command(login.host, login.key, login.user, &command)
+        .spawn()
+        .map_err(|e| format!("cannot start ssh: {e}"))?;
+    let ssh_stdout = ssh.stdout.take().expect("piped stdout");
+    let mut ssh_stderr = ssh.stderr.take().expect("piped stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = ssh_stderr.read_to_end(&mut buf);
+        buf
+    });
+    let tar = Command::new("tar")
+        .arg("-xf")
+        .arg("-")
+        .arg("-C")
+        .arg(partial)
+        .stdin(Stdio::from(ssh_stdout))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let tar = match tar {
+        Ok(tar) => tar.wait_with_output(),
+        Err(e) => {
+            let _ = ssh.kill();
+            let _ = ssh.wait();
+            let _ = stderr_reader.join();
+            return Err(format!("cannot start tar on this machine: {e}").into());
+        }
+    };
+    let ssh_status = ssh.wait().map_err(|e| format!("ssh: {e}"))?;
+    let ssh_stderr = stderr_reader.join().unwrap_or_default();
+    let tar = tar.map_err(|e| format!("tar on this machine: {e}"))?;
+    match ssh_status.code() {
+        Some(255) => return Err(CopyError::Unreachable(login.unreachable(&ssh_stderr))),
+        Some(NO_RECORDS_EXIT) => return Ok(Streamed::NoRecords),
+        Some(0) => {}
+        other => {
+            return Err(format!(
+                "the host's tar exited {}: {}",
+                other.map_or_else(|| "on a signal".to_string(), |code| code.to_string()),
+                quoted(&String::from_utf8_lossy(&ssh_stderr))
+            )
+            .into())
+        }
+    }
+    if !tar.status.success() {
+        return Err(format!(
+            "tar on this machine exited {}: {}",
+            tar.status
+                .code()
+                .map_or_else(|| "on a signal".to_string(), |code| code.to_string()),
+            quoted(&String::from_utf8_lossy(&tar.stderr))
+        )
+        .into());
+    }
+    Ok(Streamed::Unpacked)
+}
+
+/// [`one_line`] of `text` without `ssh`'s known-hosts notice, or `(no output)`.
+fn quoted(text: &str) -> String {
+    let joined = one_line(&without_ssh_noise(text).collect::<Vec<_>>().join("\n"));
+    if joined.is_empty() {
+        "(no output)".to_string()
+    } else {
+        joined
+    }
+}
+
+/// Makes the unpacked `partial` copy safe to keep and puts it at `dest`; the number of sessions
+/// it holds.
+fn settle_copy(partial: &Path, dest: &Path) -> Result<u32, String> {
+    let mut pending = vec![partial.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot set the mode of {}: {e}", dir.display()))?;
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
+            } else {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+            }
+        }
+    }
+    let sessions = fs::read_dir(partial)
+        .map_err(|e| format!("cannot read {}: {e}", partial.display()))?
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with("ses_")
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .count();
+    remove_tree(dest)?;
+    fs::rename(partial, dest).map_err(|e| {
+        format!(
+            "cannot rename {} to {}: {e}",
+            partial.display(),
+            dest.display()
+        )
+    })?;
+    Ok(u32::try_from(sessions).unwrap_or(u32::MAX))
+}
+
+/// Removes the folder `path` and everything in it; nothing to do when it does not exist.
+fn remove_tree(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
+    }
+}
+
+/// Takes the deployment `deployment_id`, whose door is on `port`, down on the host `login`
+/// reaches, in three SSH commands: [`build_stop_script`], then (unless the stop failed or
+/// `plan.copy_records` is false) [`copy_records`], then [`build_remove_script`]. An `ssh` that
+/// exits 255 on any of the three fails every step not yet done with the host unreachable and
+/// sends nothing more. `Err` only when `ssh` cannot be started.
+pub(crate) fn tear_down_on(
+    login: &Login<'_>,
+    deployment_id: &str,
+    port: Option<u16>,
+    plan: TeardownPlan,
+) -> Result<Teardown, CliError> {
+    let run = |script: &str| {
+        ssh_exec_output(
+            login.host,
+            login.key,
+            login.user,
+            &login.elevation.apply(script),
+        )
+    };
+    let stop = run(&build_stop_script(&deploy_unit_name(deployment_id)))?;
+    if stop.status.code() == Some(255) {
+        return Ok(Teardown::all_failed(&login.unreachable(&stop.stderr)));
+    }
+    let mut teardown = Teardown::all_failed("");
+    read_steps(
+        &String::from_utf8_lossy(&stop.stdout),
+        &String::from_utf8_lossy(&stop.stderr),
+        &[TeardownStep::Service],
+        &mut teardown,
+    );
+    let stopped = matches!(
+        teardown.service,
+        Outcome::Changed(_) | Outcome::Removed | Outcome::Absent
+    );
+    let steps: &[TeardownStep] = if plan.shared {
+        &TeardownStep::REMOVE
+    } else {
+        &TeardownStep::REMOVE[..5]
+    };
+    if !plan.shared {
+        teardown.shared = Outcome::Untouched;
+    }
+    // The remove steps, none of which ran, fail with the unreachable host.
+    let unreachable = |teardown: &mut Teardown, reason: &str| {
+        for &step in steps {
+            *teardown.outcome_mut(step) = Outcome::Failed(reason.to_string());
+        }
+    };
+    teardown.copy = if stopped && plan.copy_records {
+        match copy_records(login, deployment_id) {
+            Ok(outcome) => outcome,
+            Err(Unreachable(reason)) => {
+                unreachable(&mut teardown, &reason);
+                teardown.copy = Outcome::Failed(reason);
+                return Ok(teardown);
+            }
+        }
+    } else {
+        Outcome::Untouched
+    };
+    let remove_plan = RemovePlan {
+        stopped,
+        remove_records: !plan.copy_records
+            || matches!(teardown.copy, Outcome::Changed(_) | Outcome::Absent),
+        shared: plan.shared,
+    };
+    let remove = run(&build_remove_script(deployment_id, port, remove_plan))?;
+    if remove.status.code() == Some(255) {
+        unreachable(&mut teardown, &login.unreachable(&remove.stderr));
+    } else {
+        read_steps(
+            &String::from_utf8_lossy(&remove.stdout),
+            &String::from_utf8_lossy(&remove.stderr),
+            steps,
+            &mut teardown,
+        );
+    }
+    Ok(teardown)
+}
+
+/// [`tear_down_on`] for the `manual` deployment `record`, logging in as `user` with `key`. A URL
+/// with no port fails the forward and ufw steps without sending them.
 pub(crate) fn tear_down(
     record: &DeploymentRecord,
     user: &str,
     key: Option<&str>,
+    plan: TeardownPlan,
 ) -> Result<Teardown, CliError> {
     let port = record_port(record);
-    let script = build_teardown_script(
-        &deploy_unit_name(&record.deployment_id),
-        port,
-        &remote_deploy_dir(&record.deployment_id),
-        &remote_state_dir(&record.deployment_id),
-    );
-    let output = ssh_exec_output(&record.ip, key, user, &elevation_for(user).apply(&script))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.code() == Some(255) {
-        return Ok(Teardown::all_failed(&format!(
-            "host unreachable: ssh to {user}@{} failed: {}",
-            record.ip,
-            last_ssh_error(&stderr)
-        )));
-    }
-    let mut teardown = read_teardown_script(&String::from_utf8_lossy(&output.stdout), &stderr);
-    if port.is_none() {
+    let login = Login {
+        host: &record.ip,
+        user,
+        key,
+        elevation: elevation_for(user),
+    };
+    let mut teardown = tear_down_on(&login, &record.deployment_id, port, plan)?;
+    if port.is_none() && teardown.never_ran().is_none() {
         let reason = format!("the record's URL {} names no port", record.url);
         teardown.forward = Outcome::Failed(reason.clone());
         teardown.ufw = Outcome::Failed(reason);
@@ -362,68 +924,159 @@ pub(crate) fn tear_down(
     Ok(teardown)
 }
 
-/// The line per changed thing and per thing already gone, for `record` after `teardown`, in step
-/// order. Failed steps and a missing `ufw` print nothing here.
-pub(crate) fn teardown_lines(record: &DeploymentRecord, teardown: &Teardown) -> Vec<String> {
-    let unit = deploy_unit_name(&record.deployment_id);
-    let dir = remote_deploy_dir(&record.deployment_id);
-    let state = remote_state_dir(&record.deployment_id);
-    let host = &record.ip;
-    let port = record_port(record).map_or_else(|| "?".to_string(), |p| p.to_string());
+/// What a teardown's lines are about: the deployment, its host and port, and whether its records
+/// were removed without a copy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Subject<'a> {
+    pub id: &'a str,
+    pub host: &'a str,
+    pub port: Option<u16>,
+    pub discard_records: bool,
+}
+
+impl<'a> Subject<'a> {
+    fn of(record: &'a DeploymentRecord, discard_records: bool) -> Self {
+        Subject {
+            id: &record.deployment_id,
+            host: &record.ip,
+            port: record_port(record),
+            discard_records,
+        }
+    }
+
+    fn port(&self) -> String {
+        self.port.map_or_else(|| "?".to_string(), |p| p.to_string())
+    }
+
+    fn local_dir(&self) -> String {
+        local_records_dir(self.id).map_or_else(
+            |_| format!("~/.murmur/records/{DEPLOYMENTS_RECORDS}/{}", self.id),
+            |dir| dir.display().to_string(),
+        )
+    }
+}
+
+/// The line per changed thing and per thing already gone, for `subject` after `teardown`, in step
+/// order. Failed and untouched steps print nothing here.
+pub(crate) fn teardown_lines(subject: &Subject<'_>, teardown: &Teardown) -> Vec<String> {
     teardown
         .steps()
         .into_iter()
-        .filter_map(|(step, outcome)| {
-            let line = match (step, outcome) {
-                (_, Outcome::Failed(_) | Outcome::NotInstalled) => return None,
-                (TeardownStep::Service, Outcome::Changed(_)) => format!("stopped {unit} on {host}"),
-                (_, Outcome::Removed) => format!("removed the stopped service {unit} on {host}"),
-                (TeardownStep::Service, Outcome::Absent) => {
-                    format!("{unit} was not running on {host}")
-                }
-                (TeardownStep::Forward, Outcome::Changed(n)) => format!(
-                    "removed {n} port forwarding rule{} for port {port}",
-                    if *n == 1 { "" } else { "s" }
-                ),
-                (TeardownStep::Forward, Outcome::Absent) => {
-                    format!("no port forwarding for port {port}")
-                }
-                (TeardownStep::Ufw, Outcome::Changed(_)) => {
-                    format!("removed the ufw rule allowing {port}/tcp")
-                }
-                (TeardownStep::Ufw, Outcome::Absent) => format!("no ufw rule allowing {port}/tcp"),
-                (TeardownStep::Files, Outcome::Changed(_)) => format!(
-                    "removed {dir} and {state} on {host} (the deployment's files, .env and door \
-                     key)"
-                ),
-                (TeardownStep::Files, Outcome::Absent) => {
-                    format!("{dir} and {state} on {host} were already gone")
-                }
-            };
-            Some(line)
-        })
+        .flat_map(|(step, outcome)| step_lines(subject, step, outcome))
         .collect()
 }
 
+/// [`teardown_lines`] for one step.
+pub(crate) fn step_lines(
+    subject: &Subject<'_>,
+    step: TeardownStep,
+    outcome: &Outcome,
+) -> Vec<String> {
+    use TeardownStep as S;
+    let unit = deploy_unit_name(subject.id);
+    let dir = remote_deploy_dir(subject.id);
+    let state = remote_state_dir(subject.id);
+    let host = subject.host;
+    let port = subject.port();
+    let line = match (step, outcome) {
+        (_, Outcome::Failed(_) | Outcome::Untouched) => return Vec::new(),
+        (S::Service, Outcome::Changed(_)) => format!("stopped {unit} on {host}"),
+        (S::Service, Outcome::Removed) => format!("removed the stopped service {unit} on {host}"),
+        (S::Service, Outcome::Absent) => format!("{unit} was not running on {host}"),
+        (S::Copy, Outcome::Changed(n)) => format!(
+            "copied the records of {n} session{} to {}",
+            if *n == 1 { "" } else { "s" },
+            subject.local_dir()
+        ),
+        (S::Copy, Outcome::Absent) => format!("no session records on {host}"),
+        (S::Forward, Outcome::Changed(n)) => format!(
+            "removed {n} port forwarding rule{} for port {port}",
+            if *n == 1 { "" } else { "s" }
+        ),
+        (S::Forward, Outcome::Absent) => format!("no port forwarding for port {port}"),
+        (S::Ufw, Outcome::Changed(_)) => format!("removed the ufw rule allowing {port}/tcp"),
+        (S::Ufw, Outcome::ChangedInactive) => format!(
+            "removed the ufw rule allowing {port}/tcp (ufw is inactive; the rule had no effect)"
+        ),
+        (S::Ufw, Outcome::Absent) => format!("no ufw rule allowing {port}/tcp"),
+        (S::Files, Outcome::Changed(_)) => format!(
+            "removed {dir} and {state} on {host} (the deployment's files, .env and door key)"
+        ),
+        (S::Files, Outcome::Absent) => format!("{dir} and {state} on {host} were already gone"),
+        (S::Sessions, Outcome::Changed(n)) => format!(
+            "removed {n} leftover running-session record{} on {host}",
+            if *n == 1 { "" } else { "s" }
+        ),
+        (S::Records, Outcome::Changed(_)) if subject.discard_records => format!(
+            "removed {} on {host} without copying it (--discard-records)",
+            remote_records_group(subject.id)
+        ),
+        (S::Records, Outcome::Changed(_)) => format!(
+            "removed {} on {host} (the deployment's session records)",
+            remote_records_group(subject.id)
+        ),
+        (S::Shared, Outcome::Kept(paths)) => format!(
+            "kept {REMOTE_MUR} and /root/.murmur on {host}: other deployments are there ({paths})"
+        ),
+        (S::Shared, Outcome::SharedRemoved(items)) => {
+            return items
+                .iter()
+                .filter_map(|item| match item.as_str() {
+                    "mur" => Some(format!("removed {REMOTE_MUR} on {host}")),
+                    "home" => Some(format!(
+                        "removed /root/.murmur on {host} (installed artifacts, compiled forms, \
+                         the record-seal key)"
+                    )),
+                    "ledger" => Some(format!(
+                        "removed {HOST_LEDGER} on {host} (deploy's notes on what it created)"
+                    )),
+                    other => other.strip_prefix("route_localnet:").map(|value| {
+                        format!("set net.ipv4.conf.all.route_localnet back to {value} on {host}")
+                    }),
+                })
+                .collect();
+        }
+        // Nothing to say: no leftover sessions, no records (the copy said so), or an outcome the
+        // step does not have.
+        _ => return Vec::new(),
+    };
+    vec![line]
+}
+
 /// What could not be changed, one line per failed step, or one line when every step failed for
-/// the same reason (the script never ran).
-fn failure_lines(record: &DeploymentRecord, teardown: &Teardown) -> Vec<String> {
+/// the same reason (nothing ran).
+pub(crate) fn failure_lines(subject: &Subject<'_>, teardown: &Teardown) -> Vec<String> {
     if let Some(reason) = teardown.never_ran() {
-        return vec![format!("nothing was changed on {}: {reason}", record.ip)];
+        return vec![format!("nothing was changed on {}: {reason}", subject.host)];
     }
-    let port = record_port(record).map_or_else(|| "?".to_string(), |p| p.to_string());
+    let port = subject.port();
+    let host = subject.host;
     teardown
         .failures()
         .into_iter()
         .map(|(step, reason)| {
             let what = match step {
-                TeardownStep::Service => deploy_unit_name(&record.deployment_id),
+                TeardownStep::Copy => {
+                    return format!(
+                        "could not copy the deployment's records to {}: {reason}; they stay on \
+                         {host}. Run mur destroy again, or add --discard-records to remove them \
+                         without a copy",
+                        subject.local_dir()
+                    )
+                }
+                TeardownStep::Service => deploy_unit_name(subject.id),
                 TeardownStep::Forward => format!("the port forwarding for port {port}"),
                 TeardownStep::Ufw => format!("the ufw rule allowing {port}/tcp"),
                 TeardownStep::Files => format!(
                     "{} and {}",
-                    remote_deploy_dir(&record.deployment_id),
-                    remote_state_dir(&record.deployment_id)
+                    remote_deploy_dir(subject.id),
+                    remote_state_dir(subject.id)
+                ),
+                TeardownStep::Sessions => format!("the leftover running-session records on {host}"),
+                TeardownStep::Records => remote_records_group(subject.id),
+                TeardownStep::Shared => format!(
+                    "what the deployments on {host} share ({REMOTE_MUR}, /root/.murmur, \
+                     route_localnet, {HOST_LEDGER})"
                 ),
             };
             format!("could not remove {what}: {reason}")
@@ -431,11 +1084,11 @@ fn failure_lines(record: &DeploymentRecord, teardown: &Teardown) -> Vec<String> 
         .collect()
 }
 
-/// The `E-DEPLOY-013` of a teardown of `record` that left something on its host.
-pub(crate) fn teardown_failure_error(record: &DeploymentRecord, teardown: &Teardown) -> CliError {
-    let id = &record.deployment_id;
-    let mut message = format!("could not tear down deployment {id} on {}:", record.ip);
-    for line in failure_lines(record, teardown) {
+/// The `E-DEPLOY-013` of a teardown of `subject` that left something on its host.
+pub(crate) fn teardown_failure_error(subject: &Subject<'_>, teardown: &Teardown) -> CliError {
+    let id = subject.id;
+    let mut message = format!("could not tear down deployment {id} on {}:", subject.host);
+    for line in failure_lines(subject, teardown) {
         message.push_str("\n  ");
         message.push_str(&line);
     }
@@ -476,13 +1129,15 @@ pub(crate) fn forget_deployment(deployment_id: &str) -> Result<(), CliError> {
 /// `mur destroy <id or prefix>`. The record is looked up first, so an unknown or ambiguous id
 /// fails before anything is sent. A `manual` deployment is torn down on its host as `ssh_user`
 /// (else the record's login) with `ssh_key` (else the record's key, else the agent and default
-/// keys); its record goes only when nothing failed, or with `forget`. A provider deployment is
-/// refused with `E-DEPLOY-013`, sending nothing, unless `forget`.
+/// keys), its records copied to this machine first unless `discard_records`; its record goes only
+/// when nothing failed, or with `forget`. A provider deployment is refused with `E-DEPLOY-013`,
+/// sending nothing, unless `forget`.
 pub(crate) fn run_destroy(
     id_or_prefix: &str,
     ssh_user: Option<&str>,
     ssh_key: Option<&Path>,
     forget: bool,
+    discard_records: bool,
 ) -> Result<(), CliError> {
     let record = find_deployment(id_or_prefix)?.ok_or_else(|| {
         CliError::new(
@@ -512,8 +1167,13 @@ pub(crate) fn run_destroy(
     let key = ssh_key
         .map(|path| path.to_string_lossy().into_owned())
         .or_else(|| record.ssh_key.clone());
-    let teardown = tear_down(&record, user, key.as_deref())?;
-    for line in teardown_lines(&record, &teardown) {
+    let plan = TeardownPlan {
+        copy_records: !discard_records,
+        shared: true,
+    };
+    let teardown = tear_down(&record, user, key.as_deref(), plan)?;
+    let subject = Subject::of(&record, discard_records);
+    for line in teardown_lines(&subject, &teardown) {
         capsule_runtime::report_println!("{line}");
     }
     if teardown.failures().is_empty() {
@@ -522,9 +1182,9 @@ pub(crate) fn run_destroy(
         return Ok(());
     }
     if !forget {
-        return Err(teardown_failure_error(&record, &teardown));
+        return Err(teardown_failure_error(&subject, &teardown));
     }
-    for line in failure_lines(&record, &teardown) {
+    for line in failure_lines(&subject, &teardown) {
         capsule_runtime::report_println!("{line}");
     }
     forget_deployment(id)?;
@@ -536,25 +1196,38 @@ pub(crate) fn run_destroy(
 }
 
 /// Tears down every deployment in `records` (those on the host a `--replace` deploy targets) as
-/// [`run_destroy`] does, logging in as `user` with `key`, and forgets each once nothing of it is
-/// left. `print` receives the same lines `mur destroy` prints. The first deployment that cannot be
-/// taken down entirely stops it with that `E-DEPLOY-013`.
+/// [`run_destroy`] does, records copied first, logging in as `user` with `key`, but keeps what the
+/// deployments on the host share: the deploy that follows needs it. Each is forgotten once nothing
+/// of it is left. `print` receives the same lines `mur destroy` prints. The first deployment that
+/// cannot be taken down entirely, its records copy included, stops it with that `E-DEPLOY-013`.
 pub(crate) fn replace_deployments(
     records: &[DeploymentRecord],
     user: &str,
     key: Option<&str>,
     mut print: impl FnMut(&str),
 ) -> Result<(), CliError> {
+    let plan = TeardownPlan {
+        copy_records: true,
+        shared: false,
+    };
     for record in records {
         if record.provider != "manual" {
             return Err(provider_error(record));
         }
-        let teardown = tear_down(record, user, key)?;
-        for line in teardown_lines(record, &teardown) {
+        let teardown = tear_down(record, user, key, plan)?;
+        let subject = Subject::of(record, false);
+        for line in teardown_lines(&subject, &teardown) {
             print(&line);
         }
         if !teardown.failures().is_empty() {
-            let mut error = teardown_failure_error(record, &teardown);
+            let mut error = teardown_failure_error(&subject, &teardown);
+            if matches!(teardown.copy, Outcome::Failed(_)) && teardown.never_ran().is_none() {
+                error.message.push_str(&format!(
+                    "\n  to replace it without keeping its records, run `mur destroy {} \
+                     --discard-records`, then deploy again",
+                    record.deployment_id
+                ));
+            }
             error
                 .message
                 .push_str("\n  the deploy stopped before uploading anything");
@@ -570,144 +1243,323 @@ pub(crate) fn replace_deployments(
 mod tests {
     use super::*;
 
+    const ID: &str = "dep_0193ab00000000000000000000c0ffee";
+
+    /// The [`Teardown`] that [`build_stop_script`] and [`build_remove_script`] printed, both read
+    /// from `stdout`; the copy, which is no script line, is [`Outcome::Untouched`].
+    fn read_teardown_script(stdout: &str, stderr: &str) -> Teardown {
+        let mut teardown = Teardown::all_failed("");
+        teardown.copy = Outcome::Untouched;
+        let mut steps = vec![TeardownStep::Service];
+        steps.extend(TeardownStep::REMOVE);
+        read_steps(stdout, stderr, &steps, &mut teardown);
+        teardown
+    }
+
     #[test]
     fn the_teardown_script_is_pinned() {
-        let service = concat!(
-            "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ",
-            "u='mur-dep_0193ab00000000000000000000000000.service'; ",
-            "uf='/etc/systemd/system/mur-dep_0193ab00000000000000000000000000.service'; ",
-            "if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then ",
-            "case \"$st\" in active|activating|reloading|deactivating) ",
-            "if out=$(systemctl stop \"$u\" 2>&1); then ss=stopped; ",
-            "else ss=\"failed $(one \"$out\")\"; fi ;; ",
-            "*) ss=absent ;; esac; ",
-            "else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); ",
-            "ss=\"failed $(one \"${out:-systemctl show exited non-zero}\")\"; fi; ",
-            "case \"$ss\" in failed*) ;; *) ",
-            "if [ -e \"$uf\" ] || [ -L \"$uf\" ]; then ",
-            "if out=$(systemctl disable \"$u\" 2>&1) && out=$(rm -f \"$uf\" 2>&1); then ",
-            "if [ \"$ss\" = absent ]; then ss=removed; fi; systemctl daemon-reload >/dev/null 2>&1; ",
-            "else ss=\"failed $(one \"$out\")\"; fi; fi ;; esac; ",
-            "echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; ",
+        assert_eq!(
+            build_stop_script(&deploy_unit_name(ID)),
+            concat!(
+                "u='mur-dep_0193ab00000000000000000000c0ffee.service'; ",
+                "uf='/etc/systemd/system/mur-dep_0193ab00000000000000000000c0ffee.service'; ",
+                "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ",
+                "if st=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null); then ",
+                "case \"$st\" in active|activating|reloading|deactivating) ",
+                "if out=$(systemctl stop \"$u\" 2>&1); then ss=stopped; ",
+                "else ss=\"failed $(one \"$out\")\"; fi ;; ",
+                "*) ss=absent ;; esac; ",
+                "else out=$(systemctl show -p ActiveState --value \"$u\" 2>&1); ",
+                "ss=\"failed $(one \"${out:-systemctl show exited non-zero}\")\"; fi; ",
+                "case \"$ss\" in failed*) ;; *) ",
+                "if [ -e \"$uf\" ] || [ -L \"$uf\" ]; then ",
+                "if out=$(systemctl disable \"$u\" 2>&1) && out=$(rm -f \"$uf\" 2>&1); then ",
+                "if [ \"$ss\" = absent ]; then ss=removed; fi; ",
+                "systemctl daemon-reload >/dev/null 2>&1; ",
+                "else ss=\"failed $(one \"$out\")\"; fi; fi ;; esac; ",
+                "echo \"service=$ss\"; systemctl reset-failed \"$u\" >/dev/null 2>&1; exit 0",
+            )
         );
         assert_eq!(
-            build_service_step("mur-dep_0193ab00000000000000000000000000.service"),
-            service
+            build_copy_command(&remote_deploy_dir(ID)),
+            concat!(
+                "d='/root/mur-c0ffee'; g=\"/root/.murmur/records$(realpath -m \"$d\")\"; ",
+                "[ -d \"$g\" ] || exit 3; ",
+                "set --; [ -f /root/.murmur/keys/record-seal.pub ] ",
+                "&& set -- -C /root/.murmur/keys record-seal.pub; ",
+                "exec tar -cf - -C \"$g\" --no-wildcards-match-slash ",
+                "--exclude='ses_*/home' --exclude='ses_*/tmp' . \"$@\"",
+            )
         );
-        let script = build_teardown_script(
-            "mur-dep_0193ab00000000000000000000000000.service",
-            Some(9000),
-            "/root/mur-0193ab",
-            "/root/mur-0193ab-state",
+        let all = RemovePlan {
+            stopped: true,
+            remove_records: true,
+            shared: true,
+        };
+        assert_eq!(
+            build_remove_script(ID, Some(9000), all),
+            concat!(
+                "u='mur-dep_0193ab00000000000000000000c0ffee.service'; d='/root/mur-c0ffee'; ",
+                "sd='/root/mur-c0ffee-state'; L='/root/.murmur-deploy'; e=\"$L\"/'dep_0193ab00000000000000000000c0ffee'; ",
+                "g=\"/root/.murmur/records$(realpath -m \"$d\")\"; ",
+                "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; h=; ",
+                // forward
+                "if command -v iptables >/dev/null 2>&1; then n=0; f=; ",
+                "while :; do ",
+                "if out=$(iptables -t nat -C PREROUTING -p tcp --dport 9000 -j DNAT ",
+                "--to-destination 127.0.0.1:9000 2>&1); then s=0; else s=$?; fi; ",
+                "[ \"$s\" = 1 ] && break; ",
+                "if [ \"$s\" != 0 ]; then f=\"${out:-iptables -C exited $s}\"; break; fi; ",
+                "if [ \"$n\" -ge 16 ]; then ",
+                "f=\"the rule was still present after 16 deletions\"; break; fi; ",
+                "if out=$(iptables -t nat -D PREROUTING -p tcp --dport 9000 -j DNAT ",
+                "--to-destination 127.0.0.1:9000 2>&1); then n=$((n+1)); ",
+                "else f=\"${out:-iptables -D exited non-zero}\"; break; fi; done; ",
+                "if [ -n \"$f\" ]; then echo \"forward=failed $(one \"$f\")\"; h=${h:-forward}; ",
+                "elif [ \"$n\" -gt 0 ]; then echo \"forward=removed $n\"; ",
+                "else echo forward=absent; fi; ",
+                "else echo forward=absent; fi; ",
+                // ufw
+                "if ! command -v ufw >/dev/null 2>&1; then echo ufw=none; ",
+                "elif [ -d \"$e\" ] && [ ! -f \"$e/ufw-port\" ]; then echo ufw=none; ",
+                "else a='Status: active'; ",
+                "[ -d \"$e\" ] || a=$(LC_ALL=C ufw status 2>/dev/null | head -n 1); ",
+                "if out=$(LC_ALL=C ufw delete allow 9000/tcp 2>&1); then s=0; else s=$?; fi; ",
+                "case \"$out\" in *\"Could not delete non-existent rule\"*) echo ufw=absent ;; ",
+                "*) if [ \"$s\" != 0 ]; then echo \"ufw=failed $(one \"$out\")\"; h=${h:-ufw}; ",
+                "elif [ \"$a\" = 'Status: active' ]; then echo ufw=removed; ",
+                "else echo ufw=removed-inactive; fi ;; esac; fi; ",
+                // files
+                "fr=; ff=; for p in \"$d\" \"$sd\"; do ",
+                "if [ -e \"$p\" ] || [ -L \"$p\" ]; then ",
+                "if out=$(rm -rf \"$p\" 2>&1); then fr=1; ",
+                "else ff=\"${ff:+$ff; }$p: $(one \"$out\")\"; fi; fi; done; ",
+                "if [ -n \"$ff\" ]; then fs=\"failed $ff\"; elif [ -n \"$fr\" ]; then fs=removed; ",
+                "else fs=absent; fi; ",
+                "case \"$fs\" in failed*) h=${h:-files} ;; esac; ",
+                // sessions
+                "n=0; sf=; c=; for j in /root/.murmur/running/*.json; do ",
+                "[ -f \"$j\" ] && grep -qF \"$g/\" \"$j\" || continue; ",
+                "if out=$(rm -f \"$j\" \"${j%.json}.control\" 2>&1); then n=$((n+1)); b=${j##*/}; ",
+                "c=\"$c ${b%.json}\"; else sf=\"$out\"; fi; done; ",
+                "for x in \"$g\"/ses_*; do b=${x##*/}; r=\"/root/.murmur/sessions/$b\"; ",
+                "[ -d \"$x\" ] && [ -e \"$r\" ] || continue; ",
+                "if out=$(rm -rf \"$r\" 2>&1); then ",
+                "case \"$c \" in *\" $b \"*) ;; *) n=$((n+1)) ;; esac; else sf=\"$out\"; fi; done; ",
+                "if [ -n \"$sf\" ]; then echo \"sessions=failed $(one \"$sf\")\"; ",
+                "h=${h:-sessions}; ",
+                "elif [ \"$n\" -gt 0 ]; then echo \"sessions=removed $n\"; ",
+                "else echo sessions=absent; fi; ",
+                // records
+                "if [ -d \"$g\" ]; then if out=$(rm -rf \"$g\" 2>&1); then echo records=removed; ",
+                "p=${g%/*}; while [ \"${p#/root/.murmur/records/}\" != \"$p\" ]; do ",
+                "case \"${p##*/}\" in ses_*) break ;; esac; ",
+                "rmdir \"$p\" 2>/dev/null || break; p=${p%/*}; done; ",
+                "else echo \"records=failed $(one \"$out\")\"; h=${h:-records}; fi; ",
+                "else echo records=absent; fi; ",
+                // shared
+                "if [ -n \"$h\" ]; then echo \"shared=failed held back: $h did not finish\"; ",
+                "else o=; for x in /root/mur-*; do ",
+                "[ -d \"$x\" ] && [ \"$x\" != \"$d\" ] || continue; ",
+                "case \"${x##*/mur-}\" in ",
+                "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) o=\"$o $x\" ;; esac; done; ",
+                "for x in \"$L\"/dep_*; do ",
+                "[ -d \"$x\" ] && [ \"$x\" != \"$e\" ] && o=\"$o $x\"; done; ",
+                "if [ -n \"$o\" ]; then echo \"shared=kept$o\"; ",
+                "elif [ ! -d \"$L\" ]; then echo shared=none; ",
+                "else r=; sf=; ",
+                "if [ -e \"$L/host/mur\" ] && [ -e /usr/local/bin/mur ]; then ",
+                "if out=$(rm -f /usr/local/bin/mur 2>&1); then r=\"$r mur\"; ",
+                "else sf=\"could not remove /usr/local/bin/mur: $out\"; fi; fi; ",
+                "if [ -z \"$sf\" ] && [ -e \"$L/host/murmur-home\" ] && [ -e /root/.murmur ]; ",
+                "then if out=$(rm -rf /root/.murmur 2>&1); then r=\"$r home\"; ",
+                "else sf=\"could not remove /root/.murmur: $out\"; fi; fi; ",
+                "if [ -z \"$sf\" ] && [ -f \"$L/host/route_localnet\" ]; then ",
+                "v=$(head -n 1 \"$L/host/route_localnet\"); case \"$v\" in ''|*[!0-9]*) ;; ",
+                "*) if out=$(sysctl -w \"net.ipv4.conf.all.route_localnet=$v\" 2>&1); then ",
+                "r=\"$r route_localnet:$v\"; ",
+                "else sf=\"could not set route_localnet back to $v: $out\"; fi ;; esac; fi; ",
+                "if [ -z \"$sf\" ]; then if out=$(rm -rf \"$L\" 2>&1); then r=\"$r ledger\"; ",
+                "else sf=\"could not remove $L: $out\"; fi; fi; ",
+                "if [ -n \"$sf\" ]; then h=shared; ",
+                "echo \"shared=failed $(one \"${r:+removed$r; }$sf\")\"; ",
+                "else echo \"shared=removed$r\"; fi; fi; fi; ",
+                // the ledger entry, then the files line
+                "if [ -z \"$h\" ] && [ -e \"$e\" ] && ! out=$(rm -rf \"$e\" 2>&1); then ",
+                "fs=\"failed $(one \"$out\")\"; fi; echo \"files=$fs\"; exit 0",
+            )
         );
-        let rest = concat!(
-            "if command -v iptables >/dev/null 2>&1; then n=0; f=; ",
-            "while :; do ",
-            "if out=$(iptables -t nat -C PREROUTING -p tcp --dport 9000 -j DNAT ",
-            "--to-destination 127.0.0.1:9000 2>&1); then s=0; else s=$?; fi; ",
-            "[ \"$s\" = 1 ] && break; ",
-            "if [ \"$s\" != 0 ]; then f=\"${out:-iptables -C exited $s}\"; break; fi; ",
-            "if [ \"$n\" -ge 16 ]; then ",
-            "f=\"the rule was still present after 16 deletions\"; break; fi; ",
-            "if out=$(iptables -t nat -D PREROUTING -p tcp --dport 9000 -j DNAT ",
-            "--to-destination 127.0.0.1:9000 2>&1); then n=$((n+1)); ",
-            "else f=\"${out:-iptables -D exited non-zero}\"; break; fi; done; ",
-            "if [ -n \"$f\" ]; then echo \"forward=failed $(one \"$f\")\"; ",
-            "elif [ \"$n\" -gt 0 ]; then echo \"forward=removed $n\"; ",
-            "else echo forward=absent; fi; ",
-            "else echo forward=absent; fi; ",
-            "if command -v ufw >/dev/null 2>&1; then ",
-            "if out=$(ufw delete allow 9000/tcp 2>&1); then s=0; else s=$?; fi; ",
-            "case \"$out\" in *\"Could not delete non-existent rule\"*) echo ufw=absent ;; ",
-            "*) if [ \"$s\" = 0 ]; then echo ufw=removed; ",
-            "else echo \"ufw=failed $(one \"$out\")\"; fi ;; esac; ",
-            "else echo ufw=none; fi; ",
-            "fr=; ff=; for p in '/root/mur-0193ab' '/root/mur-0193ab-state'; do ",
-            "if [ -e \"$p\" ] || [ -L \"$p\" ]; then ",
-            "if out=$(rm -rf \"$p\" 2>&1); then fr=1; ",
-            "else ff=\"${ff:+$ff; }$p: $(one \"$out\")\"; fi; fi; done; ",
-            "if [ -n \"$ff\" ]; then echo \"files=failed $ff\"; ",
-            "elif [ -n \"$fr\" ]; then echo files=removed; else echo files=absent; fi; exit 0",
-        );
-        assert_eq!(script, format!("{service}{rest}"));
         assert_eq!(MAX_FORWARD_DELETES, 16);
 
         // Without a port the script sends no forward or ufw step.
-        let portless = build_teardown_script(
-            "mur-dep_x.service",
-            None,
-            "/root/mur-x",
-            "/root/mur-x-state",
-        );
+        let portless = build_remove_script(ID, None, all);
         assert!(!portless.contains("iptables") && !portless.contains("ufw"));
-        assert!(portless.contains("service=") && portless.contains("files="));
+        assert!(portless.contains("files=") && portless.contains("shared="));
+
+        // A service still running: nothing of its sessions, records or shared things is touched.
+        let running = build_remove_script(
+            ID,
+            Some(9000),
+            RemovePlan {
+                stopped: false,
+                ..all
+            },
+        );
+        assert!(running.ends_with(concat!(
+            "case \"$fs\" in failed*) h=${h:-files} ;; esac; echo \"files=$fs\"; ",
+            "echo \"sessions=failed $u is still running\"; ",
+            "echo \"records=failed $u is still running\"; ",
+            "echo \"shared=failed $u is still running\"; exit 0",
+        )));
+
+        // Records not copied: the group stays, and shared is held back by it.
+        let uncopied = build_remove_script(
+            ID,
+            Some(9000),
+            RemovePlan {
+                remove_records: false,
+                ..all
+            },
+        );
+        assert!(!uncopied.contains("rm -rf \"$g\""));
+        assert!(uncopied.contains(
+            "echo 'records=failed the records were not copied'; h=${h:-records}; \
+             if [ -n \"$h\" ]; then echo \"shared=failed held back"
+        ));
+
+        // --replace: no shared step.
+        let replace = build_remove_script(
+            ID,
+            Some(9000),
+            RemovePlan {
+                shared: false,
+                ..all
+            },
+        );
+        assert!(!replace.contains("shared=") && !replace.contains("/usr/local/bin/mur"));
+        assert!(replace.ends_with(concat!(
+            "else echo records=absent; fi; ",
+            "if [ -z \"$h\" ] && [ -e \"$e\" ] && ! out=$(rm -rf \"$e\" 2>&1); then ",
+            "fs=\"failed $(one \"$out\")\"; fi; echo \"files=$fs\"; exit 0",
+        )));
     }
 
     #[test]
     fn the_teardown_reader_maps_every_status() {
-        use Outcome::{Absent, Changed, Failed, NotInstalled, Removed};
+        use Outcome::{
+            Absent, Changed, ChangedInactive, Failed, Kept, Removed, SharedRemoved, Untouched,
+        };
         let all = |stdout: &str| read_teardown_script(stdout, "");
         let failed = |text: &str| Failed(text.to_string());
+        let removed = |items: &[&str]| SharedRemoved(items.iter().map(|i| i.to_string()).collect());
         let cases: Vec<(&str, &str, Teardown)> = vec![
             (
-                "everything changed",
-                "service=stopped\nforward=removed 2\nufw=removed\nfiles=removed\n",
+                "everything changed, the last deployment out",
+                "service=stopped\nforward=removed 2\nufw=removed\nfiles=removed\n\
+                 sessions=removed 3\nrecords=removed\n\
+                 shared=removed mur home route_localnet:0 ledger\n",
                 Teardown {
                     service: Changed(1),
+                    copy: Untouched,
                     forward: Changed(2),
                     ufw: Changed(1),
                     files: Changed(1),
+                    sessions: Changed(3),
+                    records: Changed(1),
+                    shared: removed(&["mur", "home", "route_localnet:0", "ledger"]),
+                },
+            ),
+            (
+                "everything already gone, no ufw, no ledger, motd before",
+                "Welcome\nservice=absent\nforward=absent\nufw=none\nfiles=absent\n\
+                 sessions=absent\nrecords=absent\nshared=none\n",
+                Teardown {
+                    service: Absent,
+                    copy: Untouched,
+                    forward: Absent,
+                    ufw: Untouched,
+                    files: Absent,
+                    sessions: Absent,
+                    records: Absent,
+                    shared: Untouched,
                 },
             ),
             (
                 "an ended capsule: its unit file removed",
-                "service=removed\nforward=removed 1\nufw=removed\nfiles=removed\n",
+                "service=removed\nforward=removed 1\nufw=none\nfiles=removed\n\
+                 sessions=removed 1\nrecords=removed\nshared=removed mur home ledger\n",
                 Teardown {
                     service: Removed,
+                    copy: Untouched,
                     forward: Changed(1),
-                    ufw: Changed(1),
+                    ufw: Untouched,
                     files: Changed(1),
+                    sessions: Changed(1),
+                    records: Changed(1),
+                    shared: removed(&["mur", "home", "ledger"]),
                 },
             ),
             (
-                "everything already gone, no ufw, motd before",
-                "Welcome\nservice=absent\nforward=absent\nufw=none\nfiles=absent\n",
+                "an inactive ufw, other deployments on the host",
+                "service=stopped\nforward=removed 1\nufw=removed-inactive\nfiles=removed\n\
+                 sessions=absent\nrecords=removed\n\
+                 shared=kept /root/mur-abc123 /root/.murmur-deploy/dep_x\n",
                 Teardown {
-                    service: Absent,
-                    forward: Absent,
-                    ufw: NotInstalled,
-                    files: Absent,
+                    service: Changed(1),
+                    copy: Untouched,
+                    forward: Changed(1),
+                    ufw: ChangedInactive,
+                    files: Changed(1),
+                    sessions: Absent,
+                    records: Changed(1),
+                    shared: Kept("/root/mur-abc123 /root/.murmur-deploy/dep_x".to_string()),
                 },
             ),
             (
                 "ufw absent, failures quoted",
                 "service=failed Failed to stop: denied \nforward=failed sentinel: D refused\n\
-                 ufw=absent\nfiles=failed\n",
+                 ufw=absent\nfiles=failed\nsessions=failed rm: denied\n\
+                 records=failed the records were not copied\n\
+                 shared=failed held back: forward did not finish\n",
                 Teardown {
                     service: failed("Failed to stop: denied"),
+                    copy: Untouched,
                     forward: failed("sentinel: D refused"),
                     ufw: Absent,
                     files: failed("(no output)"),
+                    sessions: failed("rm: denied"),
+                    records: failed("the records were not copied"),
+                    shared: failed("held back: forward did not finish"),
                 },
             ),
             (
                 "garbled statuses",
-                "service=maybe\nforward=removed 0\nufw=none-ish\nfiles=removed 3\n",
+                "service=maybe\nforward=removed 0\nufw=none-ish\nfiles=removed 3\n\
+                 sessions=removed 0\nrecords=kept\nshared=removed mur everything\n",
                 Teardown {
                     service: failed("unreadable answer: service=maybe"),
+                    copy: Untouched,
                     forward: failed("unreadable answer: forward=removed 0"),
                     ufw: failed("unreadable answer: ufw=none-ish"),
                     files: failed("unreadable answer: files=removed 3"),
+                    sessions: failed("unreadable answer: sessions=removed 0"),
+                    records: failed("unreadable answer: records=kept"),
+                    shared: failed("unreadable answer: shared=removed mur everything"),
                 },
             ),
             (
-                "only the service step reports a removed unit",
-                "service=stopped\nforward=removed\nufw=removed\nfiles=absent\n",
+                "statuses another step prints",
+                "service=removed-inactive\nforward=none\nufw=stopped\nfiles=removed-inactive\n\
+                 sessions=none\nrecords=none\nshared=kept\n",
                 Teardown {
-                    service: Changed(1),
-                    forward: failed("unreadable answer: forward=removed"),
-                    ufw: Changed(1),
-                    files: Absent,
+                    service: failed("unreadable answer: service=removed-inactive"),
+                    copy: Untouched,
+                    forward: failed("unreadable answer: forward=none"),
+                    ufw: failed("unreadable answer: ufw=stopped"),
+                    files: failed("unreadable answer: files=removed-inactive"),
+                    sessions: failed("unreadable answer: sessions=none"),
+                    records: failed("unreadable answer: records=none"),
+                    shared: failed("unreadable answer: shared=kept"),
                 },
             ),
             (
@@ -715,29 +1567,36 @@ mod tests {
                 "service=stopped\n",
                 Teardown {
                     service: Changed(1),
+                    copy: Untouched,
                     forward: failed("no forward line; the host printed: service=stopped"),
                     ufw: failed("no ufw line; the host printed: service=stopped"),
                     files: failed("no files line; the host printed: service=stopped"),
+                    sessions: failed("no sessions line; the host printed: service=stopped"),
+                    records: failed("no records line; the host printed: service=stopped"),
+                    shared: failed("no shared line; the host printed: service=stopped"),
                 },
             ),
-            ("nothing at all", "", Teardown::all_failed("")),
         ];
-        for (name, stdout, mut expected) in cases {
-            if name == "nothing at all" {
-                for step in TeardownStep::ALL {
-                    *expected.outcome_mut(step) =
-                        failed(&format!("no {} line; the host printed nothing", step.key()));
-                }
-            }
+        for (name, stdout, expected) in cases {
             assert_eq!(all(stdout), expected, "{name}");
         }
 
-        // A refusing sudo prints on stderr only; every step quotes it.
+        // Nothing at all: every script step names its missing line; the copy is no script line.
+        let nothing = all("");
+        for (step, outcome) in nothing.steps() {
+            let expected = match step {
+                TeardownStep::Copy => Untouched,
+                step => failed(&format!("no {} line; the host printed nothing", step.key())),
+            };
+            assert_eq!(*outcome, expected, "{step:?}");
+        }
+
+        // A refusing sudo prints on stderr only; every script step quotes it.
         let refused = read_teardown_script("", "sudo: a password is required\n");
         assert_eq!(
             refused.service,
             failed("no service line; the host printed: sudo: a password is required")
         );
-        assert_eq!(refused.failures().len(), 4);
+        assert_eq!(refused.failures().len(), 7);
     }
 }
