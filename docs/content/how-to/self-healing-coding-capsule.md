@@ -5,6 +5,8 @@ A coding agent does not always know at launch which tools a task will need. Decl
 ??? definition "What is a pulled artifact?"
     A **pulled artifact** is a skill or tool installed into a running session by the capsule itself, rather than declared in `murmur.yaml` by the operator. Its `murmur.lock` pin carries `origin: runtime`, and the model is told it was not vetted by the operator.
 
+    Read more in [Artifact origin](../concepts/access-control.md#artifact-origin).
+
 The relevant manifest options are:
 
 | Option | Controls |
@@ -113,7 +115,7 @@ murmur: url localhost:52222
 session: ses_019ed2af76b57c42912b612f07dd4d51
 workdir: /home/you/coding-agent/workdir/ses_019ed2af76b57c42912b612f07dd4d51
 manifest: coding-agent v0.1.0
-driver: murmur-driver-anthropic ({{ v.model_anthropic }})
+driver: murmur/driver-anthropic ({{ v.model_anthropic }})
 status:  ok
 ```
 

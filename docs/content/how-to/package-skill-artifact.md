@@ -325,13 +325,13 @@ Report findings grouped by severity: blocking, non-blocking, nit.
 Run the capsule:
 
 ```bash
-mur run
+mur run --task task.md
 ```
 
 ```
 murmur: url localhost:52222
 session: ses_019ed2af53da75c2aefee84ee10c34af
-^C
+status:  ok
 ```
 
 At startup, the runtime installs the skill in the session's runtime directory, which exists while

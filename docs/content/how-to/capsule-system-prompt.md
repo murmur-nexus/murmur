@@ -200,12 +200,13 @@ Who are you and what are your rules?
 Run the capsule:
 
 ```bash
-mur run
+mur run --task task.md
 ```
 
 ```
 murmur: url localhost:52222
 session: ses_019ed2af53da75c2aefee84ee10c34af
+status:  ok
 ```
 
 After the session completes, read the agent's output from `out/result.txt` in the session's [records directory](../reference/workdir.md#records-directory):

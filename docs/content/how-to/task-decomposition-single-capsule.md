@@ -5,6 +5,8 @@ When a task contains multiple sequential steps that depend on each other's outpu
 ??? definition "What is A2A?"
     **A2A (Agent-to-Agent)** is a JSON-RPC 2.0 protocol for structured communication between autonomous agents. One agent sends a message to another over HTTP and receives a task ID in return. In this guide, the capsule sends messages to itself — its own A2A endpoint — to queue sub-tasks without spawning a second capsule.
 
+    Read more in [The A2A door](../concepts/formations.md#door).
+
 The relevant manifest options are:
 
 | Option | Controls |
@@ -18,7 +20,7 @@ The relevant manifest options are:
 
 ---
 
-## Step 1 — Create the manifest
+## Step 1 — create the manifest
 
 Six manifest fields work together to make the recursive pattern possible. Create `murmur.yaml`:
 
@@ -185,7 +187,7 @@ Six manifest fields work together to make the recursive pattern possible. Create
 
 ---
 
-## Step 2 — Install dependencies
+## Step 2 — install dependencies
 
 ```bash
 mur install
@@ -195,7 +197,7 @@ mur install
 
 ---
 
-## Step 3 — Write the system prompt
+## Step 3 — write the system prompt
 
 The system prompt makes a single capsule serve as both router and executor. It uses an `[EXECUTE]:` prefix to distinguish the two roles: any incoming message without that prefix triggers routing; any message with it triggers direct execution.
 
@@ -235,7 +237,7 @@ Four rules make this pattern reliable:
 
 ---
 
-## Step 4 — Write the task
+## Step 4 — write the task
 
 Create `task.md` with the goal the router will decompose:
 
@@ -248,16 +250,16 @@ Final version remains in poem.md.
 
 ---
 
-## Step 5 — Run the capsule
+## Step 5 — run the capsule
 
 ```bash
-mur run
+mur run --task task.md
 ```
 
 ```
-mur run
 murmur: url localhost:52222
 session: ses_019f01a940ce7761854e768ecbe3d399
+status:  ok
 ```
 
 The capsule reads `task.md` as its first task. Because the message does not start with `[EXECUTE]:`, the model enters router mode. In turn 0 it fires all four curl dispatches in parallel — write, review, assess, iterate — each prefixed with `[EXECUTE]:`. In turn 1 it confirms all submissions and stops. The router uses two turns total and calls no tool other than curl.
@@ -276,7 +278,7 @@ When the queue drains and the last sub-task completes, the capsule exits.
 
 ---
 
-## Step 6 — Inspect the trace
+## Step 6 — inspect the trace
 
 ```bash
 mur trace show

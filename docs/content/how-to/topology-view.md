@@ -232,7 +232,7 @@ mur topology --otel-endpoint http://localhost:3200 --window 5m
 
 This step starts a second capsule, sends it a task that carries a W3C `traceparent` header linking it to the `ping-capsule` session from Step 3, and confirms the topology view renders a directed edge between them.
 
-The runtime injects the `traceparent` header automatically on every `murmur:message/send` call. In this step we construct the header manually from ping-capsule's span so you can see the full chain without needing a second orchestrator capsule.
+The runtime injects the `traceparent` header automatically on every message one capsule sends another through the [message interface](../reference/wit-interfaces.md#message-send). In this step we construct the header manually from ping-capsule's span so you can see the full chain without needing a second orchestrator capsule.
 
 **Look up ping-capsule's trace and session span from Tempo** (uses the span emitted in Step 3):
 

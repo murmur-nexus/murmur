@@ -1,11 +1,23 @@
 # How to use code mode in a capsule
 
 In code mode the model writes a short program instead of calling tools one by one. The program runs
-in a REPL artifact whose state lasts for the session. It calls the capsule's tools through
-[`murmur:bus`](../reference/wit-interfaces.md#bus), several at once if it likes, and prints only
-what the model needs. One model turn can then do the work of many, and the full tool results stay
-in the program instead of the model's context. This guide gives a capsule code mode with the
-`tool-repl-js` artifact, a JavaScript REPL, and reads what one session did in its trace.
+in a REPL artifact whose state lasts for the session, and calls the capsule's tools through
+[`murmur:bus`](../reference/wit-interfaces.md#bus), several at once if it likes. One model turn can
+then do the work of many. This guide gives a capsule code mode with the `tool-repl-js` artifact, a
+JavaScript REPL, and reads what one session did in its trace.
+
+??? definition "What is code mode?"
+    **Code mode** gives the model one REPL tool, named in the manifest's `code_mode` block, whose
+    programs call the capsule's other tools for it. Only what a program prints goes back to the
+    model.
+
+    Without and with code mode, for the same work:
+
+    - **Tool by tool:** the model calls `echo` and `session-status` itself, and both full results
+      land in its context
+    - **Code mode:** the model sends one program that calls both at once and prints a single line
+
+    Read more in [Code mode](../concepts/tools.md#code-mode).
 
 The relevant manifest options are:
 
@@ -24,40 +36,116 @@ The relevant manifest options are:
 
 Create a `murmur.yaml` file:
 
-```yaml
-name: code-mode-demo
-version: "0.1.0"
+=== "Anthropic"
 
-artifacts:
-  - name: murmur/driver-anthropic
-    version: "{{ v.murmur_driver_anthropic }}"
-    runtime: driver
-    gateway:
-      endpoint: https://api.anthropic.com
-      api_key: ${ANTHROPIC_API_KEY}
-  - name: murmur/tool-repl-js
-    version: "{{ v.murmur_tool_repl_js }}"
-    runtime: tool
+    ```yaml
+    name: code-mode-demo
+    version: "0.1.0"
 
-capabilities:
-  shell:
-    allow:
-      - echo
-      - uname
-  session_status:
-    read: true
+    artifacts:
+      - name: murmur/driver-anthropic
+        version: "{{ v.murmur_driver_anthropic }}"
+        runtime: driver
+        gateway:
+          endpoint: https://api.anthropic.com
+          api_key: ${ANTHROPIC_API_KEY}
+      - name: murmur/tool-repl-js
+        version: "{{ v.murmur_tool_repl_js }}"
+        runtime: tool
 
-inference:
-  transport: http
-  model: {{ v.model_anthropic }}
-  driver:
-    artifact: murmur/driver-anthropic
+    capabilities:
+      shell:
+        allow:
+          - echo
+          - uname
+      session_status:
+        read: true
 
-code_mode:
-  repl: murmur/tool-repl-js
-  detach_after_secs: 10
-  tools_visible: false
-```
+    inference:
+      transport: http
+      model: {{ v.model_anthropic }}
+      driver:
+        artifact: murmur/driver-anthropic
+
+    code_mode:
+      repl: murmur/tool-repl-js
+      detach_after_secs: 10
+      tools_visible: false
+    ```
+
+=== "OpenAI"
+
+    ```yaml
+    name: code-mode-demo
+    version: "0.1.0"
+
+    artifacts:
+      - name: murmur/driver-openai
+        version: "{{ v.murmur_driver_openai }}"
+        runtime: driver
+        gateway:
+          endpoint: https://api.openai.com/v1
+          api_key: ${OPENAI_API_KEY}
+      - name: murmur/tool-repl-js
+        version: "{{ v.murmur_tool_repl_js }}"
+        runtime: tool
+
+    capabilities:
+      shell:
+        allow:
+          - echo
+          - uname
+      session_status:
+        read: true
+
+    inference:
+      transport: http
+      model: {{ v.model_openai }}
+      driver:
+        artifact: murmur/driver-openai
+
+    code_mode:
+      repl: murmur/tool-repl-js
+      detach_after_secs: 10
+      tools_visible: false
+    ```
+
+=== "DeepSeek"
+
+    ```yaml
+    name: code-mode-demo
+    version: "0.1.0"
+
+    artifacts:
+      - name: murmur/driver-deepseek
+        version: "{{ v.murmur_driver_deepseek }}"
+        runtime: driver
+        gateway:
+          endpoint: https://api.deepseek.com
+          api_key: ${DEEPSEEK_API_KEY}
+      - name: murmur/tool-repl-js
+        version: "{{ v.murmur_tool_repl_js }}"
+        runtime: tool
+
+    capabilities:
+      shell:
+        allow:
+          - echo
+          - uname
+      session_status:
+        read: true
+
+    inference:
+      transport: http
+      model: {{ v.model_deepseek }}
+      driver:
+        artifact: murmur/driver-deepseek
+
+    code_mode:
+      repl: murmur/tool-repl-js
+      detach_after_secs: 10
+      tools_visible: false
+    ```
 
 What each `code_mode` key does here:
 
@@ -100,7 +188,7 @@ session: ses_019ed2af53da75c2aefee84ee10c34af
 status:  ok
 ```
 
-## Step 4 — what a program can call
+## Step 4 — look up what a program can call
 
 The model's input to `tool-repl-js` is `{"code": "<JavaScript source>"}`. Every call runs in the
 same JavaScript context, so a variable one program defines is there for the next. These globals
@@ -138,7 +226,7 @@ The artifact's
 [README](https://github.com/murmur-nexus/murmur-artifacts/tree/main/tools/tool-repl-js) holds
 each global's errors, how values print, and its one config key, `output_limit_bytes`.
 
-## Step 5 — when a call moves to the background
+## Step 5 — follow a call that moves to the background
 
 A call from the model that runs longer than `detach_after_secs` returns a work id, such as
 `wrk_019ed2b0c41e7d3a9f5b6c7d8e9f0a1b`, and keeps running.

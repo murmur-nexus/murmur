@@ -10,7 +10,10 @@ cannot run your newest version can still find an older one that fits it.
 ??? definition "What is an artifact index?"
     An **artifact index** is the `artifacts-index.json` file a source publishes: every version of
     every artifact it serves, with the release that holds each version, the SHA-256 of its file,
-    and the interfaces each version needs. See [Artifact index](../reference/artifact-index.md).
+    and the interfaces each version needs. Its format is in
+    [Artifact index](../reference/artifact-index.md).
+
+    Read more in [Sources and stores](../concepts/registry.md).
 
 The relevant artifact manifest options are:
 
@@ -112,6 +115,8 @@ mur install ana/tool-editor
 ```text
 Installed ana/tool-editor@0.7.0 from github:ana/murmur-artifacts
 ```
+
+--8<-- "includes/mur-pull-info.md"
 
 Every artifact the index lists must have the scope `ana`, which
 `mur index --repo ana/murmur-artifacts` writes.
