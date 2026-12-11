@@ -93,12 +93,24 @@ The two memory fields bound different things:
 | `memory_bytes` | Each process's address space: what it reserves, used or not | `RLIMIT_AS` on Linux, `RLIMIT_DATA` on macOS |
 | `cgroup_memory_bytes` | The memory the whole subprocess tree actually uses, and separately the memory the guest workers use | The `memory.max` of the session cgroup and of the guest-worker cgroup; see [What the cgroup limits bound](#cgroup-placement) |
 
+`memory_bytes` defaults to 34359738368 (32 GiB): 128 MiB of address space for each of the 256
+tasks `cgroup_pids_max` allows by default. Every thread a process starts reserves address space for
+its stack and, under glibc, for a malloc arena once it allocates. A program that starts a thread
+per core, such as the `rust-lld` linker, reserves more the more cores the host has. At the
+defaults, such a program on Linux reaches `cgroup_pids_max` before `memory_bytes`, and the memory
+it actually uses counts against `cgroup_memory_bytes`.
+
+A build whose tasks outnumber `cgroup_pids_max` — on a host with far more cores, or running many
+links at once — fails with `resource_limit: cgroup_pids_max` (see
+[Which limit a subprocess hit](#which-limit)). Raise `cgroup_pids_max` for it, and `memory_bytes`
+by 128 MiB per added task when one process starts most of those threads.
+
 Runtimes that reserve far more address space than they use fail under `memory_bytes` well below
-their real memory use: V8, the engine in `node`, fails with `Cannot allocate Wasm memory`, and the
-JVM fails to start its heap. For those, set `memory_bytes` high —
+their real memory use: V8, the engine in `node`, fails with `Cannot allocate Wasm memory` below
+32 GiB, and the JVM fails to start its heap. For those, keep `memory_bytes` at 32 GiB or above —
 `68719476736` (64 GiB) runs `node` — and cap RAM with `cgroup_memory_bytes`. A capsule whose
-`capabilities.shell.allow` names `node` or `nodejs` under a limit below 32 GiB, the 2 GiB default
-included, draws [`W-RUN-010`](diagnostics.md#w-run-010).
+`capabilities.shell.allow` names `node` or `nodejs` under a declared limit below 32 GiB draws
+[`W-RUN-010`](diagnostics.md#w-run-010).
 
 ### What the cgroup limits bound { #cgroup-placement }
 

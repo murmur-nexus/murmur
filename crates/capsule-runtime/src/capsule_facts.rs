@@ -263,7 +263,7 @@ mod tests {
         let facts = test_default_facts();
         assert_eq!(
             facts.limits_sentence(),
-            "10 turns per task; 2 GiB memory per command."
+            "10 turns per task; 32 GiB memory per command."
         );
         assert_eq!(facts.network_allowlist(), "none");
         assert!(facts.read_only_paths.is_empty());
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(facts.dispatch_limits.unwrap().shell_grace_secs, None);
         assert_eq!(
             facts.limits_sentence(),
-            "10 turns per task; 2 GiB memory per command."
+            "10 turns per task; 32 GiB memory per command."
         );
 
         // A grace with no shell grant has no shell tool to apply to.
