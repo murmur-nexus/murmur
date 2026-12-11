@@ -47,6 +47,10 @@
 //!   (publickey).` and exits 255 without logging or running anything, as deploy's host-key probe
 //!   expects. [`LoopbackTarget::ssh`] and [`LoopbackTarget::ssh_as`] trust whatever key the target
 //!   presents.
+//! - `ssh -G` prints the configuration `ssh` would use and connects to nothing, as OpenSSH's does:
+//!   `host <host>`, `hostname <mapped>`, `user <login>` and `port 22`, then exits 0, before the
+//!   host-key check, logging and running nothing. `<mapped>` is the hostname
+//!   [`LoopbackTarget::ssh_alias`] gave the host, else the host itself.
 //! - [`LoopbackTarget::refuse_ssh`] makes the `ssh` shim exit 255 with `ssh: connect to host
 //!   127.0.0.1 port 22: Connection refused`, before its host-key check, logging and running
 //!   nothing.
@@ -202,15 +206,13 @@ exit 255
 
 const SSH: &str = r#"#!/bin/sh
 T=@T@
-if [ -f "$T/ssh-refuses" ]; then
-  echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2
-  exit 255
-fi
 @READ_OPTIONS@
+config=
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) read_option "$2"; shift 2 ;;
     -i|-p|-l|-F) shift 2 ;;
+    -G) config=1; shift ;;
     -*) shift ;;
     *) break ;;
   esac
@@ -218,6 +220,20 @@ done
 login="${1%@*}"
 host="${1##*@}"
 shift
+if [ -n "$config" ]; then
+  mapped=$host
+  if [ -f "$T/ssh-aliases" ]; then
+    while read -r name to; do
+      if [ "$name" = "$host" ]; then mapped=$to; break; fi
+    done < "$T/ssh-aliases"
+  fi
+  printf 'host %s\nhostname %s\nuser %s\nport 22\n' "$host" "$mapped" "$login"
+  exit 0
+fi
+if [ -f "$T/ssh-refuses" ]; then
+  echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2
+  exit 255
+fi
 "$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" "$host" \
   || exit $?
 if [ "$pubkey" = no ]; then
@@ -807,6 +823,19 @@ impl LoopbackTarget {
         }
         state.sort();
         state
+    }
+
+    /// Makes `alias` an SSH config `Host` entry whose `HostName` is `hostname`: `ssh -G
+    /// <login>@<alias>` prints `hostname <hostname>` from now on. Every `ssh` still lands on this
+    /// target, whatever host it names.
+    pub fn ssh_alias(&self, alias: &str, hostname: &str) {
+        use std::io::Write as _;
+        let mut aliases = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path().join("ssh-aliases"))
+            .unwrap();
+        writeln!(aliases, "{alias} {hostname}").unwrap();
     }
 
     /// Makes every later `ssh` to the target fail as a refused connection does: exit 255 with

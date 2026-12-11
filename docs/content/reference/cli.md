@@ -3391,7 +3391,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--host` | — | IP address or hostname of the target VM (required) |
+| `--host` | — | IP address, DNS name or SSH config alias of the target VM (required). Every `ssh` and `scp` logs in to it as given; the capsule's URL names the address your ssh config gives it, see [The capsule's URL](#deploy-url) |
 | `--ssh-user` | `root` | SSH login user on the VM: `root`, or a user with passwordless `sudo`. AWS, GCP and Azure Ubuntu images log in as `ubuntu` |
 | `--ssh-key` | — | Path to SSH private key; uses SSH agent if omitted |
 | `--manifest` | `./murmur.yaml` | Path to the capsule manifest to deploy |
@@ -3406,7 +3406,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--json` | off | Print one JSON object on stdout and draw no progress |
 | `--replace` | off | Take over every deployment the host holds, and every one `~/.murmur/deployments.json` holds for `--host`, whatever `--host` either deploy used. They keep running through the uploads and are stopped just before step 7 installs this deploy. Only once this deployment is recorded are they torn down, as [`mur destroy`](#mur-destroy) does (records copied to this machine first), logging in with this deploy's `--ssh-user` and `--ssh-key`, keeping `/usr/local/bin/mur`, `/root/.murmur/`, `route_localnet`, and the port forwarding and `ufw` rule of a port this deployment now uses. This machine's record of each is then removed, under whatever host name it was made. A deploy that fails after stopping them starts them again on the `mur` they ran; see [A failed or interrupted deploy](#deploy-failure). Without it, a deploy to a host that holds a deployment is refused with `E-DEPLOY-012` (step 1 or step 5) |
 | `--allow-exit` | off | The capsule is meant to end on its own: skip the [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) lifecycle warning |
-| `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (`http://<host>:<port>`), `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. It gets no input, so it cannot prompt. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
+| `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (the [capsule's URL](#deploy-url)), `MUR_DEPLOY_HOST` (the URL's host) and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. It gets no input, so it cannot prompt. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
 | `--accept-host-key` | — | Trust the SSH host key the host presents in place of the one pinned for it, when its fingerprint is this one: `SHA256:` followed by 43 characters, as `ssh-keygen -lf` prints it. A host that presents another key is refused with `E-DEPLOY-016`. See [The host's SSH key](#deploy-host-key) |
 
 **Output.** On success, standard output says where the capsule is, in one of three forms. On
@@ -3427,7 +3427,7 @@ The `--json` object, keys in this order:
 | `deployment_id` | string | The full deployment ID, `dep_` + UUID v7, as `~/.murmur/deployments.json` stores it |
 | `host` | string | `--host` as given |
 | `port` | number | The published port |
-| `url` | string | The public A2A endpoint, `http://<host>:<port>` |
+| `url` | string | The public A2A endpoint, the [capsule's URL](#deploy-url) |
 
 ```json
 {"deployment_id":"dep_01954a3b7c2d7e8f9a0b1c2d3e4f5a6b","host":"1.2.3.4","port":9000,"url":"http://1.2.3.4:9000"}
@@ -3456,7 +3456,7 @@ The box:
 
 | Row | Description |
 |---|---|
-| `url` | Public A2A endpoint — `http://<host>:<port>`. Use for `SendMessage`, `GetTask`, and `/.well-known/agent-card.json` |
+| `url` | Public A2A endpoint, the [capsule's URL](#deploy-url). Use for `SendMessage`, `GetTask`, and `/.well-known/agent-card.json` |
 | `port` | The published port |
 | `deployment` | The full deployment ID, as [`mur deploy ls`](#mur-deploy-ls) lists it; `mur destroy` accepts any unambiguous prefix |
 | `time` | Elapsed wall-clock seconds |
@@ -3520,14 +3520,24 @@ for people.
 
     `E-DEPLOY-010` names the step, quotes its error, and gives the command to run on the VM to see why
 13. Rewrite the unit file into its final form (for a capsule that spawns, the `mur-roost` unit file first), reload the system manager and `systemctl enable` the unit, so the capsule is restarted after a crash and started at boot. When the OS assigned the port, the final `ExecStart` passes it as `--port <port>`, so every later start binds the same one. The running capsule is not restarted. A command that fails stops the deploy with `E-DEPLOY-003`, as in [A failed or interrupted deploy](#deploy-failure)
-14. Check that the capsule answers at `http://<host>:<port>`, the URL the deploy prints, from outside the VM:
+14. Check that the capsule answers at the [capsule's URL](#deploy-url), the URL the deploy prints, from outside the VM:
 
     | Check | Passes when |
     |---|---|
     | Without `--reach-check`: probe the URL from this machine, `GET /.well-known/agent-card.json`, retried for up to 15 s | Any HTTP status line comes back |
     | With `--reach-check`: run the command on this machine | It exits `0` within 60 s |
 
-    When it fails, deploy fails with `E-DEPLOY-015`, naming the URL and the port and what the check saw, and cleans up as in [A failed or interrupted deploy](#deploy-failure): the unit is stopped and its unit file removed, the port's rules, `/root/mur-<id>/` and the [state directory](#deploy-state-dir) are removed, and nothing is recorded
+    When it fails, deploy fails with `E-DEPLOY-015`, naming the URL and the port and what the check saw, and cleans up as in [A failed or interrupted deploy](#deploy-failure): the unit is stopped and its unit file removed, the port's rules, `/root/mur-<id>/` and the [state directory](#deploy-state-dir) are removed, and nothing is recorded. For `--reach-check` it quotes how the command ended and its stderr. For the probe from this machine it names what the last probe found, with the fix for it:
+
+    | The last probe found | Fix the error gives |
+    |---|---|
+    | The URL's host does not resolve on this machine | Deploy with `--host` set to an address or a DNS name that resolves here; for an SSH config alias, give it a `HostName` that does |
+    | The connection was refused or reset: a firewall on the VM or between rejects it, or the port forwarding is not in place | Allow TCP `<port>` in any firewall on the VM or between, or deploy with `--port` to a port that is open |
+    | No connection in time: the port is most likely dropped by a cloud firewall or security group | Open TCP `<port>` to this machine in the cloud firewall or security group, or deploy with `--port` to a port that is open |
+    | No route to the address: a private address, or a network this machine is not on | Check reachability with `--reach-check` from a machine on that network, or deploy with `--host` set to an address this machine reaches |
+    | A connection, but no HTTP answer: another service on the port, or a proxy between | Check what answers on `<address>:<port>`, or deploy with `--port` to a free port |
+
+    When `--host` is an SSH config alias, the error also says so and names the `HostName` the URL uses
 15. Write `/root/.murmur-deploy/<deployment ID>/deployment.json`, mode `600`, holding `deployment_id`, `host` (this deploy's `--host`), `port` and `url`: the last command on the VM, which marks the deployment as complete for the next deploy's step 5. A failure fails the deploy with `E-DEPLOY-003`, as in [A failed or interrupted deploy](#deploy-failure)
 16. Say who may call the published door:
 
@@ -3736,6 +3746,32 @@ mur deploy run \
 | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004) | `ufw status` or `ufw allow <port>/tcp` failed on the VM |
 | [`W-DEPLOY-005`](diagnostics.md#w-deploy-005) | The VM's `mur run` takes no `--port` (for a port the OS assigns) or no `--door-key-file` (for an authenticated capsule), so a restart may move the port or change the door tokens |
 
+### The capsule's URL { #deploy-url }
+
+The URL a deploy prints, records and checks is `http://<URL host>:<port>`. Before its first login,
+deploy runs `ssh -G` on this machine with the options and `<user>@<host>` login every later `ssh`
+uses. `ssh -G` prints the configuration your ssh config gives that login, after its `Host` and
+`Match` blocks, and connects to nothing. The URL host comes from its `hostname` line:
+
+| `ssh -G` prints | URL host |
+|---|---|
+| A `hostname` other than `--host`, ignoring case: `--host` is an alias with its own `HostName` | That `hostname` |
+| `--host` itself as the `hostname`: an IP address, a DNS name, a name no `Host` entry rewrites | `--host` as given |
+| No `hostname` line, or `ssh -G` fails | `--host` as given |
+
+So SSH and the URL name the same machine, and the URL resolves on machines without your ssh config.
+An IPv6 address is written in brackets: `http://[2001:db8::7]:8080`.
+
+| Where | Name |
+|---|---|
+| Every `ssh` and `scp`, and `mur destroy`'s login | `--host` as given |
+| The `door:` line | `--host` as given |
+| `ip` in `~/.murmur/deployments.json`; `host` in the `--json` object and the host marker | `--host` as given |
+| `url` in `~/.murmur/deployments.json`, the `--json` object and the host marker; the `url:` line and the summary box; `W-SEC-032` | The URL |
+| `--reach-check`'s `MUR_DEPLOY_URL` and `MUR_DEPLOY_HOST` | The URL and the URL host |
+
+[`mur deploy ls`](#mur-deploy-ls) probes the recorded `url`.
+
 ### The host's SSH key { #deploy-host-key }
 
 `mur deploy run` and `mur destroy` check the host's SSH key before they log in, and every `ssh`
@@ -3827,7 +3863,7 @@ Output columns:
 | `PROVIDER` | `manual` for every record `mur deploy run` writes: the VM is one you created |
 | `REGION` | Empty for every record `mur deploy run` writes; the VM is one you created, and its region is never queried |
 | `STATUS` | What the probe found, as above; with `--no-check`, the stored status and `(last known)` |
-| `URL` | Public A2A endpoint (`http://IP:PORT`) |
+| `URL` | Public A2A endpoint, the recorded [`url`](#deploy-url) |
 
 Prints `no deployments` when `~/.murmur/deployments.json` is absent or empty.
 
@@ -3989,8 +4025,8 @@ A JSON array that tracks all active deployments. Written on `mur deploy run`; en
 | `provider_vm_id` | Empty for every record `mur deploy run` writes |
 | `provider_key_id` | Empty for every record `mur deploy run` writes |
 | `region` | Empty for every record `mur deploy run` writes |
-| `ip` | Public IPv4 of the VM (the value passed to `--host`) |
-| `url` | `http://IP:PORT` — the public A2A endpoint |
+| `ip` | `--host` as given: the VM's address, DNS name or SSH config alias. `mur destroy` logs in to it |
+| `url` | The public A2A endpoint, the [capsule's URL](#deploy-url) |
 | `manifest_path` | Absolute local path to the manifest used at deploy time |
 | `started_at` | RFC 3339 timestamp of when the deployment was created |
 | `status` | Always `"running"`, the status at deploy time; [`mur deploy ls`](#mur-deploy-ls) probes the current one, and never updates this |

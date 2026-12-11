@@ -1599,6 +1599,8 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
     assert_ne!(b_id, a_id);
     assert_eq!(records[0]["ip"], "localhost");
     let b_port = port_of(records[0]["url"].as_str().unwrap());
+    // A name no SSH config entry rewrites is the URL's host as typed.
+    assert_eq!(records[0]["url"], format!("http://localhost:{b_port}"));
     assert_eq!(
         target.iptables_rules(),
         [dnat_line(b_port)],
@@ -1609,8 +1611,11 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
     assert!(target.unit_active(&b_unit));
 
     // ── --replace by an alias takes down B, recorded here under another name ──
-    // The alias resolves nowhere on this machine, so the check from here is a command.
-    let c_out = deployed_to("mur-loopback-alias", &["--reach-check", "true"]);
+    // The alias resolves nowhere but in this machine's SSH config, whose HostName the URL names:
+    // the check from here reaches it, and `mur deploy ls` finds it running. SSH, the record's
+    // `ip` and the host marker keep the alias.
+    target.ssh_alias("mur-loopback-alias", "127.0.0.1");
+    let c_out = deployed_to("mur-loopback-alias", &[]);
     assert!(c_out.contains(&format!("removed record {b_id}")), "{c_out}");
     await_inactive(&target, &b_unit);
     assert!(!b_dir.exists(), "{} survived --replace", b_dir.display());
@@ -1624,6 +1629,26 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
     assert!(c_id != a_id && c_id != b_id, "{c_id}");
     assert_eq!(records[0]["ip"], "mur-loopback-alias");
     let c_port = port_of(records[0]["url"].as_str().unwrap());
+    let c_url = format!("http://127.0.0.1:{c_port}");
+    assert_eq!(records[0]["url"], c_url);
+    assert!(
+        c_out
+            .lines()
+            .any(|line| line == format!("url:        {c_url}")),
+        "{c_out}"
+    );
+    let c_marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(ledger.join(&c_id).join("deployment.json")).unwrap())
+            .unwrap();
+    assert_eq!(c_marker["host"], "mur-loopback-alias");
+    assert_eq!(c_marker["url"], c_url);
+    let ls = mur(home, &target, &["deploy", "ls"]);
+    let ls = String::from_utf8_lossy(&ls.stdout).into_owned();
+    let c_row = row(&ls, &c_id);
+    assert!(
+        c_row.contains("running") && c_row.contains(&c_url),
+        "{c_row}"
+    );
     assert_eq!(
         target.iptables_rules(),
         [dnat_line(c_port)],

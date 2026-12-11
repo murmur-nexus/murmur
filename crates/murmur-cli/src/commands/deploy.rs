@@ -25,7 +25,7 @@ use crate::{
     source::Sources,
 };
 
-use super::deploy_ls::{probe_door, Liveness, LIVENESS_PROBE_BOUND};
+use super::deploy_ls::{find_door, DoorFinding, LIVENESS_PROBE_BOUND};
 use super::deploy_state::{
     append_deployment, deployments_on_host, load_deployments, record_port, DeploymentRecord,
 };
@@ -456,6 +456,60 @@ fn ssh_args_base(key_path: Option<&str>, user: &str, ip: &str) -> Vec<String> {
     let mut args = ssh_options(key_path, "ERROR");
     args.push(format!("{user}@{ip}"));
     args
+}
+
+/// The arguments of `ssh -G` for the login every later `ssh` uses: `-G`, [`ssh_options`] and
+/// `<user>@<host>`. `ssh -G` prints the configuration after evaluating the `Host` and `Match`
+/// blocks of this machine's SSH config, and connects to nothing.
+fn ssh_config_args(key_path: Option<&str>, user: &str, host: &str) -> Vec<String> {
+    let mut args = vec!["-G".to_string()];
+    args.extend(ssh_args_base(key_path, user, host));
+    args
+}
+
+/// The value of the first `hostname` line of `ssh -G`'s output, `None` when it has none.
+fn ssh_config_hostname(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        let keyword = words.next()?;
+        let value = words.next()?;
+        keyword.eq_ignore_ascii_case("hostname").then_some(value)
+    })
+}
+
+/// The host the capsule's URL names: the `hostname` `ssh -G` gave (`resolved`) when it differs
+/// from `host` ignoring ASCII case (an SSH config alias), else `host` as typed. `ssh` lowercases
+/// the names it prints, so a DNS name typed in capitals keeps its capitals.
+fn choose_url_host(host: &str, resolved: Option<&str>) -> String {
+    match resolved {
+        Some(name) if !name.eq_ignore_ascii_case(host) => name.to_string(),
+        _ => host.to_string(),
+    }
+}
+
+/// The capsule's URL, `http://<host>:<port>`; an IPv6 address is written in brackets.
+fn door_url(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+/// The host the capsule's URL names ([`choose_url_host`]), read from a local `ssh -G` with the
+/// options and login every later `ssh` uses, so the URL and the SSH login name the same machine.
+/// `host` as typed when `ssh` cannot be started, exits non-zero or prints no `hostname` line; the
+/// next `ssh` reports its own failure.
+fn resolve_url_host(host: &str, key_path: Option<&str>, user: &str) -> String {
+    let resolved = Command::new("ssh")
+        .args(ssh_config_args(key_path, user, host))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+    choose_url_host(host, resolved.as_deref().and_then(ssh_config_hostname))
 }
 
 /// The `ssh` arguments of the readiness probe: [`ssh_options`] at `LogLevel=INFO`, the login, and
@@ -3052,7 +3106,7 @@ fn tail_message(
 /// Why the capsule did not answer at its URL, as `E-DEPLOY-015` names it.
 enum Unreached<'a> {
     /// Deploy's own probe from this machine, with what the last probe found.
-    Probe(Liveness),
+    Probe(DoorFinding),
     /// The `--reach-check` command as given, how it ended and its last stderr lines.
     Command {
         command: &'a str,
@@ -3078,13 +3132,13 @@ enum CheckEnd {
 /// caught signal, which the caller turns into `E-DEPLOY-014`.
 ///
 /// No probe starts with less than [`REACH_RETRY_PAUSE`] left: one cut that short times out and
-/// reads as [`Liveness::Unreachable`] against a host that refuses the connection.
-fn probe_reach(url: &str) -> Result<(), Liveness> {
+/// reads as [`DoorFinding::TimedOut`] against a host that refuses the connection.
+fn probe_reach(url: &str) -> Result<(), DoorFinding> {
     let end = Instant::now() + REACH_BOUND;
     loop {
         let probe_start = Instant::now();
-        let seen = probe_door(url, (probe_start + LIVENESS_PROBE_BOUND).min(end));
-        if seen == Liveness::Running {
+        let seen = find_door(url, (probe_start + LIVENESS_PROBE_BOUND).min(end));
+        if seen == DoorFinding::Answered {
             return Ok(());
         }
         let next = (probe_start + REACH_RETRY_PAUSE).min(end);
@@ -3100,14 +3154,15 @@ fn probe_reach(url: &str) -> Result<(), Liveness> {
 }
 
 /// Runs the `--reach-check` `command` once with `sh -c` on this machine, in a process group of
-/// its own, with `MUR_DEPLOY_URL`, `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT` set and stdin empty.
+/// its own, with `MUR_DEPLOY_URL` (`url`), `MUR_DEPLOY_HOST` (`url_host`, the host `url` names) and
+/// `MUR_DEPLOY_PORT` set and stdin empty.
 /// Its stdout is read and dropped, so it never reaches deploy's stdout; the tail of its stderr is
 /// returned with how it ended when it did not exit 0. After [`REACH_CHECK_TIMEOUT`], or on a
 /// caught signal, the whole group is killed with `SIGKILL` and reaped.
 fn run_reach_check(
     command: &str,
     url: &str,
-    host: &str,
+    url_host: &str,
     port: u16,
 ) -> Result<(), (CheckEnd, Vec<String>)> {
     use std::io::Read;
@@ -3117,7 +3172,7 @@ fn run_reach_check(
         .arg("-c")
         .arg(command)
         .env("MUR_DEPLOY_URL", url)
-        .env("MUR_DEPLOY_HOST", host)
+        .env("MUR_DEPLOY_HOST", url_host)
         .env("MUR_DEPLOY_PORT", port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3194,10 +3249,11 @@ fn run_reach_check(
 }
 
 /// `E-DEPLOY-015`'s message: the capsule runs on `host` and answered on `127.0.0.1:<port>` there,
-/// but not at `url`; how that was checked and what was seen, any `warnings` the port step gave,
-/// then the fix.
+/// but not at `url`, whose host is `url_host`; how that was checked and what was seen, any
+/// `warnings` the port step gave, then the fix that fits what was seen.
 fn unreachable_message(
     host: &str,
+    url_host: &str,
     port: u16,
     url: &str,
     unreached: &Unreached<'_>,
@@ -3207,23 +3263,19 @@ fn unreachable_message(
         "the capsule is running on {host} (its door answered on 127.0.0.1:{port} there) but did \
          not answer at {url}"
     );
-    let reached_from = match unreached {
+    if url_host != host {
+        message.push_str(&format!(
+            "\n  --host {host} is an SSH config alias; the URL names its HostName {url_host}"
+        ));
+    }
+    let fix = match unreached {
         Unreached::Probe(seen) => {
-            let seen = match seen {
-                Liveness::Unreachable => {
-                    "no connection: the port is most likely dropped by a cloud firewall or \
-                     security group, or the host's name does not resolve here"
-                }
-                Liveness::NotAnswering | Liveness::Running => {
-                    "the connection was refused or nothing answered: a firewall rejecting it, or \
-                     the port forwarding on the host not in place"
-                }
-            };
+            let (cause, fix) = probe_cause_and_fix(*seen, url_host, port);
             message.push_str(&format!(
-                "\n  checked from this machine within {} s: {seen}",
+                "\n  checked from this machine within {} s: {cause}",
                 REACH_BOUND.as_secs()
             ));
-            "this machine"
+            fix
         }
         Unreached::Command {
             command,
@@ -3252,17 +3304,18 @@ fn unreachable_message(
                     message.push_str(line);
                 }
             }
-            "the network the capsule serves"
+            format!(
+                "open TCP {port} to the network the capsule serves in the cloud firewall or \
+                 security group, and in any firewall on {host} or between, or deploy with \
+                 --port <n> to a port that is open"
+            )
         }
     };
     for warning in warnings {
         message.push_str("\n  ");
         message.push_str(warning);
     }
-    message.push_str(&format!(
-        "\n  fix: open TCP {port} to {reached_from} in the cloud firewall or security group, and in \
-         any firewall on {host} or between, or deploy with --port <n> to a port that is open"
-    ));
+    message.push_str(&format!("\n  fix: {fix}"));
     if matches!(unreached, Unreached::Probe(_)) {
         message.push_str(
             "\n  a capsule meant for a network this machine is not on is checked with \
@@ -3270,6 +3323,55 @@ fn unreachable_message(
         );
     }
     message
+}
+
+/// What `E-DEPLOY-015` says the probe from this machine found, and the fix for it. Only the
+/// [`DoorFinding::Unresolved`] cause says "does not resolve", and only the
+/// [`DoorFinding::Refused`] cause says "refused".
+fn probe_cause_and_fix(seen: DoorFinding, url_host: &str, port: u16) -> (String, String) {
+    match seen {
+        DoorFinding::Unresolved => (
+            format!("{url_host} does not resolve on this machine"),
+            "deploy with --host set to an address or a DNS name that resolves here (for an SSH \
+             config alias, give it a HostName that does)"
+                .to_string(),
+        ),
+        DoorFinding::Refused => (
+            "the connection was refused: a firewall on the host or between rejects it, or the \
+             host's port forwarding is not in place"
+                .to_string(),
+            format!(
+                "allow TCP {port} in any firewall on the host or between, or deploy with \
+                 --port <n> to a port that is open"
+            ),
+        ),
+        DoorFinding::TimedOut => (
+            "timed out with no connection: the port is most likely dropped by a cloud firewall \
+             or security group"
+                .to_string(),
+            format!(
+                "open TCP {port} to this machine in the cloud firewall or security group, or \
+                 deploy with --port <n> to a port that is open"
+            ),
+        ),
+        DoorFinding::NoRoute => (
+            "this machine has no route to the address: a private address, or a network this \
+             machine is not on"
+                .to_string(),
+            "check reachability with --reach-check from a machine on that network, or deploy \
+             with --host set to an address this machine reaches"
+                .to_string(),
+        ),
+        DoorFinding::NoHttpAnswer | DoorFinding::Answered => (
+            "something accepted the connection but sent no HTTP answer: another service on the \
+             port, or a proxy between"
+                .to_string(),
+            format!(
+                "check what answers on {}, or deploy with --port <n> to a free port",
+                door_url(url_host, port).trim_start_matches("http://")
+            ),
+        ),
+    }
 }
 
 /// What a failed deploy takes off the host, the way `mur destroy` does: the capsule's unit and its
@@ -4699,6 +4801,10 @@ pub(crate) fn run_deploy(
     // refused (`E-DEPLOY-016`) with nothing sent. A first contact pins the key in
     // ~/.murmur/known_hosts, which every later `ssh` and `scp` checks strictly.
     activate_step(&ssh_pb, &spinner_style, "SSH  connecting...");
+    // The host the capsule's URL names: the address an SSH config alias points to, which resolves
+    // on any machine. Read locally from `ssh -G`, which connects to nothing; SSH, `scp`, the
+    // record's `ip` and the host marker keep --host as typed.
+    let url_host = resolve_url_host(host, key_ref, ssh_user);
     let expected: Vec<String> = on_host
         .iter()
         .filter_map(|record| record.host_key_fingerprint.clone())
@@ -5673,7 +5779,7 @@ pub(crate) fn run_deploy(
         stop_if_interrupted()?;
         warnings.extend(restart_warnings);
 
-        let public_url = format!("http://{host}:{port}");
+        let public_url = door_url(&url_host, port);
 
         // ── 9.4. The capsule answers at the URL deploy reports ───────────────────
         // Checked from outside the host: the door answered on 127.0.0.1 there, but a cloud
@@ -5686,18 +5792,17 @@ pub(crate) fn run_deploy(
                 None => format!("→ checking {public_url} from this machine..."),
             },
         );
-        let reached = match reach_check {
-            Some(command) => {
-                run_reach_check(command, &public_url, host, port).map_err(|(ended, stderr)| {
-                    Unreached::Command {
+        let reached =
+            match reach_check {
+                Some(command) => run_reach_check(command, &public_url, &url_host, port).map_err(
+                    |(ended, stderr)| Unreached::Command {
                         command,
                         ended,
                         stderr,
-                    }
-                })
-            }
-            None => probe_reach(&public_url).map_err(Unreached::Probe),
-        };
+                    },
+                ),
+                None => probe_reach(&public_url).map_err(Unreached::Probe),
+            };
         stop_if_interrupted()?;
         if let Err(unreached) = reached {
             abandon_step(
@@ -5710,7 +5815,7 @@ pub(crate) fn run_deploy(
             );
             return Err(CliError::new(
                 E_DEPLOY_015,
-                unreachable_message(host, port, &public_url, &unreached, &warnings),
+                unreachable_message(host, &url_host, port, &public_url, &unreached, &warnings),
             ));
         }
 
@@ -8421,6 +8526,32 @@ mod tests {
              artifact: local/drv\n{extra}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn the_url_names_the_address_ssh_config_gives_the_host() {
+        // As OpenSSH's `ssh -G ubuntu@murtest` prints it for `Host murtest` / `HostName …`.
+        let alias = "user ubuntu\nhostname 98.93.229.50\nport 22\naddressfamily any\n\
+                     batchmode yes\nconnecttimeout 10\nidentityfile ~/.ssh/id_ed25519\n";
+        for (host, printed, url_host) in [
+            ("murtest", alias, "98.93.229.50"),
+            ("203.0.113.10", "hostname 203.0.113.10\n", "203.0.113.10"),
+            (
+                "EC2-1-2-3-4.compute-1.amazonaws.com",
+                "user root\nhostname ec2-1-2-3-4.compute-1.amazonaws.com\nport 22\n",
+                "EC2-1-2-3-4.compute-1.amazonaws.com",
+            ),
+            ("murtest", "user root\nport 22\n", "murtest"),
+            ("murtest", "", "murtest"),
+        ] {
+            assert_eq!(
+                choose_url_host(host, ssh_config_hostname(printed)),
+                url_host,
+                "--host {host}"
+            );
+        }
+        assert_eq!(door_url("2001:db8::7", 8080), "http://[2001:db8::7]:8080");
+        assert_eq!(door_url("98.93.229.50", 8080), "http://98.93.229.50:8080");
     }
 
     #[test]
