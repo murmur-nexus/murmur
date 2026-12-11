@@ -274,11 +274,19 @@ deploy in one go. The VM itself says which deployments it holds, so the refusal 
 `--host` names it (its IP address, a DNS name or an SSH config alias), from whatever machine the
 first deploy came, and also for a stopped capsule or a deploy that did not finish.
 
+The first deploy to a VM pins its SSH host key in `~/.murmur/known_hosts` and prints one line
+saying so. A VM deleted and created again at the same address has a new key, so the next
+`mur deploy run --replace` or `mur destroy` to it stops with `E-DEPLOY-016` before logging in. On
+the new VM, from your provider's console, run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`;
+when it prints the `presented:` fingerprint of the error, run the command the error gives, which
+adds `--accept-host-key SHA256:<fingerprint>`. See
+[The host's SSH key](../reference/cli.md#deploy-host-key).
+
 ### What `mur deploy run` does
 
 1. Checks the manifest, its artifacts and files, and every `--env` entry on this machine, before
    connecting
-2. Logs in, and checks that the login is `root` or has passwordless `sudo`, that the VM runs
+2. Checks the VM's SSH host key against the one pinned for it, then logs in, and checks that the login is `root` or has passwordless `sudo`, that the VM runs
    systemd, and that it holds no deployment (with `--replace`, tears that one down)
 3. Uploads `mur`, the manifest, the files it names and the artifacts to a temporary directory in the
    login's home, then installs them as root: `mur` at `/usr/local/bin/mur`, the capsule's files and
@@ -700,6 +708,7 @@ starts.
 | Token | Read on the VM with the `door:` line's `ssh … /usr/local/bin/mur token` command; the same after every restart and reboot; sent as `Authorization: Bearer <token>`; no token, `401` |
 | Agent card | `/.well-known/agent-card.json` answers without a token and advertises the bearer scheme |
 | Failed deploy | A deploy that fails, or is stopped with Ctrl-C, removes its files and `.env` from the VM and records nothing; see [A failed or interrupted deploy](../reference/cli.md#deploy-failure) |
+| SSH host key | Pinned in `~/.murmur/known_hosts` on first contact; a changed key is refused with `E-DEPLOY-016` until `--accept-host-key SHA256:<fingerprint>`, checked on the VM itself |
 | One host, one deployment | A second deploy to a VM is refused with `E-DEPLOY-012`, by whatever name `--host` reaches it; `--replace` tears the first down |
 | List | `mur deploy ls` asks each door now: `running`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
 | Tear down | `mur destroy <id>` stops the service and removes its unit file, copies the session records to `~/.murmur/records/deployments/<id>/`, removes the port forward, the `ufw` rule, `/root/mur-<id>/`, `/root/mur-<id>-state/` and the records, and, as the last deployment on the VM, `/usr/local/bin/mur` and `/root/.murmur/`; then the record. A failed step keeps the record (`E-DEPLOY-013`) |

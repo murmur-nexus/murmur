@@ -28,7 +28,10 @@ use common::{
         read_deployments, record, seed_deployment_dirs, write_records,
     },
     free_port,
-    loopback_target::{skip_without_user_manager, LoopbackTarget},
+    loopback_target::{
+        pinned_keys, skip_without_user_manager, LoopbackTarget, HOST_KEY_A, HOST_KEY_A_FP,
+        HOST_KEY_B, HOST_KEY_B_FP, HOST_KEY_C_FP,
+    },
 };
 use tempfile::TempDir;
 
@@ -649,6 +652,7 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
         "tar fails",
         "ssh refused on the copy",
         "realpath fails",
+        "host key changed",
     ] {
         let home = TempDir::new().unwrap();
         enable_deploy_beta(home.path());
@@ -701,8 +705,29 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
             "tar fails" => target.fail_on_target("tar", SENTINEL),
             "ssh refused on the copy" => target.refuse_ssh_for("exec tar -cf -"),
             "realpath fails" => target.fail_on_target("realpath", SENTINEL),
+            // Key A pinned here and in the record; the host was rebuilt with key B.
+            "host key changed" => {
+                fs::write(
+                    home.path().join(".murmur/known_hosts"),
+                    format!("127.0.0.1 {HOST_KEY_A}\n"),
+                )
+                .unwrap();
+                let mut pinned = read_deployments(home.path());
+                pinned[0]["host_key_fingerprint"] = HOST_KEY_A_FP.into();
+                write_records(home.path(), &pinned);
+                target.set_host_key(HOST_KEY_B);
+            }
             other => unreachable!("{other}"),
         }
+        let local_files = || {
+            [
+                deployments_json_path(home.path()),
+                home.path().join(".murmur/known_hosts"),
+            ]
+            .map(|file| fs::read(file).unwrap_or_default())
+        };
+        let local_before = local_files();
+        let host_before = target.host_state();
 
         let out = mur(home.path(), &target, &args);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -861,6 +886,36 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
                 assert!(leftovers.ledger_entry.exists(), "{row}");
                 kept();
             }
+            // Refused before any login: nothing reaches the host and no local file changes.
+            // `--forget` then removes the record, still sending nothing, and leaves the pin.
+            "host key changed" => {
+                assert!(!out.status.success(), "{row}");
+                assert!(stderr.contains("E-DEPLOY-016"), "{row}: {stderr}");
+                let accept = format!(
+                    "mur destroy {} --accept-host-key {HOST_KEY_B_FP}",
+                    seeded.id
+                );
+                for text in [HOST_KEY_A_FP, HOST_KEY_B_FP, accept.as_str()] {
+                    assert!(stderr.contains(text), "{row}: {text} missing: {stderr}");
+                }
+                assert_eq!(target.commands().len(), commands_before, "{row}: ssh sent");
+                assert!(local_files() == local_before, "{row}: a local file changed");
+                assert_eq!(target.host_state(), host_before, "{row}");
+                assert!(target.unit_active(&seeded.unit), "{row}");
+                kept();
+
+                let forgot = mur(home.path(), &target, &["destroy", &seeded.id, "--forget"]);
+                assert!(
+                    forgot.status.success(),
+                    "{row}: --forget: {}",
+                    String::from_utf8_lossy(&forgot.stderr)
+                );
+                assert!(read_deployments(home.path()).is_empty(), "{row}");
+                assert_eq!(target.commands().len(), commands_before, "{row}: ssh sent");
+                assert_eq!(target.host_state(), host_before, "{row}");
+                assert!(seeded.dir.join(".env").exists(), "{row}");
+                assert_eq!(local_files()[1], local_before[1], "{row}: the pin changed");
+            }
             other => unreachable!("{other}"),
         }
     }
@@ -898,6 +953,11 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         .root()
         .join(format!("mur-{}", &a_id[a_id.len() - 6..]));
     let a_port: u16 = a.url.rsplit(':').next().unwrap().parse().unwrap();
+    // The first contact pinned the host's key, and the record keeps its fingerprint.
+    let known_hosts = home.join(".murmur/known_hosts");
+    assert_eq!(records[0]["host_key_fingerprint"], HOST_KEY_A_FP);
+    assert_eq!(pinned_keys(&known_hosts, "127.0.0.1"), [HOST_KEY_A]);
+    assert!(a.stderr.contains(HOST_KEY_A_FP), "{}", a.stderr);
 
     // ── A's capsule is stopped: ls says so ────────────────────────────────────
     // Stopped through the manager, which no restart follows; a killed capsule would come back.
@@ -954,11 +1014,71 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     };
     let a_running = running_of(&a_group);
 
-    // ── --replace tears A down first ──────────────────────────────────────────
+    // ── the host now presents another key: refused before anything is sent ───
+    // Without --accept-host-key, and with one the host does not present, nothing reaches the
+    // host and no local file changes.
+    target.set_host_key(HOST_KEY_B);
+    let files = || {
+        [
+            target.path().join("commands.log"),
+            target.path().join("scp.log"),
+            home.join(".murmur/deployments.json"),
+            known_hosts.clone(),
+        ]
+        .map(|file| fs::read(file).unwrap_or_default())
+    };
+    let before = files();
+    for (row, extra, named) in [
+        (
+            "no --accept-host-key",
+            None,
+            [
+                HOST_KEY_A_FP,
+                HOST_KEY_B_FP,
+                format!("--accept-host-key {HOST_KEY_B_FP}").as_str(),
+            ],
+        ),
+        (
+            "another key accepted",
+            Some(HOST_KEY_C_FP),
+            [HOST_KEY_B_FP, HOST_KEY_C_FP, HOST_KEY_C_FP],
+        ),
+    ] {
+        let mut args = vec!["--replace", "--no-precompile"];
+        args.extend(
+            extra
+                .map(|fp| ["--accept-host-key", fp])
+                .into_iter()
+                .flatten(),
+        );
+        let refused = deployer
+            .deploy_command(&target.path_env(), &real_mur(), &args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{row}: {stderr}");
+        assert!(stderr.contains("E-DEPLOY-016"), "{row}: {stderr}");
+        for text in named {
+            assert!(stderr.contains(text), "{row}: {text} missing: {stderr}");
+        }
+        assert!(files() == before, "{row}: a file changed");
+        assert!(a_dir.is_dir(), "{row}: A's directory is gone");
+        assert!(
+            target.unit_file(&a_unit).exists(),
+            "{row}: A's unit file is gone"
+        );
+    }
+
+    // ── --replace, accepting the host's new key, tears A down first ──────────
     let b = deployer.deploy(
         &target,
         &real_mur(),
-        &["--replace", "--no-precompile"],
+        &[
+            "--replace",
+            "--no-precompile",
+            "--accept-host-key",
+            HOST_KEY_B_FP,
+        ],
         None,
     );
     let first = b.stdout.lines().next().unwrap_or_default();
@@ -971,6 +1091,8 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     assert_eq!(records.len(), 1, "{records:?}");
     let b_id = records[0]["deployment_id"].as_str().unwrap().to_string();
     assert_ne!(b_id, a_id);
+    assert_eq!(records[0]["host_key_fingerprint"], HOST_KEY_B_FP);
+    assert_eq!(pinned_keys(&known_hosts, "127.0.0.1"), [HOST_KEY_B]);
     let b_port: u16 = b.url.rsplit(':').next().unwrap().parse().unwrap();
     assert_eq!(
         target.iptables_rules(),

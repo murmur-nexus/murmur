@@ -207,7 +207,7 @@ inherits = "ci"
 # root. A host prepared like CI's detects KernelSealed, so there they print a host-skip line and
 # prove nothing. class-isolation excludes them by name; keep the two lists equal.
 default-filter = """
-(binary_id(murmur-cli::cli_a_l) & test(/^(browser_in_capsule|doctor_programs)::/))
+(binary_id(murmur-cli::cli_a_l) & test(/^(browser_in_capsule|deploy_host_key|doctor_programs)::/))
 | (binary_id(murmur-cli::cli_m_z) & test(/^unconfined::/))
 | (binary_id(capsule-runtime)
     & (

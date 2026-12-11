@@ -65,6 +65,8 @@ mod credential_masking_doc;
 mod delegated_parent;
 #[path = "../deploy_cmd.rs"]
 mod deploy_cmd;
+#[path = "../deploy_host_key.rs"]
+mod deploy_host_key;
 #[path = "../deploy_login.rs"]
 mod deploy_login;
 #[path = "../deploy_output.rs"]

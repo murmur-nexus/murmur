@@ -4,7 +4,8 @@
 //! `T/tmp`. Deploy reaches it through `ssh` and `scp` shims that [`LoopbackTarget::path_env`]
 //! puts first on the deploying process's `PATH`:
 //!
-//! - `ssh` drops every option, keeps the login of the `user@host` word, appends the command it was
+//! - `ssh` drops every option but those the host-key check below reads, keeps the login and the
+//!   host of the `user@host` word, appends the command it was
 //!   given to `T/commands.log` as one NUL-terminated record, rewrites `/root/`, `/usr/local/bin`
 //!   and `/tmp/` into `T` and `/etc/systemd/system/` into the user manager's [`unit_dir`] in one
 //!   pass (a path already under `T`, such as one the target printed, is left alone), turns a unit
@@ -26,8 +27,29 @@
 //!   inactive` after [`LoopbackTarget::set_ufw_inactive`]. [`LoopbackTarget::fail_verb_on_target`]
 //!   makes one verb of either fail. Nothing else of the deploying process's environment reaches
 //!   the target. [`LoopbackTarget::host_state`] lists what a deployment can leave on the target.
+//! - Both shims check the target's SSH host key first, as OpenSSH 9.6 does, before anything is
+//!   logged or run: a refused connection leaves `T/commands.log` and `T/scp.log` untouched. The
+//!   target presents [`HOST_KEY_A`] until [`LoopbackTarget::set_host_key`] gives it another key,
+//!   as a VM rebuilt at the same address. The shims read `-o StrictHostKeyChecking=`,
+//!   `UserKnownHostsFile=` (a whitespace-separated list), `GlobalKnownHostsFile=`, `LogLevel=` and
+//!   `PubkeyAuthentication=`, the first value of each winning. When `StrictHostKeyChecking` is
+//!   not `yes` or `accept-new`, `UserKnownHostsFile` is missing, or a listed file is `/dev/null`,
+//!   they print `loopback ssh: host key checking disabled: <option>` and exit 97. At `LogLevel=
+//!   DEBUG1` they print `debug1: Server host key: ssh-ed25519 <fingerprint>`. The host of the
+//!   `user@host` word is looked up in the listed files (lines whose first field, an `@marker`
+//!   aside, lists it among its comma-separated names): a line with the target's key trusts it;
+//!   lines for the host with none of them print OpenSSH's changed-key block, naming the first
+//!   such line as `Offending ED25519 key in <file>:<n>`, and `Host key verification failed.`,
+//!   exiting 255; no line under `accept-new` appends `<host> <key>` to the first listed file
+//!   (printing `Warning: Permanently added …` above `LogLevel=ERROR`); no line under `yes` prints
+//!   `No ED25519 host key is known for <host> …` and `Host key verification failed.`, exiting 255.
+//!   With `PubkeyAuthentication=no` the `ssh` shim then prints `<login>@<host>: Permission denied
+//!   (publickey).` and exits 255 without logging or running anything, as deploy's host-key probe
+//!   expects. [`LoopbackTarget::ssh`] and [`LoopbackTarget::ssh_as`] trust whatever key the target
+//!   presents.
 //! - [`LoopbackTarget::refuse_ssh`] makes the `ssh` shim exit 255 with `ssh: connect to host
-//!   127.0.0.1 port 22: Connection refused`, logging and running nothing.
+//!   127.0.0.1 port 22: Connection refused`, before its host-key check, logging and running
+//!   nothing.
 //!   [`LoopbackTarget::refuse_ssh_for`] does the same for each command holding a given text, after
 //!   logging it.
 //! - `id -u` answers `0` for the `root` login, which the test process is not; anything else goes
@@ -89,21 +111,119 @@ else
 fi
 "#;
 
+/// The `-o` options both shims read, each set once (the first value wins, as in `ssh`), as shell
+/// variables: `strict`, `known` (with `known_set`), `global` (with `global_set`), `loglevel` and
+/// `pubkey`.
+const READ_OPTIONS: &str = r#"strict=; known=; known_set=; global=; global_set=; loglevel=; pubkey=
+read_option() {
+  case "$1" in
+    StrictHostKeyChecking=*) [ -n "$strict" ] || strict=${1#*=} ;;
+    UserKnownHostsFile=*) [ -n "$known_set" ] || { known=${1#*=}; known_set=1; } ;;
+    GlobalKnownHostsFile=*) [ -n "$global_set" ] || { global=${1#*=}; global_set=1; } ;;
+    LogLevel=*) [ -n "$loglevel" ] || loglevel=${1#*=} ;;
+    PubkeyAuthentication=*) [ -n "$pubkey" ] || pubkey=${1#*=} ;;
+  esac
+}"#;
+
+/// The host-key check both shims run before anything else reaches the target, as OpenSSH 9.6
+/// does. Arguments: `strict`, `known_set`, `known`, `global_set`, `global`, `loglevel` and the
+/// host of the `user@host` word. Exits 0 for a trusted key (after writing a new one under
+/// `accept-new`), 255 for a refused one, 97 when the options turn the check off.
+const HOST_KEY_CHECK: &str = r#"#!/bin/sh
+T=@T@
+strict=$1 known_set=$2 known=$3 global_set=$4 global=$5 loglevel=$6 host=$7
+disabled() {
+  echo "loopback ssh: host key checking disabled: $1" >&2
+  exit 97
+}
+case "$strict" in
+  yes|accept-new) ;;
+  *) disabled "StrictHostKeyChecking=${strict:-(unset)}" ;;
+esac
+[ -n "$known_set" ] || disabled "UserKnownHostsFile=(unset)"
+set -f
+for file in $known $global; do
+  [ "$file" = /dev/null ] && disabled "a known-hosts file is /dev/null"
+done
+key=$(cat "$T/host_key")
+fp=$(cat "$T/host_key.fp")
+type=${key%% *}
+blob=${key#* }
+blob=${blob%% *}
+case "$loglevel" in DEBUG*) echo "debug1: Server host key: $type $fp" >&2 ;; esac
+offending=
+for file in $known $global; do
+  [ -f "$file" ] || continue
+  n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    set -- $line
+    case "$1" in @*) shift ;; esac
+    [ $# -ge 3 ] || continue
+    case ",$1," in *",$host,"*) ;; *) continue ;; esac
+    if [ "$2" = "$type" ] && [ "$3" = "$blob" ]; then exit 0; fi
+    [ -n "$offending" ] || offending="$file:$n"
+  done < "$file"
+done
+set -- $known
+first=$1
+if [ -n "$offending" ]; then
+  cat >&2 <<CHANGED
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+It is also possible that a host key has just been changed.
+The fingerprint for the ED25519 key sent by the remote host is
+$fp.
+Please contact your system administrator.
+Add correct host key in $first to get rid of this message.
+Offending ED25519 key in $offending
+  remove with:
+  ssh-keygen -f '${offending%:*}' -R '$host'
+Host key for $host has changed and you have requested strict checking.
+Host key verification failed.
+CHANGED
+  exit 255
+fi
+if [ "$strict" = accept-new ]; then
+  printf '%s %s %s\n' "$host" "$type" "$blob" >> "$first"
+  case "$loglevel" in
+    QUIET|FATAL|ERROR) ;;
+    *) echo "Warning: Permanently added '$host' (ED25519) to the list of known hosts." >&2 ;;
+  esac
+  exit 0
+fi
+echo "No ED25519 host key is known for $host and you have requested strict checking." >&2
+echo "Host key verification failed." >&2
+exit 255
+"#;
+
 const SSH: &str = r#"#!/bin/sh
 T=@T@
 if [ -f "$T/ssh-refuses" ]; then
   echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2
   exit 255
 fi
+@READ_OPTIONS@
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o|-i|-p|-l|-F) shift 2 ;;
+    -o) read_option "$2"; shift 2 ;;
+    -i|-p|-l|-F) shift 2 ;;
     -*) shift ;;
     *) break ;;
   esac
 done
 login="${1%@*}"
+host="${1##*@}"
 shift
+"$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" "$host" \
+  || exit $?
+if [ "$pubkey" = no ]; then
+  echo "$login@$host: Permission denied (publickey)." >&2
+  exit 255
+fi
 cmd="$*"
 printf '%s\0' "$cmd" >> "$T/commands.log"
 if [ -f "$T/ssh-refuses-for" ]; then
@@ -151,9 +271,11 @@ esac
 const SCP: &str = r#"#!/bin/sh
 T=@T@
 recursive=
+@READ_OPTIONS@
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o|-i|-P|-F) shift 2 ;;
+    -o) read_option "$2"; shift 2 ;;
+    -i|-P|-F) shift 2 ;;
     -r) recursive=-r; shift ;;
     -*) shift ;;
     *) break ;;
@@ -161,6 +283,10 @@ while [ $# -gt 0 ]; do
 done
 source="$1"
 remote="${2#*:}"
+host="${2%%:*}"
+host="${host##*@}"
+"$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" "$host" \
+  || exit $?
 echo "scp${recursive:+ -r} $remote" >> "$T/scp.log"
 case "$remote" in
   "$T"/*) local="$remote" ;;
@@ -367,6 +493,26 @@ pub fn skip_without_user_manager(test_name: &str) -> bool {
     !reachable
 }
 
+/// The keys (`<type> <base64 blob>`) the known-hosts file `known_hosts` holds for `name`: each line
+/// whose first field, an `@marker` aside, lists `name` among its comma-separated names, in order.
+pub fn pinned_keys(known_hosts: &Path, name: &str) -> Vec<String> {
+    fs::read_to_string(known_hosts)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut names = fields.next()?;
+            if names.starts_with('@') {
+                names = fields.next()?;
+            }
+            names
+                .split(',')
+                .any(|n| n == name)
+                .then(|| fields.take(2).collect::<Vec<_>>().join(" "))
+        })
+        .collect()
+}
+
 /// Nanoseconds since the epoch on the clock the shims stamp with.
 pub fn now_ns() -> u128 {
     SystemTime::now()
@@ -374,6 +520,18 @@ pub fn now_ns() -> u128 {
         .unwrap()
         .as_nanos()
 }
+
+/// The SSH host key a [`LoopbackTarget`] presents until [`LoopbackTarget::set_host_key`], and two
+/// others, with their fingerprints as `ssh-keygen -lf` printed them.
+pub const HOST_KEY_A: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDPffA0QjabJt3n6WVyRDur5dxRrwnMSPYnMy7jKaRhS";
+pub const HOST_KEY_A_FP: &str = "SHA256:kzr/y9EcuycCNU29fZzIaBMOyFCYpURfcG/V8p92o8k";
+pub const HOST_KEY_B: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINzS1WC9gXDiIEdJ6qt2joi3DCWdm91WiQ2S1fiIhyyF";
+pub const HOST_KEY_B_FP: &str = "SHA256:TN555rQ53BTzdLQziEYXbxwz3tKuKPjYOJ1gIgqZ8ao";
+pub const HOST_KEY_C: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICAX/G/vn2o3+IGNqWSOwQ4tmYQJ3m1pBzggbxczpXnQ";
+pub const HOST_KEY_C_FP: &str = "SHA256:EotzW75sB9xR5yGr/bFQHpAmq1lKxbjkC1MwV3qjrR4";
 
 pub struct LoopbackTarget {
     dir: TempDir,
@@ -454,6 +612,7 @@ impl LoopbackTarget {
         write_executable(
             &t.join("shim/ssh"),
             &SSH.replace("@T@", &quoted)
+                .replace("@READ_OPTIONS@", READ_OPTIONS)
                 .replace("@UNITS@", units.to_str().unwrap())
                 .replace("@TARGET_PATH@", &target_path),
         );
@@ -471,7 +630,15 @@ impl LoopbackTarget {
             }
             Sudo::Absent => {}
         }
-        write_executable(&t.join("shim/scp"), &SCP.replace("@T@", &quoted));
+        write_executable(
+            &t.join("shim/scp"),
+            &SCP.replace("@T@", &quoted)
+                .replace("@READ_OPTIONS@", READ_OPTIONS),
+        );
+        write_executable(
+            &t.join("host-key-check"),
+            &HOST_KEY_CHECK.replace("@T@", &quoted),
+        );
         write_executable(&t.join("list-compiled"), LIST_COMPILED);
         write_executable(&t.join("noop-bin/sysctl"), &SYSCTL.replace("@T@", &quoted));
         write_executable(
@@ -479,7 +646,30 @@ impl LoopbackTarget {
             &IPTABLES.replace("@T@", &quoted),
         );
         write_executable(&t.join("noop-bin/ufw"), &UFW.replace("@T@", &quoted));
-        Self { dir }
+        let target = Self { dir };
+        target.set_host_key(HOST_KEY_A);
+        target
+    }
+
+    /// Makes the target present `key_line` (`<type> <base64 blob>`) as its SSH host key from now
+    /// on, as a VM rebuilt at the same address does.
+    pub fn set_host_key(&self, key_line: &str) {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let blob = key_line.split_whitespace().nth(1).expect("a key line");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(blob)
+            .expect("a base64 key blob");
+        let fingerprint = format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(bytes))
+        );
+        fs::write(
+            self.path().join("host_key"),
+            format!("{}\n", key_line.trim()),
+        )
+        .unwrap();
+        fs::write(self.path().join("host_key.fp"), format!("{fingerprint}\n")).unwrap();
     }
 
     /// Makes `verb` of the target's `program` (`iptables` `-A`/`-C`/`-D`, `ufw` `allow`/`delete`)
@@ -786,9 +976,21 @@ impl LoopbackTarget {
     }
 
     /// Runs `command` through the `ssh` shim with the login word `login` (`user@host`).
+    /// The shim checks the host key against a known-hosts file of the test's own, made afresh for
+    /// each run, so it trusts whatever key the target presents.
     pub fn ssh_as(&self, login: &str, command: &str) -> std::process::Output {
+        let known = self.path().join("test-known-hosts");
+        let _ = fs::remove_file(&known);
         std::process::Command::new(self.path().join("shim/ssh"))
-            .args(["-o", "LogLevel=ERROR", login, command])
+            .args([
+                "-o",
+                "LogLevel=ERROR",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+            ])
+            .arg(format!("UserKnownHostsFile={}", known.display()))
+            .args([login, command])
             .output()
             .unwrap()
     }

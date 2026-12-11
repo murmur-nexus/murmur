@@ -3386,7 +3386,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
                [--manifest <path>] [--workdir <path>] [--mur-binary <path>]
                [--roost-binary <path>] [--env KEY=VALUE] [--env-file <path>] [--deploy-platform <platform>]
                [--no-precompile] [--port <n>] [--json] [--replace] [--allow-exit]
-               [--reach-check <command>]
+               [--reach-check <command>] [--accept-host-key <SHA256:fingerprint>]
 ```
 
 | Flag | Default | Description |
@@ -3407,6 +3407,7 @@ mur deploy run --host <ip> [--ssh-user <user>] [--ssh-key <path>]
 | `--replace` | off | Tear down every deployment the host holds, and every one `~/.murmur/deployments.json` holds for `--host`, whatever `--host` either deploy used, as [`mur destroy`](#mur-destroy) does (records copied to this machine first), logging in with this deploy's `--ssh-user` and `--ssh-key`, but keep `/usr/local/bin/mur`, `/root/.murmur/` and `route_localnet` for the deploy that follows. This machine's record of each is removed, under whatever host name it was made. Without it, a deploy to a host that holds a deployment is refused with `E-DEPLOY-012` (step 1 or step 5) |
 | `--allow-exit` | off | The capsule is meant to end on its own: skip the [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) lifecycle warning |
 | `--reach-check` | — | A command run once with `sh -c` on this machine in place of deploy's own probe of the URL from here, for a capsule served on a network this machine is not on. It gets `MUR_DEPLOY_URL` (`http://<host>:<port>`), `MUR_DEPLOY_HOST` and `MUR_DEPLOY_PORT`. Exit `0` means the capsule is reachable; any other exit, or none within 60 s, fails the deploy with `E-DEPLOY-015`. It gets no input, so it cannot prompt. Its stdout is discarded; its last 20 stderr lines are quoted in the error. Must not be empty |
+| `--accept-host-key` | — | Trust the SSH host key the host presents in place of the one pinned for it, when its fingerprint is this one: `SHA256:` followed by 43 characters, as `ssh-keygen -lf` prints it. A host that presents another key is refused with `E-DEPLOY-016`. See [The host's SSH key](#deploy-host-key) |
 
 **Output.** On success, standard output says where the capsule is, in one of three forms. On
 failure it carries nothing; the `error[…]` line goes to stderr. Warnings, `W-SEC-032` among them,
@@ -3468,7 +3469,7 @@ for people.
 
 1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. This match is on the literal `--host` string and is a first check only: step 5 asks the host itself, whatever name reaches it. Then check the manifest's [`lifecycle`](manifest.md#idle-timeout): when it ends the capsule on its own — every combination but `task_acceptance: queue` with `after_task: sleep` — print [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) on stderr, unless `--allow-exit` is given; the deploy continues
 2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. For a capsule that declares `capabilities.spawn.allow`, also resolve what [A capsule that spawns](#deploy-spawn) adds, from the global store, and the `mur-roost` binary; a missing piece is refused before anything is sent
-3. Wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
+3. Check the host's SSH key before any login, as [The host's SSH key](#deploy-host-key) describes: a host that presents a key other than the one this machine trusts for it is refused with `E-DEPLOY-016`, and nothing is sent to it. Then wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
 5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemctl` is on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded. Then list, with one read-only command as root, the deployments the VM holds, whatever `--host` and whatever machine deployed them:
 
@@ -3722,6 +3723,47 @@ mur deploy run \
 | [`W-DEPLOY-004`](diagnostics.md#w-deploy-004) | `ufw status` or `ufw allow <port>/tcp` failed on the VM |
 | [`W-DEPLOY-005`](diagnostics.md#w-deploy-005) | The VM's `mur run` takes no `--port` (for a port the OS assigns) or no `--door-key-file` (for an authenticated capsule), so a restart may move the port or change the door tokens |
 
+### The host's SSH key { #deploy-host-key }
+
+`mur deploy run` and `mur destroy` check the host's SSH key before they log in, and every `ssh`
+and `scp` they run refuses a host whose key does not match. They read three known-hosts files:
+
+| File | Read | Written |
+|---|---|---|
+| `~/.murmur/known_hosts` | Yes | By `mur` only: the key of a host on first contact, or an accepted key. OpenSSH format, unhashed, mode `0600` |
+| `~/.ssh/known_hosts` | Yes | Never |
+| `~/.ssh/known_hosts2` | Yes | Never |
+
+`ssh` applies your ssh config to `--host`, so an alias with its own `HostName`, `Port`, `User` or
+`IdentityFile` works, and it chooses the name the key is pinned under (`host`, or `[host]:port` for
+a port other than 22).
+
+| The host presents | Outcome |
+|---|---|
+| A key one of the files holds for it | The deploy or destroy goes on |
+| A key none of the files names it with (first contact) | The key is pinned in `~/.murmur/known_hosts`, and one stderr line names the host, the fingerprint and the file. The deploy or destroy goes on |
+| Another key than the one a file holds for it, or than the deployment record's `host_key_fingerprint` | `E-DEPLOY-016`; nothing is sent to the host and no local file changes |
+
+The `E-DEPLOY-016` message names the trusted fingerprint and where it is pinned (a file and line,
+or a deployment record), the fingerprint the host presented, and the command that accepts it. A
+changed key means someone may be intercepting the connection, or the host was rebuilt at the same
+address. To accept a rebuilt host's key:
+
+1. On the host itself, for example from the cloud provider's console, print its key's fingerprint:
+   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
+2. When it matches the presented fingerprint, run the command the message gives:
+   `mur deploy run --host <host> … --accept-host-key SHA256:<fingerprint>` or
+   `mur destroy <deployment ID> --accept-host-key SHA256:<fingerprint>`.
+
+Accepting replaces every line for the host's name in `~/.murmur/known_hosts` with the new key,
+prints one stderr line with the new fingerprint and the old one, and records the new fingerprint.
+A fingerprint the host does not present is refused with `E-DEPLOY-016`, changing nothing. When
+the old key is pinned in `~/.ssh/known_hosts`, your own `ssh` keeps refusing the host until
+`ssh-keygen -R <name> -f ~/.ssh/known_hosts` removes it; the message gives that command.
+
+`mur destroy --forget` of a deployment whose host presents another key removes the record and
+sends nothing to the host.
+
 ### Getting the `mur` binary { #deploy-mur-binary }
 
 Without `--mur-binary` and without a cached copy, `E-DEPLOY-006` says which of these happened. A capsule that spawns also needs `mur-roost`, from `--roost-binary`, else beside `--mur-binary`, else as the release asset `mur-roost-{version}-{platform}` of the same release, cached at `~/.murmur/bin/mur-roost-{version}-{platform}`. Getting it fails with `E-DEPLOY-006` for the same causes, and when `--mur-binary` is given with no `mur-roost` beside it; each fix then names `--roost-binary` in place of `--mur-binary`. `cargo build -p mur-roost` puts a dev build beside a dev `mur`.
@@ -3785,6 +3827,7 @@ Take a deployment down on its host, then remove its record from `~/.murmur/deplo
 
 ```bash
 mur destroy <deployment_id> [--ssh-user <user>] [--ssh-key <path>] [--forget] [--discard-records]
+            [--accept-host-key <SHA256:fingerprint>]
 ```
 
 | Argument or flag | Default | Description |
@@ -3794,9 +3837,12 @@ mur destroy <deployment_id> [--ssh-user <user>] [--ssh-key <path>] [--forget] [-
 | `--ssh-key` | the record's `ssh_key`, else the SSH agent and default keys | Path to the SSH private key |
 | `--forget` | off | Remove the record and the local key and staging directories even when something on the host could not be changed, or the VM was not terminated |
 | `--discard-records` | off | Remove the deployment's session records from the host without copying them to this machine |
+| `--accept-host-key` | — | Trust the SSH host key the host presents in place of the one pinned for it, when its fingerprint is this one, and record it. See [The host's SSH key](#deploy-host-key) |
 
 **A manual deployment** (every one `mur deploy run` records) is taken down in three SSH commands,
-as root: stop, copy, remove. Nothing is deleted before the copy has landed.
+as root: stop, copy, remove. Nothing is deleted before the copy has landed. Before them, destroy
+checks the host's SSH key as [The host's SSH key](#deploy-host-key) describes; a record without a
+`host_key_fingerprint` gets the one the host presents.
 
 | Step | Command | On the host |
 |---|---|---|
@@ -3862,6 +3908,7 @@ removed record dep_01954a3b5c7d8e9f0a1b2c3d4e5f6a7b
 |---|---|
 | `E-IO-003` | No record matches the ID, or a prefix matches more than one |
 | `E-DEPLOY-013` | A step could not change its thing on the host, the host could not be reached, the deployment's records could not be copied to this machine, or the deployment's provider has no client in this build; the record was kept |
+| `E-DEPLOY-016` | The host presented another SSH host key than the one pinned for it; nothing was sent and the record was kept |
 
 ### The host ledger { #deploy-host-ledger }
 
@@ -3907,7 +3954,8 @@ A JSON array that tracks all active deployments. Written on `mur deploy run`; en
   "started_at":     "2026-06-03T12:00:00+00:00",
   "status":         "running",
   "ssh_user":       "root",
-  "ssh_key":        "/Users/you/.ssh/id_ed25519"
+  "ssh_key":        "/Users/you/.ssh/id_ed25519",
+  "host_key_fingerprint": "SHA256:kzr/y9EcuycCNU29fZzIaBMOyFCYpURfcG/V8p92o8k"
 }
 ```
 
@@ -3925,6 +3973,7 @@ A JSON array that tracks all active deployments. Written on `mur deploy run`; en
 | `status` | Always `"running"`, the status at deploy time; [`mur deploy ls`](#mur-deploy-ls) probes the current one, and never updates this |
 | `ssh_user` | The SSH login user the deploy used; `mur destroy` logs in as it. A record without it reads as `root` |
 | `ssh_key` | The absolute path of the `--ssh-key` the deploy used; `null` (or absent) when it used the SSH agent or default keys |
+| `host_key_fingerprint` | The fingerprint of the SSH host key the host presented at the deploy, or at a `mur destroy` that pinned or accepted it. Absent on a record without one; the next contact pins it. A host that presents another key is refused with `E-DEPLOY-016` (see [The host's SSH key](#deploy-host-key)) |
 
 ---
 

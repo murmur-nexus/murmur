@@ -30,6 +30,11 @@ pub(crate) struct DeploymentRecord {
     /// agent or the default keys. `mur destroy` logs in with it unless given `--ssh-key`.
     #[serde(default)]
     pub ssh_key: Option<String>,
+    /// The fingerprint (`SHA256:…`) of the SSH host key the host presented when this machine last
+    /// checked it: at the deploy, or at a `mur destroy` that pinned or accepted it. `None` for a
+    /// record written before deploy checked host keys; the next contact pins it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key_fingerprint: Option<String>,
 }
 
 fn default_ssh_user() -> String {
@@ -211,6 +216,7 @@ mod tests {
             status: "running".to_string(),
             ssh_user: "root".to_string(),
             ssh_key: None,
+            host_key_fingerprint: None,
         }
     }
 

@@ -36,9 +36,10 @@ use super::deploy::{
     without_ssh_noise, Elevation, HostDeployment, HOST_LEDGER, REMOTE_MUR, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
-    deploy_keys_dir, deploy_staging_dir, find_deployment, record_port, remove_deployment,
-    DeploymentRecord,
+    deploy_keys_dir, deploy_staging_dir, find_deployment, load_deployments, record_port,
+    remove_deployment, save_deployments, DeploymentRecord,
 };
+use super::host_key::{self, Checked, Retry, E_DEPLOY_016};
 
 /// Destroy could not take everything of a deployment down: a teardown step failed on the host, the
 /// host could not be reached, its records could not be copied to this machine, or the deployment
@@ -1182,8 +1183,9 @@ pub(crate) fn run_destroy(
     ssh_key: Option<&Path>,
     forget: bool,
     discard_records: bool,
+    accept_host_key: Option<&str>,
 ) -> Result<(), CliError> {
-    let record = find_deployment(id_or_prefix)?.ok_or_else(|| {
+    let mut record = find_deployment(id_or_prefix)?.ok_or_else(|| {
         CliError::new(
             E_IO_003,
             format!("no deployment found with id '{id_or_prefix}'; check `mur deploy ls`"),
@@ -1191,7 +1193,8 @@ pub(crate) fn run_destroy(
     })?;
     // Everything below uses the record's *full* id, never the argument: a prefix names no
     // directory, unit or record.
-    let id = &record.deployment_id;
+    let id = record.deployment_id.clone();
+    let id = &id;
 
     if record.provider != "manual" {
         if !forget {
@@ -1207,10 +1210,44 @@ pub(crate) fn run_destroy(
         return Ok(());
     }
 
-    let user = ssh_user.unwrap_or(&record.ssh_user);
+    let user = ssh_user.unwrap_or(&record.ssh_user).to_string();
+    let user = user.as_str();
     let key = ssh_key
         .map(|path| path.to_string_lossy().into_owned())
         .or_else(|| record.ssh_key.clone());
+
+    // The host's SSH key, before any login. A refused key sends nothing; an unreachable host is
+    // left to the teardown, which reports it.
+    let expected: Vec<String> = record.host_key_fingerprint.iter().cloned().collect();
+    match host_key::check_host_key(
+        &record.ip,
+        user,
+        &expected,
+        accept_host_key,
+        Retry::Destroy { id },
+    ) {
+        Ok(Checked::Trusted { presented, note }) => {
+            if let Some(note) = note {
+                capsule_runtime::report_eprintln!("{note}");
+            }
+            if record.host_key_fingerprint.is_none() || accept_host_key.is_some() {
+                record.host_key_fingerprint = Some(presented.fingerprint);
+                save_host_key_fingerprint(&record)?;
+            }
+        }
+        Ok(Checked::Unreachable { .. }) => {}
+        Err(error) if error.code == E_DEPLOY_016 && forget => {
+            forget_deployment(id)?;
+            capsule_runtime::report_println!(
+                "removed record {id} (--forget); its host presented another SSH host key, so \
+                 nothing on {} was touched",
+                record.ip
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+
     let plan = TeardownPlan {
         copy_records: !discard_records,
         shared: true,
@@ -1237,6 +1274,18 @@ pub(crate) fn run_destroy(
         record.ip
     );
     Ok(())
+}
+
+/// Writes `record`'s `host_key_fingerprint` into its entry in `deployments.json`.
+fn save_host_key_fingerprint(record: &DeploymentRecord) -> Result<(), CliError> {
+    let mut records = load_deployments()?;
+    for entry in records
+        .iter_mut()
+        .filter(|entry| entry.deployment_id == record.deployment_id)
+    {
+        entry.host_key_fingerprint = record.host_key_fingerprint.clone();
+    }
+    save_deployments(&records)
 }
 
 /// One deployment a `--replace` deploy takes down ([`deployments_to_replace`]).
