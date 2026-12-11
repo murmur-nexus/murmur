@@ -881,7 +881,7 @@ mod tests {
              \n\
              - 10 turns per task\n\
              - 50000 tokens per session\n\
-             - 2 GiB memory per command\n\
+             - 32 GiB memory per command\n\
              - 10 GiB across the work folder, $HOME and $TMPDIR\n\
              - Context budget: 191808 input tokens, the context window less the output cap \
              (context window 200000, output cap 8192, input ceiling none) (compaction not \
@@ -1802,7 +1802,7 @@ mod tests {
         // state it; there is still no turn or token limit.
         assert_eq!(
             limits,
-            "- 2 GiB memory per command\n- Context budget: not set (compaction not configured)",
+            "- 32 GiB memory per command\n- Context budget: not set (compaction not configured)",
             "content: {content}"
         );
         assert!(!content.contains("turns per task"), "content: {content}");

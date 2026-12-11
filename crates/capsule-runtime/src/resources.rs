@@ -72,8 +72,26 @@ pub const DEFAULT_MAX_OPEN_FILES: u64 = 1024;
 /// Default `RLIMIT_FSIZE` hard ceiling — 4 GiB, the largest single file a subprocess may write.
 pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Default `RLIMIT_AS` (Linux) / `RLIMIT_DATA` (macOS) hard ceiling — 2 GiB per subprocess.
-pub const DEFAULT_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// The address space [`DEFAULT_MEMORY_BYTES`] allows for each task the session cgroup can hold
+/// ([`DEFAULT_CGROUP_PIDS_MAX`]): 128 MiB, room for one thread's stack (`RLIMIT_STACK`, 8 or
+/// 16 MiB on common hosts) and the 64 MiB heap a glibc malloc arena reserves.
+pub const THREAD_ADDRESS_SPACE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Default `RLIMIT_AS` (Linux) / `RLIMIT_DATA` (macOS) hard ceiling per subprocess:
+/// [`THREAD_ADDRESS_SPACE_BYTES`] for each of the [`DEFAULT_CGROUP_PIDS_MAX`] tasks, 32 GiB.
+///
+/// `RLIMIT_AS` counts address space reserved, not memory used. Every thread a process starts
+/// reserves its stack, and under glibc a malloc arena once it allocates (up to eight arenas per
+/// core), so a program that starts a thread per core, as `rust-lld` does, reserves more the more
+/// cores the host has; `pthread_create` reports a reservation past the ceiling as `EAGAIN`, which
+/// no `resource_limit` attributes. Sized per task, the default leaves `pids.max` as the bound such
+/// a process reaches first on Linux, attributed as `cgroup_pids_max`. Memory actually used is
+/// bounded by `cgroup_memory_bytes` ([`DEFAULT_CGROUP_MEMORY_BYTES`]).
+pub const DEFAULT_MEMORY_BYTES: u64 = DEFAULT_CGROUP_PIDS_MAX * THREAD_ADDRESS_SPACE_BYTES;
+
+// A default below this product would stop a thread-starting process at `RLIMIT_AS` before
+// `pids.max`.
+const _: () = assert!(DEFAULT_MEMORY_BYTES >= DEFAULT_CGROUP_PIDS_MAX * THREAD_ADDRESS_SPACE_BYTES);
 
 /// The `RLIMIT_CORE` of every process spawned at a tier other than `EnforcementTier::Unconfined`:
 /// one byte, the value at which Linux writes no core dump under any `kernel.core_pattern`.
@@ -141,9 +159,9 @@ pub fn v8_address_space_warning(
     ))
 }
 
-/// Default cgroup `memory.max` — 4 GiB aggregate across the whole subprocess tree. Above the
-/// per-process ceiling on purpose: the tree bound exists to catch what *many* processes do
-/// together, so setting it at or below the single-process bound would make it redundant.
+/// Default cgroup `memory.max` — 4 GiB aggregate across the whole subprocess tree: the bound on
+/// memory the tree uses, where [`DEFAULT_MEMORY_BYTES`] bounds the address space each process
+/// reserves.
 pub const DEFAULT_CGROUP_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Default cgroup `pids.max` — 256 tasks aggregate across the whole subprocess tree.
@@ -1301,35 +1319,31 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
 
-    /// `W-RUN-010` keys on the effective address-space limit: the 2 GiB default and a declared
-    /// 16 GiB warn for `node` and `nodejs`, 64 GiB does not, a binary that is not V8 never does,
-    /// and an unconfined session with no declared limit has none to warn about.
+    /// `W-RUN-010` keys on the effective address-space limit: a declared 16 GiB warns for `node`
+    /// and `nodejs`, the 32 GiB default and a declared 32 or 64 GiB do not, a binary that is not
+    /// V8 never does, and an unconfined session with no declared limit has none to warn about.
     #[test]
     fn w_run_010_fires_below_the_floor_for_a_v8_binary() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let allow = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
-        let undeclared = v8_address_space_warning(&allow(&["bash", "node"]), None, false).unwrap();
-        assert!(
-            undeclared.starts_with("warning[W-RUN-010]: "),
-            "{undeclared}"
-        );
-        assert!(undeclared.contains("2147483648 bytes"), "{undeclared}");
-        assert!(undeclared.contains("RLIMIT_AS"), "{undeclared}");
-        assert!(
-            undeclared.contains("Cannot allocate Wasm memory"),
-            "{undeclared}"
-        );
-        assert!(
-            undeclared.contains("68719476736 (64 GiB) works"),
-            "{undeclared}"
-        );
-        assert!(undeclared.contains("cgroup_memory_bytes"), "{undeclared}");
-        assert!(
-            undeclared.ends_with("diagnostics/#w-run-010)"),
-            "{undeclared}"
+        assert_eq!(
+            v8_address_space_warning(&allow(&["bash", "node"]), None, false),
+            None
         );
         let declared = v8_address_space_warning(&allow(&["node"]), Some(16 * GIB), false).unwrap();
+        assert!(declared.starts_with("warning[W-RUN-010]: "), "{declared}");
         assert!(declared.contains("17179869184 bytes"), "{declared}");
+        assert!(declared.contains("RLIMIT_AS"), "{declared}");
+        assert!(
+            declared.contains("Cannot allocate Wasm memory"),
+            "{declared}"
+        );
+        assert!(
+            declared.contains("68719476736 (64 GiB) works"),
+            "{declared}"
+        );
+        assert!(declared.contains("cgroup_memory_bytes"), "{declared}");
+        assert!(declared.ends_with("diagnostics/#w-run-010)"), "{declared}");
         assert!(
             v8_address_space_warning(&allow(&["/usr/bin/nodejs"]), Some(16 * GIB), false).is_some()
         );

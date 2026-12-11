@@ -2532,6 +2532,75 @@ mod tests {
         );
     }
 
+    /// Under the default limits, a scoped command can hold 200 threads, each with a 16 MiB stack
+    /// and a heap allocation of its own, at once. Every thread's stack, and the glibc malloc arena
+    /// its first allocation can create, count against `RLIMIT_AS`, so this is what `rust-lld`
+    /// does on a many-core host: the default `memory_bytes` has to leave the task count
+    /// (`cgroup_pids_max`) as the bound such a process reaches first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn threads_up_to_the_task_limit_start_under_the_default_limits() {
+        const TEST: &str = "threads_up_to_the_task_limit_start_under_the_default_limits";
+        if !crate::cgroup::cgroup_delegation_available() {
+            crate::runtime_err!("[SKIP-HOST] {TEST}: this host cannot delegate a cgroup v2 scope");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let limits = crate::resources::HostResourceLimits::default();
+        let scope = crate::cgroup::prepare_scope(true, &limits, false, "ses_threads", temp.path())
+            .expect("this host delegates a cgroup scope")
+            .scope;
+        let policy = CapabilityPolicy {
+            shell_allow: vec!["python3".to_string()],
+            resources: limits,
+            ..CapabilityPolicy::default()
+        };
+        let mut enforcement = ShellEnforcement::environment_only().with_test_session_dirs();
+        enforcement.resource_limits = limits;
+        let enforcement = enforcement.with_host_bounding(scope, None);
+
+        // Each thread holds its allocation until all 201 parties meet at the barrier, so every
+        // arena is in use at once; a failed `start()` aborts the barrier to release the rest.
+        let script = "import threading\n\
+            threading.stack_size(16 * 1024 * 1024)\n\
+            barrier = threading.Barrier(201, timeout=60)\n\
+            def work():\n\
+            \x20   held = bytearray(1000)\n\
+            \x20   try:\n\
+            \x20       barrier.wait()\n\
+            \x20   except threading.BrokenBarrierError:\n\
+            \x20       pass\n\
+            \x20   return held\n\
+            threads = []\n\
+            for _ in range(200):\n\
+            \x20   thread = threading.Thread(target=work)\n\
+            \x20   try:\n\
+            \x20       thread.start()\n\
+            \x20   except RuntimeError:\n\
+            \x20       break\n\
+            \x20   threads.append(thread)\n\
+            if len(threads) == 200:\n\
+            \x20   barrier.wait()\n\
+            else:\n\
+            \x20   barrier.abort()\n\
+            for thread in threads:\n\
+            \x20   thread.join()\n\
+            print(len(threads))\n";
+        let result = execute_shell(
+            "python3",
+            &["-c", script],
+            &[],
+            &crate::workdir_fs::WorkdirRoot::open(temp.path()).unwrap(),
+            &policy,
+            &enforcement,
+        )
+        .expect("python3 must run");
+
+        assert_eq!(result.exit_code, 0, "stderr was: {}", result.stderr);
+        assert_eq!(result.stdout.trim(), "200", "stderr was: {}", result.stderr);
+    }
+
     /// `$HOME` is the session's home folder, `home/` in its records directory, and the command
     /// runs in the work folder, which gains nothing.
     ///

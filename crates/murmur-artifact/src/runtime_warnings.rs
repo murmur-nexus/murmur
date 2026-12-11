@@ -66,7 +66,7 @@ pub const W_RUN_009: &str = "W-RUN-009";
 
 /// `capabilities.shell.allow` names a V8 binary (`node`, `nodejs`) and the address-space limit
 /// its commands run under — `capabilities.resources.memory_bytes`, which is `RLIMIT_AS`, declared
-/// or its 2 GiB default on a contained tier, declared on an unconfined one — is below 32 GiB.
+/// or its default on a contained tier, declared on an unconfined one — is below 32 GiB.
 ///
 /// V8 reserves far more address space than it uses, so `node` can fail with "Cannot allocate Wasm
 /// memory" below that. Nothing is refused. Printed once at staging, and by `mur doctor` with the

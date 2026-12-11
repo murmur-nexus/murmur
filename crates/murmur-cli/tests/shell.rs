@@ -1573,7 +1573,7 @@ fn a_command_with_no_grace_runs_in_the_foreground_until_it_exits() {
 
     let system = common::system_text(&requests[0]["system"]).expect("system field");
     assert!(
-        system.contains("\nLimits: 2 GiB memory per command.\n"),
+        system.contains("\nLimits: 32 GiB memory per command.\n"),
         "got:\n{system}"
     );
     assert!(

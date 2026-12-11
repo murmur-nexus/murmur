@@ -350,7 +350,7 @@ A fresh work folder builds every dependency from cold;
 | | |
 |---|---|
 | What fails | `memory allocation of … bytes failed` and `SIGABRT` from `rustc`; `Cannot allocate Wasm memory` from `node`; a JVM that cannot start its heap |
-| Why | `capabilities.resources.memory_bytes` is `RLIMIT_AS`, the address space each process may reserve, 2 GiB by default. See [`memory_bytes` and `cgroup_memory_bytes`](resource-limits.md#address-space-and-memory) |
+| Why | `capabilities.resources.memory_bytes` is `RLIMIT_AS`, the address space each process may reserve, 32 GiB by default: enough for a thread per task `cgroup_pids_max` allows, so a many-threaded build such as `rust-lld` reaches the [task limit](#cgroup-limits) first. See [`memory_bytes` and `cgroup_memory_bytes`](resource-limits.md#address-space-and-memory) |
 | Lifted by | A larger `capabilities.resources.memory_bytes` (`68719476736` runs `node`), with RAM capped by `cgroup_memory_bytes` |
 | Shown by | `memory_bytes:` in the `Resources` block of `mur run --explain-scope`, with `(declared)` or `(default)`. `mur doctor` prints [`W-RUN-010`](diagnostics.md#w-run-010) when `shell.allow` names `node` under 32 GiB |
 | Doctor | `W-RUN-010`, for `node` and `nodejs` only |

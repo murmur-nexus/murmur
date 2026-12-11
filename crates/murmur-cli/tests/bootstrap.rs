@@ -527,7 +527,7 @@ fn agent_system_prompt_includes_capsule_context() {
     for line in [
         "\nWork folder: ./ (your current directory). You may write anywhere in it.\n".to_string(),
         format!("\nNetwork allowlist: {}\n", server.endpoint),
-        "\nLimits: 2 GiB memory per command.\n".to_string(),
+        "\nLimits: 32 GiB memory per command.\n".to_string(),
     ] {
         assert!(
             system_field.contains(&line),
@@ -640,7 +640,7 @@ fn prompt_prefix_is_identical_across_two_launches() {
             "[Capsule] block must be first; got:\n{system}"
         );
         assert!(
-            system.contains("\nLimits: 2 GiB memory per command.\n"),
+            system.contains("\nLimits: 32 GiB memory per command.\n"),
             "the block states the limits; got:\n{system}"
         );
     }

@@ -4027,7 +4027,7 @@ lists the model.
 ### W-RUN-010 — `node` under an address-space limit below 32 GiB { #w-run-010 }
 
 ```text
-[capsule-runtime] warning[W-RUN-010]: capabilities.shell.allow names node, and its commands run under an address-space limit of 2147483648 bytes (the default of capabilities.resources.memory_bytes, which is not declared). memory_bytes is RLIMIT_AS, and V8 reserves far more address space than it uses, so node can fail with "Cannot allocate Wasm memory" below 34359738368 bytes (32 GiB). memory_bytes: 68719476736 (64 GiB) works; cap RAM with capabilities.resources.cgroup_memory_bytes instead (https://docs.murmur.nexus/reference/diagnostics/#w-run-010)
+[capsule-runtime] warning[W-RUN-010]: capabilities.shell.allow names node, and its commands run under an address-space limit of 17179869184 bytes (capabilities.resources.memory_bytes). memory_bytes is RLIMIT_AS, and V8 reserves far more address space than it uses, so node can fail with "Cannot allocate Wasm memory" below 34359738368 bytes (32 GiB). memory_bytes: 68719476736 (64 GiB) works; cap RAM with capabilities.resources.cgroup_memory_bytes instead (https://docs.murmur.nexus/reference/diagnostics/#w-run-010)
 ```
 
 **Fires when** an entry of `capabilities.shell.allow` is named `node` or `nodejs` and the
@@ -4036,7 +4036,7 @@ address-space limit its commands run under is below 34359738368 bytes (32 GiB). 
 
 | Session | Limit checked |
 |---|---|
-| Contained (`advisory`, `scoped`, `sealed`) | `memory_bytes` as declared, or its default, 2147483648 (2 GiB) |
+| Contained (`advisory`, `scoped`, `sealed`) | `memory_bytes` as declared; no warning when it is not declared, since its default is 34359738368 (32 GiB) |
 | Unconfined | `memory_bytes` as declared; no warning when it is not declared, since none is set |
 
 `memory_bytes` is `RLIMIT_AS`, a bound on address space rather than on memory in use. V8 reserves
