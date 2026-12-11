@@ -1083,6 +1083,8 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     let ls = mur(home, &target, &["deploy", "ls"]);
     let ls_out = String::from_utf8_lossy(&ls.stdout);
     assert!(row(&ls_out, &a_id).contains("not answering"), "{ls_out}");
+    // ls asked A's host, whose door does not answer, whether the capsule ended: one connection.
+    assert_eq!(target.connections(), 2);
 
     // ── a second deploy to the host is refused, sending nothing ───────────────
     let commands = target.commands().len();
@@ -1109,7 +1111,7 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         "an upload reached the host"
     );
     assert_eq!(deployer.records().len(), 1);
-    assert_eq!(target.connections(), 1, "the refused deploy connected");
+    assert_eq!(target.connections(), 2, "the refused deploy connected");
 
     // A's records group is on the host, and a running record when its session had no time to
     // end; the record-seal key once a session was sealed.

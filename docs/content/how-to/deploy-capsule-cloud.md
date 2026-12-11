@@ -218,7 +218,7 @@ appear:
 
 ```text
   ✓ ↓ 1 artifact  all cached
-  ✓ ↓ mur vX.Y.Z  cached
+  ✓ mur vX.Y.Z  cached
   ✓ ↑ mur binary  221 MB
   ✓ ↑ murmur.yaml
   ✓ ↑ 1 artifact  144 KB
@@ -239,8 +239,8 @@ door: bearer — read a token on the target: ssh ubuntu@203.0.113.10 sudo -H /us
 | Line | Meaning |
 |---|---|
 | `↓ 1 artifact` | The manifest's driver, `all cached` when this machine already holds it |
-| `↓ mur vX.Y.Z` | The `mur` release for the VM, matching yours. The first deploy downloads it and shows its size; later deploys use the copy cached in `~/.murmur/bin/` |
-| `↑ …` | The `mur` binary, the manifest and the artifacts, uploaded to the VM |
+| `mur vX.Y.Z` | The `mur` release for the VM, matching yours. The first deploy downloads it, marked `↓`, and shows its size; later deploys use the copy cached in `~/.murmur/bin/`. With `--mur-binary`, the line reads `mur binary  <size>  from --mur-binary` |
+| `↑ …` | The `mur` binary, the manifest and the artifacts, uploaded to the VM. A `mur` the VM already has reads `mur binary  unchanged, not uploaded` |
 | `⚙ compile` | The VM's `mur` compiling the artifacts, so the capsule's first launch does not |
 | `→ capsule` | The capsule started, answered on its port on the VM, and passed the check of its URL from your machine, or `--reach-check` |
 | `door:` | The command that reads a token on the VM; Step 7 uses it |
@@ -479,12 +479,15 @@ dep_01a25d5c36e47d2090b063db7ba53267    manual                      running     
 ```
 
 `mur deploy ls` asks each capsule's door for its agent card, from your machine, and waits at most
-3 seconds:
+3 seconds. For a door that does not answer, it then asks the VM over SSH, with the deployment's
+own login and key and as root, whether the capsule ended on purpose, waiting at most 10 seconds
+and writing nothing:
 
 | `STATUS` | Meaning |
 |---|---|
 | `running` | The door answered, with any status: a `401` counts |
-| `not answering` | The VM refused the connection, or accepted it and sent no answer: the capsule has exited or is stuck |
+| `ended` | The door does not answer, and the VM says the capsule ended on purpose: it exited `0` without being asked to stop, as `lifecycle.after_task: exit` does |
+| `not answering` | The VM refused the connection, or accepted it and sent no answer, and did not report an end: the capsule crashed, was stopped, keeps failing, or the VM could not be asked |
 | `unknown (unreachable)` | No connection at all: the VM is down, or a firewall drops your address |
 
 `mur deploy ls --no-check` contacts nothing and shows the status recorded at deploy time:
@@ -721,7 +724,7 @@ starts.
 | Failed deploy | A deploy that fails, or is stopped with Ctrl-C, removes its files and `.env` from the VM and records nothing; see [A failed or interrupted deploy](../reference/cli.md#deploy-failure) |
 | SSH host key | Pinned in `~/.murmur/known_hosts` on first contact; a changed key is refused with `E-DEPLOY-016` until `--accept-host-key SHA256:<fingerprint>`, checked on the VM itself |
 | One host, one deployment | A second deploy to a VM is refused with `E-DEPLOY-012`, by whatever name `--host` reaches it; `--replace` deploys in its place: the first is stopped only once the uploads are done, torn down once the new one is recorded, and started again when the new one fails |
-| List | `mur deploy ls` asks each door now: `running`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
+| List | `mur deploy ls` asks each door now: `running`, `ended`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
 | Tear down | `mur destroy <id>` stops the service and removes its unit file, copies the session records to `~/.murmur/records/deployments/<id>/`, removes the port forward, the `ufw` rule, `/root/mur-<id>/`, `/root/mur-<id>-state/` and the records, and, as the last deployment on the VM, `/usr/local/bin/mur` and `/root/.murmur/`; then the record. A failed step keeps the record (`E-DEPLOY-013`) |
 | VM deletion | In your provider's console, with the firewall rules |
 | Development builds | A `-dev` `mur` has no release to install: pass `--mur-binary`, or `E-DEPLOY-006` |

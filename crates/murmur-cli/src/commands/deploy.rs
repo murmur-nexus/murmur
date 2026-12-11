@@ -99,7 +99,10 @@ const SETTLE: Duration = Duration::from_secs(5);
 const DOOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many of `capsule.stderr`'s last lines a failed deploy quotes.
 const STDERR_TAIL_LINES: usize = 20;
-/// How many characters of each quoted stderr line a failed deploy keeps.
+/// The most characters a failed deploy's stderr quote holds, its lines together ([`stderr_quote`]).
+/// Far above any one diagnostic line, so only a runaway stderr is cut.
+const STDERR_QUOTE_CHARS: usize = 16_384;
+/// How many characters of one line a teardown or exposure step quotes from the host's output.
 pub(crate) const STDERR_LINE_CHARS: usize = 300;
 /// How long deploy keeps probing the capsule's URL from this machine, from the first probe, before
 /// it fails with `E-DEPLOY-015`.
@@ -266,9 +269,13 @@ pub(crate) enum DeployCommand {
     /// List every deployment and whether its capsule answers now
     ///
     /// Each door is probed from this machine, all at once, each probe bounded by 3 s: `running`
-    /// (its door answered with an HTTP status line, any status), `not answering` (the host refused
-    /// the connection or sent nothing), or `unknown (unreachable)` (no connection within the
-    /// bound). Nothing is written to deployments.json
+    /// (its door answered with an HTTP status line, any status), `ended` (its door does not
+    /// answer, and its host says the capsule exited 0 without being asked to stop), `not
+    /// answering` (the host refused the connection or sent nothing, and did not say the capsule
+    /// ended: it crashed, was stopped, keeps failing, or the host could not be asked), or `unknown
+    /// (unreachable)` (no connection within the bound). Only for a door that does not answer is
+    /// the host asked, over SSH with the deployment's own login and key, all at once, bounded by
+    /// 10 s. Nothing is written, on this machine or on a host
     Ls {
         /// Probe nothing; print each deployment's stored status, marked `(last known)`
         #[arg(long)]
@@ -427,6 +434,57 @@ fn format_bytes(n: u64) -> String {
         format!("{:.0} KB", n as f64 / 1_000.0)
     } else {
         format!("{n} B")
+    }
+}
+
+/// Where the `mur` binary a deploy sends comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MurSource {
+    /// The file `--mur-binary` names.
+    Explicit,
+    /// This machine's cache of release binaries, so nothing is fetched.
+    Cached,
+    /// A download of the release binary.
+    Download,
+}
+
+/// The text after the mark of the step that finds the `mur` binary, from `source`: pending while
+/// `size` is `None`, done with the binary's size. Only a download carries `↓`; no line carries `↑`,
+/// which is the upload's.
+fn mur_resolve_text(source: MurSource, version: &str, size: Option<u64>) -> String {
+    match (source, size) {
+        (MurSource::Explicit, None) => "mur binary  from --mur-binary".to_string(),
+        (MurSource::Explicit, Some(size)) => {
+            format!("mur binary  {}  from --mur-binary", format_bytes(size))
+        }
+        (MurSource::Cached, None) => format!("mur v{version}"),
+        (MurSource::Cached, Some(_)) => format!("mur v{version}  cached"),
+        (MurSource::Download, None) => format!("↓ mur v{version}"),
+        (MurSource::Download, Some(size)) => format!("↓ mur v{version}  {}", format_bytes(size)),
+    }
+}
+
+/// What the step that sends the `mur` binary to the host did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MurUpload {
+    /// Not decided yet.
+    Pending,
+    /// The host's `mur` is the same file, so nothing was sent.
+    Unchanged,
+    /// `size` bytes were sent.
+    Sent(u64),
+    /// The upload failed.
+    Failed,
+}
+
+/// The text after the mark of the step that sends the `mur` binary: `↑` only once bytes go to
+/// the host, with their size when they all arrived.
+fn mur_upload_text(upload: MurUpload) -> String {
+    match upload {
+        MurUpload::Pending => "mur binary  to the host".to_string(),
+        MurUpload::Unchanged => "mur binary  unchanged, not uploaded".to_string(),
+        MurUpload::Sent(size) => format!("↑ mur binary  {}", format_bytes(size)),
+        MurUpload::Failed => "↑ mur binary  failed".to_string(),
     }
 }
 
@@ -796,6 +854,16 @@ impl Elevation {
             Elevation::None => "",
             Elevation::Sudo => "sudo ",
         }
+    }
+}
+
+/// How root commands run for the login `user`: as given for `root`, through `sudo -n` for any
+/// other user, which deploy only accepted with passwordless `sudo`.
+pub(crate) fn elevation_for(user: &str) -> Elevation {
+    if user == "root" {
+        Elevation::None
+    } else {
+        Elevation::Sudo
     }
 }
 
@@ -2870,14 +2938,59 @@ fn build_log_tail(remote_deploy_dir: &str, file: &str) -> String {
     format!("tail -n {STDERR_TAIL_LINES} {remote_deploy_dir}/{file} 2>/dev/null; true")
 }
 
-/// The last [`STDERR_TAIL_LINES`] lines of `stderr`, each cut at a character boundary to
-/// [`STDERR_LINE_CHARS`] characters, with trailing blank lines dropped.
-fn stderr_tail(stderr: &str) -> Vec<String> {
+/// The quote of `stderr` a failed deploy shows: its last [`STDERR_TAIL_LINES`] lines, trailing
+/// blank lines dropped, every error line first and then the others, each group in its own order.
+/// An error line starts with `error[` after its leading whitespace. Lines are kept whole; only the
+/// quote as a whole is bounded, by [`STDERR_QUOTE_CHARS`] characters (line breaks not counted). A
+/// quote past that is cut once, at a character boundary, the cut line ending with how many
+/// characters were left out, its own rest and the lines after it together.
+fn stderr_quote(stderr: &str) -> Vec<String> {
     let lines: Vec<&str> = stderr.trim_end().lines().collect();
-    lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..]
+    let tail = &lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..];
+    let is_error = |line: &&str| line.trim_start().starts_with("error[");
+    let ordered: Vec<&str> = tail
         .iter()
-        .map(|line| line.chars().take(STDERR_LINE_CHARS).collect())
-        .collect()
+        .copied()
+        .filter(is_error)
+        .chain(tail.iter().copied().filter(|line| !is_error(line)))
+        .collect();
+    let mut left = STDERR_QUOTE_CHARS;
+    let mut quote = Vec::with_capacity(ordered.len());
+    for (index, line) in ordered.iter().enumerate() {
+        let chars = line.chars().count();
+        if chars <= left {
+            quote.push((*line).to_string());
+            left -= chars;
+            continue;
+        }
+        let not_shown = chars - left
+            + ordered[index + 1..]
+                .iter()
+                .map(|rest| rest.chars().count())
+                .sum::<usize>();
+        let kept: String = line.chars().take(left).collect();
+        quote.push(format!("{kept} … ({not_shown} more characters not shown)"));
+        break;
+    }
+    quote
+}
+
+/// The command that prints `ended` when the deployment's state directory ([`remote_state_dir`])
+/// holds the [`ENDED_MARKER`] its unit writes when the capsule ended on purpose, as a regular file
+/// and not a symlink, and `not-ended` otherwise. It exits 0 either way and changes nothing. It
+/// needs root: the state directory is root's alone.
+pub(crate) fn build_ended_check(deployment_id: &str) -> String {
+    let marker = shell_quote(&format!(
+        "{}/{ENDED_MARKER}",
+        remote_state_dir(deployment_id)
+    ));
+    format!("if [ -f {marker} ] && [ ! -L {marker} ]; then echo ended; else echo not-ended; fi")
+}
+
+/// Whether the output of [`build_ended_check`] says the capsule ended on purpose: its last
+/// non-empty line, trimmed, is exactly `ended`.
+pub(crate) fn read_ended_check(stdout: &str) -> bool {
+    stdout.lines().map(str::trim).rfind(|line| !line.is_empty()) == Some("ended")
 }
 
 /// Why the capsule is not up, as `E-DEPLOY-007` names it.
@@ -2903,7 +3016,7 @@ fn not_up_message(what: &str, stderr_lines: &[String], remote_deploy_dir: &str) 
     )
 }
 
-/// `what` happened, then the last lines of `who`'s stderr, `file` in `remote_deploy_dir`.
+/// `what` happened, then the [`stderr_quote`] of `who`'s stderr, `file` in `remote_deploy_dir`.
 fn tail_message(
     what: &str,
     who: &str,
@@ -2912,7 +3025,7 @@ fn tail_message(
     remote_deploy_dir: &str,
 ) -> String {
     let mut message = format!(
-        "{what}\n  {who} stderr (last {} line{} of {remote_deploy_dir}/{file}):",
+        "{what}\n  {who} stderr (last {} line{} of {remote_deploy_dir}/{file}, error lines first):",
         stderr_lines.len(),
         if stderr_lines.len() == 1 { "" } else { "s" }
     );
@@ -3066,7 +3179,7 @@ fn run_reach_check(
         let kept = stderr_buf
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        stderr_tail(&String::from_utf8_lossy(&kept))
+        stderr_quote(&String::from_utf8_lossy(&kept))
     };
     Err((ended, stderr))
 }
@@ -3118,7 +3231,7 @@ fn unreachable_message(
             ));
             if !stderr.is_empty() {
                 message.push_str(&format!(
-                    "\n  its stderr (last {} line{}):",
+                    "\n  its stderr (last {} line{}, error lines first):",
                     stderr.len(),
                     if stderr.len() == 1 { "" } else { "s" }
                 ));
@@ -4267,6 +4380,13 @@ pub(crate) fn run_deploy(
     let is_mur_cached =
         check_mur_binary_cached(mur_binary_arg, mur_version, target_platform, &home);
     let is_mur_explicit = mur_binary_arg.is_some();
+    let mur_source = if is_mur_explicit {
+        MurSource::Explicit
+    } else if is_mur_cached {
+        MurSource::Cached
+    } else {
+        MurSource::Download
+    };
 
     // ── Progress styles ───────────────────────────────────────────────────────
     // `--json` draws no progress at all: its stdout is the one JSON line.
@@ -4356,17 +4476,21 @@ pub(crate) fn run_deploy(
     let mur_bin_pb = add_pending(
         &multi,
         &pending_style,
-        if is_mur_explicit {
-            format!("{} ↑ mur binary", style("·").dim())
-        } else {
-            format!("{} ↓ mur v{mur_version}", style("·").dim())
-        },
+        format!(
+            "{} {}",
+            style("·").dim(),
+            mur_resolve_text(mur_source, mur_version, None)
+        ),
     );
     let ssh_pb = add_pending(&multi, &pending_style, format!("{} SSH", style("·").dim()));
     let binary_pb = add_pending(
         &multi,
         &pending_style,
-        format!("{} ↑ mur binary", style("·").dim()),
+        format!(
+            "{} {}",
+            style("·").dim(),
+            mur_upload_text(MurUpload::Pending)
+        ),
     );
     let roost_upload_pb = spawning.then(|| {
         add_pending(
@@ -4535,25 +4659,24 @@ pub(crate) fn run_deploy(
     };
 
     // ── 2. Resolve mur binary ─────────────────────────────────────────────────
-    let local_mur_binary = if is_mur_cached || is_mur_explicit {
+    let local_mur_binary = if mur_source != MurSource::Download {
         let path =
             resolve_mur_binary_impl(mur_binary_arg, mur_version, target_platform, &home, None)?;
-        let done_label = if is_mur_explicit {
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        finish_step(
+            &mur_bin_pb,
+            &done_style,
             format!(
-                "{} ↑ mur binary  {}  (explicit)",
+                "{} {}",
                 style("✓").green().bold(),
-                format_bytes(size)
-            )
-        } else {
-            format!("{} ↓ mur v{mur_version}  cached", style("✓").green().bold())
-        };
-        finish_step(&mur_bin_pb, &done_style, done_label);
+                mur_resolve_text(mur_source, mur_version, Some(size))
+            ),
+        );
         path
     } else {
         // Not cached — activate with level-1 download style and stream progress.
         mur_bin_pb.set_style(download_l1.clone());
-        mur_bin_pb.set_message(format!("↓ mur v{mur_version}"));
+        mur_bin_pb.set_message(mur_resolve_text(mur_source, mur_version, None));
         mur_bin_pb.enable_steady_tick(Duration::from_millis(80));
         let path = resolve_mur_binary_impl(
             mur_binary_arg,
@@ -4567,9 +4690,9 @@ pub(crate) fn run_deploy(
             &mur_bin_pb,
             &done_style,
             format!(
-                "{} ↓ mur v{mur_version}  {}",
+                "{} {}",
                 style("✓").green().bold(),
-                format_bytes(size)
+                mur_resolve_text(mur_source, mur_version, Some(size))
             ),
         );
         path
@@ -4848,8 +4971,9 @@ pub(crate) fn run_deploy(
                 &binary_pb,
                 &done_style,
                 format!(
-                    "{} ↑ mur binary  unchanged, not uploaded",
-                    style("✓").green().bold()
+                    "{} {}",
+                    style("✓").green().bold(),
+                    mur_upload_text(MurUpload::Unchanged)
                 ),
             );
             // Bar text is drawn only on a terminal; a pipe, a log or `--json` needs its own line.
@@ -4902,9 +5026,9 @@ pub(crate) fn run_deploy(
                         &binary_pb,
                         &done_style,
                         format!(
-                            "{} ↑ mur binary  {}",
+                            "{} {}",
                             style("✓").green().bold(),
-                            format_bytes(binary_size)
+                            mur_upload_text(MurUpload::Sent(binary_size))
                         ),
                     );
                 }
@@ -4912,7 +5036,11 @@ pub(crate) fn run_deploy(
                     abandon_step(
                         &binary_pb,
                         &done_style,
-                        format!("{} ↑ mur binary  failed", style("✗").red().bold()),
+                        format!(
+                            "{} {}",
+                            style("✗").red().bold(),
+                            mur_upload_text(MurUpload::Failed)
+                        ),
                     );
                     return Err(e);
                 }
@@ -5289,7 +5417,7 @@ pub(crate) fn run_deploy(
                     cleanup.stop_unit();
                     let tail = target
                         .exec_output(&build_log_tail(&remote_deploy_dir, ROOST_STDERR))
-                        .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
+                        .map(|output| stderr_quote(&String::from_utf8_lossy(&output.stdout)))
                         .unwrap_or_default();
                     abandon_step(
                         pb,
@@ -5384,7 +5512,7 @@ pub(crate) fn run_deploy(
                 cleanup.stop_unit();
                 let tail = target
                     .exec_output(&build_stderr_tail(&remote_deploy_dir))
-                    .map(|output| stderr_tail(&String::from_utf8_lossy(&output.stdout)))
+                    .map(|output| stderr_quote(&String::from_utf8_lossy(&output.stdout)))
                     .unwrap_or_default();
                 abandon_step(
                     &start_pb,
@@ -6549,19 +6677,117 @@ mod tests {
     }
 
     #[test]
-    fn the_stderr_tail_keeps_the_last_lines_cut_at_a_character_boundary() {
+    fn the_stderr_quote_puts_error_lines_first_and_keeps_each_line_whole() {
         let many: String = (1..=30).map(|n| format!("line {n}\n")).collect();
         let long = "é".repeat(500);
-        for (stderr, expected) in [
+        let mixed = "warning[W-1]: a\nerror[E-1]: b\nwarning[W-2]: c\nerror[E-2]: d\n";
+        let indented = "plain\n  error[E-1]: indented\n";
+        let note = "note: error[E-1] is not an error line\nerror[E-2]: is\n";
+        // Over the budget: a whole error line, then a filler line that passes it.
+        let filler = "x".repeat(STDERR_QUOTE_CHARS);
+        let over = format!("{filler}\nerror[E-1]: kept whole\ntail\n");
+        let error_chars = "error[E-1]: kept whole".chars().count();
+        let shown = STDERR_QUOTE_CHARS - error_chars;
+        let cut = vec![
+            "error[E-1]: kept whole".to_string(),
+            format!(
+                "{} … ({} more characters not shown)",
+                "x".repeat(shown),
+                error_chars + "tail".len()
+            ),
+        ];
+        let lines = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        for (row, stderr, expected) in [
             (
+                "last 20 of 30",
                 many.as_str(),
                 (11..=30).map(|n| format!("line {n}")).collect::<Vec<_>>(),
             ),
-            ("one\n\n\n", vec!["one".to_string()]),
-            ("", Vec::new()),
-            (long.as_str(), vec!["é".repeat(STDERR_LINE_CHARS)]),
+            ("trailing blanks", "one\n\n\n", lines(&["one"])),
+            ("empty", "", Vec::new()),
+            ("a long line whole", long.as_str(), vec![long.clone()]),
+            (
+                "errors first, each group in order",
+                mixed,
+                lines(&[
+                    "error[E-1]: b",
+                    "error[E-2]: d",
+                    "warning[W-1]: a",
+                    "warning[W-2]: c",
+                ]),
+            ),
+            (
+                "an indented error line",
+                indented,
+                lines(&["  error[E-1]: indented", "plain"]),
+            ),
+            (
+                "error[ inside a line",
+                note,
+                lines(&["error[E-2]: is", "note: error[E-1] is not an error line"]),
+            ),
+            ("over the budget, cut once", over.as_str(), cut),
         ] {
-            assert_eq!(stderr_tail(stderr), expected, "{stderr:?}");
+            assert_eq!(stderr_quote(stderr), expected, "{row}");
+        }
+    }
+
+    #[test]
+    fn the_binary_steps_say_where_mur_came_from_and_whether_it_was_sent() {
+        let resolve = |source, size| mur_resolve_text(source, "0.9.1", size);
+        for (row, text, expected) in [
+            (
+                "explicit, pending",
+                resolve(MurSource::Explicit, None),
+                "mur binary  from --mur-binary",
+            ),
+            (
+                "explicit, done",
+                resolve(MurSource::Explicit, Some(31_000_000)),
+                "mur binary  31 MB  from --mur-binary",
+            ),
+            (
+                "cached, pending",
+                resolve(MurSource::Cached, None),
+                "mur v0.9.1",
+            ),
+            (
+                "cached, done",
+                resolve(MurSource::Cached, Some(31_000_000)),
+                "mur v0.9.1  cached",
+            ),
+            (
+                "download, pending",
+                resolve(MurSource::Download, None),
+                "↓ mur v0.9.1",
+            ),
+            (
+                "download, done",
+                resolve(MurSource::Download, Some(31_000_000)),
+                "↓ mur v0.9.1  31 MB",
+            ),
+            (
+                "upload pending",
+                mur_upload_text(MurUpload::Pending),
+                "mur binary  to the host",
+            ),
+            (
+                "upload skipped",
+                mur_upload_text(MurUpload::Unchanged),
+                "mur binary  unchanged, not uploaded",
+            ),
+            (
+                "upload sent",
+                mur_upload_text(MurUpload::Sent(31_000_000)),
+                "↑ mur binary  31 MB",
+            ),
+            (
+                "upload failed",
+                mur_upload_text(MurUpload::Failed),
+                "↑ mur binary  failed",
+            ),
+        ] {
+            assert_eq!(text, expected, "{row}");
         }
     }
 

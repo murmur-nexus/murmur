@@ -1,14 +1,20 @@
-//! `mur deploy ls`: every deployment, with whether its door answers now.
+//! `mur deploy ls`: every deployment, with whether its door answers now, and for a door that does
+//! not, whether its host says the capsule ended on purpose.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use capsule_runtime::formation_launch::signal_group;
+
 use crate::error::CliError;
 
-use super::deploy::read_door_probe;
-use super::deploy_state::{load_deployments, url_host_port};
+use super::deploy::{build_ended_check, elevation_for, read_door_probe, read_ended_check};
+use super::deploy_state::{load_deployments, url_host_port, DeploymentRecord};
+use super::ssh_session::one_shot_command;
 
 /// The bound on each door probe, from the moment every probe starts: name lookup, connect and the
 /// first bytes of the answer together.
@@ -21,13 +27,27 @@ const COLLECT_MARGIN: Duration = Duration::from_millis(500);
 /// How wide the STATUS column is: the widest label, `unknown (unreachable)`.
 const STATUS_WIDTH: usize = 21;
 
+/// The bound on asking the hosts whether their capsules ended, from the moment every read starts.
+/// A read still running then has its `ssh` killed and reads as not ended.
+const ENDED_CHECK_BOUND: Duration = Duration::from_secs(10);
+
+/// How often the host reads are looked at while they run.
+const ENDED_CHECK_POLL: Duration = Duration::from_millis(20);
+
+/// How long a host read's output is waited for once its `ssh` has exited.
+const ENDED_OUTPUT_WAIT: Duration = Duration::from_millis(500);
+
 /// What a door probe found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Liveness {
     /// The door answered with an HTTP status line, any status.
     Running,
-    /// The host refused the connection, or accepted it and sent no status line within the bound.
+    /// The host refused the connection, or accepted it and sent no status line within the bound,
+    /// and its host did not say the capsule ended on purpose.
     NotAnswering,
+    /// The door does not answer, and the host holds the `ended` mark its unit writes when the
+    /// capsule exited 0 without being asked to stop.
+    Ended,
     /// No connection within the bound: a timeout, no route, a name that does not resolve, or a URL
     /// with no host and port.
     Unreachable,
@@ -39,6 +59,7 @@ impl Liveness {
         match self {
             Liveness::Running => "running",
             Liveness::NotAnswering => "not answering",
+            Liveness::Ended => "ended",
             Liveness::Unreachable => "unknown (unreachable)",
         }
     }
@@ -195,9 +216,140 @@ pub(crate) fn probe_doors(urls: &[String]) -> Vec<Liveness> {
         .collect()
 }
 
+/// One host read of [`read_ended`] while it runs: the row it is for, its `ssh`, and where its
+/// stdout arrives once read to the end.
+struct EndedRead {
+    row: usize,
+    child: Child,
+    stdout: mpsc::Receiver<Vec<u8>>,
+    /// When its `ssh` exited 0, while its stdout has not arrived yet.
+    exited: Option<Instant>,
+}
+
+/// Starts the `ssh` that asks `record`'s host whether its capsule ended on purpose: the record's
+/// own `ip`, `ssh_user` and `ssh_key`, the check run as root as `mur destroy` runs its commands,
+/// in a process group of its own so the bound can kill all of it. `None` when `ssh` cannot start.
+fn start_ended_read(row: usize, record: &DeploymentRecord) -> Option<EndedRead> {
+    let check = elevation_for(&record.ssh_user).apply(&build_ended_check(&record.deployment_id));
+    let mut ssh = one_shot_command(
+        &record.ip,
+        &record.ssh_user,
+        record.ssh_key.as_deref(),
+        &check,
+    );
+    let mut child = ssh
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let (sender, stdout) = mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut read = Vec::new();
+            let _ = pipe.read_to_end(&mut read);
+            let _ = sender.send(read);
+        });
+    }
+    // Read and dropped: a host read prints nothing, whatever `ssh` says.
+    if let Some(mut pipe) = child.stderr.take() {
+        std::thread::spawn(move || std::io::copy(&mut pipe, &mut std::io::sink()));
+    }
+    Some(EndedRead {
+        row,
+        child,
+        stdout,
+        exited: None,
+    })
+}
+
+/// Asks the host of each record in `rows` (indices into `records`) at once whether its capsule
+/// ended on purpose, and returns the rows whose host said so. Returns within
+/// [`ENDED_CHECK_BOUND`]: an `ssh` still running then has its process group killed and is reaped.
+/// A read that exits non-zero, prints anything but the `ended` answer, is killed, or whose output
+/// has not arrived [`ENDED_OUTPUT_WAIT`] after it exited (or by the bound) is not an end.
+fn read_ended(records: &[DeploymentRecord], rows: &[usize]) -> Vec<usize> {
+    let deadline = Instant::now() + ENDED_CHECK_BOUND;
+    let mut running: Vec<EndedRead> = rows
+        .iter()
+        .filter_map(|&row| start_ended_read(row, &records[row]))
+        .collect();
+    let mut ended = Vec::new();
+    loop {
+        running.retain_mut(|read| {
+            if read.exited.is_none() {
+                match read.child.try_wait() {
+                    Ok(None) => return true,
+                    Ok(Some(status)) if status.success() => read.exited = Some(Instant::now()),
+                    Ok(Some(_)) => return false,
+                    Err(_) => {
+                        kill_read(&mut read.child);
+                        return false;
+                    }
+                }
+            }
+            match read.stdout.try_recv() {
+                Ok(out) => {
+                    if read_ended_check(&String::from_utf8_lossy(&out)) {
+                        ended.push(read.row);
+                    }
+                    false
+                }
+                Err(mpsc::TryRecvError::Disconnected) => false,
+                Err(mpsc::TryRecvError::Empty) => read
+                    .exited
+                    .is_some_and(|at| at.elapsed() < ENDED_OUTPUT_WAIT),
+            }
+        });
+        if running.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            for read in &mut running {
+                if read.exited.is_none() {
+                    kill_read(&mut read.child);
+                }
+            }
+            break;
+        }
+        std::thread::sleep(ENDED_CHECK_POLL);
+    }
+    ended
+}
+
+/// Kills the process group of a host read's `ssh` and reaps it. Signalled before it is reaped, so
+/// the pid, which is the group's id, cannot have been reused.
+fn kill_read(child: &mut Child) {
+    signal_group(i64::from(child.id()), libc::SIGKILL);
+    let _ = child.wait();
+}
+
+/// The STATUS of each record, in order: the door probe's [`Liveness`], and for a `manual`
+/// deployment whose door does not answer, [`Liveness::Ended`] when its host says the capsule
+/// ended on purpose ([`read_ended`]).
+fn liveness_of(records: &[DeploymentRecord]) -> Vec<Liveness> {
+    let urls: Vec<String> = records.iter().map(|r| r.url.clone()).collect();
+    let mut liveness = probe_doors(&urls);
+    let silent: Vec<usize> = liveness
+        .iter()
+        .enumerate()
+        .filter(|(row, found)| {
+            **found == Liveness::NotAnswering && records[*row].provider == "manual"
+        })
+        .map(|(row, _)| row)
+        .collect();
+    if !silent.is_empty() {
+        for row in read_ended(records, &silent) {
+            liveness[row] = Liveness::Ended;
+        }
+    }
+    liveness
+}
+
 /// `mur deploy ls`: one row per record, in file order. The STATUS column is what a probe of each
-/// door from this machine found now, or with `no_check` the stored status marked `(last known)`.
-/// Never writes `deployments.json`.
+/// door from this machine found now, `ended` for a door that does not answer when its host holds
+/// the capsule's `ended` mark, or with `no_check` the stored status marked `(last known)`. Writes
+/// nothing, here or on a host.
 pub(crate) fn run_deploy_ls(no_check: bool) -> Result<(), CliError> {
     let records = load_deployments()?;
 
@@ -212,8 +364,7 @@ pub(crate) fn run_deploy_ls(no_check: bool) -> Result<(), CliError> {
             .map(|r| format!("{} (last known)", r.status))
             .collect()
     } else {
-        let urls: Vec<String> = records.iter().map(|r| r.url.clone()).collect();
-        probe_doors(&urls)
+        liveness_of(&records)
             .into_iter()
             .map(|liveness| liveness.label().to_string())
             .collect()
