@@ -123,7 +123,7 @@ pub const E_RUN_064: &str = "E-RUN-064"; // mur doctor: a transport: process cap
 pub const E_RUN_065: &str = "E-RUN-065"; // a guest worker died or stopped answering mid-task: the task failed and the session ended
 pub const E_RUN_066: &str = "E-RUN-066"; // a guest worker could not be started, or answered with the wrong protocol
 pub const E_RUN_067: &str = "E-RUN-067"; // context.capsule_block.omit names a trust notice the capsule still needs: it has an input path that can carry untrusted content
-pub const E_RUN_068: &str = "E-RUN-068"; // inference.model, an inference.alternates model or inference.compaction.model names a model its driver, declaring serves_only_listed_models: true, does not list
+pub const E_RUN_068: &str = "E-RUN-068"; // inference.model, an inference.alternates model or inference.compaction.model names a model its driver's models: table does not list, on a driver that does not declare serves_only_listed_models: false
 
 // Capability enforcement
 pub const E_CAP_001: &str = "E-CAP-001"; // capabilities.network.allow entry could not be parsed

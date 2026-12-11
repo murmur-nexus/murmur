@@ -18,10 +18,12 @@
 //! choice whose model the table does not list draws `W-RUN-009` unless the manifest sets both
 //! keys.
 //!
-//! A driver whose `murmur.yaml` sets `serves_only_listed_models: true` refuses every model its
-//! table does not list, so a choice naming such a model is refused, `E-RUN-068`, before its
-//! output cap is looked up: it never draws `W-RUN-009` or `E-RUN-052`. The same holds for
-//! `inference.compaction.model` against the primary driver.
+//! A driver whose table lists a model refuses every model it does not list, unless its
+//! `murmur.yaml` declares `serves_only_listed_models: false`
+//! ([`murmur_artifact::serves_only_listed_models`]). A choice naming such a model is refused,
+//! `E-RUN-068`, before its output cap is looked up: it never draws `W-RUN-009` or `E-RUN-052`.
+//! The same holds for `inference.compaction.model` against the primary driver. `W-RUN-009` and
+//! `E-RUN-052` therefore reach only a driver that declares `false` or lists no models.
 //!
 //! Every inference call has one input budget, `min(input ceiling, context window − output cap)`
 //! with the cap the call sends ([`ResolvedModelLimits::input_budget_for`]). Compaction's
@@ -200,8 +202,8 @@ pub struct DriverManifest<'a> {
 /// `E-RUN-068` for [`ModelLimitsError::UnservedModel`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelLimitsError {
-    /// A manifest field names a model its driver declares, with `serves_only_listed_models:
-    /// true`, that it does not serve.
+    /// A manifest field names a model its driver's `models:` table does not list, on a driver
+    /// that does not declare `serves_only_listed_models: false`.
     #[error(
         "{field} names model '{model}', which driver {driver} does not serve; it serves only the \
          models its murmur.yaml lists: {served_text}",
@@ -325,7 +327,8 @@ pub fn resolve_model_limits<'a>(
     let cap_override = inference.max_tokens;
     let window_override = context.and_then(|context| context.max_tokens);
     let mut tables: BTreeMap<&str, BTreeMap<String, ModelLimits>> = BTreeMap::new();
-    // The drivers that declare `serves_only_listed_models: true`.
+    // The drivers that serve only the models their table lists: every driver with a non-empty
+    // table, unless it declares `serves_only_listed_models: false`.
     let mut listed_only: BTreeSet<&str> = BTreeSet::new();
     let mut resolved = Vec::new();
     for (choice, field, driver, model) in choices {
@@ -625,9 +628,18 @@ mod tests {
     use super::*;
     use murmur_artifact::RuntimeManifest;
 
-    const DRIVER: &str = "name: drv\nversion: 0.1.0\nruntime: driver\nmodels:\n  m:\n    \
-        max_output_tokens: 65536\n    context_window: 400000\n  alt-m:\n    \
-        max_output_tokens: 1000\n    context_window: 2000\n";
+    /// `local/drv`'s manifest without `serves_only_listed_models`: `m` 400000 / 65536 and
+    /// `alt-m` 2000 / 1000.
+    macro_rules! driver_table {
+        () => {
+            "name: drv\nversion: 0.1.0\nruntime: driver\nmodels:\n  m:\n    \
+             max_output_tokens: 65536\n    context_window: 400000\n  alt-m:\n    \
+             max_output_tokens: 1000\n    context_window: 2000\n"
+        };
+    }
+    const DRIVER_TABLE: &str = driver_table!();
+    /// `local/drv`, opted out so an unlisted model resolves on the manifest's own keys.
+    const DRIVER: &str = concat!(driver_table!(), "serves_only_listed_models: false\n");
     const BARE_DRIVER: &str = "name: bare\nversion: 0.2.0\nruntime: driver\n";
 
     /// A capsule on `local/drv` with `model`, the `inference` lines `extra`, and `context`, and
@@ -844,9 +856,10 @@ mod tests {
 
     /// A driver with the worked-numbers entries: `ceiled` 1050000 / 128000 / 922000, `plain`
     /// 1050000 / 128000 / —, `tight` 1050000 / 128000 / 900000, `small` 1000000 / 8192 / —,
-    /// `alt-m` 2000 / 1000 / — and `full` 4000 / 4000 / —.
+    /// `alt-m` 2000 / 1000 / — and `full` 4000 / 4000 / —, opted out of serving only those.
     const WORKED_DRIVER: &str =
-        "name: drv\nversion: 0.1.0\nruntime: driver\nmodels:\n  ceiled:\n    \
+        "name: drv\nversion: 0.1.0\nruntime: driver\nserves_only_listed_models: false\n\
+        models:\n  ceiled:\n    \
         max_output_tokens: 128000\n    context_window: 1050000\n    max_input_tokens: 922000\n  \
         plain:\n    max_output_tokens: 128000\n    context_window: 1050000\n  tight:\n    \
         max_output_tokens: 128000\n    context_window: 1050000\n    max_input_tokens: 900000\n  \
@@ -1177,10 +1190,13 @@ mod tests {
 
     #[test]
     fn a_driver_that_serves_only_listed_models_refuses_any_other() {
-        const FLAG: &str = "serves_only_listed_models: true\n";
-        let flagged = format!("{DRIVER}{FLAG}");
-        let flagged_bare = format!(
-            "{BARE_DRIVER}{FLAG}models:\n  y:\n    max_output_tokens: 10\n    context_window: 100\n"
+        // Each row's `serves_only_listed_models` on both drivers: `None` leaves the key out.
+        let with_flag = |yaml: &str, flag: Option<bool>| match flag {
+            None => yaml.to_string(),
+            Some(flag) => format!("{yaml}serves_only_listed_models: {flag}\n"),
+        };
+        let bare_table = format!(
+            "{BARE_DRIVER}models:\n  y:\n    max_output_tokens: 10\n    context_window: 100\n"
         );
         let alternate = |model: &str| {
             format!(
@@ -1198,51 +1214,73 @@ mod tests {
                 served: served.iter().map(ToString::to_string).collect(),
             })
         };
-        // (row, primary model, inference lines, top-level lines, primary driver flagged, outcome:
-        // the count of choices that warn, or the refusal)
+        let primary_unserved = |field: &str| unserved(field, "local/drv@0.1.0", &["alt-m", "m"]);
+        let compaction_x = "  compaction:\n    model: x\n".to_string();
+        // (row, primary model, inference lines, top-level lines, both drivers' flag, outcome: the
+        // count of choices that warn, or the refusal)
         type Row<'a> = (
             &'a str,
             &'a str,
             String,
             String,
-            bool,
+            Option<bool>,
             Result<usize, ModelLimitsError>,
         );
-        let rows: [Row; 6] = [
+        let rows: [Row; 9] = [
             (
                 "primary unlisted, both keys set",
                 "x",
                 "  max_tokens: 4096\n".to_string(),
                 window.to_string(),
-                true,
-                unserved("inference.model", "local/drv@0.1.0", &["alt-m", "m"]),
+                Some(true),
+                primary_unserved("inference.model"),
+            ),
+            (
+                "primary unlisted, both keys set, key absent",
+                "x",
+                "  max_tokens: 4096\n".to_string(),
+                window.to_string(),
+                None,
+                primary_unserved("inference.model"),
             ),
             (
                 "alternate unlisted on its own flagged driver",
                 "m",
                 alternate("x"),
                 control.to_string(),
-                false,
+                Some(true),
+                unserved("inference.alternates[0].model", "local/bare@0.2.0", &["y"]),
+            ),
+            (
+                "alternate unlisted on its own driver, key absent",
+                "m",
+                alternate("x"),
+                control.to_string(),
+                None,
                 unserved("inference.alternates[0].model", "local/bare@0.2.0", &["y"]),
             ),
             (
                 "compaction model unlisted on the flagged primary driver",
                 "m",
-                "  compaction:\n    model: x\n".to_string(),
+                compaction_x.clone(),
                 String::new(),
-                true,
-                unserved(
-                    "inference.compaction.model",
-                    "local/drv@0.1.0",
-                    &["alt-m", "m"],
-                ),
+                Some(true),
+                primary_unserved("inference.compaction.model"),
             ),
             (
-                "compaction model unlisted on an unflagged primary driver",
+                "compaction model unlisted on the primary driver, key absent",
                 "m",
-                "  compaction:\n    model: x\n".to_string(),
+                compaction_x.clone(),
                 String::new(),
-                false,
+                None,
+                primary_unserved("inference.compaction.model"),
+            ),
+            (
+                "compaction model unlisted on an opted-out primary driver",
+                "m",
+                compaction_x,
+                String::new(),
+                Some(false),
                 Ok(0),
             ),
             (
@@ -1250,31 +1288,33 @@ mod tests {
                 "m",
                 format!("  compaction:\n    model: alt-m\n{}", alternate("y")),
                 control.to_string(),
-                true,
+                Some(true),
                 Ok(0),
             ),
             (
-                "unflagged, unlisted, with a cap",
+                "opted out, unlisted, with a cap",
                 "x",
                 "  max_tokens: 4096\n".to_string(),
                 String::new(),
-                false,
+                Some(false),
                 Ok(1),
             ),
         ];
-        for (row, model, extra, top, primary_flagged, outcome) in rows {
+        for (row, model, extra, top, flag, outcome) in rows {
             let manifest = manifest(model, &extra, &top);
+            let primary = with_flag(DRIVER_TABLE, flag);
+            let bare = with_flag(&bare_table, flag);
             let resolved = resolve_model_limits(
                 manifest.inference.as_ref().unwrap(),
                 manifest.context.as_ref(),
                 |driver| match driver {
                     "local/bare" => DriverManifest {
                         label: "local/bare@0.2.0",
-                        manifest_yaml: &flagged_bare,
+                        manifest_yaml: &bare,
                     },
                     _ => DriverManifest {
                         label: "local/drv@0.1.0",
-                        manifest_yaml: if primary_flagged { &flagged } else { DRIVER },
+                        manifest_yaml: &primary,
                     },
                 },
             );

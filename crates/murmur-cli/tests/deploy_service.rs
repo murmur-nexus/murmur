@@ -204,10 +204,9 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         return;
     }
     let deployer = Deployer::new();
-    // A driver that serves only `other-model`, under a capsule on `test-model`.
+    // A driver that lists only `other-model`, under a capsule on `test-model`.
     let unserved = Deployer::with_driver_models(
-        "serves_only_listed_models: true\nmodels:\n  other-model:\n    max_output_tokens: 1000\n    \
-         context_window: 2000\n",
+        "models:\n  other-model:\n    max_output_tokens: 1000\n    context_window: 2000\n",
     );
     let scripts = TempDir::new().unwrap();
     let silent_port = {

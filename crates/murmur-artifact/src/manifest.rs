@@ -518,8 +518,10 @@ const MODEL_LIMITS_KEYS: [&str; 4] = [
     "vision",
 ];
 
-/// The top-level key under which a driver's own `murmur.yaml` says it refuses every model its
-/// `models:` table does not list. Without it, an unlisted model only has no declared limits.
+/// The top-level key under which a driver's own `murmur.yaml` says whether it refuses every model
+/// its `models:` table does not list. Absent, it reads as `true` when the table lists a model and
+/// `false` otherwise; `false` opts a driver that serves models it does not list (a gateway, a
+/// self-hosted server) out, so an unlisted model only has no declared limits.
 const SERVES_ONLY_LISTED_MODELS_KEY: &str = "serves_only_listed_models";
 
 /// Reads the top-level `models:` table from an artifact's bundled manifest text, keyed by the
@@ -531,7 +533,8 @@ const SERVES_ONLY_LISTED_MODELS_KEY: &str = "serves_only_listed_models";
 /// `max_output_tokens`, `context_window`, `max_input_tokens` and `vision`, a limit that is not an
 /// integer in `1..=u32::MAX`, a `vision` that is not a boolean, or a `max_input_tokens` above its
 /// `context_window`; `serves_only_listed_models` that is not a boolean, or `true` on an artifact
-/// whose `runtime` is not `driver` or whose `models:` table is absent or empty.
+/// whose `runtime` is not `driver` or whose `models:` table is absent or empty. `false` is valid
+/// with or without a table.
 pub fn parse_model_limits(
     manifest_yaml: &str,
 ) -> Result<BTreeMap<String, ModelLimits>, ManifestError> {
@@ -544,9 +547,11 @@ pub fn parse_model_limits(
     Ok(table)
 }
 
-/// Whether a driver's bundled manifest text declares `serves_only_listed_models: true`: the
-/// driver refuses every model its `models:` table does not list. `false` when the key is absent.
-/// `Err` exactly where [`parse_model_limits`] refuses the same text.
+/// Whether a driver's bundled manifest text says it refuses every model its `models:` table does
+/// not list: the key's value when set, and otherwise whether the table lists a model. A driver
+/// that lists models serves only those unless it declares `serves_only_listed_models: false`;
+/// `true` states that default and needs a non-empty table. `Err` exactly where
+/// [`parse_model_limits`] refuses the same text.
 pub fn serves_only_listed_models(manifest_yaml: &str) -> Result<bool, ManifestError> {
     let value = parse_manifest_value(manifest_yaml)?;
     let Some(root) = value.as_mapping() else {
@@ -557,14 +562,14 @@ pub fn serves_only_listed_models(manifest_yaml: &str) -> Result<bool, ManifestEr
 }
 
 /// The value of `serves_only_listed_models`, checked against the artifact's `runtime` and
-/// its already-parsed `models:` table.
+/// its already-parsed `models:` table; an absent key reads as whether that table lists a model.
 fn serves_only_listed(
     root: &serde_norway::Mapping,
     table: &BTreeMap<String, ModelLimits>,
 ) -> Result<bool, ManifestError> {
     const FIELD: &str = SERVES_ONLY_LISTED_MODELS_KEY;
     let only_listed = match root.get(Value::String(FIELD.to_string())) {
-        None => return Ok(false),
+        None => return Ok(!table.is_empty()),
         Some(Value::Bool(only_listed)) => *only_listed,
         Some(other) => {
             return Err(ManifestError::InvalidType {
@@ -1085,20 +1090,26 @@ mod model_limits_tests {
         assert_eq!(table.get("glm-5"), None);
 
         let listed = "models:\n  m:\n    max_output_tokens: 10\n    context_window: 20\n";
-        for (flag, only_listed) in [
-            ("", false),
-            ("serves_only_listed_models: false\n", false),
-            ("serves_only_listed_models: true\n", true),
+        for (flag, models, only_listed) in [
+            ("", listed, true),
+            ("serves_only_listed_models: false\n", listed, false),
+            ("serves_only_listed_models: true\n", listed, true),
+            ("", "", false),
+            ("", "models: {}\n", false),
+            ("serves_only_listed_models: false\n", "", false),
         ] {
-            let yaml = driver(&format!("{flag}{listed}"));
-            assert_eq!(parse_model_limits(&yaml).unwrap().len(), 1, "{flag:?}");
+            let yaml = driver(&format!("{flag}{models}"));
+            assert_eq!(
+                parse_model_limits(&yaml).unwrap().len(),
+                usize::from(models == listed),
+                "{yaml:?}"
+            );
             assert_eq!(
                 serves_only_listed_models(&yaml).unwrap(),
                 only_listed,
-                "{flag:?}"
+                "{yaml:?}"
             );
         }
-        assert!(!serves_only_listed_models(&driver("serves_only_listed_models: false\n")).unwrap());
     }
 
     #[test]
