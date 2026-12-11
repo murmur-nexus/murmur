@@ -1667,6 +1667,20 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
     assert_eq!(entries, [c_id.clone(), "host".to_string()]);
     assert!(target.unit_active(&format!("mur-{c_id}.service")));
 
+    // ── a failed --replace of C, with no record of it, names C's own URL ──────
+    // The host marker holds the alias as C's `host`, which resolves nowhere, and C's `url`.
+    let records_of_c = fs::read(deployments_json_path(home)).unwrap();
+    deployer.forget_records();
+    let stderr = refused_by("localhost", &["--replace", "--reach-check", "false"]);
+    assert!(stderr.contains("E-DEPLOY-015"), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains(&c_id) && line.ends_with(&c_url)),
+        "{stderr}"
+    );
+    fs::write(deployments_json_path(home), records_of_c).unwrap();
+
     // ── --replace by a new name, where the host's key is not the recorded one ──
     // No known-hosts file names this alias, so only this machine's record of C, which the host
     // reports, can tell. Refused before the teardown.

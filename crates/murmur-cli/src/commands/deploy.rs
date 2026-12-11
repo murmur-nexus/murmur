@@ -2298,6 +2298,9 @@ pub(crate) struct HostDeployment {
     pub port: Option<u16>,
     /// The `--host` the deploy that made it was given, from its marker.
     pub deployed_as: Option<String>,
+    /// The URL its deploy reported, from its marker. Its host differs from `deployed_as` when that
+    /// is an SSH config alias.
+    pub url: Option<String>,
     /// Its ledger entry holds a marker: its deploy succeeded. False for an entry left by a deploy
     /// that did not finish, and for a deployment found by its units alone.
     pub finished: bool,
@@ -2312,6 +2315,7 @@ struct HostMarker {
     deployment_id: String,
     host: Option<String>,
     port: Option<u16>,
+    url: Option<String>,
 }
 
 /// Whether `id` is a deployment id as deploy makes them: `dep_` and 32 lowercase hex characters.
@@ -2352,6 +2356,7 @@ fn read_host_deployments_probe(stdout: &str) -> Option<Vec<HostDeployment>> {
                     running: false,
                     port: None,
                     deployed_as: None,
+                    url: None,
                     finished: false,
                     in_ledger: false,
                 });
@@ -2410,6 +2415,7 @@ fn read_host_deployments_probe(stdout: &str) -> Option<Vec<HostDeployment>> {
                 deployment.finished = true;
                 deployment.port = marker.port.filter(|&port| port != 0);
                 deployment.deployed_as = marker.host;
+                deployment.url = marker.url;
             }
             _ => {}
         }
@@ -3847,13 +3853,11 @@ impl<'a> Replacement<'a> {
                 let found = on_target
                     .iter()
                     .find(|found| found.deployment_id == deployment.deployment_id)?;
+                // Without a record, the marker's URL: its `host` may be an SSH config alias of
+                // the machine that deployed it, which resolves nowhere else.
                 let url = match &deployment.record {
                     Some(record) => Some(record.url.clone()),
-                    None => found
-                        .deployed_as
-                        .as_ref()
-                        .zip(deployment.port)
-                        .map(|(host, port)| format!("http://{host}:{port}")),
+                    None => found.url.clone(),
                 };
                 Some(Parked {
                     deployment_id: deployment.deployment_id.clone(),
@@ -6562,6 +6566,9 @@ mod tests {
                 running,
                 port,
                 deployed_as: finished.then(|| "example.com".to_string()),
+                url: port
+                    .filter(|_| finished)
+                    .map(|port| format!("http://example.com:{port}")),
                 finished,
                 in_ledger,
             }
