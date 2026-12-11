@@ -160,6 +160,8 @@ pub(crate) mod streaming;
 pub(crate) mod supervisor_workers;
 pub(crate) mod task_io_import;
 pub mod temp_dir;
+#[cfg(test)]
+mod test_scratch;
 pub mod token_table;
 pub(crate) mod tokens_import;
 pub(crate) mod tool_annotations;

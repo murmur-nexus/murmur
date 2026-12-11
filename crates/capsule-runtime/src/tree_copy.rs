@@ -585,15 +585,11 @@ pub(crate) mod tests {
     use std::os::unix::fs::{symlink, MetadataExt};
     use std::time::{Duration, SystemTime};
 
-    /// A scratch folder beside the build's own output, which on a developer host shares its
-    /// filesystem, rather than under `/tmp`, which is often a filesystem that cannot reflink.
+    /// A scratch folder from [`crate::test_scratch::beside_build`]: beside the build output, which
+    /// on a developer host shares its filesystem, rather than under `/tmp`, which is often a
+    /// filesystem that cannot reflink.
     pub(crate) fn scratch() -> tempfile::TempDir {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tree-copy-scratch");
-        std::fs::create_dir_all(&base).unwrap();
-        tempfile::Builder::new()
-            .prefix("t-")
-            .tempdir_in(&base)
-            .unwrap()
+        crate::test_scratch::beside_build()
     }
 
     /// Whether `dir`'s filesystem shares extents on `FICLONE`.

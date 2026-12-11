@@ -726,16 +726,10 @@ mod tests {
         declare_host_paths(entries, Some(Path::new("/home/op"))).unwrap_err()
     }
 
-    /// A scratch directory outside `/tmp`, which a host path may not be under: the workspace's
-    /// `target/` when there is one, else the crate directory.
+    /// A scratch directory outside `/tmp`, which a host path may not be under, from
+    /// [`crate::test_scratch::outside_tmp`]. Panics with its reason when no candidate qualifies.
     fn scratch() -> tempfile::TempDir {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        let base = if target.is_dir() {
-            target
-        } else {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        };
-        tempfile::tempdir_in(base).unwrap()
+        crate::test_scratch::outside_tmp().unwrap_or_else(|reason| panic!("{reason}"))
     }
 
     #[test]

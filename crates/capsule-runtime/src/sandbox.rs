@@ -11416,8 +11416,7 @@ export UV_CACHE_DIR="$PWD/.uv-cache" UV_PYTHON_DOWNLOADS=never
         // A harness script outside the runtime paths every composed root already holds, so its
         // folder is one the sealed root must bind.
         let scratch =
-            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-                .unwrap();
+            crate::test_scratch::outside_tmp().unwrap_or_else(|reason| panic!("{reason}"));
         let script = std::fs::canonicalize(scratch.path())
             .unwrap()
             .join("harness.sh");
