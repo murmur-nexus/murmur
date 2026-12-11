@@ -42,6 +42,8 @@ rustls-webpki = { version = "0.103.16", default-features = false, features = ["r
 tempfile = "3"
 ureq = { version = "3", features = ["json"] }
 url = "2"
+# Compares each `mur` on `PATH` with this one by semver precedence in `mur doctor`.
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 # Not used directly: compiles all dependency `tracing` macros (wasmtime, hyper,
 # tokio, h2) to no-ops in release builds. No subscriber is ever installed, so

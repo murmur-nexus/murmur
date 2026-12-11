@@ -23,6 +23,7 @@ pub(crate) mod host_key;
 pub(crate) mod index;
 pub(crate) mod install;
 pub(crate) mod list;
+pub(crate) mod mur_on_path;
 #[cfg(feature = "beta-mur-new")]
 pub(crate) mod new;
 pub(crate) mod new_roster;

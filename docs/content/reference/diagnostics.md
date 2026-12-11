@@ -227,6 +227,7 @@ section that explains it.
 | `W-RUN-020` | `mur doctor` found `cgroup.user_scope` set, and a launch here is not attached to the unit it names | [W-RUN-020](#w-run-020) |
 | `W-RUN-021` | `trace.timeline: true` could not append a session's line to `~/.murmur/records/timeline.jsonl` | [W-RUN-021](#w-run-021) |
 | `W-RUN-022` | `mur build-cache add` stored an entry whose dependency units were compiled from folders the lockfile's project does not read its dependencies from | [W-RUN-022](#w-run-022) |
+| `W-RUN-023` | `mur doctor` found the first `mur` on `PATH` older than another `mur`, or with a version it could not read | [W-RUN-023](#w-run-023) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -4371,6 +4372,36 @@ warning[W-RUN-022]: mur build-cache add: it was built from dependency sources in
 The entry is stored all the same. A capsule whose work folder reads from another folder has it left out at staging with [`W-RUN-014`](#w-run-014).
 
 **What to do:** build the target folder in a clone whose `.cargo/config.toml` points at the folder the capsules' work folders read from, and add it again.
+
+### W-RUN-023 — an older `mur` comes first on `PATH` { #w-run-023 }
+
+```text
+[mur doctor] warning[W-RUN-023]: the first mur on PATH, /home/dev/.local/bin/mur (0.14.0), is older than /home/dev/.cargo/bin/mur (0.15.0): typing `mur` runs the older one
+```
+
+**Fires when** [`mur doctor`](cli.md#doctor-mur-on-path), in a project or a formation directory,
+finds the first `mur` on `PATH`, the one typing `mur` runs:
+
+| First `mur` on `PATH` | The warning names |
+|---|---|
+| Older, by semver precedence, than another `mur` doctor found: the running binary or a later `PATH` entry | Both paths and both versions. The newer one is the first listed that holds the newest version |
+| Not the running binary, and its `--version` could not be read | Its path and the reason, and the running binary's path and version |
+
+The line goes to stderr and the warning is counted. The finding's `block` is `host` and its
+`subject` is the first `mur`'s path. A different file of the same version is not warned about, nor
+is a later `mur` whose version could not be read.
+
+A `mur` older than the subcommand typed answers `unrecognized subcommand`, whichever newer `mur`
+is installed further down `PATH`.
+
+**Fix:** remove the first `mur`, or put the newer one's directory first:
+
+```text
+Fix: remove /home/dev/.local/bin/mur, or put /home/dev/.cargo/bin before /home/dev/.local/bin in PATH
+```
+
+Nothing is refused: the verdict stays `ready` and the exit status `0`. `mur run` does not print
+this warning.
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 
 **Fires when:** `capabilities.shell.allow` is non-empty and the host resolves to the
