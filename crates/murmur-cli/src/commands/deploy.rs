@@ -3952,7 +3952,7 @@ impl<'a> Replacement<'a> {
                     format!(
                         "could not put back the files of {store} the replaced deployment ran, \
                          kept at {kept} on {host}: {reason}\n    put them back with: ssh \
-                         {user}@{host} {sudo}cp -Rp {kept}/. {store}/"
+                         {user}@{host} {sudo}cp -R {kept}/. {store}/"
                     )
                 } else {
                     format!(

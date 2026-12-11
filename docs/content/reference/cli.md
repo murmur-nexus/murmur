@@ -3657,7 +3657,7 @@ With `--replace`, the deployments step 5 took over are put back once the cleanup
 |---|---|---|
 | Before step 7 stopped it | Nothing; it ran throughout | `<deployment ID> on <host> was not touched and is still running` |
 | From step 7 on, it was running | `/usr/local/bin/mur` is put back from `/root/.murmur-deploy/mur.kept.<id>` and the store files from `/root/.murmur-deploy/store.kept.<id>/`, then its `mur-roost` unit and its capsule unit are started again, and must stay active for 5 s and answer on their port within 60 s | `<deployment ID> is running again on <host>, port <port>, at <URL>` |
-| Step 7 could not stop it | Its capsule unit is started, which leaves a running unit as it is, and must stay active for 5 s and answer on its port within 60 s | `<deployment ID> was not stopped and is still running on <host>, port <port>, at <URL>` |
+| Step 7 failed before stopping it (a stop or a copy failed) | Its capsule unit is started, which leaves a running unit as it is, and must stay active for 5 s and answer on its port within 60 s | `<deployment ID> was not stopped and is still running on <host>, port <port>, at <URL>` |
 | From step 7 on, it was not running | Nothing | `left <deployment ID> on <host> as it was: it was not running before this deploy` |
 | It cannot be started again | Its units are as the start left them | `could not start <deployment ID> on <host> again: <reason>`, then the `ssh <user>@<host> [sudo ]systemctl start mur-<deployment ID>.service` that starts it |
 
@@ -3723,7 +3723,7 @@ mur deploy run \
 | `E-DEPLOY-010` | Opening the port failed at `route_localnet` or `iptables`; its unit was stopped, its files removed and nothing was recorded |
 | `E-DEPLOY-011` | `--port` was given, but the VM's `mur` does not accept `mur run --port`; nothing was started |
 | `E-DEPLOY-012` | `--replace` was not given, and `~/.murmur/deployments.json` holds a deployment on the literal `--host` (nothing was sent to the host), or the VM holds a deployment, whatever name reached it, from whatever machine, running or not, finished or not (step 5; nothing on the VM was changed) |
-| `E-DEPLOY-013` | `--replace` takes over a deployment recorded under a provider other than `manual` (nothing was changed); or a deployment it takes over could not be stopped before step 7 (nothing was installed; what was stopped was started again); or, once this deployment ran and was recorded, a deployment it took over could not be torn down entirely (step 17; the message names what is left) |
+| `E-DEPLOY-013` | `--replace` takes over a deployment recorded under a provider other than `manual` (nothing was changed); or, before step 7 installed anything, a deployment it takes over could not be stopped, or the binary or artifact files it runs could not be copied aside (what was stopped was started again); or, once this deployment ran and was recorded, a deployment it took over could not be torn down entirely (step 17; the message names what is left) |
 | `E-DEPLOY-014` | The deploy was interrupted by `SIGINT`, `SIGTERM` or `SIGHUP` after it began writing to the VM; see [A failed or interrupted deploy](#deploy-failure) |
 | `E-DEPLOY-015` | The capsule runs on the VM, but did not answer at the URL from this machine within 15 s, or `--reach-check` did not exit `0` within 60 s (step 14); its unit was stopped, its port's rules and files removed and nothing was recorded |
 

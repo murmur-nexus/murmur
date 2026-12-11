@@ -1504,8 +1504,15 @@ fn manual_teardown_commands(login: &Login<'_>, id: &str, port: Option<u16>) -> V
             "{ssh}iptables -t nat -D PREROUTING {}",
             dnat_rule(port)
         ));
+        // One double-quoted argument: `ssh` joins its arguments with spaces, so single quotes
+        // alone are gone before the host's shell reads the `||`, which then runs `ufw` whatever
+        // the test said, and without `sudo`.
         commands.push(format!(
-            "{ssh}sh -c 'test ! -f {HOST_LEDGER}/{id}/ufw-port || ufw delete allow {port}/tcp'"
+            "ssh {}@{} \"{}sh -c 'test ! -f {HOST_LEDGER}/{id}/ufw-port || ufw delete allow \
+             {port}/tcp'\"",
+            login.user,
+            login.host,
+            login.elevation.person_prefix()
         ));
     }
     commands.extend([
