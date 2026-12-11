@@ -565,7 +565,10 @@ pub struct SessionSeed {
 /// Before the copy, an entry that would pass `limits.max_bytes` with what the measured folders
 /// hold, or whose recorded dependency folders `workdir` does not read ([`SourceFit::Mismatch`]),
 /// is skipped. After it, [`forget_target_paths`] drops the outputs of units that compiled in a
-/// path inside the operator's target folder.
+/// path inside the operator's target folder, and [`forget_local_units`] drops what Cargo knows of
+/// the packages `Cargo.lock` lists without a registry or git source, and its copies of built
+/// programs, so Cargo compiles the work folder's own crates from its sources. The report counts
+/// what was copied.
 pub fn seed_session(
     workdir: &WorkdirRoot,
     session_home_root: &WorkdirRoot,
@@ -673,6 +676,7 @@ pub fn seed_session(
     match copied {
         Ok(copied) => {
             forget_target_paths(&destination, &record.source);
+            forget_local_units(&destination, &String::from_utf8_lossy(&lockfile));
             report.outcome = SeedOutcome::Seeded;
             report.target_dir = Some(seeded.path.display().to_string());
             report.files = copied.files;
@@ -1239,6 +1243,195 @@ fn forget_target_paths(seed: &WorkdirRoot, source: &str) {
                     let _ = seed.remove_file(within);
                 }
             }
+        }
+    }
+}
+
+/// The regular file Cargo keeps in every profile folder (`debug/`, `<triple>/release/`, …) it
+/// builds into.
+const PROFILE_MARKER: &str = ".cargo-lock";
+
+/// The folders of a profile folder holding the copies of built programs Cargo makes at its top.
+const UPLIFT_FOLDERS: [&str; 2] = ["", "examples"];
+
+/// Whether `name` is a unit hash as Cargo writes it in a folder name: hexadecimal digits only.
+fn is_unit_hash(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The profile folders of `seed`: its folders at depth 1 or 2 holding the regular file
+/// [`PROFILE_MARKER`]. A link is neither followed nor taken for one.
+fn seed_profile_folders(seed: &WorkdirRoot) -> Vec<String> {
+    let folders_of = |rel: &str| -> Vec<String> {
+        let Ok(Some(entries)) = seed.list_dir(rel) else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .filter(|(_, kind)| *kind == EntryKind::Directory)
+            .map(|(name, _)| {
+                if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                }
+            })
+            .collect()
+    };
+    let is_profile = |rel: &str| {
+        matches!(
+            seed.entry_kind(format!("{rel}/{PROFILE_MARKER}")),
+            Ok(Some(EntryKind::File))
+        )
+    };
+    let mut profiles = Vec::new();
+    for top in folders_of("") {
+        if is_profile(&top) {
+            profiles.push(top);
+            continue;
+        }
+        profiles.extend(folders_of(&top).into_iter().filter(|rel| is_profile(rel)));
+    }
+    profiles
+}
+
+/// Removes the entry at `rel` of `seed`, of the `kind` it was listed as: a folder with all it
+/// holds, a file or a link by itself, the link never followed. A failure is ignored.
+fn remove_seed_entry(seed: &WorkdirRoot, rel: &str, kind: EntryKind) {
+    let _ = match kind {
+        EntryKind::Directory => seed.remove_dir_all(rel),
+        EntryKind::File | EntryKind::Symlink | EntryKind::Other => seed.unlink(rel),
+    };
+}
+
+/// Removes from the fresh seed `seed` what would let Cargo reuse a unit of a package `lock` does
+/// not list solely from a registry or git source ([`LockedOrigin::Remote`]), or run a program
+/// built in another checkout:
+///
+/// | In each profile folder `P` ([`seed_profile_folders`]) | Removed |
+/// |---|---|
+/// | `P/.fingerprint/<pkg>-<hash>/` (Cargo before 1.100) | unless `<pkg>` is `Remote` |
+/// | `P/build/<pkg>/<hash>/fingerprint/` (Cargo 1.100 and later) | unless `<pkg>` is `Remote` |
+/// | every `*.d` directly in `P` or `P/examples/` | always, with the regular files it names as outputs directly in those folders |
+///
+/// Cargo judges a workspace member or path dependency by file times and keys its unit by the
+/// path relative to the workspace root, so another checkout's fingerprint makes a work folder
+/// whose sources are older than the build find its own crates Fresh. Without the fingerprint
+/// Cargo compiles the unit from the work folder. Fingerprint files cannot tell the two kinds
+/// apart, since Cargo fingerprints registry units by modification time as well; `Cargo.lock`
+/// can. Unit outputs, `incremental/` and the dep-info files inside unit folders stay. A link
+/// where the walk would look inside is unlinked when what it stands for is removed, and a
+/// `.fingerprint` or `build` that is a link is unlinked whole; none is followed. A failed removal
+/// is ignored.
+fn forget_local_units(seed: &WorkdirRoot, lock: &str) {
+    let origins = locked_origins(lock);
+    let kept =
+        |package: &str| origins.get(&package.replace('-', "_")) == Some(&LockedOrigin::Remote);
+    let list = |rel: &str| match seed.list_dir(rel) {
+        Ok(Some(entries)) => entries,
+        _ => Vec::new(),
+    };
+    for profile in seed_profile_folders(seed) {
+        for (name, kind) in list(&profile) {
+            let rel = format!("{profile}/{name}");
+            match (name.as_str(), kind) {
+                (".fingerprint" | "build", EntryKind::Symlink) => {
+                    remove_seed_entry(seed, &rel, kind);
+                }
+                (".fingerprint", EntryKind::Directory) => {
+                    for (unit, kind) in list(&rel) {
+                        let Some((package, hash)) = unit.rsplit_once('-') else {
+                            continue;
+                        };
+                        if is_unit_hash(hash) && !kept(package) {
+                            remove_seed_entry(seed, &format!("{rel}/{unit}"), kind);
+                        }
+                    }
+                }
+                ("build", EntryKind::Directory) => {
+                    for (package, kind) in list(&rel) {
+                        if kept(&package) {
+                            continue;
+                        }
+                        let package_rel = format!("{rel}/{package}");
+                        if kind == EntryKind::Symlink {
+                            remove_seed_entry(seed, &package_rel, kind);
+                            continue;
+                        }
+                        if kind != EntryKind::Directory {
+                            continue;
+                        }
+                        for (hash, kind) in list(&package_rel) {
+                            if !is_unit_hash(&hash) {
+                                continue;
+                            }
+                            let unit_rel = format!("{package_rel}/{hash}");
+                            if kind == EntryKind::Symlink {
+                                remove_seed_entry(seed, &unit_rel, kind);
+                                continue;
+                            }
+                            if kind != EntryKind::Directory {
+                                continue;
+                            }
+                            let fingerprint = format!("{unit_rel}/fingerprint");
+                            if let Ok(Some(kind)) = seed.entry_kind(&fingerprint) {
+                                remove_seed_entry(seed, &fingerprint, kind);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        forget_uplifted(seed, &profile);
+    }
+}
+
+/// Removes every dep-info file directly in the profile folder `profile` of `seed` or in its
+/// `examples/`, with each regular file it names as an output that lies directly in one of those
+/// two folders: Cargo's copies of the programs it built, which name the checkout they were built
+/// in. A dep-info file larger than [`MAX_DEP_INFO_BYTES`] or unreadable is removed alone.
+fn forget_uplifted(seed: &WorkdirRoot, profile: &str) {
+    let folders: Vec<String> = UPLIFT_FOLDERS
+        .iter()
+        .map(|folder| {
+            if folder.is_empty() {
+                profile.to_string()
+            } else {
+                format!("{profile}/{folder}")
+            }
+        })
+        .collect();
+    for folder in &folders {
+        let Ok(Some(entries)) = seed.list_dir(folder) else {
+            continue;
+        };
+        for (name, kind) in entries {
+            if kind != EntryKind::File || !name.ends_with(".d") {
+                continue;
+            }
+            let rel = format!("{folder}/{name}");
+            if let Ok(Some(bytes)) = seed.read_file(&rel, MAX_DEP_INFO_BYTES) {
+                let info = parse_dep_info(&String::from_utf8_lossy(&bytes));
+                if let Some(root) = written_target_root(&info, &rel) {
+                    for output in &info.outputs {
+                        let Some(within) = output
+                            .strip_prefix(root.as_str())
+                            .and_then(|rest| rest.strip_prefix('/'))
+                        else {
+                            continue;
+                        };
+                        let uplifted = within.rsplit_once('/').is_some_and(|(parent, file)| {
+                            !file.is_empty() && folders.iter().any(|folder| folder == parent)
+                        });
+                        if uplifted && matches!(seed.entry_kind(within), Ok(Some(EntryKind::File)))
+                        {
+                            let _ = seed.remove_file(within);
+                        }
+                    }
+                }
+            }
+            let _ = seed.remove_file(&rel);
         }
     }
 }
@@ -2829,5 +3022,192 @@ mod tests {
         assert!(seeded.join("libdep_a.rlib").exists());
         assert_eq!(digest(&added.entry), before);
         assert!(home.take_refusals().is_empty());
+    }
+
+    /// What Cargo knows of a package `Cargo.lock` lists without a registry or git source leaves
+    /// the seed in both Cargo layouts, as do its copies of built programs at the top of `debug/`;
+    /// the registry package's fingerprint, every unit output and the store stay, and a link where
+    /// a fingerprint folder would be is removed without being followed.
+    #[test]
+    fn build_cache_seed_drops_what_cargo_knows_of_local_packages() {
+        const LOCAL_LOCK: &str = "version = 4\n\n[[package]]\nname = \"dep-a\"\n\
+            version = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+            [[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\ndependencies = [\"dep-a\"]\n";
+        const H: &str = "0123456789abcdef";
+        const H2: &str = "fedcba9876543210";
+        struct Row {
+            name: &'static str,
+            /// Files written into the operator's target, `{t}` standing for its path.
+            files: Vec<(String, String)>,
+            /// Links to a folder outside the target that holds `canary`.
+            links: Vec<String>,
+            gone: Vec<String>,
+            kept: Vec<String>,
+        }
+        let uplifted = |extra: &str| {
+            vec![
+                ("debug/.cargo-lock".to_string(), String::new()),
+                ("debug/fixture-bin".to_string(), "\x7fELF".to_string()),
+                (
+                    "debug/fixture-bin.d".to_string(),
+                    format!("{{t}}/debug/fixture-bin: /checkout-a/src/main.rs\n{extra}"),
+                ),
+                (
+                    "debug/examples/ex.d".to_string(),
+                    "{t}/debug/examples/ex: examples/ex.rs\n".to_string(),
+                ),
+                ("debug/examples/ex".to_string(), "\x7fELF".to_string()),
+            ]
+        };
+        let owned = |rels: &[&str]| rels.iter().map(|rel| rel.to_string()).collect::<Vec<_>>();
+        let old = |links: Vec<String>, gone: &[&str], kept: &[&str]| {
+            let mut files = uplifted(&format!("{{t}}/debug/deps/fixture-{H}: src/main.rs\n"));
+            for (rel, text) in [
+                (format!("debug/.fingerprint/fixture-{H}/bin-fixture"), "1"),
+                (
+                    format!("debug/.fingerprint/fixture-{H}/bin-fixture.json"),
+                    "{}",
+                ),
+                (format!("debug/.fingerprint/dep-a-{H2}/lib-dep_a"), "2"),
+                ("debug/.fingerprint/fixture-notahash/x".to_string(), "3"),
+                (format!("debug/deps/fixture-{H}"), "\x7fELF"),
+            ] {
+                files.push((rel, text.to_string()));
+            }
+            files.push((
+                format!("debug/deps/fixture-{H}.d"),
+                format!("{{t}}/debug/deps/fixture-{H}: src/main.rs\n"),
+            ));
+            (files, links, owned(gone), owned(kept))
+        };
+        let new = |links: Vec<String>, gone: &[&str], kept: &[&str]| {
+            let mut files = uplifted("");
+            for (rel, text) in [
+                (
+                    format!("debug/build/fixture/{H}/fingerprint/bin-fixture"),
+                    "1",
+                ),
+                (format!("debug/build/fixture/{H}/out/fixture"), "\x7fELF"),
+                (format!("debug/build/dep-a/{H2}/fingerprint/lib-dep_a"), "2"),
+                (format!("debug/build/dep-a/{H2}/out/libdep_a.rlib"), "rlib"),
+            ] {
+                files.push((rel, text.to_string()));
+            }
+            files.push((
+                format!("debug/build/fixture/{H}/out/fixture.d"),
+                format!("{{t}}/debug/build/fixture/{H}/out/fixture: src/main.rs\n"),
+            ));
+            (files, links, owned(gone), owned(kept))
+        };
+        let always_gone = [
+            "debug/fixture-bin",
+            "debug/fixture-bin.d",
+            "debug/examples/ex",
+            "debug/examples/ex.d",
+        ];
+        let rows = [
+            (
+                "before 1.100",
+                old(
+                    Vec::new(),
+                    &[&format!("debug/.fingerprint/fixture-{H}")],
+                    &[
+                        &format!("debug/.fingerprint/dep-a-{H2}/lib-dep_a"),
+                        "debug/.fingerprint/fixture-notahash/x",
+                        &format!("debug/deps/fixture-{H}"),
+                        &format!("debug/deps/fixture-{H}.d"),
+                    ],
+                ),
+            ),
+            (
+                "1.100 and later",
+                new(
+                    Vec::new(),
+                    &[&format!("debug/build/fixture/{H}/fingerprint")],
+                    &[
+                        &format!("debug/build/dep-a/{H2}/fingerprint/lib-dep_a"),
+                        &format!("debug/build/dep-a/{H2}/out/libdep_a.rlib"),
+                        &format!("debug/build/fixture/{H}/out/fixture"),
+                        &format!("debug/build/fixture/{H}/out/fixture.d"),
+                    ],
+                ),
+            ),
+            (
+                "before 1.100, .fingerprint a link",
+                old(
+                    vec!["debug/.fingerprint-link".to_string()],
+                    &["debug/.fingerprint"],
+                    &[&format!("debug/deps/fixture-{H}")],
+                ),
+            ),
+            (
+                "1.100 and later, a unit's fingerprint a link",
+                new(
+                    vec![format!("debug/build/fixture/{H}/fingerprint-link")],
+                    &[&format!("debug/build/fixture/{H}/fingerprint")],
+                    &[&format!("debug/build/dep-a/{H2}/fingerprint/lib-dep_a")],
+                ),
+            ),
+        ]
+        .map(|(name, (files, links, gone, kept))| Row {
+            name,
+            files,
+            links,
+            gone,
+            kept,
+        });
+
+        for row in rows {
+            let fixture = Fixture::new();
+            std::fs::write(&fixture.lockfile, LOCAL_LOCK).unwrap();
+            let t = fixture.target.display().to_string();
+            for (rel, text) in &row.files {
+                let path = fixture.target.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text.replace("{t}", &t)).unwrap();
+            }
+            let outside = fixture.root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("canary"), b"keep").unwrap();
+            for link in &row.links {
+                // `<folder>-link` names the folder the link takes the place of.
+                let at = fixture.target.join(link.strip_suffix("-link").unwrap());
+                if at.exists() {
+                    std::fs::remove_dir_all(&at).unwrap();
+                }
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                symlink(&outside, &at).unwrap();
+            }
+            let added = fixture.add().unwrap();
+            let before = digest(&added.entry);
+            let (workdir, home) = fixture.session("a", Some(LOCAL_LOCK.as_bytes()));
+            let seed = fixture.seed(&workdir, &home, u64::MAX).unwrap();
+            let name = row.name;
+            assert_eq!(seed.report.outcome, SeedOutcome::Seeded, "{name}");
+            assert_eq!(seed.report.files, added.record.files, "{name}");
+            assert_eq!(seed.report.bytes, added.record.bytes, "{name}");
+            let seeded = home.path().join(SEED_TARGET_REL);
+            for rel in row.gone.iter().map(String::as_str).chain(always_gone) {
+                assert!(
+                    std::fs::symlink_metadata(seeded.join(rel)).is_err(),
+                    "{name}: {rel} is still in the seed"
+                );
+            }
+            for rel in row
+                .kept
+                .iter()
+                .chain([&"debug/deps/libdep_a.rlib".to_string()])
+            {
+                assert!(seeded.join(rel).is_file(), "{name}: {rel} left the seed");
+            }
+            assert!(seeded.join("debug/.cargo-lock").is_file(), "{name}");
+            assert_eq!(
+                std::fs::read(outside.join("canary")).unwrap(),
+                b"keep",
+                "{name}"
+            );
+            assert_eq!(digest(&added.entry), before, "{name}");
+            assert!(home.take_refusals().is_empty(), "{name}");
+        }
     }
 }

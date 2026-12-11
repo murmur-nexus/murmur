@@ -174,8 +174,13 @@ status:  ok
 
 The copy is in the session's own home folder, so it never touches the work folder, and it is
 removed when the session ends. A command that runs `cargo build -v --offline` prints
-`Fresh <crate>` for every dependency in the entry; the clone's own crates compile, because their
-sources are newer than the seed. `session_start.build_cache` in the trace records the same
+`Fresh <crate>` for every dependency in the entry, and `Compiling <crate>` for the clone's own
+crates, whatever their file times. The seed holds Cargo's outputs for every package, but its
+record of what is built only for the packages `Cargo.lock` lists from a registry or git source:
+workspace members and path dependencies have none, so Cargo compiles them from the clone. Cargo's
+copies of built programs at the top of `debug/` and `debug/examples/` are left out too, so no
+program built in another checkout runs from `$CARGO_TARGET_DIR`. `session_start.build_cache` in
+the trace records the same
 [fields](../reference/observability-schemas.md#session-start-build-cache).
 
 When the entry matches but cannot be used, the run prints
@@ -196,6 +201,7 @@ are seeded as if they matched.
 |---|---|
 | Exact lockfile match | A `Cargo.lock` that differs by one byte finds no entry and builds cold. No nearest match is tried |
 | Same inputs as the host build | A unit is `Fresh` only with the same `rustc`, the same effective Cargo configuration and its sources at the same absolute path. A `~/.cargo/config.toml` the host build read but the capsule cannot changes the profile and rebuilds everything: lend it, or build without it |
+| A target folder copied by hand | Only a seed leaves out the record of the clone's own crates. A target folder you copy yourself and point `CARGO_TARGET_DIR` at is judged by Cargo on file times alone, so a checkout whose sources are older than that build reuses the other checkout's crates and runs its programs |
 | Same dependency folder | An entry built from other dependency folders is stored with `W-RUN-022` and left out at staging with `W-RUN-014`. The check reads `.cargo/config.toml` in the work folder and its parents; it cannot see a `CARGO_HOME` or `--config` the capsule's commands set themselves |
 | The store is yours to fill | Only `mur build-cache add` writes the store; nothing a capsule produces is copied into it. Whatever folder you import becomes what every later capsule on that lockfile starts from. `add` refuses a folder inside `~/.murmur` |
 | Containment | On a Linux host with Landlock no command can open the store, whatever class the capsule declares, `workdir_exec: true` included. On a host without Landlock (macOS, older Linux) and under `mur run --unconfined`, nothing in the kernel stops a command that names the store by its path; the seed is still provided |
