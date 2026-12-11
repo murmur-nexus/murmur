@@ -18,6 +18,8 @@ pub(crate) mod deploy_state;
 pub(crate) mod destroy;
 pub(crate) mod doctor;
 pub(crate) mod eval;
+#[cfg(feature = "beta-mur-deploy")]
+pub(crate) mod host_key;
 pub(crate) mod index;
 pub(crate) mod install;
 pub(crate) mod list;

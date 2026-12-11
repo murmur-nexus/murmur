@@ -691,6 +691,14 @@ enum Commands {
         /// machine
         #[arg(long)]
         discard_records: bool,
+        /// Trust the SSH host key the host now presents, when its fingerprint is this one, in
+        /// place of the one pinned for it (E-DEPLOY-016). Check it on the host itself first
+        #[arg(
+            long,
+            value_name = "SHA256:FINGERPRINT",
+            value_parser = commands::host_key::parse_fingerprint
+        )]
+        accept_host_key: Option<String>,
     },
     /// Manage opt-in beta features
     Beta {
@@ -1189,6 +1197,7 @@ fn main() {
                 replace,
                 allow_exit,
                 reach_check,
+                accept_host_key,
             } => run_deploy(
                 &host,
                 ssh_key.as_deref(),
@@ -1206,6 +1215,7 @@ fn main() {
                 replace,
                 allow_exit,
                 reach_check.as_deref(),
+                accept_host_key.as_deref(),
             ),
             DeployCommand::Ls { no_check } => run_deploy_ls(no_check),
         },
@@ -1216,12 +1226,14 @@ fn main() {
             ssh_key,
             forget,
             discard_records,
+            accept_host_key,
         } => run_destroy(
             &deployment_id,
             ssh_user.as_deref(),
             ssh_key.as_deref(),
             forget,
             discard_records,
+            accept_host_key.as_deref(),
         ),
         Commands::Beta { command } => run_beta(&command),
         Commands::Config { command } => run_config(&command),

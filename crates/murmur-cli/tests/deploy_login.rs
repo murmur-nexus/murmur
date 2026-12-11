@@ -232,9 +232,11 @@ fn a_refused_root_login_says_why_at_once_and_the_named_user_deploys() {
         wrapper.path(),
         "ssh",
         &format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    root@*)\n      \
-             printf '%s\\n\\n' '{AWS_ROOT}'\n      exit 142 ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
-            target.path().join("shim/ssh").display()
+            "#!/bin/sh\ncase \"$*\" in *PubkeyAuthentication=no*) exec '{shim}' \"$@\" ;; esac\n\
+             for arg in \"$@\"; do\n  case \"$arg\" in\n    root@*)\n      \
+             printf '%s\\n\\n' '{AWS_ROOT}'\n      exit 142 ;;\n  esac\ndone\n\
+             exec '{shim}' \"$@\"\n",
+            shim = target.path().join("shim/ssh").display()
         ),
     );
     let path_env = format!("{}:{}", wrapper.path().display(), target.path_env());
