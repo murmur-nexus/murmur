@@ -124,6 +124,41 @@ pub(crate) fn ssh_options(key: Option<&str>, log_level: &str) -> Vec<String> {
     args
 }
 
+/// The arguments of one `ssh` that runs `command` as `user@host` with no master and no session:
+/// [`ssh_options`] at `LogLevel=ERROR` (the strict host-key check against the known-hosts files,
+/// `BatchMode`, the 10 s connect bound, `-i <key>`), `ControlMaster=no` and `ControlPath=none`, so
+/// it neither opens nor joins a master, even one this machine's SSH config names, and
+/// `UpdateHostKeys=no`, so it never writes a known-hosts file. For a read that needs no
+/// [`SshSession`], such as `mur deploy ls` asking whether a capsule ended.
+pub(crate) fn one_shot_args(
+    host: &str,
+    user: &str,
+    key: Option<&str>,
+    command: &str,
+) -> Vec<String> {
+    let mut args = ssh_options(key, "ERROR");
+    for option in ["ControlMaster=no", "ControlPath=none", "UpdateHostKeys=no"] {
+        args.push("-o".to_string());
+        args.push(option.to_string());
+    }
+    args.push(format!("{user}@{host}"));
+    args.push(command.to_string());
+    args
+}
+
+/// A [`one_shot_args`] `ssh`, stdin closed.
+pub(crate) fn one_shot_command(
+    host: &str,
+    user: &str,
+    key: Option<&str>,
+    command: &str,
+) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.args(one_shot_args(host, user, key, command))
+        .stdin(Stdio::null());
+    ssh
+}
+
 /// `log` without OpenSSH's `debug1:`–`debug3:` lines: what the same `ssh` prints at `LogLevel`
 /// `INFO`.
 pub(crate) fn without_debug(log: &str) -> String {

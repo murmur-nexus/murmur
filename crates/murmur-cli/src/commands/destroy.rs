@@ -33,9 +33,9 @@ use std::{
 use crate::error::{CliError, E_IO_003};
 
 use super::deploy::{
-    deploy_roost_unit_name, deploy_unit_name, dnat_rule, one_line, remote_deploy_dir,
-    remote_state_dir, shell_quote, unit_file_path, without_ssh_noise, Elevation, HostDeployment,
-    HOST_LEDGER, HOST_MARKER_FILE, REMOTE_MUR, STDERR_LINE_CHARS,
+    deploy_roost_unit_name, deploy_unit_name, dnat_rule, elevation_for, one_line,
+    remote_deploy_dir, remote_state_dir, shell_quote, unit_file_path, without_ssh_noise, Elevation,
+    HostDeployment, HOST_LEDGER, HOST_MARKER_FILE, REMOTE_MUR, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, load_deployments, record_port,
@@ -628,16 +628,6 @@ pub(crate) fn last_ssh_error(stderr: &str) -> String {
         .rfind(|line| !line.is_empty())
         .map(clip)
         .unwrap_or_else(|| "(ssh printed no error)".to_string())
-}
-
-/// How root commands run for the login `user`: as given for `root`, through `sudo -n` for any
-/// other user, which deploy only accepted with passwordless `sudo`.
-fn elevation_for(user: &str) -> Elevation {
-    if user == "root" {
-        Elevation::None
-    } else {
-        Elevation::Sudo
-    }
 }
 
 /// How a teardown reaches the host: its address, the login, the [`SshSession`] every command

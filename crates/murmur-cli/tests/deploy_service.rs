@@ -218,7 +218,17 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
     for dir in ["exits", "silent"] {
         fs::create_dir_all(scripts.path().join(dir)).unwrap();
     }
-    let exits_at_once = target_mur(&scripts.path().join("exits"), EXITS_BEFORE_STARTUP_LINE);
+    // A long warning, then a long error, then a short warning: the quote keeps each line whole
+    // and puts the error first.
+    let padding = "x".repeat(320);
+    let exits_at_once = target_mur(
+        &scripts.path().join("exits"),
+        &format!(
+            "  echo 'warning[W-TEST-001]: {padding} end-of-warning' >&2\n  \
+             echo 'error[E-TEST-001]: {padding} end-of-error' >&2\n  \
+             echo 'warning[W-TEST-002]: trailing' >&2\n  sleep 1\n  exit 3"
+        ),
+    );
     let silent_door = target_mur(
         &scripts.path().join("silent"),
         &format!(
@@ -257,7 +267,7 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             mur: exits_at_once,
             extra: &[],
             code: "E-DEPLOY-007",
-            capsule_line: "sentinel: the capsule could not start",
+            capsule_line: "end-of-error",
             within: Some(Duration::from_secs(30)),
             start_fails: false,
         },
@@ -332,6 +342,19 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         assert!(!output.status.success(), "{row}: {stderr}");
         assert!(stderr.contains(code), "{row}: {stderr}");
         assert!(stderr.contains(capsule_line), "{row}: {stderr}");
+        if row == "exits before its startup line" {
+            assert!(stderr.contains("end-of-warning"), "{row}: {stderr}");
+            let at = |line: &str| {
+                stderr
+                    .find(line)
+                    .unwrap_or_else(|| panic!("{row}: no {line}: {stderr}"))
+            };
+            assert!(
+                at("error[E-TEST-001]") < at("warning[W-TEST-001]")
+                    && at("warning[W-TEST-001]") < at("warning[W-TEST-002]"),
+                "{row}: {stderr}"
+            );
+        }
         if row == "door does not answer" {
             assert!(
                 stderr.contains(&format!("127.0.0.1:{silent_port}")),
@@ -1009,6 +1032,20 @@ fn a_deployed_capsule_that_ends_on_its_own_stays_ended() {
     assert_eq!(target.unit_property(&unit, "NRestarts"), "0");
     assert!(state.join("ended").exists());
     assert!(!state.join("stop-requested").exists());
+    // `mur deploy ls` reads the end from the host, before and after a reboot.
+    let listed_ended = |when: &str| {
+        let ls = mur_against(deployer.home.path(), &target, &["deploy", "ls"]);
+        let ls_out = String::from_utf8_lossy(&ls.stdout);
+        let row = ls_out
+            .lines()
+            .find(|line| line.contains(&id))
+            .unwrap_or_else(|| panic!("{when}: no row for {id}: {ls_out}"));
+        assert!(
+            row.contains("ended") && !row.contains("not answering"),
+            "{when}: {row}"
+        );
+    };
+    listed_ended("after the end");
 
     target.simulate_reboot();
     assert!(!target.unit_active(&unit));
@@ -1016,6 +1053,7 @@ fn a_deployed_capsule_that_ends_on_its_own_stays_ended() {
     assert_eq!(target.unit_property(&unit, "ConditionResult"), "no");
     assert_eq!(target.unit_status_code(&unit), 3);
     assert!(TcpStream::connect(address).is_err(), "{address} answers");
+    listed_ended("after a reboot");
 }
 
 /// A capsule that crashes at every start is restarted at most five times in five minutes,
