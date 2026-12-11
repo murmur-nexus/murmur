@@ -428,12 +428,11 @@ fn format_bytes(n: u64) -> String {
 
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-/// The `-o` options and key every `ssh` and `scp` deploy runs passes. `BatchMode=yes` means no
-/// command can stop at a password or passphrase prompt. `log_level` is `ERROR` for every command
-/// but the readiness probe, which runs at `INFO` so a pre-authentication `Banner` is shown.
-/// The options every `ssh` and `scp` deploy and destroy run: a strict host-key check against
-/// `~/.murmur/known_hosts` and the user's own known-hosts files ([`host_key::strict_options`]),
-/// `log_level`, a 10 s connect bound, no prompts, and `-i <key>` when given.
+/// The `-o` options and key every `ssh` and `scp` of deploy and destroy passes: a strict host-key
+/// check ([`host_key::strict_options`]), a 10 s connect bound and `-i <key>` when given.
+/// `BatchMode=yes` means no command can stop at a password or passphrase prompt. `log_level` is
+/// `ERROR` for every command but the readiness probe, which runs at `INFO` so a
+/// pre-authentication `Banner` is shown.
 fn ssh_options(key_path: Option<&str>, log_level: &str) -> Vec<String> {
     let mut args: Vec<String> = host_key::strict_options().to_vec();
     args.extend(
@@ -619,9 +618,9 @@ fn ssh_failure_message(
 
 /// Runs the readiness probe through `attempt` until it is [`SshClass::Ready`], backing off
 /// through `sleep` from 2 s to 10 s. A refused host key fails at once with `E-DEPLOY-016`. A login
-/// that refuses commands fails at once; an unreachable
-/// host or a refused key fails once `bound` has passed. Either failure is `E-DEPLOY-003` with
-/// [`ssh_failure_message`]'s text. An `Err` from `attempt` (no `ssh` to run) is returned as is.
+/// that refuses commands fails at once; an unreachable host or a refused login key fails once
+/// `bound` has passed; each is `E-DEPLOY-003` with [`ssh_failure_message`]'s text. An `Err` from
+/// `attempt` (no `ssh` to run) is returned as is.
 fn await_ssh(
     user: &str,
     host: &str,
@@ -4009,10 +4008,10 @@ pub(crate) fn run_deploy(
     };
 
     // ── 3. The host's SSH key, then wait for SSH ──────────────────────────────
-    // The host key is checked before any login, and before every step a `--replace` reordering
-    // may move: a host presenting a key other than the one pinned for it, or held by this
-    // machine's records on --host, is refused (`E-DEPLOY-016`) with nothing sent. A first contact
-    // pins the key in ~/.murmur/known_hosts; every later `ssh` and `scp` checks it strictly.
+    // Keep this check ahead of every command sent to the host, `--replace`'s teardown included: a
+    // key other than the one pinned for the host, or held by this machine's records on --host, is
+    // refused (`E-DEPLOY-016`) with nothing sent. A first contact pins the key in
+    // ~/.murmur/known_hosts, which every later `ssh` and `scp` checks strictly.
     activate_step(&ssh_pb, &spinner_style, "SSH  connecting...");
     let expected: Vec<String> = on_host
         .iter()

@@ -1,6 +1,7 @@
 //! `mur destroy` against a real OpenSSH server: the first contact pins the host key in
 //! `~/.murmur/known_hosts` under the name `ssh` itself chose (`[127.0.0.1]:<port>`), a changed key
-//! is refused with `E-DEPLOY-016`, and `--accept-host-key` replaces the pin.
+//! is refused with `E-DEPLOY-016`, and `--accept-host-key` replaces the pin. The user's ssh config
+//! shares connections (`ControlMaster`), and a host may hold keys of several types.
 //!
 //! The server is an unprivileged `/usr/sbin/sshd` on a loopback port whose `ForceCommand` only
 //! echoes, so nothing mur sends runs on this machine, even where `sudo` needs no password. Each
@@ -38,12 +39,15 @@ impl Drop for Sshd {
     }
 }
 
-/// Starts `sshd` on `port` with `host_key`, and waits up to 10 s for the port to accept. `Err` says
-/// why it could not.
-fn start_sshd(dir: &Path, port: u16, host_key: &Path) -> Result<Sshd, String> {
-    let child = Command::new(SSHD)
-        .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string(), "-h"])
-        .arg(host_key)
+/// Starts `sshd` on `port` with `host_keys`, and waits up to 10 s for the port to accept. `Err`
+/// says why it could not.
+fn start_sshd(dir: &Path, port: u16, host_keys: &[&str]) -> Result<Sshd, String> {
+    let mut command = Command::new(SSHD);
+    command.args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()]);
+    for key in host_keys {
+        command.arg("-h").arg(dir.join(key));
+    }
+    let child = command
         .args([
             "-o",
             "ListenAddress=127.0.0.1",
@@ -76,10 +80,10 @@ fn start_sshd(dir: &Path, port: u16, host_key: &Path) -> Result<Sshd, String> {
     Ok(sshd)
 }
 
-/// Generates an ed25519 key pair at `path`; `Err` when `ssh-keygen` cannot.
-fn keygen(path: &Path) -> Result<(), String> {
+/// Generates a key pair of `key_type` at `path`; `Err` when `ssh-keygen` cannot.
+fn keygen(path: &Path, key_type: &str) -> Result<(), String> {
     let status = Command::new("ssh-keygen")
-        .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+        .args(["-t", key_type, "-N", "", "-q", "-f"])
         .arg(path)
         .status()
         .map_err(|e| format!("ssh-keygen: {e}"))?;
@@ -138,8 +142,15 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
         eprintln!("skipped: no {SSHD}");
         return;
     }
-    for key in ["client", "host1", "host2"] {
-        if let Err(reason) = keygen(&d.join(key)) {
+    for (key, key_type) in [
+        ("client", "ed25519"),
+        ("host1", "ed25519"),
+        ("host2", "ed25519"),
+        ("host3", "ed25519"),
+        ("old-ecdsa", "ecdsa"),
+        ("new-ecdsa", "ecdsa"),
+    ] {
+        if let Err(reason) = keygen(&d.join(key), key_type) {
             eprintln!("skipped: {reason}");
             return;
         }
@@ -147,7 +158,7 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
     fs::copy(d.join("client.pub"), d.join("authorized_keys")).unwrap();
     fs::set_permissions(d.join("authorized_keys"), fs::Permissions::from_mode(0o600)).unwrap();
     let port = free_port();
-    let sshd = match start_sshd(d, port, &d.join("host1")) {
+    let sshd = match start_sshd(d, port, &["host1"]) {
         Ok(sshd) => sshd,
         Err(reason) => {
             eprintln!("skipped: {reason}");
@@ -155,12 +166,25 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
         }
     };
 
-    // `-F /dev/null` keeps this user's ssh config out of the test.
+    // `-F` keeps this user's ssh config out of the test. The config in its place leaves a shared
+    // connection open after each login, which outlives the `sshd` restarts below.
+    let config = d.join("ssh_config");
+    fs::write(
+        &config,
+        format!(
+            "ControlMaster auto\nControlPath {}/cm-%C\nControlPersist 30\n",
+            d.display()
+        ),
+    )
+    .unwrap();
     let bin = d.join("bin");
     fs::create_dir(&bin).unwrap();
     fs::write(
         bin.join("ssh"),
-        format!("#!/bin/sh\nexec /usr/bin/ssh -F /dev/null -p {port} \"$@\"\n"),
+        format!(
+            "#!/bin/sh\nexec /usr/bin/ssh -F {} -p {port} \"$@\"\n",
+            config.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(bin.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -191,7 +215,7 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
 
     // 2. Rebuilt with host key 2: refused, nothing changed here.
     drop(sshd);
-    let sshd = start_sshd(d, port, &d.join("host2")).expect("sshd restarts");
+    let sshd = start_sshd(d, port, &["host2"]).expect("sshd restarts");
     let pins = fs::read(&known_hosts).unwrap();
     let records = fs::read(home.path().join(".murmur/deployments.json")).unwrap();
     let (ok, stderr) = destroy(home.path(), &bin, &[]);
@@ -213,5 +237,43 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
         [key_of(&d.join("host2.pub"))]
     );
     assert_eq!(recorded(), fp2.as_str());
+
+    // Accepting the key already pinned changes nothing and says nothing about it.
+    let (_, stderr) = destroy(home.path(), &bin, &["--accept-host-key", &fp2]);
+    assert!(stderr.contains("E-DEPLOY-013"), "{stderr}");
+    assert!(!stderr.contains("accepted the SSH host key"), "{stderr}");
+
+    // 4. An ECDSA key is pinned, and the host is rebuilt with keys of two types: the refusal names
+    // the new ECDSA key, and the command it gives accepts that key.
+    drop(sshd);
+    let sshd = start_sshd(d, port, &["host3", "new-ecdsa"]).expect("sshd restarts");
+    fs::write(
+        &known_hosts,
+        format!("{name} {}\n", key_of(&d.join("old-ecdsa.pub"))),
+    )
+    .unwrap();
+    let mut records = read_deployments(home.path());
+    records[0]["host_key_fingerprint"] = fingerprint(&d.join("old-ecdsa.pub")).into();
+    write_records(home.path(), &records);
+    let ecdsa = fingerprint(&d.join("new-ecdsa.pub"));
+    let (_, stderr) = destroy(home.path(), &bin, &[]);
+    assert!(stderr.contains("E-DEPLOY-016"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("--accept-host-key {ecdsa}")),
+        "{stderr}"
+    );
+    let (_, stderr) = destroy(home.path(), &bin, &["--accept-host-key", &ecdsa]);
+    assert!(stderr.contains("E-DEPLOY-013"), "{stderr}");
+    assert_eq!(
+        pinned_keys(&known_hosts, &name),
+        [key_of(&d.join("new-ecdsa.pub"))]
+    );
+    assert_eq!(recorded(), ecdsa.as_str());
+
+    // Close the shared connection the last login left open.
+    let _ = Command::new(bin.join("ssh"))
+        .args(["-O", "exit", "127.0.0.1"])
+        .env("HOME", home.path())
+        .output();
     drop(sshd);
 }

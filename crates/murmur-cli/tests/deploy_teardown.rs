@@ -1640,5 +1640,20 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
     assert_eq!(entries, [c_id.clone(), "host".to_string()]);
     assert!(target.unit_active(&format!("mur-{c_id}.service")));
 
+    // ── --replace by a new name, where the host's key is not the recorded one ──
+    // No known-hosts file names this alias, so only this machine's record of C, which the host
+    // reports, can tell. Refused before the teardown.
+    let c_unit = format!("mur-{c_id}.service");
+    target.set_host_key(HOST_KEY_B);
+    let before = untouched_by_a_refusal(&target, &c_unit);
+    let scps = target.scp_destinations().len();
+    let stderr = refused_by("mur-rekeyed-alias", &["--replace"]);
+    for text in ["E-DEPLOY-016", HOST_KEY_A_FP, HOST_KEY_B_FP, &c_id] {
+        assert!(stderr.contains(text), "{text} missing: {stderr}");
+    }
+    assert_eq!(untouched_by_a_refusal(&target, &c_unit), before);
+    assert_eq!(target.scp_destinations().len(), scps, "an upload");
+    assert_eq!(id_of(&deployer.records()[0]), c_id);
+
     target.stop_capsules();
 }

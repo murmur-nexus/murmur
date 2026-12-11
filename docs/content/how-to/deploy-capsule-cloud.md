@@ -276,18 +276,23 @@ first deploy came, and also for a stopped capsule or a deploy that did not finis
 
 The first deploy to a VM pins its SSH host key in `~/.murmur/known_hosts` and prints one line
 saying so. A VM deleted and created again at the same address has a new key, so the next
-`mur deploy run --replace` or `mur destroy` to it stops with `E-DEPLOY-016` before logging in. On
-the new VM, from your provider's console, run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`;
-when it prints the `presented:` fingerprint of the error, run the command the error gives, which
-adds `--accept-host-key SHA256:<fingerprint>`. See
-[The host's SSH key](../reference/cli.md#deploy-host-key).
+`mur deploy run --replace` or `mur destroy` to it stops with `E-DEPLOY-016` before logging in. To
+accept the new key:
+
+1. On the new VM, from your provider's console, run the `ssh-keygen -lf` command the error gives,
+   for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
+2. When it prints the `presented:` fingerprint of the error, run the command the error gives, which
+   adds `--accept-host-key SHA256:<fingerprint>`.
+
+See [The host's SSH key](../reference/cli.md#deploy-host-key).
 
 ### What `mur deploy run` does
 
 1. Checks the manifest, its artifacts and files, and every `--env` entry on this machine, before
    connecting
-2. Checks the VM's SSH host key against the one pinned for it, then logs in, and checks that the login is `root` or has passwordless `sudo`, that the VM runs
-   systemd, and that it holds no deployment (with `--replace`, tears that one down)
+2. Checks the VM's SSH host key against the one pinned for it, logs in, and checks that the login
+   is `root` or has passwordless `sudo`, that the VM runs systemd, and that it holds no deployment
+   (with `--replace`, tears that one down)
 3. Uploads `mur`, the manifest, the files it names and the artifacts to a temporary directory in the
    login's home, then installs them as root: `mur` at `/usr/local/bin/mur`, the capsule's files and
    its `.env` (mode `600`) in `/root/mur-<id>/`, the artifacts in `/root/.murmur/artifacts/`.

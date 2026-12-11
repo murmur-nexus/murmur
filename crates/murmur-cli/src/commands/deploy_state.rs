@@ -31,8 +31,8 @@ pub(crate) struct DeploymentRecord {
     #[serde(default)]
     pub ssh_key: Option<String>,
     /// The fingerprint (`SHA256:…`) of the SSH host key the host presented when this machine last
-    /// checked it: at the deploy, or at a `mur destroy` that pinned or accepted it. `None` for a
-    /// record written before deploy checked host keys; the next contact pins it.
+    /// checked it: at the deploy, or at a `mur destroy` that pinned or accepted it. A record may
+    /// hold none; the next contact fills it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key_fingerprint: Option<String>,
 }

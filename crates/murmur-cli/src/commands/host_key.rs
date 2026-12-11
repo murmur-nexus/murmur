@@ -23,13 +23,18 @@ use crate::error::{CliError, E_IO_003};
 
 /// The host presented an SSH host key other than the one this machine trusts for it (pinned in a
 /// known-hosts file or held by a deployment record), or not the one `--accept-host-key` named.
-/// Nothing was sent to the host.
 pub(crate) const E_DEPLOY_016: &str = "E-DEPLOY-016";
 
 /// The line `ssh` prints when its host-key check refused the connection.
 const VERIFICATION_FAILED: &str = "Host key verification failed.";
 /// The `debug1` line that names the key the host presented, followed by its type and fingerprint.
 const SERVER_HOST_KEY: &str = "debug1: Server host key: ";
+/// The `HostKeyAlgorithms` that make a host present its key of one type.
+const KEY_TYPE_ALGORITHMS: [&str; 3] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521",
+    "rsa-sha2-512,rsa-sha2-256",
+];
 
 /// `$HOME`, as `murmur_home()` reads it, so a test's own `HOME` holds its known-hosts files.
 fn home() -> Option<PathBuf> {
@@ -89,10 +94,15 @@ pub(crate) fn strict_options() -> [String; 4] {
 /// file to `scratch`, the first file listed. No authentication method is enabled, so the login is
 /// always refused and the command `true` never runs. `accepting` lists only `scratch`, as user and
 /// global file, so `ssh` treats every key as new and writes it there.
+///
+/// Connection sharing is off: over a `ControlMaster` connection the user's ssh config left open,
+/// `ssh` runs the command without a key exchange, and no host key is checked.
 pub(crate) fn probe_args(user: &str, host: &str, scratch: &Path, accepting: bool) -> Vec<String> {
     let mut options = vec![
         "BatchMode=yes".to_string(),
         "ConnectTimeout=10".to_string(),
+        "ControlMaster=no".to_string(),
+        "ControlPath=none".to_string(),
         "LogLevel=DEBUG1".to_string(),
         "StrictHostKeyChecking=accept-new".to_string(),
         "HashKnownHosts=no".to_string(),
@@ -312,6 +322,8 @@ struct Refusal<'a> {
     trusted: Option<String>,
     pinned_in: PinnedIn,
     presented: Option<&'a Presented>,
+    /// Whether deploy had already logged in, and run read-only commands, when it refused.
+    logged_in: bool,
     /// The name `ssh-keygen -R` removes from a user's file.
     remove_name: Option<String>,
     retry: Retry<'a>,
@@ -370,7 +382,11 @@ impl Refusal<'_> {
                 ));
             }
         }
-        message.push_str(&format!("\n  nothing was sent to {host}"));
+        message.push_str(&if self.logged_in {
+            format!("\n  nothing was uploaded to {host} or changed on it")
+        } else {
+            format!("\n  nothing was sent to {host}")
+        });
         CliError::new(E_DEPLOY_016, message)
     }
 }
@@ -397,8 +413,9 @@ pub(crate) enum Checked {
 /// Without `accept`, the key must be the one a known-hosts file holds for the host, or be new to
 /// all of them; a new key must not differ from `expected`, and must not sit beside a pin of
 /// another type in `~/.murmur/known_hosts`. A new key is pinned there (a first contact). With
-/// `accept`, the presented key must have that fingerprint, and replaces every pin of the host's
-/// name there. Every refusal is `E-DEPLOY-016`, naming `retry`'s command, and changes no file.
+/// `accept`, the host must hold a key with that fingerprint, which replaces every pin of the
+/// host's name there. Every refusal is `E-DEPLOY-016`, sends nothing to the host and changes no
+/// file.
 pub(crate) fn check_host_key(
     host: &str,
     user: &str,
@@ -420,35 +437,28 @@ pub(crate) fn check_host_key(
             ),
         )
     })?;
-    let scratch = tempfile::Builder::new()
-        .prefix(".known_hosts-probe-")
-        .tempfile_in(&murmur_dir)
-        .map_err(|e| {
-            CliError::new(
-                E_IO_003,
-                format!("failed to create a file in {}: {e}", murmur_dir.display()),
-            )
-        })?;
-    let output = Command::new("ssh")
-        .args(probe_args(user, host, scratch.path(), accept.is_some()))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| CliError::new(E_IO_003, format!("ssh: {e}")))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let reading = read_probe(output.status.code(), &stderr);
-    let added: Vec<String> = std::fs::read_to_string(scratch.path())
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| names_of(line).is_some())
-        .map(str::to_string)
-        .collect();
-    drop(scratch);
+    let mut probe = run_probe(host, user, &murmur_dir, accept.is_some(), None)?;
+    // A host with keys of several types presents the one `ssh` prefers. With no pin to prefer
+    // (an accept lists none), that need not be the type the refusal named, so ask for each type.
+    if let Some(accepted) = accept {
+        let presents_another = |reading: &ProbeReading| matches!(reading, ProbeReading::Trusted(key) if key.fingerprint != accepted);
+        if presents_another(&probe.reading) {
+            for algorithms in KEY_TYPE_ALGORITHMS {
+                let other = run_probe(host, user, &murmur_dir, true, Some(algorithms))?;
+                if matches!(&other.reading, ProbeReading::Trusted(key) if key.fingerprint == accepted)
+                {
+                    probe = other;
+                    break;
+                }
+            }
+        }
+    }
     let pinned_text = read_known_hosts(&mur_file)?;
     decide(
         host,
-        reading,
-        output.status.code(),
-        &added,
+        probe.reading,
+        probe.status,
+        &probe.added,
         &pinned_text,
         expected,
         accept,
@@ -467,6 +477,56 @@ pub(crate) fn check_host_key(
             })
         }
         Decision::Done(checked) => Ok(checked),
+    })
+}
+
+/// One run of the host-key probe.
+struct Probe {
+    status: Option<i32>,
+    reading: ProbeReading,
+    /// The known-hosts lines `ssh` wrote to the scratch file.
+    added: Vec<String>,
+}
+
+/// Runs [`probe_args`] once with a scratch file in `murmur_dir`, restricted to `algorithms` when
+/// given.
+fn run_probe(
+    host: &str,
+    user: &str,
+    murmur_dir: &Path,
+    accepting: bool,
+    algorithms: Option<&str>,
+) -> Result<Probe, CliError> {
+    let scratch = tempfile::Builder::new()
+        .prefix(".known_hosts-probe-")
+        .tempfile_in(murmur_dir)
+        .map_err(|e| {
+            CliError::new(
+                E_IO_003,
+                format!("failed to create a file in {}: {e}", murmur_dir.display()),
+            )
+        })?;
+    let mut ssh = Command::new("ssh");
+    if let Some(algorithms) = algorithms {
+        ssh.arg("-o").arg(format!("HostKeyAlgorithms={algorithms}"));
+    }
+    let output = ssh
+        .args(probe_args(user, host, scratch.path(), accepting))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| CliError::new(E_IO_003, format!("ssh: {e}")))?;
+    let added = read_known_hosts(scratch.path())?
+        .lines()
+        .filter(|line| names_of(line).is_some())
+        .map(str::to_string)
+        .collect();
+    Ok(Probe {
+        status: output.status.code(),
+        reading: read_probe(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        added,
     })
 }
 
@@ -552,6 +612,7 @@ fn decide(
                 trusted,
                 pinned_in,
                 presented: presented.as_ref(),
+                logged_in: false,
                 remove_name,
                 retry,
             }
@@ -578,7 +639,11 @@ fn decide(
                 ),
             ));
         }
-        if added.is_empty() {
+        // The pin already holds what `ssh` wrote: accepting a pinned key changes nothing.
+        if added
+            .iter()
+            .all(|new| pinned_text.lines().any(|line| line == new))
+        {
             return Ok(Decision::Done(Checked::Trusted {
                 presented,
                 note: None,
@@ -627,6 +692,7 @@ fn decide(
                     line: index + 1,
                 },
                 presented: Some(&presented),
+                logged_in: false,
                 remove_name: None,
                 retry,
             }
@@ -639,6 +705,7 @@ fn decide(
             trusted: Some(record.clone()),
             pinned_in: PinnedIn::Record(None),
             presented: Some(&presented),
+            logged_in: false,
             remove_name: None,
             retry,
         }
@@ -666,7 +733,8 @@ fn decide(
 }
 
 /// The `E-DEPLOY-016` of a host that presented `presented`, where this machine's record of the
-/// deployment `id` holds the fingerprint `trusted` for it.
+/// deployment `id` holds the fingerprint `trusted` for it. `--replace` finds this once it has
+/// logged in and asked the host which deployments it holds.
 pub(crate) fn record_mismatch_error(
     host: &str,
     id: &str,
@@ -679,6 +747,7 @@ pub(crate) fn record_mismatch_error(
         trusted: Some(trusted.to_string()),
         pinned_in: PinnedIn::Record(Some(id.to_string())),
         presented: Some(presented),
+        logged_in: true,
         remove_name: None,
         retry,
     }
@@ -733,8 +802,7 @@ mod tests {
     const ECDSA: &str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJ6emf+o6wM9CGixO23WurZScNn38F5zadMXgNvOm5qtWp3Ps5hMj1XIRGXevsLdpMSYL9Ci7nyJkpQR4/uhgzA=";
     const ECDSA_FP: &str = "SHA256:VqxIPr1p/AWFNJScVmf2/8xzerdgxkEIb7tnZCKT34g";
 
-    // OpenSSH 9.6p1 probes of an unprivileged `sshd` on port 22777 (`deploy_host_key`'s setup),
-    // the repetitive `debug1` lines cut.
+    // `ssh` stderr from probes of an `sshd` on port 22777, the repetitive `debug1` lines cut.
     const NEW: &str = "\
 debug1: Reading configuration data /dev/null
 debug1: Connecting to 127.0.0.1 [127.0.0.1] port 22777.

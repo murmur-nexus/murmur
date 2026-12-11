@@ -3726,13 +3726,15 @@ mur deploy run \
 ### The host's SSH key { #deploy-host-key }
 
 `mur deploy run` and `mur destroy` check the host's SSH key before they log in, and every `ssh`
-and `scp` they run refuses a host whose key does not match. They read three known-hosts files:
+and `scp` they run refuses a host whose key does not match. A key is trusted from these known-hosts
+files:
 
 | File | Read | Written |
 |---|---|---|
 | `~/.murmur/known_hosts` | Yes | By `mur` only: the key of a host on first contact, or an accepted key. OpenSSH format, unhashed, mode `0600` |
 | `~/.ssh/known_hosts` | Yes | Never |
 | `~/.ssh/known_hosts2` | Yes | Never |
+| `/etc/ssh/ssh_known_hosts` and `ssh_known_hosts2`, or your ssh config's `GlobalKnownHostsFile` | Yes | Never |
 
 `ssh` applies your ssh config to `--host`, so an alias with its own `HostName`, `Port`, `User` or
 `IdentityFile` works, and it chooses the name the key is pinned under (`host`, or `[host]:port` for
@@ -3744,20 +3746,26 @@ a port other than 22).
 | A key none of the files names it with (first contact) | The key is pinned in `~/.murmur/known_hosts`, and one stderr line names the host, the fingerprint and the file. The deploy or destroy goes on |
 | Another key than the one a file holds for it, or than the deployment record's `host_key_fingerprint` | `E-DEPLOY-016`; nothing is sent to the host and no local file changes |
 
+`--replace` also takes down deployments this machine recorded under another `--host` name. When such
+a record holds another key than the host presents, the deploy fails with `E-DEPLOY-016` after
+logging in, before it uploads or changes anything on the host.
+
 The `E-DEPLOY-016` message names the trusted fingerprint and where it is pinned (a file and line,
 or a deployment record), the fingerprint the host presented, and the command that accepts it. A
 changed key means someone may be intercepting the connection, or the host was rebuilt at the same
 address. To accept a rebuilt host's key:
 
-1. On the host itself, for example from the cloud provider's console, print its key's fingerprint:
-   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
+1. On the host itself, for example from the cloud provider's console, run the `ssh-keygen -lf`
+   command the message gives. It prints the fingerprint of the host's key of the presented type, for
+   example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
 2. When it matches the presented fingerprint, run the command the message gives:
    `mur deploy run --host <host> … --accept-host-key SHA256:<fingerprint>` or
    `mur destroy <deployment ID> --accept-host-key SHA256:<fingerprint>`.
 
 Accepting replaces every line for the host's name in `~/.murmur/known_hosts` with the new key,
 prints one stderr line with the new fingerprint and the old one, and records the new fingerprint.
-A fingerprint the host does not present is refused with `E-DEPLOY-016`, changing nothing. When
+A fingerprint of no key the host holds is refused with `E-DEPLOY-016`, changing nothing, and
+accepting the key already pinned changes nothing. When
 the old key is pinned in `~/.ssh/known_hosts`, your own `ssh` keeps refusing the host until
 `ssh-keygen -R <name> -f ~/.ssh/known_hosts` removes it; the message gives that command.
 
