@@ -79,32 +79,40 @@ fn how_to() -> String {
     fs::read_to_string(&page).unwrap_or_else(|e| panic!("{}: {e}", page.display()))
 }
 
-/// The body of every ```` ```<lang> ```` fence on `page`, without its trailing newline.
+/// The body of every ```` ```<lang> ```` fence on `page`, without its trailing newline. A fence
+/// inside a content tab is indented; its body loses the indent its opening line has.
 fn fences(page: &str, lang: &str) -> Vec<String> {
     let open = format!("```{lang}");
     let mut found = Vec::new();
-    let mut body: Option<Vec<&str>> = None;
+    let mut body: Option<(usize, Vec<&str>)> = None;
     for line in page.lines() {
         match body.as_mut() {
-            Some(lines) if line.trim_start().starts_with("```") => {
+            Some((_, lines)) if line.trim_start().starts_with("```") => {
                 found.push(lines.join("\n"));
                 body = None;
             }
-            Some(lines) => lines.push(line),
-            None if line.trim_end() == open => body = Some(Vec::new()),
+            Some((indent, lines)) => lines.push(line.get(*indent..).unwrap_or("")),
+            None if line.trim() == open => {
+                body = Some((line.len() - line.trim_start().len(), Vec::new()));
+            }
             None => {}
         }
     }
     found
 }
 
-/// The page's one YAML fence holding `code_mode:`.
+/// The page's one Anthropic YAML fence holding `code_mode:`.
 fn page_manifest(page: &str) -> String {
     let yaml: Vec<String> = fences(page, "yaml")
         .into_iter()
         .filter(|fence| fence.lines().any(|line| line.starts_with("code_mode:")))
+        .filter(|fence| fence.contains("murmur/driver-anthropic"))
         .collect();
-    assert_eq!(yaml.len(), 1, "one yaml fence with code_mode: on the page");
+    assert_eq!(
+        yaml.len(),
+        1,
+        "one Anthropic yaml fence with code_mode: on the page"
+    );
     yaml.into_iter().next().unwrap()
 }
 
