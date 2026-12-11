@@ -1,8 +1,10 @@
 //! `mur deploy ls` says whether each deployment's door answers now; `mur destroy` takes a manual
 //! deployment down on its host (service, port forwarding, ufw rule, files) and says what it
 //! changed, keeping the record when it could not change something; `mur deploy run` refuses a host
-//! that already has a deployment unless given `--replace`, which tears that one down first, and
-//! uploads its `mur` only when the host's `/usr/local/bin/mur` is not already that very file.
+//! that already has a deployment unless given `--replace`, which stops that one only once the
+//! uploads are done, tears it down once the new one is recorded and starts it again when the new
+//! one fails, and uploads its `mur` only when the host's `/usr/local/bin/mur` is not already that
+//! very file.
 //!
 //! Every host here is a [`LoopbackTarget`], whose `iptables` and `ufw` stand-ins keep their rules
 //! in files and whose system manager is this user's systemd user manager. The one probe that
@@ -22,7 +24,10 @@ use std::{
 };
 
 use common::{
-    deployer::{mur_against as mur, real_mur, Deployer, STAYS_UP},
+    deployer::{
+        door_command, mur_against as mur, real_mur, target_mur, wait_until, Deployer,
+        AUTHENTICATED, EXITS_BEFORE_STARTUP_LINE, STAYS_UP,
+    },
     deployments::{
         deploy_keys_dir, deploy_staging_dir, deployments_json_path, enable_deploy_beta,
         read_deployments, record, seed_deployment_dirs, write_records,
@@ -1069,7 +1074,7 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         );
     }
 
-    // ── --replace, accepting the host's new key, tears A down first ──────────
+    // ── --replace, accepting the new key, tears A down once B is recorded ────
     let b = deployer.deploy(
         &target,
         &real_mur(),
@@ -1245,14 +1250,11 @@ fn a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file() {
     );
     deployer.serve_one_task(&b.url, tasks);
     tasks += 1;
-    // Asked after A's teardown and the systemd check.
+    // Asked after the systemd check, and before anything of A is touched.
     let sent = &target.commands()[commands..];
-    let at = |what: &str| sent.iter().rposition(|command| command.contains(what));
+    let at = |what: &str| sent.iter().position(|command| command.contains(what));
     let probe = at("mur-sha256").expect("B asked for the host's mur");
-    assert!(
-        at(&a_id).is_some_and(|teardown| teardown < probe),
-        "{sent:#?}"
-    );
+    assert!(at(&a_id).is_some_and(|parked| parked > probe), "{sent:#?}");
     assert!(
         at("/run/systemd/system").is_some_and(|systemd| systemd < probe),
         "{sent:#?}"
@@ -1656,4 +1658,283 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
     assert_eq!(id_of(&deployer.records()[0]), c_id);
 
     target.stop_capsules();
+}
+
+/// What a failed `--replace` must leave as it was on `target`, A's capsule being `a_unit` in
+/// `a_dir`: the SHA-256 of the host's `mur`, this machine's `deployments.json`, every file of the
+/// host ledger with its bytes, A's unit file, [`LoopbackTarget::host_state`] (units, unit files,
+/// enablement, firewall rules, every path but what A's capsule and its sessions write: its work
+/// folder, records, conversations, record-seal keys and compiled forms), and what
+/// [`LoopbackTarget::leftover_secrets`] finds.
+fn left_as_it_was(target: &LoopbackTarget, home: &Path, a_unit: &str, a_dir: &Path) -> Vec<String> {
+    let mur = fs::read(target.path().join("usr/local/bin/mur")).unwrap();
+    let mut state = vec![
+        format!("mur sha256 {}", murmur_artifact::sha256_hex(&mur)),
+        format!(
+            "deployments.json {:?}",
+            fs::read(deployments_json_path(home)).ok()
+        ),
+        format!("unit-file {:?}", fs::read(target.unit_file(a_unit)).ok()),
+    ];
+    let a_inside = format!("{}/", a_dir.strip_prefix(target.path()).unwrap().display());
+    state.extend(target.host_state().into_iter().filter(|line| {
+        !line.starts_with(&a_inside)
+            && ![
+                "records",
+                "running",
+                "sessions",
+                "conversations",
+                "keys",
+                "compiled",
+            ]
+            .iter()
+            .any(|own| line.starts_with(&format!("root/.murmur/{own}")))
+    }));
+    let mut ledger = walk(&target.root().join(".murmur-deploy"));
+    ledger.sort();
+    for path in ledger {
+        let bytes = fs::read(&path).map(|bytes| format!("{bytes:?}"));
+        state.push(format!("{} {bytes:?}", path.display()));
+    }
+    let mut secrets = target.leftover_secrets();
+    secrets.sort();
+    state.extend(
+        secrets
+            .iter()
+            .map(|path| format!("secret {}", path.display())),
+    );
+    state
+}
+
+/// A `--replace` deploy that fails once it has stopped the host's deployment A leaves A running
+/// as it was: same unit, port, forwarding and ufw rule, binary, door key (A's token still works)
+/// and record, and nothing of the failed deployment, whether the new capsule never starts (on
+/// another `mur`), starts on A's port but is not reachable, or the deploy is interrupted while it
+/// starts. One that succeeds on A's port stops A only after the uploads, keeps the port's
+/// forwarding, hands A's ufw rule to the new deployment, and leaves nothing else of A.
+#[test]
+fn a_failed_replace_keeps_the_working_deployment() {
+    use std::{os::unix::process::CommandExt, process::Stdio};
+
+    const NAME: &str = "a_failed_replace_keeps_the_working_deployment";
+    if capsule_runtime::skip_without_egress_namespace(NAME) || skip_without_user_manager(NAME) {
+        return;
+    }
+    let deployer = Deployer::with_manifest_lines(&format!("{STAYS_UP}{AUTHENTICATED}"));
+    let target = LoopbackTarget::new();
+    let home = deployer.home.path();
+    let host_before = target.host_state();
+    let port = free_port();
+    let port_arg = port.to_string();
+    let id_of = |record: &serde_json::Value| record["deployment_id"].as_str().unwrap().to_string();
+    let ledger = target.root().join(".murmur-deploy");
+    let token_of = |stdout: &str| {
+        let (login, read_token) = door_command(stdout);
+        let output = target.ssh_as(&login, &format!("{read_token} --credential operator"));
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+
+    // ── A, on port P, answering with its operator token ───────────────────────
+    let a = deployer.deploy(
+        &target,
+        &real_mur(),
+        &["--port", &port_arg, "--no-precompile"],
+        None,
+    );
+    let a_id = id_of(&deployer.records()[0]);
+    let a_unit = format!("mur-{a_id}.service");
+    let a_dir = target
+        .root()
+        .join(format!("mur-{}", &a_id[a_id.len() - 6..]));
+    let a_state = std::path::PathBuf::from(format!("{}-state", a_dir.display()));
+    let a_token = token_of(&a.stdout);
+    assert_eq!(a.url, format!("http://127.0.0.1:{port}"));
+    assert_eq!(
+        fs::read_to_string(ledger.join(&a_id).join("ufw-port")).unwrap(),
+        format!("{port}\n")
+    );
+    let mut served = 0;
+    deployer.serve_one_task_with_token(&a.url, served, Some(&a_token));
+    served += 1;
+    let before = left_as_it_was(&target, home, &a_unit, &a_dir);
+
+    // ── failed replaces: A runs again, as it was ──────────────────────────────
+    let scripts = TempDir::new().unwrap();
+    for dir in ["exits", "spins"] {
+        fs::create_dir_all(scripts.path().join(dir)).unwrap();
+    }
+    let exits = target_mur(&scripts.path().join("exits"), EXITS_BEFORE_STARTUP_LINE);
+    let spins = target_mur(&scripts.path().join("spins"), "  while :; do sleep 1; done");
+    let replace = ["--replace", "--no-precompile"];
+    let on_port: Vec<&str> = replace
+        .iter()
+        .copied()
+        .chain(["--port", &port_arg, "--reach-check", "false"])
+        .collect();
+    let rows: [(&str, &Path, &[&str], &str); 3] = [
+        (
+            "never starts, on another mur",
+            &exits,
+            &replace,
+            "E-DEPLOY-007",
+        ),
+        (
+            "not reachable, on A's port",
+            &real_mur(),
+            &on_port,
+            "E-DEPLOY-015",
+        ),
+        (
+            "interrupted while it starts",
+            &spins,
+            &replace,
+            "E-DEPLOY-014",
+        ),
+    ];
+    for (row, mur, extra, code) in rows {
+        let commands = target.commands().len();
+        let stderr = if code == "E-DEPLOY-014" {
+            let mut child = deployer
+                .deploy_process(&target.path_env(), mur, extra)
+                .process_group(0)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stderr.take().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            });
+            wait_until(Duration::from_secs(300), row, || {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "{row}: the deploy ended before it was interrupted"
+                );
+                // The startup wait's `ssh` is running, so the signal reaches it.
+                let waiting = target.commands()[commands..]
+                    .iter()
+                    .any(|command| command.contains("capsule.stdout; end="));
+                waiting
+                    && target
+                        .units()
+                        .iter()
+                        .any(|unit| *unit != a_unit && target.unit_active(unit))
+            });
+            let group = child.id() as i32;
+            // SAFETY: `kill` takes no pointers; the group is the deploy's own, led by the child.
+            assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+            let mut status = None;
+            wait_until(Duration::from_secs(120), row, || {
+                status = child.try_wait().unwrap();
+                status.is_some()
+            });
+            assert!(!status.unwrap().success(), "{row}");
+            reader.join().unwrap()
+        } else {
+            let output = deployer
+                .deploy_command(&target.path_env(), mur, extra)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(!output.status.success(), "{row}: {stderr}");
+            stderr
+        };
+        assert!(stderr.contains(code), "{row}: {stderr}");
+        // A's line closes the message, after the failed deployment's cleanup.
+        let lines: Vec<&str> = stderr.lines().collect();
+        let recorded = lines
+            .iter()
+            .position(|line| line.contains("no deployment was recorded"))
+            .unwrap_or_else(|| panic!("{row}: {stderr}"));
+        assert!(
+            lines[recorded + 1..]
+                .iter()
+                .any(|line| line.contains(&a_id) && line.contains("running again")),
+            "{row}: {stderr}"
+        );
+        assert!(target.unit_active(&a_unit), "{row}: {stderr}");
+        deployer.serve_one_task_with_token(&a.url, served, Some(&a_token));
+        served += 1;
+        assert_eq!(
+            left_as_it_was(&target, home, &a_unit, &a_dir),
+            before,
+            "{row}: {stderr}"
+        );
+        assert_eq!(
+            target
+                .iptables_rules()
+                .iter()
+                .filter(|rule| **rule == dnat_line(port))
+                .count(),
+            1,
+            "{row}"
+        );
+    }
+
+    // ── a replace on A's port: A goes only once B is proven ───────────────────
+    let commands = target.commands().len();
+    let b = deployer.deploy(
+        &target,
+        &real_mur(),
+        &["--replace", "--port", &port_arg, "--no-precompile"],
+        None,
+    );
+    let records = deployer.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let b_id = id_of(&records[0]);
+    assert_ne!(b_id, a_id);
+    assert_eq!(b.url, a.url);
+    let b_token = token_of(&b.stdout);
+    assert_ne!(b_token, a_token);
+    deployer.serve_one_task_with_token(&b.url, served, Some(&b_token));
+
+    // A was stopped after the staging directory was made and before the uploads were placed.
+    let sent = &target.commands()[commands..];
+    let at = |what: &dyn Fn(&String) -> bool| sent.iter().position(what);
+    let staging = at(&|command| command.contains("mktemp -d")).expect("a staging directory");
+    let parked = at(&|command| command.contains("systemctl stop") && command.contains(&a_unit))
+        .expect("A was stopped");
+    let placed = at(&|command| command.contains("/deploy/. ")).expect("a place command");
+    assert!(staging < parked && parked < placed, "{sent:#?}");
+
+    assert!(!target.unit_active(&a_unit));
+    assert!(
+        !target.unit_file(&a_unit).exists(),
+        "A's unit file survived"
+    );
+    for gone in [&a_dir, &a_state, &ledger.join(&a_id)] {
+        assert!(!gone.exists(), "{} survived --replace", gone.display());
+    }
+    assert!(!records_group(&target, &a_dir).exists());
+    assert!(local_copy(home, &a_id).is_dir(), "{}", b.stdout);
+    assert_eq!(target.iptables_rules(), [dnat_line(port)]);
+    assert!(target.ufw_rules().contains(&format!("{port}/tcp")));
+    assert_eq!(
+        fs::read_to_string(ledger.join(&b_id).join("ufw-port")).unwrap(),
+        format!("{port}\n"),
+        "A's ufw rule is B's now"
+    );
+    let entries: Vec<_> = fs::read_dir(&ledger)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().all(|name| !name.starts_with("mur.kept")),
+        "{entries:?}"
+    );
+
+    // ── destroying B leaves the host as it was before A ───────────────────────
+    let out = mur(home, &target, &["destroy", &b_id]);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    await_inactive(&target, &format!("mur-{b_id}.service"));
+    target.await_no_processes(Duration::from_secs(30));
+    assert_eq!(target.host_state(), host_before);
 }

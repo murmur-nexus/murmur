@@ -269,10 +269,12 @@ manifest lacks Step 2's `lifecycle` or `network` block.
 
 One host holds one deployment. A second `mur deploy run` to that VM is refused with
 `E-DEPLOY-012`, before anything on it changes, until you
-[destroy the first](#step-9-tear-the-deployment-down), or pass `--replace` to tear it down and
-deploy in one go. The VM itself says which deployments it holds, so the refusal holds whatever
-`--host` names it (its IP address, a DNS name or an SSH config alias), from whatever machine the
-first deploy came, and also for a stopped capsule or a deploy that did not finish.
+[destroy the first](#step-9-tear-the-deployment-down), or pass `--replace` to deploy in its place.
+With `--replace`, the first deployment keeps running until the uploads are done, is stopped only
+then, and is torn down once the new one is up and recorded; when the new one fails, the first is
+started again as it was. The VM itself says which deployments it holds, so the refusal holds
+whatever `--host` names it (its IP address, a DNS name or an SSH config alias), from whatever
+machine the first deploy came, and also for a stopped capsule or a deploy that did not finish.
 
 The first deploy to a VM pins its SSH host key in `~/.murmur/known_hosts` and prints one line
 saying so. A VM deleted and created again at the same address has a new key, so the next
@@ -288,14 +290,15 @@ See [The host's SSH key](../reference/cli.md#deploy-host-key).
 
 ### What `mur deploy run` does
 
-1. Checks the manifest, its artifacts and files, and every `--env` entry on this machine, before
-   connecting
+1. Checks the manifest, its artifacts and files, every `--env` entry and the model limits `mur run`
+   checks on this machine, before connecting
 2. Checks the VM's SSH host key against the one pinned for it, logs in, and checks that the login
    is `root` or has passwordless `sudo`, that the VM runs systemd, and that it holds no deployment
-   (with `--replace`, tears that one down)
+   (with `--replace`, notes the one to take over)
 3. Uploads `mur`, the manifest, the files it names and the artifacts to a temporary directory in the
-   login's home, then installs them as root: `mur` at `/usr/local/bin/mur`, the capsule's files and
-   its `.env` (mode `600`) in `/root/mur-<id>/`, the artifacts in `/root/.murmur/artifacts/`.
+   login's home, then (with `--replace`, after stopping the deployment it takes over) installs
+   them as root: `mur` at `/usr/local/bin/mur`, the capsule's files and its `.env` (mode `600`) in
+   `/root/mur-<id>/`, the artifacts in `/root/.murmur/artifacts/`.
    `mur` is uploaded and installed only when `/usr/local/bin/mur` on the VM is not already the same
    file: a regular, root-owned file of mode `755` with the same SHA-256. A deploy that keeps it
    says `mur binary  unchanged, not uploaded` on a terminal, and prints one line on stderr when
@@ -307,7 +310,8 @@ See [The host's SSH key](../reference/cli.md#deploy-host-key).
    `ufw` is active
 7. Checks that the capsule answers at its URL from your machine, or runs `--reach-check`; when the
    check fails, the deploy fails with `E-DEPLOY-015` and removes what it put on the VM
-8. Records the deployment in `~/.murmur/deployments.json`
+8. Records the deployment in `~/.murmur/deployments.json`; with `--replace`, then tears down the
+   deployment it took over, keeping the port forward and `ufw` rule of a port the new one uses
 
 `<id>` is the last six hex characters of the deployment ID. The service belongs to no login, so the
 capsule keeps running after every SSH connection ends; `systemctl status mur-<deployment ID>.service`
@@ -714,7 +718,7 @@ starts.
 | Agent card | `/.well-known/agent-card.json` answers without a token and advertises the bearer scheme |
 | Failed deploy | A deploy that fails, or is stopped with Ctrl-C, removes its files and `.env` from the VM and records nothing; see [A failed or interrupted deploy](../reference/cli.md#deploy-failure) |
 | SSH host key | Pinned in `~/.murmur/known_hosts` on first contact; a changed key is refused with `E-DEPLOY-016` until `--accept-host-key SHA256:<fingerprint>`, checked on the VM itself |
-| One host, one deployment | A second deploy to a VM is refused with `E-DEPLOY-012`, by whatever name `--host` reaches it; `--replace` tears the first down |
+| One host, one deployment | A second deploy to a VM is refused with `E-DEPLOY-012`, by whatever name `--host` reaches it; `--replace` deploys in its place: the first is stopped only once the uploads are done, torn down once the new one is recorded, and started again when the new one fails |
 | List | `mur deploy ls` asks each door now: `running`, `not answering` or `unknown (unreachable)`; `--no-check` shows the recorded status |
 | Tear down | `mur destroy <id>` stops the service and removes its unit file, copies the session records to `~/.murmur/records/deployments/<id>/`, removes the port forward, the `ufw` rule, `/root/mur-<id>/`, `/root/mur-<id>-state/` and the records, and, as the last deployment on the VM, `/usr/local/bin/mur` and `/root/.murmur/`; then the record. A failed step keeps the record (`E-DEPLOY-013`) |
 | VM deletion | In your provider's console, with the firewall rules |

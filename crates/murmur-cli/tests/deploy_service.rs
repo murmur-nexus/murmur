@@ -22,7 +22,10 @@ use std::{
 };
 
 use common::{
-    deployer::{mur_against, real_mur, Deployer, STAYS_UP},
+    deployer::{
+        door_command, mur_against, real_mur, target_mur, wait_until, write_script, Deployer,
+        AUTHENTICATED, EXITS_BEFORE_STARTUP_LINE, STAYS_UP,
+    },
     loopback_target::{skip_without_user_manager, LoopbackTarget},
 };
 use tempfile::TempDir;
@@ -73,13 +76,6 @@ fn cgroups_below(dir: &Path) -> Vec<PathBuf> {
         index += 1;
     }
     found
-}
-
-fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, body).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
 #[test]
@@ -202,25 +198,6 @@ fn a_deployed_capsule_runs_in_its_own_service_and_stops_with_it() {
     );
 }
 
-/// A target `mur` that, for `run --manifest`, runs `body` instead; everything else goes to the
-/// real `mur`.
-fn target_mur(dir: &Path, body: &str) -> PathBuf {
-    write_script(
-        dir,
-        "mur",
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = run ] && [ \"$2\" = --manifest ]; then\n{body}\nfi\n\
-             exec '{}' \"$@\"\n",
-            real_mur().display()
-        ),
-    )
-}
-
-/// A [`target_mur`] body that fails before its startup line. It lives for a second first:
-/// `systemctl start` fails when the process is gone before the start is reported.
-const EXITS_BEFORE_STARTUP_LINE: &str =
-    "  echo 'sentinel: the capsule could not start' >&2\n  sleep 1\n  exit 3";
-
 #[test]
 fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
     const NAME: &str = "a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind";
@@ -304,13 +281,14 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
             within: None,
             start_fails: true,
         },
+        // Refused on this machine, before anything reaches the host, with or without --replace.
         Row {
             row: "model the driver does not serve",
             deployer: &unserved,
             mur: real_mur(),
-            extra: &[],
-            code: "E-DEPLOY-007",
-            capsule_line: "E-RUN-068",
+            extra: &["--replace"],
+            code: "E-RUN-068",
+            capsule_line: "nothing was sent to 127.0.0.1",
             within: Some(Duration::from_secs(30)),
             start_fails: false,
         },
@@ -363,6 +341,14 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         if row == "model the driver does not serve" {
             assert!(stderr.contains("'test-model'"), "{row}: {stderr}");
             assert!(deployer.upstream.requests().is_empty(), "{row}: {stderr}");
+            assert_eq!(target.commands(), Vec::<String>::new(), "{row}: {stderr}");
+            assert_eq!(
+                target.scp_destinations(),
+                Vec::<String>::new(),
+                "{row}: {stderr}"
+            );
+            assert!(deployer.records().is_empty(), "{row}");
+            continue;
         }
         if let Some(within) = within {
             assert!(took < within, "{row}: the deploy took {took:?}");
@@ -734,20 +720,6 @@ fn a_target_without_systemd_is_refused_before_anything_is_uploaded() {
     assert!(deployer.records().is_empty());
 }
 
-/// A bearer door with one declared credential besides the operator.
-const AUTHENTICATED: &str =
-    "network:\n  authentication:\n    scheme: bearer\n    credentials:\n      \
-                             watcher: {scopes: [GetTask]}\n";
-
-/// Waits, up to `bound`, until `ready` holds; fails the test naming `what` otherwise.
-fn wait_until(bound: Duration, what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + bound;
-    while !ready() {
-        assert!(Instant::now() < deadline, "{what} within {bound:?}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// The status code the door at `address` answers a `SendMessage` with, presenting `token` when
 /// there is one; `None` when nothing answers.
 fn door_status(address: &str, token: Option<&str>) -> Option<u16> {
@@ -770,16 +742,6 @@ fn door_status(address: &str, token: Option<&str>) -> Option<u16> {
     let mut head = [0u8; 12];
     stream.read_exact(&mut head).ok()?;
     std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
-}
-
-/// The `ssh <login> <command>` the deploy's `door:` line names, split into login and command.
-fn door_command(stdout: &str) -> (String, String) {
-    let hint = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("door: bearer — read a token on the target: ssh "))
-        .unwrap_or_else(|| panic!("no door line in {stdout}"));
-    let (login, command) = hint.split_once(' ').unwrap();
-    (login.to_string(), command.to_string())
 }
 
 /// Every regular file at or below `dir`, skipping symbolic links.

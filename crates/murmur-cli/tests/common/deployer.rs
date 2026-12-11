@@ -8,6 +8,7 @@ use std::{
     fs,
     io::Write,
     net::TcpStream,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -31,6 +32,55 @@ pub const CEILING_ENV: &str = "MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES";
 /// Manifest lines for a capsule that takes tasks until it is stopped, so a deployed one stays up
 /// between tasks.
 pub const STAYS_UP: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n";
+/// A bearer door with one declared credential besides the operator.
+pub const AUTHENTICATED: &str =
+    "network:\n  authentication:\n    scheme: bearer\n    credentials:\n      \
+                             watcher: {scopes: [GetTask]}\n";
+/// A [`target_mur`] body that fails before its startup line. It lives for a second first:
+/// `systemctl start` fails when the process is gone before the start is reported.
+pub const EXITS_BEFORE_STARTUP_LINE: &str =
+    "  echo 'sentinel: the capsule could not start' >&2\n  sleep 1\n  exit 3";
+
+/// Writes `body` to `dir/name`, mode `0755`.
+pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A target `mur` that, for `run --manifest`, runs `body` instead; everything else goes to the
+/// real `mur`.
+pub fn target_mur(dir: &Path, body: &str) -> PathBuf {
+    write_script(
+        dir,
+        "mur",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = run ] && [ \"$2\" = --manifest ]; then\n{body}\nfi\n\
+             exec '{}' \"$@\"\n",
+            real_mur().display()
+        ),
+    )
+}
+
+/// Waits, up to `bound`, until `ready` holds; fails the test naming `what` otherwise.
+pub fn wait_until(bound: Duration, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what} within {bound:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The `ssh <login> <command>` the deploy's `door:` line names, split into login and command.
+pub fn door_command(stdout: &str) -> (String, String) {
+    let hint = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("door: bearer — read a token on the target: ssh "))
+        .unwrap_or_else(|| panic!("no door line in {stdout}"));
+    let (login, command) = hint.split_once(' ').unwrap();
+    (login.to_string(), command.to_string())
+}
 
 /// `mur <args>` with `HOME` at `home` and `PATH` reaching `target`'s shims.
 pub fn mur_against(home: &Path, target: &LoopbackTarget, args: &[&str]) -> std::process::Output {
