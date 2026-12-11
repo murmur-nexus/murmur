@@ -8,8 +8,9 @@
 `mur deploy run` logs in to a Linux VM you have already created, installs `mur` and your capsule
 on it, and starts the capsule as a service that keeps running after you log out. The capsule
 answers A2A requests on a port you choose (its *door*), and only from callers that present a token
-read on the VM. You create, firewall and delete the VM through your cloud provider: `mur deploy` never
-provisions or terminates a VM.
+read on the VM. A capsule that spawns other capsules is the exception: its door takes no token, and
+your cloud firewall alone decides who reaches it. You create, firewall and delete the VM through
+your cloud provider: `mur deploy` never provisions or terminates a VM.
 
 The relevant manifest options are:
 
@@ -112,7 +113,8 @@ The last two blocks are what make the capsule fit to deploy:
 
 Hand out the `client` token and leave the `operator` token on the VM. A capsule that declares
 `capabilities.spawn.allow` cannot also declare `network.authentication`: the pair is refused with
-`E-MAN-003`.
+`E-MAN-003`, and its door answers every caller that reaches the port. See
+[The door of a capsule that spawns](#spawn-door).
 
 `mur deploy run` downloads any artifact the manifest declares that this machine does not hold yet.
 
@@ -165,7 +167,9 @@ In your provider's firewall, allow inbound TCP on two ports:
 | DigitalOcean | A cloud firewall applied to the droplet |
 
 Allow only the addresses that need each port, such as your own address as `<your IP>/32`. The token
-decides who may use the capsule; the firewall decides who may reach it.
+decides who may use the capsule; the firewall decides who may reach it. A capsule that spawns has no
+token, so for it the firewall is the only protection: see
+[The door of a capsule that spawns](#spawn-door).
 
 Do this before deploying, and always pass `--port`: a port the OS picks is known only once the
 capsule starts, too late to open it. The firewall on the VM itself is handled by deploy: it runs
@@ -267,7 +271,8 @@ For scripts, `--json` prints one JSON object instead; see
 [`mur deploy run` output](../reference/cli.md#mur-deploy-run-output).
 
 The deploy above prints no warning. A `W-DEPLOY-003` or `W-SEC-032` line on stderr means the
-manifest lacks Step 2's `lifecycle` or `network` block.
+manifest lacks Step 2's `lifecycle` or `network` block. A capsule that spawns always prints
+`W-SEC-032`: see [The door of a capsule that spawns](#spawn-door).
 
 One host holds one deployment. A second `mur deploy run` to that VM is refused with
 `E-DEPLOY-012`, before anything on it changes, until you
@@ -689,6 +694,126 @@ services and removes `mur-roost` with the deployment's files. See
 [A capsule that spawns](../reference/cli.md#deploy-spawn) for the daemon's port, its unit file and
 how the capsule's service is bound to it.
 
+### Give each sub-capsule its provider key { #spawn-keys }
+
+A sub-capsule does not read the deployment's `.env`. Its runtime resolves its own
+`gateway.api_key: ${ANTHROPIC_API_KEY}` from `credentials.ANTHROPIC_API_KEY` in
+`/root/.murmur/config.yaml` on the VM: the capsule's service runs with `HOME=/root`, and every
+sub-capsule it starts runs with the same `HOME`. The key reaches no WASM component and needs no
+`capabilities.env.allow` entry.
+
+1. Declare the key in each sub-capsule as Step 2 declares it in the capsule. For a sub-capsule
+   `my-worker`, create its `murmur.yaml`, then build it with `mur build` and install it with
+   `mur install -g` as above, which installs it as `local/my-worker`:
+
+    ```yaml
+    name: my-worker
+    version: "0.1.0"
+    runtime: capsule
+    execution: static
+
+    artifacts:
+      - name: murmur/driver-anthropic
+        version: "{{ v.murmur_driver_anthropic }}"
+        runtime: driver
+        gateway:
+          endpoint: https://api.anthropic.com
+          api_key: ${ANTHROPIC_API_KEY}
+
+    inference:
+      transport: http
+      model: {{ v.model_anthropic }}
+      driver:
+        artifact: murmur/driver-anthropic
+    ```
+
+    The capsule keeps Step 2's `artifacts:` entry and names the sub-capsule:
+
+    ```yaml
+    capabilities:
+      spawn:
+        allow: [local/my-worker]
+    ```
+
+2. Deploy as above, with `--env ANTHROPIC_API_KEY=sk-ant-...`. The capsule reads its own key from
+   there when it starts.
+
+3. Once `mur deploy run` has succeeded, create a `vm-config.yaml` file on your machine:
+
+    ```yaml
+    credentials:
+      ANTHROPIC_API_KEY: sk-ant-...
+    ```
+
+    Write it to the VM. The key travels on stdin, so it appears on no command line there:
+
+    ```bash
+    ssh ubuntu@203.0.113.10 "sudo -H sh -c 'umask 077 && cat > /root/.murmur/config.yaml'" < vm-config.yaml
+    ```
+
+    The file lands with mode `600`. On a VM that logs in as `root`, leave out `sudo -H`. The command
+    replaces the whole file, so put every credential the sub-capsules name in `vm-config.yaml`.
+    Then delete `vm-config.yaml`.
+
+| When | What happens to the key |
+|---|---|
+| Before the first deploy | Do not create `/root/.murmur` yourself. The first deploy creates it and notes that it did, so the last `mur destroy` removes it. A `/root/.murmur` that was there before stays on the VM after `mur destroy`, key included |
+| Between the deploy and writing the file | A delegation does not start: `delegate-task` answers `status: failed`, quoting the sub-capsule's `E-MAN-003`, which names `credentials.ANTHROPIC_API_KEY` in `/root/.murmur/config.yaml` |
+| You rotate it | Run the `ssh` command again with the new key. A sub-capsule reads the entry before each request that sends it, so it uses the new key without a restart; see [Rotating a key](../reference/config.md#credentials-rotation) |
+| The capsule restarts | From then on it reads its key from the entry too, in place of the `.env` value |
+| `mur deploy run --replace` | `/root/.murmur` stays, and the key with it |
+| `mur destroy` of the last deployment on the VM | `/root/.murmur` is removed, and the key with it |
+
+`capabilities.env.allow` is the other way to hand a sub-capsule a variable, and it does not suit a
+provider key:
+
+| Route | Result |
+|---|---|
+| `credentials.ANTHROPIC_API_KEY` in `/root/.murmur/config.yaml` | Works. No WASM component sees the key, and nothing warns |
+| `capabilities.env.allow: [ANTHROPIC_API_KEY]` in both manifests | Refused with [`E-CAP-016`](../reference/diagnostics.md#e-cap-016): the credential backstop removes `ANTHROPIC_API_KEY`, and every name ending in `_API_KEY`, from every WASM component's environment, so the grant would deliver nothing |
+| A name the backstop keeps, such as `WORKER_ANTHROPIC_KEY`, in both manifests' `capabilities.env.allow` and in the sub-capsule's `gateway.api_key: ${WORKER_ANTHROPIC_KEY}`, passed with `--env WORKER_ANTHROPIC_KEY=...` | Works, but every WASM component of the capsule and of the sub-capsule can read the key, and [`W-SEC-024`](../reference/diagnostics.md#w-sec-024) warns of it |
+
+`mur doctor`, run beside the capsule's `murmur.yaml`, shows both. With `ANTHROPIC_API_KEY`:
+
+```text
+[mur doctor] error[E-CAP-016]: capabilities.env.allow names 'ANTHROPIC_API_KEY' (credential backstop pattern 'ANTHROPIC_API_KEY'); these entries are removed from every guest environment before any guest is built, so the grant would deliver nothing
+```
+
+With `WORKER_ANTHROPIC_KEY`:
+
+```text
+[capsule-runtime] warning[W-SEC-024]: capabilities.env.allow names 'WORKER_ANTHROPIC_KEY', a credential-shaped variable the credential backstop does not drop — every WASM guest this capsule runs observes the host's value. murmur does not broker this secret and cannot withdraw it, and lifecycle.after_task: sleep keeps this capsule alive past the task that launched it, so it holds that value with nothing left waiting on it (https://docs.murmur.nexus/reference/diagnostics/#w-sec-024)
+```
+
+### The door of a capsule that spawns { #spawn-door }
+
+A capsule that spawns cannot declare `network.authentication`. Each sub-capsule posts its outcome
+to the capsule's door, and no sub-capsule can be given a token for it. `mur doctor` beside a
+manifest that declares both shows the refusal:
+
+```text
+error[E-MAN-003]: murmur.yaml: invalid network config for 'network.authentication': cannot be declared together with capabilities.spawn.allow: a delegated child posts its outcome to this door, and a delegated child cannot yet be issued a token for this door
+```
+
+So the door answers every caller that reaches the port. In place of the `door:` line,
+`mur deploy run` prints [`W-SEC-032`](../reference/diagnostics.md#w-sec-032) on stderr, naming the
+methods any caller can call: `SendMessage`, `SendStreamingMessage`, `murmur.WatchSession`,
+`GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask` and `murmur.StopSession`. Anyone who reaches
+the port can:
+
+- start tasks, which spend your provider key through the capsule and every sub-capsule it delegates
+  to
+- read and watch every task
+- cancel any task, and end the capsule's session with `murmur.StopSession`
+
+The cloud firewall of Step 4 is what keeps other callers out:
+
+1. Allow the `--port` port only from the addresses that must call the capsule, each as `<IP>/32`.
+   Include your own address: deploy checks the port from your machine, and fails with
+   `E-DEPLOY-015` when it does not answer.
+2. Or keep the port off the public internet: serve the VM on a private network, and deploy with
+   [`--reach-check`](#step-4-open-the-ports-in-the-cloud-firewall).
+
 ---
 
 ## Reference: pinning the `mur` version
@@ -715,7 +840,7 @@ starts.
 | VM | Ubuntu 22.04 or 24.04 LTS on x86_64 with systemd, created by you; login `root` or a passwordless-`sudo` user such as AWS's `ubuntu` (`--ssh-user ubuntu`), with a key |
 | Cloud firewall | Open TCP 22 and the `--port` port before deploying; deploy handles `ufw` on the VM, and fails with `E-DEPLOY-015` when the port does not answer from your machine |
 | Private network | `--reach-check '<command>'` replaces the check from your machine; exit `0` means reachable |
-| Manifest | `lifecycle` `queue` + `sleep` keeps the capsule up (else `W-DEPLOY-003`); `network.authentication` makes the door ask for a token (else `W-SEC-032`) |
+| Manifest | `lifecycle` `queue` + `sleep` keeps the capsule up (else `W-DEPLOY-003`); `network.authentication` makes the door ask for a token (else `W-SEC-032`); a capsule that spawns cannot declare it (`E-MAN-003`) |
 | Command | `mur deploy run --host <ip> --port <port> [--ssh-user ubuntu] --env KEY=VALUE` |
 | Output | Progress on stderr in a terminal; on stdout the box, or three plain lines when piped, then the `door:` line; `--json` for scripts |
 | Service | `mur-<deployment ID>.service` under the VM's systemd, files in `/root/mur-<id>/`; restarted 2 s after a crash, started at boot, left ended when the capsule ends on its own |
@@ -728,4 +853,4 @@ starts.
 | Tear down | `mur destroy <id>` stops the service and removes its unit file, copies the session records to `~/.murmur/records/deployments/<id>/`, removes the port forward, the `ufw` rule, `/root/mur-<id>/`, `/root/mur-<id>-state/` and the records, and, as the last deployment on the VM, `/usr/local/bin/mur` and `/root/.murmur/`; then the record. A failed step keeps the record (`E-DEPLOY-013`) |
 | VM deletion | In your provider's console, with the firewall rules |
 | Development builds | A `-dev` `mur` has no release to install: pass `--mur-binary`, or `E-DEPLOY-006` |
-| A capsule that spawns | Install it and its sub-capsules with `mur install -g` first; deploy uploads them and runs `mur-roost` as `mur-<deployment ID>-roost.service` beside it, from beside `--mur-binary` or `--roost-binary` for a dev build |
+| A capsule that spawns | Install it and its sub-capsules with `mur install -g` first; deploy uploads them and runs `mur-roost` as `mur-<deployment ID>-roost.service` beside it, from beside `--mur-binary` or `--roost-binary` for a dev build. After the deploy, write each sub-capsule's provider key as `credentials.<NAME>` into `/root/.murmur/config.yaml` on the VM, sent on stdin; `mur destroy` removes it. Its door takes no token (`W-SEC-032`): open the port only to the addresses that call it |
