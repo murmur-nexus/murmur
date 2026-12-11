@@ -690,6 +690,22 @@ fn starts_warm_on(test: &str, containment: &str) {
     let world = world.contained(containment, &[], "");
     let clone_a = world.clone("clone-a", &lockfile(""));
     let clone_b = world.clone("clone-b", &lockfile(""));
+    // Other sources than the build's, older than it: only the work folder's own sources may
+    // decide that `fixture` is built.
+    fs::write(
+        clone_b.join("src/lib.rs"),
+        "pub fn twice() -> u32 {\n    dep_a::answer() * 3\n}\n",
+    )
+    .unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    for file in ["src/lib.rs", "Cargo.toml"] {
+        fs::File::options()
+            .write(true)
+            .open(clone_b.join(file))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
     let warm = world.operator_build(&clone_a);
     let entry = world.add(&clone_a, &warm);
     let record: Value =
@@ -735,6 +751,13 @@ fn starts_warm_on(test: &str, containment: &str) {
     );
     assert!(has_line(&built, "Fresh dep-a v0.1.0"), "{built}");
     assert!(!built.contains("Compiling dep-a"), "{built}");
+    let starts = |prefix: &str| {
+        built
+            .lines()
+            .any(|line| line.trim_start().starts_with(prefix))
+    };
+    assert!(starts("Compiling fixture v0.1.0"), "{built}");
+    assert!(!starts("Fresh fixture"), "{built}");
     // Removed when the session ended.
     assert!(!seed.exists());
 

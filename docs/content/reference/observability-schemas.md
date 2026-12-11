@@ -118,8 +118,8 @@ before the first task begins
 | `lockfile_sha256` | string | SHA-256 of the work folder's `Cargo.lock`, the entry's key |
 | `entry` | string | The entry folder, `~/.murmur/build-cache/<sha256>`, as an absolute path |
 | `target_dir` | string \| null | The seed, `<records_dir>/home/.cache/cargo-target`, and the value of `CARGO_TARGET_DIR`; `null` when skipped. Removed when the session ends |
-| `files` | u64 | Regular files seeded: `reflinked` plus `copied`. `0` when skipped |
-| `bytes` | u64 | Bytes of regular-file content seeded, counted against [`capabilities.resources.workdir_max_bytes`](resource-limits.md) with the rest of the home folder. `0` when skipped |
+| `files` | u64 | Regular files copied from the entry: `reflinked` plus `copied`. `0` when skipped |
+| `bytes` | u64 | Bytes of regular-file content copied from the entry, counted against [`capabilities.resources.workdir_max_bytes`](resource-limits.md) with the rest of the home folder. `0` when skipped |
 | `reflinked` | u64 | Files sharing their extents with the store (btrfs, XFS) |
 | `copied` | u64 | Files whose bytes were copied |
 | `duration_ms` | u64 | From the start of the lookup to the end of the copy, or to the skip |
