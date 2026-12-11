@@ -1082,8 +1082,7 @@ fn dependency_units(dep_infos: &[(String, String)], lock: &str) -> Vec<Dependenc
         let Some((crate_name, hash)) = stem.rsplit_once('-') else {
             continue;
         };
-        if hash.is_empty()
-            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        if !is_unit_hash(hash)
             || crate_name.starts_with("build_script_")
             || origins.get(crate_name) != Some(&LockedOrigin::Remote)
             || units.iter().any(|unit| unit.unit == stem)
