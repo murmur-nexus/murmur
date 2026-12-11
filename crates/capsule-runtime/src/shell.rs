@@ -2534,9 +2534,9 @@ mod tests {
 
     /// Under the default limits, a scoped command can hold 200 threads, each with a 16 MiB stack
     /// and a heap allocation of its own, at once. Every thread's stack, and the glibc malloc arena
-    /// its first allocation can create, count against `RLIMIT_AS`, so this is what `rust-lld`
-    /// does on a many-core host: the default `memory_bytes` has to leave the task count
-    /// (`cgroup_pids_max`) as the bound such a process reaches first.
+    /// its first allocation can create, count against `RLIMIT_AS`, so this is what a
+    /// thread-per-core program does on a many-core host: the default `memory_bytes` has to leave
+    /// the task count (`cgroup_pids_max`) as the bound such a process reaches first.
     #[cfg(target_os = "linux")]
     #[test]
     fn threads_up_to_the_task_limit_start_under_the_default_limits() {

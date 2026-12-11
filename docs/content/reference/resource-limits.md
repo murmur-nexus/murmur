@@ -96,7 +96,7 @@ The two memory fields bound different things:
 `memory_bytes` defaults to 34359738368 (32 GiB): 128 MiB of address space for each of the 256
 tasks `cgroup_pids_max` allows by default. Every thread a process starts reserves address space for
 its stack and, under glibc, for a malloc arena once it allocates. A program that starts a thread
-per core, such as the `rust-lld` linker, so reserves more the more cores the host has. At the
+per core, such as the `rust-lld` linker, reserves more the more cores the host has. At the
 defaults, such a program on Linux reaches `cgroup_pids_max` before `memory_bytes`, and the memory
 it actually uses counts against `cgroup_memory_bytes`.
 

@@ -82,9 +82,9 @@ pub const THREAD_ADDRESS_SPACE_BYTES: u64 = 128 * 1024 * 1024;
 ///
 /// `RLIMIT_AS` counts address space reserved, not memory used. Every thread a process starts
 /// reserves its stack, and under glibc a malloc arena once it allocates (up to eight arenas per
-/// core), so a program that starts a thread per core, as `rust-lld` does, reserves more the more
-/// cores the host has; `pthread_create` reports a reservation past the ceiling as `EAGAIN`, which
-/// no `resource_limit` attributes. Sized per task, the default leaves `pids.max` as the bound such
+/// core), so a program that starts a thread per core reserves more the more cores the host has;
+/// `pthread_create` reports a reservation past the ceiling as `EAGAIN`, which no `resource_limit`
+/// attributes. Sized per task, the default leaves `pids.max` as the bound such
 /// a process reaches first on Linux, attributed as `cgroup_pids_max`. Memory actually used is
 /// bounded by `cgroup_memory_bytes` ([`DEFAULT_CGROUP_MEMORY_BYTES`]).
 pub const DEFAULT_MEMORY_BYTES: u64 = DEFAULT_CGROUP_PIDS_MAX * THREAD_ADDRESS_SPACE_BYTES;
