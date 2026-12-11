@@ -1177,19 +1177,16 @@ impl Drop for RemoteStagingGuard<'_> {
 // ─── artifact helpers ─────────────────────────────────────────────────────────
 
 /// The model-limits check `mur run` makes at staging
-/// ([`capsule_runtime::model_limits::resolve_model_limits`]), made on this machine before
-/// anything is sent to `host`: each driver choice is looked up among the `staged` artifacts by
-/// its tool name, labelled `name@version`, with the `murmur.yaml` bundled in its zip. A refusal
-/// is `mur run`'s own code (`E-RUN-052`, `-054`, `-055` or `-068`), its message ending in
-/// `nothing was sent to <host>`. Under `transport: process`, or when a choice's driver is not
-/// staged or its `murmur.yaml` cannot be read, nothing is checked here and the host's `mur run`
-/// decides.
+/// ([`resolve_installed_model_limits`](super::resolve_installed_model_limits)), made on the
+/// `staged` artifacts before anything is sent to `host`. A refusal is `mur run`'s own code
+/// (`E-RUN-052`, `-054`, `-055` or `-068`), its message ending in `nothing was sent to <host>`.
+/// Under `transport: process`, or when a choice's driver is not staged or its `murmur.yaml`
+/// cannot be read, nothing is checked here and the host's `mur run` decides.
 fn check_model_limits(
     manifest: &RuntimeManifest,
     staged: &[StagedArtifact],
     host: &str,
 ) -> Result<(), CliError> {
-    use murmur_artifact::tool_name_of;
     let Some(inference) = manifest
         .inference
         .as_ref()
@@ -1197,59 +1194,28 @@ fn check_model_limits(
     else {
         return Ok(());
     };
-    let drivers = std::iter::once(
-        inference
-            .driver
-            .as_ref()
-            .map(|driver| driver.artifact.as_str())
-            .unwrap_or_default(),
-    )
-    .chain(
-        inference
-            .alternates
-            .iter()
-            .map(|alternate| alternate.driver.as_str()),
-    );
-    let mut found: Vec<(&str, String, String)> = Vec::new();
-    for driver in drivers {
-        let Some(artifact) = staged
-            .iter()
-            .find(|artifact| tool_name_of(artifact.name.as_str()) == tool_name_of(driver))
-        else {
-            return Ok(());
-        };
-        let Ok(manifest_yaml) =
-            murmur_artifact::load_manifest_yaml_from_artifact_bytes(&artifact.bytes)
-        else {
-            return Ok(());
-        };
-        found.push((
-            tool_name_of(driver),
-            format!("{}@{}", artifact.name, artifact.version),
-            manifest_yaml,
-        ));
-    }
-    let resolved = capsule_runtime::model_limits::resolve_model_limits(
-        inference,
-        manifest.context.as_ref(),
-        |driver| {
-            let (label, manifest_yaml) = found
-                .iter()
-                .find(|(name, _, _)| *name == tool_name_of(driver))
-                .map_or(("", ""), |(_, label, yaml)| (label.as_str(), yaml.as_str()));
-            capsule_runtime::model_limits::DriverManifest {
-                label,
+    let installed: Vec<(String, String, String)> = staged
+        .iter()
+        .filter_map(|artifact| {
+            let manifest_yaml =
+                murmur_artifact::load_manifest_yaml_from_artifact_bytes(&artifact.bytes).ok()?;
+            Some((
+                artifact.name.as_str().to_string(),
+                format!("{}@{}", artifact.name, artifact.version),
                 manifest_yaml,
-            }
-        },
-    );
-    resolved.map(drop).map_err(|error| {
-        let mut refusal = crate::error::model_limits_error(&error);
-        refusal
-            .message
-            .push_str(&format!("\n  nothing was sent to {host}"));
-        refusal
-    })
+            ))
+        })
+        .collect();
+    let Ok(Err(error)) =
+        super::resolve_installed_model_limits(inference, manifest.context.as_ref(), &installed)
+    else {
+        return Ok(());
+    };
+    let mut refusal = crate::error::model_limits_error(&error);
+    refusal
+        .message
+        .push_str(&format!("\n  nothing was sent to {host}"));
+    Err(refusal)
 }
 
 /// Collect (name, version) pairs for every artifact in the manifest.
@@ -3592,8 +3558,11 @@ struct Replacement<'a> {
     parked: Vec<Parked>,
     /// The copy of [`REMOTE_MUR`] the park kept, when the new deploy replaces the binary.
     kept_binary: Option<String>,
-    /// The place command was sent, so [`REMOTE_MUR`] may be the new deploy's binary.
-    binary_placed: bool,
+    /// The folder ([`kept_store_path`]) where the park kept the store files the place command
+    /// overwrites with other bytes, when there were any.
+    kept_store: Option<String>,
+    /// The place command was sent, so [`REMOTE_MUR`] and the store files may be the new deploy's.
+    placed: bool,
     stage: ReplaceStage,
 }
 
@@ -3604,6 +3573,17 @@ fn kept_binary_path(deployment_id: &str) -> String {
     format!("{HOST_LEDGER}/mur.kept.{}", deploy_short_id(deployment_id))
 }
 
+/// `<ledger>/store.kept.<short id>`: where the park of the deploy `deployment_id` keeps the files
+/// of the target's store that the place command overwrites with other bytes (an artifact rebuilt
+/// under the same version), laid out as the store is. In the root-only [`HOST_LEDGER`], under a
+/// name no listing of deployments matches (`dep_*`).
+fn kept_store_path(deployment_id: &str) -> String {
+    format!(
+        "{HOST_LEDGER}/store.kept.{}",
+        deploy_short_id(deployment_id)
+    )
+}
+
 /// The command, run as root, that parks a deployment whose units are `units`, in order (each
 /// capsule before its `mur-roost`). Prints one line per step and exits 0:
 ///
@@ -3611,15 +3591,25 @@ fn kept_binary_path(deployment_id: &str) -> String {
 ///    too), the [`HOST_LEDGER`] is created `0700` if missing and `cp -Pp` copies it, a symlink as
 ///    a symlink, to `kept` → `kept=ok`; `kept=absent` when there is none; `kept=failed <text>`,
 ///    the partial copy removed, ends the script before any unit is stopped.
-/// 2. Per unit: its `ActiveState` read with `systemctl show`; when `active`, `activating`,
+/// 2. When the staging directory `staging` holds `artifacts/`: every regular file under it whose
+///    counterpart in the target's store is a file with other bytes (`cmp`) has that store file
+///    copied (`cp -p`) to the same relative path under `kept_store` → `store=kept`; `store=same`
+///    when no file differs; `store=failed <text>`, `kept_store` removed, ends the script before
+///    any unit is stopped. A file the store does not hold yet is not kept.
+/// 3. Per unit: its `ActiveState` read with `systemctl show`; when `active`, `activating`,
 ///    `reloading` or `deactivating`, `systemctl stop`, then `systemctl is-active` must say it is
 ///    not → `unit <unit> stopped`; any other state → `unit <unit> idle`. A `show` or a stop that
 ///    fails prints `unit <unit> failed <text>` and ends the script.
-/// 3. [`PARKED_END`].
+/// 4. [`PARKED_END`].
 ///
 /// Unit files, enablement, files, rules, the ledger entry and records are not touched. Read by
 /// [`read_park_command`].
-fn build_park_command(units: &[String], kept: Option<&str>) -> String {
+fn build_park_command(
+    units: &[String],
+    kept: Option<&str>,
+    staging: &str,
+    kept_store: &str,
+) -> String {
     let mut script = format!(
         "{ONE}park() {{ u=$1; \
          if ! st=$(systemctl show -p ActiveState --value \"$u\" 2>&1); then \
@@ -3639,6 +3629,18 @@ fn build_park_command(units: &[String], kept: Option<&str>) -> String {
              else echo kept=absent; fi; "
         ));
     }
+    let store = remote_store().root().display().to_string();
+    script.push_str(&format!(
+        "if [ -d {staging}/artifacts ]; then ks={kept_store}; \
+         if out=$(mkdir -p -m 0700 {HOST_LEDGER} 2>&1 && cd {staging}/artifacts 2>&1 \
+         && find . -type f | while IFS= read -r f; do t={store}/\"$f\"; \
+         if [ -f \"$t\" ] && ! cmp -s \"$f\" \"$t\"; then \
+         mkdir -p -m 0700 \"$ks/${{f%/*}}\" && cp -p \"$t\" \"$ks/$f\" || exit 1; fi; \
+         done 2>&1); then \
+         if [ -d \"$ks\" ]; then echo store=kept; else echo store=same; fi; \
+         else rm -rf \"$ks\"; echo \"store=failed $(one \"${{out:-the copy failed}}\")\"; \
+         exit 0; fi; fi; "
+    ));
     for unit in units {
         script.push_str(&format!("park {}; ", shell_quote(unit)));
     }
@@ -3651,6 +3653,8 @@ fn build_park_command(units: &[String], kept: Option<&str>) -> String {
 struct ParkAnswer {
     /// `kept=ok`: the binary was copied.
     kept: bool,
+    /// `store=kept`: store files were copied.
+    store_kept: bool,
     /// The units it stopped, in order.
     stopped: Vec<String>,
     /// The first step that failed: [`REMOTE_MUR`] or the unit, and the reason.
@@ -3667,10 +3671,17 @@ fn read_park_command(stdout: &str) -> ParkAnswer {
             answer.complete = true;
         } else if line == "kept=ok" {
             answer.kept = true;
+        } else if line == "store=kept" {
+            answer.store_kept = true;
         } else if let Some(reason) = line.strip_prefix("kept=failed") {
             answer
                 .failed
                 .get_or_insert((REMOTE_MUR.to_string(), clip(reason.trim())));
+        } else if let Some(reason) = line.strip_prefix("store=failed") {
+            answer.failed.get_or_insert((
+                remote_store().root().display().to_string(),
+                clip(reason.trim()),
+            ));
         } else if let Some(rest) = line.strip_prefix("unit ") {
             let (unit, status) = rest.split_once(' ').unwrap_or((rest, ""));
             if status == "stopped" {
@@ -3685,6 +3696,18 @@ fn read_park_command(stdout: &str) -> ParkAnswer {
     answer
 }
 
+/// What [`Replacement::start_again`] starts of `parked`, as (`mur-roost` unit, capsule unit): the
+/// `mur-roost` unit when the park stopped it; the capsule unit when the park stopped it, or when
+/// the host probe saw it running (a park that failed before stopping it left it running: starting
+/// an active unit changes nothing, and the probes that follow say whether it still answers).
+/// Neither only for a deployment that was not running before the deploy.
+fn units_to_start(parked: &Parked) -> (bool, bool) {
+    (
+        parked.roost_stopped,
+        parked.capsule_stopped || parked.running,
+    )
+}
+
 /// The command, run as root, that puts the kept binary `kept` back as [`REMOTE_MUR`]: copied
 /// beside it as `/usr/local/bin/.mur-<short id>.restore` (`cp -Pp`, a symlink as a symlink), then
 /// renamed over it (atomic, and safe while a capsule runs the other binary), then `kept` removed.
@@ -3694,6 +3717,18 @@ fn build_restore_binary_command(kept: &str, deployment_id: &str) -> String {
         deploy_short_id(deployment_id)
     );
     format!("cp -Pp {kept} {restore} && mv -fT {restore} {REMOTE_MUR} && rm -f {kept}")
+}
+
+/// The command, run as root, that puts each file kept under `kept_store` ([`build_park_command`])
+/// back over its counterpart in the target's store (`cp -p`, files only, so the store's folders
+/// keep their modes), then removes `kept_store`. Does nothing when `kept_store` is absent; a copy
+/// that fails stops it with `kept_store` left in place.
+fn build_restore_store_command(kept_store: &str) -> String {
+    let store = remote_store().root().display().to_string();
+    format!(
+        "[ ! -d {kept_store} ] || {{ ( cd {kept_store} && find . -type f | while IFS= read -r f; \
+         do cp -p \"$f\" {store}/\"$f\" || exit 1; done ) && rm -rf {kept_store}; }}"
+    )
 }
 
 impl<'a> Replacement<'a> {
@@ -3734,7 +3769,8 @@ impl<'a> Replacement<'a> {
             replaced,
             parked,
             kept_binary: None,
-            binary_placed: false,
+            kept_store: None,
+            placed: false,
             stage: ReplaceStage::Untouched,
         }
     }
@@ -3746,11 +3782,12 @@ impl<'a> Replacement<'a> {
     }
 
     /// Parks every deployment the host reported ([`build_park_command`]), keeping [`REMOTE_MUR`]
-    /// aside first when `keep_binary` (the new deploy replaces it). Whatever the answer, notes which
-    /// units it stopped and whether the binary was kept, and from here a failure puts them back
-    /// ([`Self::restore`]). A step that failed, or an answer cut short (when every unit the host
-    /// had running counts as stopped), is `E-DEPLOY-013`.
-    fn park(&mut self, keep_binary: bool) -> Result<(), CliError> {
+    /// aside first when `keep_binary` (the new deploy replaces it), and the store files the uploads
+    /// in the staging directory `staging` would overwrite. Whatever the answer, notes which units
+    /// it stopped and what was kept, and from here a failure puts them back ([`Self::restore`]). A
+    /// step that failed, or an answer cut short (when every capsule unit the host had running
+    /// counts as stopped), is `E-DEPLOY-013`.
+    fn park(&mut self, keep_binary: bool, staging: &str) -> Result<(), CliError> {
         self.stage = ReplaceStage::Parked;
         if self.parked.is_empty() {
             return Ok(());
@@ -3767,9 +3804,13 @@ impl<'a> Replacement<'a> {
             })
             .collect();
         let kept = keep_binary.then(|| kept_binary_path(self.deployment_id));
-        let (answer, unreadable) = match target
-            .exec_output_to_completion(&build_park_command(&units, kept.as_deref()))
-        {
+        let kept_store = kept_store_path(self.deployment_id);
+        let (answer, unreadable) = match target.exec_output_to_completion(&build_park_command(
+            &units,
+            kept.as_deref(),
+            staging,
+            &kept_store,
+        )) {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let answer = read_park_command(&stdout);
@@ -3811,6 +3852,9 @@ impl<'a> Replacement<'a> {
         if answer.kept || cut_short {
             self.kept_binary = kept;
         }
+        if answer.store_kept || cut_short {
+            self.kept_store = Some(kept_store);
+        }
         if answer.complete && answer.failed.is_none() {
             return Ok(());
         }
@@ -3834,16 +3878,18 @@ impl<'a> Replacement<'a> {
         ))
     }
 
-    /// Notes that the place command, which may replace [`REMOTE_MUR`], is about to be sent.
+    /// Notes that the place command, which may replace [`REMOTE_MUR`] and store files, is about
+    /// to be sent.
     fn placing(&mut self) {
-        self.binary_placed = true;
+        self.placed = true;
     }
 
     /// For a failed deploy, once its own cleanup ran: one line per deployment it was to replace.
-    /// Not yet parked, each is named as untouched. Parked, the kept binary is put back (or, when
-    /// nothing was placed, its copy removed), then each deployment's `mur-roost` and capsule unit
-    /// that the park stopped are started again, and, unless `quiet`, the capsule's settle check
-    /// and door probe on its port must pass. Runs once.
+    /// Not yet parked, each is named as untouched. Parked, the kept binary and store files are put
+    /// back (or, when nothing was placed, their copies removed), then each deployment's
+    /// `mur-roost` and capsule unit that the park stopped are started again, as is the capsule unit
+    /// of one that ran and was not stopped, and, unless `quiet`, the capsule's settle check and
+    /// door probe on its port must pass. Runs once.
     fn restore(&mut self, quiet: bool) -> Vec<String> {
         let Target {
             host,
@@ -3872,14 +3918,14 @@ impl<'a> Replacement<'a> {
         let sudo = elevation.person_prefix();
         let mut lines = Vec::new();
         if let Some(kept) = self.kept_binary.take() {
-            let command = if self.binary_placed {
+            let command = if self.placed {
                 build_restore_binary_command(&kept, self.deployment_id)
             } else {
                 format!("rm -f {kept}")
             };
             if let Err(error) = self.target.exec_to_completion(&command) {
                 let reason = one_line(&error.message);
-                lines.push(if self.binary_placed {
+                lines.push(if self.placed {
                     format!(
                         "could not put back the {REMOTE_MUR} the replaced deployment ran, kept \
                          at {kept} on {host}: {reason}\n    put it back with: ssh {user}@{host} \
@@ -3889,6 +3935,29 @@ impl<'a> Replacement<'a> {
                     format!(
                         "left a copy of {REMOTE_MUR} at {kept} on {host}: {reason}\n    remove it \
                          with: ssh {user}@{host} {sudo}rm -f {kept}"
+                    )
+                });
+            }
+        }
+        if let Some(kept) = self.kept_store.take() {
+            let command = if self.placed {
+                build_restore_store_command(&kept)
+            } else {
+                format!("rm -rf {kept}")
+            };
+            if let Err(error) = self.target.exec_to_completion(&command) {
+                let reason = one_line(&error.message);
+                let store = remote_store().root().display().to_string();
+                lines.push(if self.placed {
+                    format!(
+                        "could not put back the files of {store} the replaced deployment ran, \
+                         kept at {kept} on {host}: {reason}\n    put them back with: ssh \
+                         {user}@{host} {sudo}cp -Rp {kept}/. {store}/"
+                    )
+                } else {
+                    format!(
+                        "left a copy of files of {store} at {kept} on {host}: {reason}\n    \
+                         remove it with: ssh {user}@{host} {sudo}rm -rf {kept}"
                     )
                 });
             }
@@ -3909,7 +3978,8 @@ impl<'a> Replacement<'a> {
             ..
         } = *target;
         let id = &parked.deployment_id;
-        if !parked.capsule_stopped && !parked.roost_stopped {
+        let (start_roost, start_capsule) = units_to_start(parked);
+        if !start_roost && !start_capsule {
             return format!("left {id} on {host} as it was: it was not running before this deploy");
         }
         let unit = deploy_unit_name(id);
@@ -3921,17 +3991,17 @@ impl<'a> Replacement<'a> {
                 .map_err(|error| one_line(&error.message))
         };
         let mut started = Ok(());
-        if parked.roost_stopped {
+        if start_roost {
             started = start(&roost);
         }
-        if started.is_ok() && parked.capsule_stopped {
+        if started.is_ok() && start_capsule {
             started = start(&unit);
         }
         if quiet {
             return String::new();
         }
         let up = started.and_then(|()| {
-            if !parked.capsule_stopped {
+            if !start_capsule {
                 return Ok(());
             }
             let settled = target
@@ -3967,7 +4037,11 @@ impl<'a> Replacement<'a> {
         });
         match up {
             Ok(()) => {
-                let mut line = format!("{id} is running again on {host}");
+                let mut line = if parked.capsule_stopped || parked.roost_stopped {
+                    format!("{id} is running again on {host}")
+                } else {
+                    format!("{id} was not stopped and is still running on {host}")
+                };
                 if let Some(port) = parked.port {
                     line.push_str(&format!(", port {port}"));
                 }
@@ -3979,7 +4053,7 @@ impl<'a> Replacement<'a> {
             Err(reason) => {
                 let sudo = elevation.person_prefix();
                 let mut command = format!("ssh {user}@{host} {sudo}systemctl start {unit}");
-                if parked.roost_stopped {
+                if start_roost {
                     command =
                         format!("ssh {user}@{host} {sudo}systemctl start {roost}, then {command}");
                 }
@@ -3990,14 +4064,16 @@ impl<'a> Replacement<'a> {
         }
     }
 
-    /// Once the new deployment `new_id` is recorded at `url`: tears down every deployment it
-    /// replaced ([`replace_deployments`], `print` getting its lines), then removes the kept binary
-    /// copy. A teardown that cannot finish is its `E-DEPLOY-013`, which then also says the new
-    /// deployment runs; a copy that cannot be removed is a line on stderr.
+    /// Once the new deployment `new_id` is recorded at `url`, serving on `port`: tears down every
+    /// deployment it replaced ([`replace_deployments`], `print` getting its lines), then removes
+    /// the kept binary and store copies. A teardown that cannot finish is its `E-DEPLOY-013`,
+    /// which then also says the new deployment runs; copies that cannot be removed are a line on
+    /// stderr.
     fn tear_down(
         &mut self,
         new_id: &str,
         url: &str,
+        port: u16,
         mut print: impl FnMut(&str),
     ) -> Result<(), CliError> {
         self.stage = ReplaceStage::Settled;
@@ -4008,12 +4084,19 @@ impl<'a> Replacement<'a> {
             key: target.key,
             elevation: target.elevation,
         };
-        let torn_down = replace_deployments(&login, &self.replaced, &mut print);
-        if let Some(kept) = self.kept_binary.take() {
-            if let Err(error) = target.exec_to_completion(&format!("rm -f {kept}")) {
+        let torn_down = replace_deployments(&login, &self.replaced, port, &mut print);
+        let kept: Vec<String> = self
+            .kept_binary
+            .take()
+            .into_iter()
+            .chain(self.kept_store.take())
+            .collect();
+        if !kept.is_empty() {
+            let kept = kept.join(" ");
+            if let Err(error) = target.exec_to_completion(&format!("rm -rf {kept}")) {
                 capsule_runtime::report_eprintln!(
-                    "left a copy of {REMOTE_MUR} at {kept} on {host}: {reason}\n    remove it \
-                     with: ssh {user}@{host} {sudo}rm -f {kept}",
+                    "left the copies kept for the replaced deployment, {kept}, on {host}: \
+                     {reason}\n    remove them with: ssh {user}@{host} {sudo}rm -rf {kept}",
                     host = target.host,
                     user = target.user,
                     sudo = target.elevation.person_prefix(),
@@ -5041,7 +5124,7 @@ pub(crate) fn run_deploy(
         // ── 6.5. Park the deployments --replace takes over ───────────────────────
         // Their units stop only now, once every upload is done, and the binary they run is kept
         // aside when step 7 replaces it. From here on, a failure starts them again.
-        replacement.park(!binary_unchanged)?;
+        replacement.park(!binary_unchanged, &remote_staging)?;
         stop_if_interrupted()?;
 
         // ── 7. Place the uploads as root, then remove the staging directory ───────
@@ -5740,7 +5823,7 @@ pub(crate) fn run_deploy(
     // deployment now uses. Its lines come before the deploy's own output.
     if replace {
         multi.suspend(|| {
-            replacement.tear_down(&deployment_id, &public_url, |line| {
+            replacement.tear_down(&deployment_id, &public_url, port, |line| {
                 if json {
                     capsule_runtime::report_eprintln!("{line}");
                 } else {
@@ -8408,5 +8491,32 @@ mod tests {
             !script.contains(capsule_runtime::READINESS_TOKENS_FLAG),
             "{script}"
         );
+    }
+
+    /// A failed `--replace` starts again what the park stopped, and the capsule of a deployment
+    /// that ran but was never stopped (its park failed first), so only a deployment that was not
+    /// running is left as it was.
+    #[test]
+    fn a_failed_replace_starts_what_ran_before_it() {
+        let parked = |running, capsule_stopped, roost_stopped| Parked {
+            deployment_id: "dep_0193ab00000000000000000000c0ffee".to_string(),
+            port: Some(9000),
+            url: None,
+            running,
+            capsule_stopped,
+            roost_stopped,
+        };
+        for (running, capsule_stopped, roost_stopped, expected) in [
+            (true, true, true, (true, true)),
+            (true, true, false, (false, true)),
+            (true, false, false, (false, true)),
+            (false, false, false, (false, false)),
+        ] {
+            assert_eq!(
+                units_to_start(&parked(running, capsule_stopped, roost_stopped)),
+                expected,
+                "running {running}, capsule stopped {capsule_stopped}, roost stopped {roost_stopped}"
+            );
+        }
     }
 }

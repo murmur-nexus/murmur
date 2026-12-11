@@ -1389,15 +1389,18 @@ pub(crate) fn refuse_unmanaged(replaced: &[Replaced]) -> Result<(), CliError> {
 /// deploy checked, whatever host name or login a record holds) as [`run_destroy`] does, records
 /// copied first to `~/.murmur/records/deployments/<id>/`, but keeps what the deployments on the
 /// host share: the deployment that replaced them runs on it. Called once that deployment is
-/// recorded. A port it now uses keeps its rules ([`build_remove_script`]). A deployment with no
-/// known port has its forward and ufw steps left out, and `print` is told no firewall rule was
-/// touched. Each one recorded here is forgotten once nothing of it is left. `print` receives the
-/// same lines `mur destroy` prints. The first deployment that cannot be taken down entirely, its
-/// records copy included, stops it with `E-DEPLOY-013`, saying what is left and how to remove it;
-/// [`refuse_unmanaged`] has refused every record of another provider before.
+/// recorded, serving on `new_port`. A port it now uses keeps its rules ([`build_remove_script`]).
+/// A deployment with no known port has its forward and ufw steps left out, and `print` is told no
+/// firewall rule was touched. Each one recorded here is forgotten once nothing of it is left.
+/// `print` receives the same lines `mur destroy` prints. The first deployment that cannot be taken
+/// down entirely, its records copy included, stops it with `E-DEPLOY-013`, saying what is left and
+/// how to remove it (by hand, for one this machine has no record of, with its firewall rules
+/// unless its port is `new_port`); [`refuse_unmanaged`] has refused every record of another
+/// provider before.
 pub(crate) fn replace_deployments(
     login: &Login<'_>,
     replaced: &[Replaced],
+    new_port: u16,
     mut print: impl FnMut(&str),
 ) -> Result<(), CliError> {
     let plan = TeardownPlan {
@@ -1463,7 +1466,8 @@ pub(crate) fn replace_deployments(
                         "\n  this machine holds no record of it, so `mur destroy` cannot name it; \
                          remove what is left by hand:",
                     );
-                    for command in manual_teardown_commands(login, id) {
+                    let rules_port = deployment.port.filter(|port| *port != new_port);
+                    for command in manual_teardown_commands(login, id, rules_port) {
                         message.push_str("\n    ");
                         message.push_str(&command);
                     }
@@ -1482,8 +1486,10 @@ pub(crate) fn replace_deployments(
 
 /// The commands a person runs to take down by hand the deployment `id` on the host `login`
 /// reaches: what [`tear_down_on`] does but the records copy, so its records go uncopied (copy them
-/// first with `scp` when they matter).
-fn manual_teardown_commands(login: &Login<'_>, id: &str) -> Vec<String> {
+/// first with `scp` when they matter). With `port`, they first delete its DNAT rule and the `ufw`
+/// rule its ledger entry says it added; without, they leave every firewall rule (a port another
+/// deployment now uses, or one not known).
+fn manual_teardown_commands(login: &Login<'_>, id: &str, port: Option<u16>) -> Vec<String> {
     let ssh = format!(
         "ssh {}@{} {}",
         login.user,
@@ -1492,8 +1498,17 @@ fn manual_teardown_commands(login: &Login<'_>, id: &str) -> Vec<String> {
     );
     let unit = deploy_unit_name(id);
     let roost = deploy_roost_unit_name(id);
-    vec![
-        format!("{ssh}systemctl disable --now {unit} {roost}"),
+    let mut commands = vec![format!("{ssh}systemctl disable --now {unit} {roost}")];
+    if let Some(port) = port {
+        commands.push(format!(
+            "{ssh}iptables -t nat -D PREROUTING {}",
+            dnat_rule(port)
+        ));
+        commands.push(format!(
+            "{ssh}sh -c 'test ! -f {HOST_LEDGER}/{id}/ufw-port || ufw delete allow {port}/tcp'"
+        ));
+    }
+    commands.extend([
         format!(
             "{ssh}rm -f {} {}",
             unit_file_path(&unit),
@@ -1505,7 +1520,8 @@ fn manual_teardown_commands(login: &Login<'_>, id: &str) -> Vec<String> {
             remote_state_dir(id),
             remote_records_group(id)
         ),
-    ]
+    ]);
+    commands
 }
 
 #[cfg(test)]

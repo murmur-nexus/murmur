@@ -47,10 +47,13 @@ pub(crate) mod watch;
 
 use std::path::Path;
 
+use capsule_runtime::model_limits::{
+    resolve_model_limits, ChoiceModelLimits, DriverManifest, ModelLimitsError,
+};
 use capsule_runtime::ResolvedLockArtifact;
 use murmur_artifact::{
-    read_lockfile, LockedSha256, LockfileError, MurmurLock, RuntimeManifestError,
-    MANIFEST_FILENAME, REGISTRY_BLOCK_HINT,
+    read_lockfile, tool_name_of, ContextConfig, InferenceConfig, LockedSha256, LockfileError,
+    MurmurLock, RuntimeManifestError, MANIFEST_FILENAME, REGISTRY_BLOCK_HINT,
 };
 
 use crate::error::{
@@ -271,6 +274,45 @@ pub(crate) fn lockfile_error_to_cli(error: LockfileError) -> CliError {
             format!("failed to write murmur.lock at {path}: {source}"),
         ),
     }
+}
+
+/// [`resolve_model_limits`](capsule_runtime::model_limits::resolve_model_limits), the check
+/// `mur run` makes at staging, on the driver manifests in `installed`: each artifact's name,
+/// `name@version` and bundled `murmur.yaml`, a driver choice matching by tool name. `Err` is the
+/// first choice's driver that `installed` lacks, and nothing is resolved.
+pub(crate) fn resolve_installed_model_limits<'a>(
+    inference: &'a InferenceConfig,
+    context: Option<&ContextConfig>,
+    installed: &[(String, String, String)],
+) -> Result<Result<Vec<ChoiceModelLimits>, ModelLimitsError>, &'a str> {
+    let find = |driver: &str| {
+        installed
+            .iter()
+            .find(|(name, _, _)| tool_name_of(name) == tool_name_of(driver))
+    };
+    let primary = inference
+        .driver
+        .as_ref()
+        .map(|driver| driver.artifact.as_str())
+        .unwrap_or_default();
+    let alternates = inference
+        .alternates
+        .iter()
+        .map(|alternate| alternate.driver.as_str());
+    if let Some(missing) = std::iter::once(primary)
+        .chain(alternates)
+        .find(|driver| find(driver).is_none())
+    {
+        return Err(missing);
+    }
+    Ok(resolve_model_limits(inference, context, |driver| {
+        let (label, manifest_yaml) =
+            find(driver).map_or(("", ""), |(_, label, yaml)| (label.as_str(), yaml.as_str()));
+        DriverManifest {
+            label,
+            manifest_yaml,
+        }
+    }))
 }
 
 /// `<project_dir>/murmur.lock`, or `None` when the project has none. A lockfile that exists but

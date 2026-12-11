@@ -26,7 +26,7 @@ use std::{
 use common::{
     deployer::{
         door_command, mur_against as mur, real_mur, target_mur, wait_until, Deployer,
-        AUTHENTICATED, EXITS_BEFORE_STARTUP_LINE, STAYS_UP,
+        AUTHENTICATED, EXITS_BEFORE_STARTUP_LINE, SKILL, STAYS_UP, VERSION,
     },
     deployments::{
         deploy_keys_dir, deploy_staging_dir, deployments_json_path, enable_deploy_beta,
@@ -1662,10 +1662,10 @@ fn a_host_runs_one_deployment_by_whatever_name_it_is_reached() {
 
 /// What a failed `--replace` must leave as it was on `target`, A's capsule being `a_unit` in
 /// `a_dir`: the SHA-256 of the host's `mur`, this machine's `deployments.json`, every file of the
-/// host ledger with its bytes, A's unit file, [`LoopbackTarget::host_state`] (units, unit files,
-/// enablement, firewall rules, every path but what A's capsule and its sessions write: its work
-/// folder, records, conversations, record-seal keys and compiled forms), and what
-/// [`LoopbackTarget::leftover_secrets`] finds.
+/// host ledger and of the host's artifact store with its bytes, A's unit file,
+/// [`LoopbackTarget::host_state`] (units, unit files, enablement, firewall rules, every path but
+/// what A's capsule and its sessions write: its work folder, records, conversations, record-seal
+/// keys and compiled forms), and what [`LoopbackTarget::leftover_secrets`] finds.
 fn left_as_it_was(target: &LoopbackTarget, home: &Path, a_unit: &str, a_dir: &Path) -> Vec<String> {
     let mur = fs::read(target.path().join("usr/local/bin/mur")).unwrap();
     let mut state = vec![
@@ -1690,9 +1690,10 @@ fn left_as_it_was(target: &LoopbackTarget, home: &Path, a_unit: &str, a_dir: &Pa
             .iter()
             .any(|own| line.starts_with(&format!("root/.murmur/{own}")))
     }));
-    let mut ledger = walk(&target.root().join(".murmur-deploy"));
-    ledger.sort();
-    for path in ledger {
+    let mut kept = walk(&target.root().join(".murmur-deploy"));
+    kept.extend(walk(&target.root().join(".murmur/artifacts")));
+    kept.sort();
+    for path in kept {
         let bytes = fs::read(&path).map(|bytes| format!("{bytes:?}"));
         state.push(format!("{} {bytes:?}", path.display()));
     }
@@ -1707,8 +1708,9 @@ fn left_as_it_was(target: &LoopbackTarget, home: &Path, a_unit: &str, a_dir: &Pa
 }
 
 /// A `--replace` deploy that fails once it has stopped the host's deployment A leaves A running
-/// as it was: same unit, port, forwarding and ufw rule, binary, door key (A's token still works)
-/// and record, and nothing of the failed deployment, whether the new capsule never starts (on
+/// as it was: same unit, port, forwarding and ufw rule, binary, artifacts (though the new deploy
+/// ships one rebuilt under the same version), door key (A's token still works) and record, and
+/// nothing of the failed deployment, whether the new capsule never starts (on
 /// another `mur`), starts on A's port but is not reachable, or the deploy is interrupted while it
 /// starts. One that succeeds on A's port stops A only after the uploads, keeps the port's
 /// forwarding, hands A's ufw rule to the new deployment, and leaves nothing else of A.
@@ -1760,6 +1762,15 @@ fn a_failed_replace_keeps_the_working_deployment() {
     let before = left_as_it_was(&target, home, &a_unit, &a_dir);
 
     // ── failed replaces: A runs again, as it was ──────────────────────────────
+    // The skill is rebuilt under A's version, so each upload overwrites A's copy on the host.
+    let rebuilt = TempDir::new().unwrap();
+    let zip = common::create_skill_artifact(rebuilt.path(), SKILL, VERSION, "# echo, rebuilt\n");
+    let install = mur(
+        home,
+        &target,
+        &["install", "-g", "--no-precompile", zip.to_str().unwrap()],
+    );
+    assert!(install.status.success(), "{install:?}");
     let scripts = TempDir::new().unwrap();
     for dir in ["exits", "spins"] {
         fs::create_dir_all(scripts.path().join(dir)).unwrap();
@@ -1922,7 +1933,9 @@ fn a_failed_replace_keeps_the_working_deployment() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        entries.iter().all(|name| !name.starts_with("mur.kept")),
+        entries
+            .iter()
+            .all(|name| !name.starts_with("mur.kept") && !name.starts_with("store.kept")),
         "{entries:?}"
     );
 

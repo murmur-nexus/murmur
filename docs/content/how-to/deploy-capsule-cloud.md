@@ -290,8 +290,8 @@ See [The host's SSH key](../reference/cli.md#deploy-host-key).
 
 ### What `mur deploy run` does
 
-1. Checks the manifest, its artifacts and files, every `--env` entry and the model limits `mur run`
-   checks on this machine, before connecting
+1. Checks the manifest, its artifacts and files, every `--env` entry, and each model's limits as
+   `mur run` would, all on this machine before connecting
 2. Checks the VM's SSH host key against the one pinned for it, logs in, and checks that the login
    is `root` or has passwordless `sudo`, that the VM runs systemd, and that it holds no deployment
    (with `--replace`, notes the one to take over)

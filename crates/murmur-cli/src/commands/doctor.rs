@@ -37,7 +37,9 @@ use murmur_artifact::{
 
 use crate::commands::install::find_project_root;
 use crate::commands::run::{artifact_presence, ArtifactPresence};
-use crate::commands::{read_optional_lockfile, runtime_manifest_error_to_cli};
+use crate::commands::{
+    read_optional_lockfile, resolve_installed_model_limits, runtime_manifest_error_to_cli,
+};
 use crate::config::load_effective_mur_config_if_any_exists;
 use crate::env_requirements::{
     env_requirements_report, EnvRequirementsReport, EnvironmentNames, RequiredVariable,
@@ -1856,42 +1858,19 @@ fn report_model_limits(
     else {
         return;
     };
-    let find = |driver: &str| {
-        installed.iter().find(|(name, _, _)| {
-            murmur_artifact::tool_name_of(name) == murmur_artifact::tool_name_of(driver)
-        })
-    };
-    let drivers = std::iter::once(
-        inference
-            .driver
-            .as_ref()
-            .map(|driver| driver.artifact.as_str())
-            .unwrap_or_default(),
-    )
-    .chain(
-        inference
-            .alternates
-            .iter()
-            .map(|alternate| alternate.driver.as_str()),
-    );
-    if let Some(missing) = drivers.clone().find(|driver| find(driver).is_none()) {
-        capsule_runtime::report_println!(
-            "Model limits: not checked, driver {missing} is not installed"
-        );
-        return;
-    }
-    let resolved = capsule_runtime::model_limits::resolve_model_limits(
+    let resolved = match resolve_installed_model_limits(
         inference,
         runtime_manifest.context.as_ref(),
-        |driver| {
-            let (label, manifest_yaml) =
-                find(driver).map_or(("", ""), |(_, label, yaml)| (label.as_str(), yaml.as_str()));
-            capsule_runtime::model_limits::DriverManifest {
-                label,
-                manifest_yaml,
-            }
-        },
-    );
+        installed,
+    ) {
+        Ok(resolved) => resolved,
+        Err(missing) => {
+            capsule_runtime::report_println!(
+                "Model limits: not checked, driver {missing} is not installed"
+            );
+            return;
+        }
+    };
     capsule_runtime::report_println!("Model limits:");
     match resolved {
         Ok(choices) => {
