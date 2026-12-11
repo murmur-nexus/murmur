@@ -9,7 +9,6 @@
 //! Every deploy here goes to a [`LoopbackTarget`], whose system manager is this user's systemd
 //! user manager behind the target's `systemctl` stand-in; its reboot is
 //! [`LoopbackTarget::simulate_reboot`].
-#![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 

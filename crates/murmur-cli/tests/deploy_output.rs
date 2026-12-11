@@ -4,7 +4,6 @@
 //! Every deploy here goes to a [`LoopbackTarget`], whose system manager is this user's systemd
 //! user manager behind the target's `systemd-run` and `systemctl` stand-ins, and whose `sysctl`,
 //! `iptables` and `ufw` are stand-ins that touch nothing.
-#![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 

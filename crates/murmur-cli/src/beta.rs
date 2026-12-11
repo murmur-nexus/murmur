@@ -7,15 +7,19 @@
 //! A new beta feature adds one row there, its `beta-<name>` Cargo feature to
 //! `crates/murmur-cli/Cargo.toml` (and to `beta-all`), and its top-level subcommands to the row's
 //! `commands`, which the pre-parse gate in `main.rs` refuses until the flag is enabled.
+//!
+//! A feature that leaves beta moves from [`KNOWN_BETA_FEATURES`] to [`GRADUATED_BETA_FEATURES`],
+//! which only `mur beta enable` and `mur beta disable` read, so a saved or scripted name keeps
+//! working while the gate, `mur beta list` and the Cargo-feature checks no longer see it.
 
 use std::ffi::OsString;
 
 /// One beta feature, known to every build of `mur`.
 #[derive(Debug)]
 pub struct BetaFeature {
-    /// The runtime flag saved under `beta.enabled`, e.g. `mur-deploy`.
+    /// The runtime flag saved under `beta.enabled`, e.g. `mur-topology`.
     pub name: &'static str,
-    /// The Cargo feature a build needs to include it, e.g. `beta-mur-deploy`.
+    /// The Cargo feature a build needs to include it, e.g. `beta-mur-topology`.
     pub cargo_feature: &'static str,
     pub description: &'static str,
     /// The top-level subcommands it owns whole; refused before parsing until it is built and
@@ -35,13 +39,6 @@ static KNOWN_BETA_FEATURES: &[BetaFeature] = &[
         built: cfg!(feature = "beta-mur-new"),
     },
     BetaFeature {
-        name: "mur-deploy",
-        cargo_feature: "beta-mur-deploy",
-        description: "Deploy a capsule over SSH to a Linux VM you already run; mur creates and deletes no VMs (the A2A door answers any caller unless network.authentication is declared)",
-        commands: &["deploy", "destroy"],
-        built: cfg!(feature = "beta-mur-deploy"),
-    },
-    BetaFeature {
         name: "mur-topology",
         cargo_feature: "beta-mur-topology",
         description: "Capsule session graph viewer — requires a running Grafana Tempo OTel backend",
@@ -49,6 +46,30 @@ static KNOWN_BETA_FEATURES: &[BetaFeature] = &[
         built: cfg!(feature = "beta-mur-topology"),
     },
 ];
+
+/// A former beta feature whose commands are now in every build of `mur`.
+#[derive(Debug)]
+pub struct GraduatedFeature {
+    /// The runtime flag it was saved under in `beta.enabled`.
+    pub name: &'static str,
+    /// The commands it gated, as a phrase for a sentence, e.g. "`mur deploy` and `mur destroy`".
+    pub commands: &'static str,
+}
+
+/// Every former beta feature. A config holding one of these names loads as before and the entry
+/// changes nothing; `mur beta enable` accepts the name without saving it, and `mur beta disable`
+/// removes it.
+static GRADUATED_BETA_FEATURES: &[GraduatedFeature] = &[GraduatedFeature {
+    name: "mur-deploy",
+    commands: "`mur deploy` and `mur destroy`",
+}];
+
+/// The former beta feature whose runtime flag was `name`.
+pub fn find_graduated_feature(name: &str) -> Option<&'static GraduatedFeature> {
+    GRADUATED_BETA_FEATURES
+        .iter()
+        .find(|feature| feature.name == name)
+}
 
 /// Every beta feature any build defines, built into this one or not.
 pub fn known_beta_features() -> &'static [BetaFeature] {
@@ -152,11 +173,7 @@ pub fn gated_command(args: &[OsString]) -> Option<(&str, &'static BetaFeature)> 
 /// only output that hiding a disabled beta command changes: `args[1]` is absent, starts with `-`,
 /// is `help` or `new`, or names no subcommand of `cli` (a typo, answered with usage). Any other
 /// invocation parses the command tree unchanged, without reading the config for it.
-#[cfg(any(
-    feature = "beta-mur-new",
-    feature = "beta-mur-deploy",
-    feature = "beta-mur-topology"
-))]
+#[cfg(any(feature = "beta-mur-new", feature = "beta-mur-topology"))]
 pub fn can_print_command_list(cli: &clap::Command, args: &[OsString]) -> bool {
     let Some(first) = args.get(1) else {
         return true;

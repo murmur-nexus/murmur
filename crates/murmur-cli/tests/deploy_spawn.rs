@@ -6,7 +6,6 @@
 //!
 //! Every deploy goes to a [`LoopbackTarget`]; the target's `mur-roost` is the one `cargo build -p
 //! mur-roost` puts beside the `mur` under test.
-#![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 

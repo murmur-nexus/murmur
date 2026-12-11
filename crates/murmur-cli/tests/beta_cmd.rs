@@ -1,17 +1,14 @@
 //! `mur beta enable`, `disable` and `list` on a build that includes every beta feature: a name no
 //! build defines is refused as a usage error and leaves the config alone, a known name is saved
-//! once, and the list names every known feature.
-#![cfg(all(
-    feature = "beta-mur-new",
-    feature = "beta-mur-deploy",
-    feature = "beta-mur-topology"
-))]
+//! once, a former beta feature's name is accepted and never saved, and the list names every known
+//! feature and no former one.
+#![cfg(all(feature = "beta-mur-new", feature = "beta-mur-topology"))]
 
 use std::{fs, path::Path};
 
 use assert_cmd::Command;
 
-const KNOWN: [&str; 3] = ["mur-new", "mur-deploy", "mur-topology"];
+const KNOWN: [&str; 2] = ["mur-new", "mur-topology"];
 
 /// One `mur beta …` invocation and what it must leave behind.
 struct Step {
@@ -38,19 +35,25 @@ const CASES: &[Case] = &[
             Step {
                 args: &["beta", "enable", "totally-bogus-xyz"],
                 code: 2,
-                stderr_has: &["totally-bogus-xyz", "mur-new", "mur-deploy", "mur-topology"],
+                stderr_has: &["totally-bogus-xyz", "mur-new", "mur-topology"],
                 enabled_after: None,
             },
             Step {
                 args: &["beta", "enable", "deploy"],
                 code: 2,
-                stderr_has: &["'mur-deploy'", "mur-new", "mur-topology"],
+                stderr_has: &["deploy", "mur-new", "mur-topology"],
                 enabled_after: None,
             },
             Step {
                 args: &["beta", "enable", "new"],
                 code: 2,
-                stderr_has: &["'mur-new'", "mur-deploy", "mur-topology"],
+                stderr_has: &["'mur-new'", "mur-topology"],
+                enabled_after: None,
+            },
+            Step {
+                args: &["beta", "enable", "topology"],
+                code: 2,
+                stderr_has: &["'mur-topology'", "mur-new"],
                 enabled_after: None,
             },
         ],
@@ -62,7 +65,7 @@ const CASES: &[Case] = &[
             Step {
                 args: &["beta", "disable", "never-enabled"],
                 code: 2,
-                stderr_has: &["never-enabled", "mur-new", "mur-deploy", "mur-topology"],
+                stderr_has: &["never-enabled", "mur-new", "mur-topology"],
                 enabled_after: None,
             },
             Step {
@@ -78,16 +81,56 @@ const CASES: &[Case] = &[
         config: None,
         steps: &[
             Step {
-                args: &["beta", "enable", "mur-deploy"],
+                args: &["beta", "enable", "mur-topology"],
                 code: 0,
                 stderr_has: &[],
-                enabled_after: Some(&["mur-deploy"]),
+                enabled_after: Some(&["mur-topology"]),
             },
+            Step {
+                args: &["beta", "enable", "mur-topology"],
+                code: 0,
+                stderr_has: &[],
+                enabled_after: Some(&["mur-topology"]),
+            },
+            Step {
+                args: &["beta", "disable", "mur-topology"],
+                code: 0,
+                stderr_has: &[],
+                enabled_after: Some(&[]),
+            },
+            Step {
+                args: &["beta", "disable", "mur-topology"],
+                code: 0,
+                stderr_has: &[],
+                enabled_after: Some(&[]),
+            },
+        ],
+    },
+    Case {
+        name: "a former beta feature is accepted and never saved",
+        config: None,
+        steps: &[Step {
+            args: &["beta", "enable", "mur-deploy"],
+            code: 0,
+            stderr_has: &[],
+            enabled_after: None,
+        }],
+    },
+    Case {
+        name: "a saved former beta feature changes nothing until disable removes it",
+        config: Some("beta:\n  enabled:\n  - mur-deploy\n"),
+        steps: &[
             Step {
                 args: &["beta", "enable", "mur-deploy"],
                 code: 0,
                 stderr_has: &[],
-                enabled_after: Some(&["mur-deploy"]),
+                enabled_after: None,
+            },
+            Step {
+                args: &["beta", "list"],
+                code: 0,
+                stderr_has: &[],
+                enabled_after: None,
             },
             Step {
                 args: &["beta", "disable", "mur-deploy"],
@@ -99,7 +142,7 @@ const CASES: &[Case] = &[
                 args: &["beta", "disable", "mur-deploy"],
                 code: 0,
                 stderr_has: &[],
-                enabled_after: Some(&[]),
+                enabled_after: None,
             },
         ],
     },
@@ -163,10 +206,11 @@ fn beta_names_are_checked_against_every_known_feature() {
         }
     }
 
-    // The list names every known feature as built in, and only the enabled one as enabled.
+    // The list names every known feature as built in, only the enabled one as enabled, and no
+    // former beta feature.
     let home = tempfile::tempdir().unwrap();
     assert_eq!(
-        mur(home.path(), &["beta", "enable", "mur-deploy"])
+        mur(home.path(), &["beta", "enable", "mur-topology"])
             .status
             .code(),
         Some(0)
@@ -181,11 +225,17 @@ fn beta_names_are_checked_against_every_known_feature() {
             .unwrap_or_else(|| panic!("no line for {name}: {stdout}"));
         let words: Vec<&str> = line.split_whitespace().collect();
         assert_eq!(&words[1..3], ["built", "in"], "{line}");
-        let state = if name == "mur-deploy" {
+        let state = if name == "mur-topology" {
             "enabled"
         } else {
             "disabled"
         };
         assert_eq!(words[3], state, "{line}");
     }
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("mur-deploy")),
+        "{stdout}"
+    );
 }

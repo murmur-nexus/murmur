@@ -8207,7 +8207,6 @@ agape@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\r
 
     // ─── ensure_artifact_for_deploy ───────────────────────────────────────────
 
-    #[cfg(feature = "beta-mur-deploy")]
     mod ensure_artifact {
         use std::{io::Write, sync::Arc};
 

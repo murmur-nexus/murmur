@@ -2,7 +2,8 @@ use clap::Subcommand;
 
 use crate::{
     beta::{
-        build_route, closest_beta_feature, find_beta_feature, known_beta_features, BetaFeature,
+        build_route, closest_beta_feature, find_beta_feature, find_graduated_feature,
+        known_beta_features, BetaFeature,
     },
     config::{load_effective_mur_config, load_mur_config, save_mur_config},
     error::CliError,
@@ -84,6 +85,14 @@ fn unknown_feature(action: &str, name: &str) -> ! {
 }
 
 fn run_beta_enable(name: &str) -> Result<(), CliError> {
+    if let Some(graduated) = find_graduated_feature(name) {
+        capsule_runtime::report_println!(
+            "'{name}' is no longer a beta feature: {} are part of every build of mur, so there \
+             is nothing to enable.",
+            graduated.commands
+        );
+        return Ok(());
+    }
     let Some(feature) = find_beta_feature(name) else {
         unknown_feature("enable", name)
     };
@@ -118,6 +127,18 @@ fn run_beta_disable(name: &str) -> Result<(), CliError> {
     let removed = config.beta.disable(name);
     if removed {
         save_mur_config(&config)?;
+    }
+    if let Some(graduated) = find_graduated_feature(name) {
+        let done = if removed {
+            "removed it from the saved beta features"
+        } else {
+            "there is nothing to disable"
+        };
+        capsule_runtime::report_println!(
+            "'{name}' is no longer a beta feature: {} are part of every build of mur; {done}.",
+            graduated.commands
+        );
+        return Ok(());
     }
     match (feature, removed) {
         (None, false) => unknown_feature("disable", name),

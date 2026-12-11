@@ -145,7 +145,6 @@ impl ScopePolicy {
     }
 
     /// The policy of a command that reads only the global config file, as `mur deploy` does.
-    #[cfg(any(feature = "beta-mur-deploy", test))]
     pub(crate) fn load_global() -> Result<Self, CliError> {
         let policy = Self::read(&system_config_path(), &mur_config_path()?, None)?;
         policy.warn_once();

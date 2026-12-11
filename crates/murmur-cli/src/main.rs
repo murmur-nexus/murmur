@@ -29,11 +29,8 @@ use std::path::PathBuf;
 use capsule_runtime::ResumeMode;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-#[cfg(feature = "beta-mur-deploy")]
 use commands::deploy::{run_deploy, DeployCommand};
-#[cfg(feature = "beta-mur-deploy")]
 use commands::deploy_ls::run_deploy_ls;
-#[cfg(feature = "beta-mur-deploy")]
 use commands::destroy::run_destroy;
 #[cfg(feature = "beta-mur-new")]
 use commands::new::run_new;
@@ -656,13 +653,12 @@ enum Commands {
         #[arg(long, default_value = "10", value_name = "SECONDS")]
         timeout: u64,
     },
-    #[cfg(feature = "beta-mur-deploy")]
-    /// Deploy capsules to VMs and list what is deployed
+    /// Deploy capsules over SSH to Linux VMs you already run (mur creates and deletes no VMs), and
+    /// list what is deployed
     Deploy {
         #[command(subcommand)]
         command: DeployCommand,
     },
-    #[cfg(feature = "beta-mur-deploy")]
     /// Take a deployment down on its host and remove it from the deployment list
     ///
     /// For a manual deployment (`mur deploy run --host`) it logs in to the host, stops the
@@ -834,26 +830,14 @@ fn main() {
         }
     }
 
-    #[cfg(any(
-        feature = "beta-mur-new",
-        feature = "beta-mur-deploy",
-        feature = "beta-mur-topology"
-    ))]
+    #[cfg(any(feature = "beta-mur-new", feature = "beta-mur-topology"))]
     let mut cmd = Cli::command();
-    #[cfg(not(any(
-        feature = "beta-mur-new",
-        feature = "beta-mur-deploy",
-        feature = "beta-mur-topology"
-    )))]
+    #[cfg(not(any(feature = "beta-mur-new", feature = "beta-mur-topology")))]
     let cmd = Cli::command();
 
     // Hiding a disabled beta command changes only the top-level command list and `mur new`'s
     // help, and it reads the config, so no other invocation applies it.
-    #[cfg(any(
-        feature = "beta-mur-new",
-        feature = "beta-mur-deploy",
-        feature = "beta-mur-topology"
-    ))]
+    #[cfg(any(feature = "beta-mur-new", feature = "beta-mur-topology"))]
     if beta::can_print_command_list(&cmd, &args) {
         // `mur new --roster` is in every build; only the task form is beta.
         #[cfg(feature = "beta-mur-new")]
@@ -865,11 +849,6 @@ fn main() {
                 .mut_arg("task", |arg| arg.hide(true))
                 .mut_arg("index", |arg| arg.help(ROSTER_INDEX_HELP))
             });
-        }
-        #[cfg(feature = "beta-mur-deploy")]
-        if !beta_config.is_enabled("mur-deploy") {
-            cmd = cmd.mut_subcommand("deploy", |sc| sc.hide(true));
-            cmd = cmd.mut_subcommand("destroy", |sc| sc.hide(true));
         }
         #[cfg(feature = "beta-mur-topology")]
         if !beta_config.is_enabled("mur-topology") {
@@ -1178,7 +1157,6 @@ fn main() {
             credential,
         } => run_token(session.as_deref(), &credential),
         Commands::Stop { session, timeout } => run_stop(&session, timeout),
-        #[cfg(feature = "beta-mur-deploy")]
         Commands::Deploy { command } => match command {
             DeployCommand::Run {
                 host,
@@ -1219,7 +1197,6 @@ fn main() {
             ),
             DeployCommand::Ls { no_check } => run_deploy_ls(no_check),
         },
-        #[cfg(feature = "beta-mur-deploy")]
         Commands::Destroy {
             deployment_id,
             ssh_user,

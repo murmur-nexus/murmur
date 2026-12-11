@@ -274,7 +274,6 @@ impl Sources {
     }
 
     /// The sources `mur deploy` uses: the global config file only.
-    #[cfg(any(feature = "beta-mur-deploy", test))]
     pub(crate) fn load_global() -> Result<Self, CliError> {
         let sources = Self::from_files(&[mur_config_path()?])?;
         Ok(Self {
@@ -699,7 +698,6 @@ pub(crate) enum ExplicitVersion {
     /// host.
     FitChecked,
     /// Fetched as asked: a deploy, for a target `mur` whose level this one cannot know.
-    #[cfg(feature = "beta-mur-deploy")]
     AsAsked,
 }
 
@@ -1856,18 +1854,15 @@ mod tests {
             )
         );
         // A deploy fetches it as asked.
-        #[cfg(feature = "beta-mur-deploy")]
-        {
-            let resolved = resolve(
-                &source,
-                &name("ana/tool-x"),
-                Some("0.3.0"),
-                ExplicitVersion::AsAsked,
-                None,
-            )
-            .unwrap();
-            assert_eq!(resolved.version, "0.3.0");
-        }
+        let resolved = resolve(
+            &source,
+            &name("ana/tool-x"),
+            Some("0.3.0"),
+            ExplicitVersion::AsAsked,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.version, "0.3.0");
     }
 
     #[test]

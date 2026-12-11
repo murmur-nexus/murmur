@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# check-beta-built-in.sh: a `mur` has every beta feature built in, and the runtime flag is what
-# gates `mur deploy`.
+# check-beta-built-in.sh: a `mur` has every beta feature built in, and `mur deploy` needs no
+# beta flag.
 #
 # A default build of murmur-cli (every release, `cargo install murmur-cli`, `cargo build`)
-# includes every beta feature, so a new user gets `mur deploy` with `mur beta enable mur-deploy`
-# alone. This script takes the route that user takes, through the binary only, from an empty
-# `HOME` and an empty working directory:
+# includes every beta feature, and `mur deploy` and `mur destroy` are part of every build. This
+# script takes the route a new user takes, through the binary only, from an empty `HOME` and an
+# empty working directory:
 #
-#   a. `mur beta list` exits 0, lists mur-new, mur-deploy and mur-topology as `built in`, and
-#      prints no "does not include" block.
-#   b. `mur deploy run --help` is refused (exit 1) naming `mur beta enable mur-deploy`.
-#   c. `mur beta enable mur-deploy` exits 0.
-#   d. `mur deploy run --help` exits 0 and shows `--host`, and `mur destroy --help` exits 0.
+#   a. `mur beta list` exits 0, lists mur-new and mur-topology as `built in`, has no mur-deploy
+#      row, and prints no "does not include" block.
+#   b. With nothing enabled, `mur deploy run --help` exits 0 and shows `--host`, and
+#      `mur destroy --help` and `mur deploy ls` exit 0.
+#   c. `mur beta enable mur-deploy`, the step older instructions name, exits 0 and writes no
+#      config file.
 #
 # Run from anywhere:
 #   scripts/check-beta-built-in.sh target/release/mur
@@ -63,10 +64,10 @@ fail() {
     exit 1
 }
 
-# a. Every beta feature is built in.
+# a. Every beta feature is built in, and deploy is not one of them.
 run beta list
 [ "$code" -eq 0 ] || fail a "beta list" "exited $code, not 0"
-for name in mur-new mur-deploy mur-topology; do
+for name in mur-new mur-topology; do
     line=$(grep -E "^[[:space:]]*${name}[[:space:]]" "$stdout" || true)
     [ -n "$line" ] || fail a "beta list" "lists no $name row"
     case "$line" in
@@ -74,27 +75,27 @@ for name in mur-new mur-deploy mur-topology; do
     *) fail a "beta list" "does not list $name as built in: $line" ;;
     esac
 done
+if grep -qE "^[[:space:]]*mur-deploy[[:space:]]" "$stdout"; then
+    fail a "beta list" "lists mur-deploy, which is no longer a beta feature"
+fi
 if grep -q "does not include" "$stdout"; then
     fail a "beta list" "says this build does not include a beta feature"
 fi
-echo "ok: a. mur beta list shows mur-new, mur-deploy and mur-topology built in"
+echo "ok: a. mur beta list shows mur-new and mur-topology built in, and no mur-deploy"
 
-# b. The flag is off in an empty HOME, so the gate refuses deploy and names the enable.
+# b. Nothing is enabled in an empty HOME, and deploy and destroy answer anyway.
 run deploy run --help
-[ "$code" -eq 1 ] || fail b "deploy run --help" "exited $code before the flag was set, not 1"
-grep -qF "mur beta enable mur-deploy" "$stderr" ||
-    fail b "deploy run --help" "was refused without naming \`mur beta enable mur-deploy\`"
-echo "ok: b. mur deploy run --help is refused until mur-deploy is enabled"
+[ "$code" -eq 0 ] || fail b "deploy run --help" "exited $code, not 0"
+grep -qF -- "--host" "$stdout" || fail b "deploy run --help" "printed no --host option"
+run destroy --help
+[ "$code" -eq 0 ] || fail b "destroy --help" "exited $code, not 0"
+run deploy ls
+[ "$code" -eq 0 ] || fail b "deploy ls" "exited $code, not 0"
+echo "ok: b. mur deploy run --help, mur destroy --help and mur deploy ls work with nothing enabled"
 
-# c. The user's one step.
+# c. The step older instructions name still succeeds, and saves nothing.
 run beta enable mur-deploy
 [ "$code" -eq 0 ] || fail c "beta enable mur-deploy" "exited $code, not 0"
-echo "ok: c. mur beta enable mur-deploy exits 0"
-
-# d. With the flag on, deploy and destroy parse.
-run deploy run --help
-[ "$code" -eq 0 ] || fail d "deploy run --help" "exited $code after the enable, not 0"
-grep -qF -- "--host" "$stdout" || fail d "deploy run --help" "printed no --host option"
-run destroy --help
-[ "$code" -eq 0 ] || fail d "destroy --help" "exited $code after the enable, not 0"
-echo "ok: d. mur deploy run --help and mur destroy --help work after the enable"
+[ ! -e "$HOME/.murmur/config.yaml" ] ||
+    fail c "beta enable mur-deploy" "wrote $HOME/.murmur/config.yaml"
+echo "ok: c. mur beta enable mur-deploy exits 0 and writes no config"

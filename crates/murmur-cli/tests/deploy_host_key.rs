@@ -6,7 +6,6 @@
 //! The server is an unprivileged `/usr/sbin/sshd` on a loopback port whose `ForceCommand` only
 //! echoes, so nothing mur sends runs on this machine, even where `sudo` needs no password. Each
 //! teardown therefore fails (`E-DEPLOY-013`): it is the host-key check before it that is tested.
-#![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 
@@ -20,7 +19,7 @@ use std::{
 };
 
 use common::{
-    deployments::{enable_deploy_beta, read_deployments, record, write_records},
+    deployments::{read_deployments, record, write_records},
     free_port,
     loopback_target::pinned_keys,
 };
@@ -256,7 +255,6 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
     fs::set_permissions(bin.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
 
     let home = TempDir::new().unwrap();
-    enable_deploy_beta(home.path());
     let mut seeded = record(DEPLOYMENT_ID, "127.0.0.1", "http://127.0.0.1:9");
     seeded["ssh_user"] = std::env::var("USER")
         .unwrap_or_else(|_| "root".to_string())

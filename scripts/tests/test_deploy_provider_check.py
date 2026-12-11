@@ -279,7 +279,7 @@ class DeployProviderCheckTest(unittest.TestCase):
             ("no --region", "aws", "no_region", {}, (), "--region"),
             ("unknown provider", "gcp", None, {}, (), "'gcp'"),
             ("missing manifest", "aws", None, {}, ("--manifest", "absent.yaml"), "absent.yaml"),
-            ("mur without deploy", "digitalocean", None, {"FAKE_MUR_NO_DEPLOY": "1"}, (), "beta-mur-deploy"),
+            ("mur without deploy", "digitalocean", None, {"FAKE_MUR_NO_DEPLOY": "1"}, (), "install the newest mur"),
             ("provider CLI not on PATH", "hetzner", "no_hcloud", {}, (), "hcloud"),
         ]
         for label, provider, tweak, env_change, extra, needle in rows:

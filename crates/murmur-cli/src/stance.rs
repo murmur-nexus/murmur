@@ -300,7 +300,6 @@ mod tests {
     }
 
     /// `mur deploy` has no `--unconfined`: a deployed capsule is always contained.
-    #[cfg(feature = "beta-mur-deploy")]
     #[test]
     fn stance_deploy_has_no_unconfined_flag() {
         use clap::Parser;

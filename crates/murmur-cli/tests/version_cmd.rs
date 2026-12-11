@@ -91,19 +91,12 @@ fn version_json_is_one_object_naming_the_same_level_and_packages() {
         keys,
         ["mur_version", "commit", "wit_level", "packages", "commands"]
     );
-    // `mur deploy` exists only in a build with the `beta-mur-deploy` feature.
-    let deploy = if cfg!(feature = "beta-mur-deploy") {
-        "    \"deploy run --json\": 1,\n"
-    } else {
-        ""
-    };
-    let head = concat!(
+    let commands = concat!(
         "  \"commands\": {\n",
         "    \"control show --json\": 1,\n",
         "    \"conversation ls --json\": 1,\n",
         "    \"conversation show --json\": 1,\n",
-    );
-    let tail = concat!(
+        "    \"deploy run --json\": 1,\n",
         "    \"doctor --json\": 1,\n",
         "    \"eval diff --run --json\": 1,\n",
         "    \"eval show --json\": 1,\n",
@@ -123,8 +116,7 @@ fn version_json_is_one_object_naming_the_same_level_and_packages() {
         "  }\n",
         "}\n",
     );
-    let commands = [head, deploy, tail].concat();
-    assert!(stdout.ends_with(&commands), "{stdout}");
+    assert!(stdout.ends_with(commands), "{stdout}");
 }
 
 #[test]

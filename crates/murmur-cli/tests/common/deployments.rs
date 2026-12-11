@@ -1,6 +1,6 @@
-//! The deploying machine's deployment state for `mur deploy ls` and `mur destroy` tests: a `HOME`
-//! with `mur-deploy` enabled, `~/.murmur/deployments.json`, and the per-deployment key and staging
-//! directories `mur destroy` sweeps.
+//! The deploying machine's deployment state for `mur deploy ls` and `mur destroy` tests:
+//! `~/.murmur/deployments.json`, and the per-deployment key and staging directories `mur destroy`
+//! sweeps.
 
 use std::{
     fs,
@@ -8,18 +8,6 @@ use std::{
 };
 
 use serde_json::Value;
-
-/// Writes `~/.murmur/config.yaml` under `home` with `mur-deploy` enabled, so `mur` accepts the
-/// `deploy` and `destroy` commands.
-pub fn enable_deploy_beta(home: &Path) {
-    let config_dir = home.join(".murmur");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.yaml"),
-        "beta:\n  enabled:\n    - mur-deploy\n",
-    )
-    .unwrap();
-}
 
 pub fn deployments_json_path(home: &Path) -> PathBuf {
     home.join(".murmur").join("deployments.json")
