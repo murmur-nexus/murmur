@@ -716,65 +716,19 @@ mod tests {
         workdir: PathBuf,
     }
 
-    fn workspace() -> &'static Path {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("the crate sits two levels below the workspace root")
-    }
-
-    /// A temporary folder in the first of the workspace's `target/` and `$HOME` that resolves to
-    /// a directory whose canonical path is not under `/tmp` or [`crate::temp_dir::canonical_tmp`]
-    /// and that takes a new folder. When none does, as in a checkout under `/tmp` run with `HOME`
-    /// under `/tmp`, the error is one line naming each candidate, why it does not qualify, and the
-    /// fix.
-    fn scratch_root() -> Result<tempfile::TempDir, String> {
-        let tmp = [PathBuf::from("/tmp"), crate::temp_dir::canonical_tmp()];
-        let home = std::env::var_os("HOME");
-        let mut candidates = vec![workspace().join("target")];
-        candidates.extend(home.as_ref().map(PathBuf::from));
-        let mut rejected = Vec::new();
-        for candidate in &candidates {
-            let reason = match std::fs::canonicalize(candidate) {
-                Err(err) => format!("cannot be resolved ({err})"),
-                Ok(path) if !path.is_dir() => "is not a directory".to_string(),
-                Ok(path) if tmp.iter().any(|tmp| path.starts_with(tmp)) => {
-                    "lies under /tmp".to_string()
-                }
-                Ok(path) => match tempfile::tempdir_in(&path) {
-                    Ok(root) => return Ok(root),
-                    Err(err) => format!("cannot be written ({err})"),
-                },
-            };
-            rejected.push(format!("{} {reason}", candidate.display()));
-        }
-        if home.is_none() {
-            rejected.push("HOME is not set".to_string());
-        }
-        Err(format!(
-            "the harness_needs tests need a writable scratch folder outside /tmp, because the \
-             runtime refuses host paths under /tmp, and no candidate qualifies ({}), so clone \
-             the checkout outside /tmp or set HOME to a writable folder outside it",
-            rejected.join("; ").replace('\n', " ")
-        ))
-    }
-
     impl Host {
-        /// A host in [`scratch_root`]'s folder, or in the workspace's `target/` when no candidate
-        /// qualifies, which may then lie under `/tmp`. For tests whose outcome does not depend on
-        /// a path being granted.
+        /// A host in [`crate::test_scratch::beside_build`]'s folder, which may lie under `/tmp`
+        /// when no folder off it qualifies. For tests whose outcome does not depend on a path
+        /// being granted.
         fn new() -> Self {
-            Self::at(
-                scratch_root()
-                    .unwrap_or_else(|_| tempfile::tempdir_in(workspace().join("target")).unwrap()),
-            )
+            Self::at(crate::test_scratch::beside_build())
         }
 
-        /// A host in [`scratch_root`]'s folder, for tests that need the runtime to grant a path
-        /// under the home. The runtime refuses granted paths under `/tmp`, so this panics with
-        /// [`scratch_root`]'s reason when no candidate qualifies.
+        /// A host in [`crate::test_scratch::outside_tmp`]'s folder, for tests that need the
+        /// runtime to grant a path under the home. The runtime refuses granted paths under
+        /// `/tmp`, so this panics with that function's reason when no candidate qualifies.
         fn off_tmp() -> Self {
-            Self::at(scratch_root().unwrap_or_else(|reason| panic!("{reason}")))
+            Self::at(crate::test_scratch::outside_tmp().unwrap_or_else(|reason| panic!("{reason}")))
         }
 
         fn at(root: tempfile::TempDir) -> Self {
