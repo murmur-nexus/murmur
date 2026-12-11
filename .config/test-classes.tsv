@@ -5161,6 +5161,8 @@ murmur-cli::bin/mur	commands::search::tests::any_other_value_is_a_file_path	caps
 murmur-cli::bin/mur	commands::search::tests::anything_but_a_schema_1_index_is_e_idx_002	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::search::tests::local_names_the_global_store	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::search::tests::the_default_index_is_maps	capsule	unit	beta-all	false
+murmur-cli::bin/mur	commands::ssh_session::tests::master_and_client_arguments_are_pinned	capsule	unit	beta-all	false
+murmur-cli::bin/mur	commands::ssh_session::tests::the_host_key_mode_follows_the_pins_the_record_and_the_accept_flag	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::stop::tests::a_cancel_in_any_other_phase_does_not_settle_its_task	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::stop::tests::a_members_ending_names_what_ended_it_before_how_it_ended	capsule	unit	beta-all	false
 murmur-cli::bin/mur	commands::stop::tests::a_queued_cancel_settles_its_task	capsule	unit	beta-all	false
@@ -5807,6 +5809,7 @@ murmur-cli::cli_a_l	deploy_spawn::a_spawning_deploy_missing_a_piece_is_refused_b
 murmur-cli::cli_a_l	deploy_teardown::a_host_runs_one_deployment_by_whatever_name_it_is_reached	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	deploy_teardown::a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	deploy_teardown::a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first	isolation	e2e	beta-all	false
+murmur-cli::cli_a_l	deploy_teardown::an_interrupted_destroy_ends_by_its_signal_and_closes_the_connection	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	deploy_teardown::deploy_ls_probes_every_door_at_once_and_no_check_probes_none	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	deploy_teardown::destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	deploy_teardown::destroy_that_cannot_change_something_keeps_the_record	isolation	e2e	beta-all	false

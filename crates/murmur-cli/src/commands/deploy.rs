@@ -36,6 +36,9 @@ use super::destroy::{
 };
 use super::host_key::{self, Checked, Retry};
 use super::precompile::PrecompileReport;
+use super::ssh_session::{
+    ssh_options, HostKeyMode, KeyCheck, MasterAttempt, SshAttempt, SshSession,
+};
 
 // ─── error codes ─────────────────────────────────────────────────────────────
 
@@ -429,41 +432,13 @@ fn format_bytes(n: u64) -> String {
 
 // ─── SSH helpers ──────────────────────────────────────────────────────────────
 
-/// The `-o` options and key every `ssh` and `scp` of deploy and destroy passes: a strict host-key
-/// check ([`host_key::strict_options`]), a 10 s connect bound and `-i <key>` when given.
-/// `BatchMode=yes` means no command can stop at a password or passphrase prompt. `log_level` is
-/// `ERROR` for every command but the readiness probe, which runs at `INFO` so a
-/// pre-authentication `Banner` is shown.
-fn ssh_options(key_path: Option<&str>, log_level: &str) -> Vec<String> {
-    let mut args: Vec<String> = host_key::strict_options().to_vec();
-    args.extend(
-        [
-            format!("LogLevel={log_level}"),
-            "ConnectTimeout=10".to_string(),
-            "BatchMode=yes".to_string(),
-        ]
-        .into_iter()
-        .flat_map(|option| ["-o".to_string(), option]),
-    );
-    if let Some(key) = key_path {
-        args.push("-i".into());
-        args.push(key.to_string());
-    }
-    args
-}
-
-fn ssh_args_base(key_path: Option<&str>, user: &str, ip: &str) -> Vec<String> {
-    let mut args = ssh_options(key_path, "ERROR");
-    args.push(format!("{user}@{ip}"));
-    args
-}
-
-/// The arguments of `ssh -G` for the login every later `ssh` uses: `-G`, [`ssh_options`] and
-/// `<user>@<host>`. `ssh -G` prints the configuration after evaluating the `Host` and `Match`
+/// The arguments of `ssh -G` for the login every later `ssh` uses: `-G`, [`ssh_options`] at
+/// `LogLevel=ERROR` and `<user>@<host>`. `ssh -G` prints the configuration after evaluating the `Host` and `Match`
 /// blocks of this machine's SSH config, and connects to nothing.
 fn ssh_config_args(key_path: Option<&str>, user: &str, host: &str) -> Vec<String> {
     let mut args = vec!["-G".to_string()];
-    args.extend(ssh_args_base(key_path, user, host));
+    args.extend(ssh_options(key_path, "ERROR"));
+    args.push(format!("{user}@{host}"));
     args
 }
 
@@ -510,24 +485,6 @@ fn resolve_url_host(host: &str, key_path: Option<&str>, user: &str) -> String {
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
     choose_url_host(host, resolved.as_deref().and_then(ssh_config_hostname))
-}
-
-/// The `ssh` arguments of the readiness probe: [`ssh_options`] at `LogLevel=INFO`, the login, and
-/// a command that prints [`SSH_READY_MARKER`].
-fn ssh_probe_args(key_path: Option<&str>, user: &str, ip: &str) -> Vec<String> {
-    let mut args = ssh_options(key_path, "INFO");
-    args.push(format!("{user}@{ip}"));
-    args.push(format!("echo {SSH_READY_MARKER}"));
-    args
-}
-
-/// One run of the SSH readiness probe: `ssh`'s exit status (`None` when a signal ended it), stdout
-/// and stderr.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SshAttempt {
-    status: Option<i32>,
-    stdout: String,
-    stderr: String,
 }
 
 /// What one [`SshAttempt`] says about the target.
@@ -742,37 +699,6 @@ fn await_host_key(
     }
 }
 
-/// Waits for `user` to be able to log in to `ip` and run a command, as [`await_ssh`] describes.
-fn wait_for_ssh(ip: &str, key_path: Option<&str>, user: &str) -> Result<(), CliError> {
-    await_ssh(
-        user,
-        ip,
-        SSH_READY_TIMEOUT,
-        || {
-            let output = Command::new("ssh")
-                .args(ssh_probe_args(key_path, user, ip))
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| CliError::new(E_IO_003, format!("ssh: {e}")))?;
-            Ok(SshAttempt {
-                status: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            })
-        },
-        std::thread::sleep,
-    )
-}
-
-fn ssh_exec(
-    ip: &str,
-    key_path: Option<&str>,
-    user: &str,
-    command: &str,
-) -> Result<String, CliError> {
-    require_success(ssh_exec_output(ip, key_path, user, command)?)
-}
-
 /// The stdout of a finished `ssh`; a non-zero exit is `E-DEPLOY-003`.
 fn require_success(output: std::process::Output) -> Result<String, CliError> {
     if !output.status.success() {
@@ -786,102 +712,6 @@ fn require_success(output: std::process::Output) -> Result<String, CliError> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Runs `command` on the target like [`ssh_exec`], but hands back its exit status, stdout and
-/// stderr whatever the status. Fails only when `ssh` itself cannot be started.
-pub(crate) fn ssh_exec_output(
-    ip: &str,
-    key_path: Option<&str>,
-    user: &str,
-    command: &str,
-) -> Result<std::process::Output, CliError> {
-    run_ssh(ssh_command(ip, key_path, user, command, &[]))
-}
-
-/// The `ssh` that runs `command` as `user` on `ip`, with `options` before the login.
-fn ssh_command(
-    ip: &str,
-    key_path: Option<&str>,
-    user: &str,
-    command: &str,
-    options: &[&str],
-) -> Command {
-    let mut ssh = Command::new("ssh");
-    ssh.args(options)
-        .args(ssh_args_base(key_path, user, ip))
-        .arg(command)
-        .stdin(Stdio::null());
-    ssh
-}
-
-/// The `ssh` that runs `command` as `user` on `ip`, its stdout and stderr piped, for a caller that
-/// streams what the command prints instead of holding it in memory.
-pub(crate) fn ssh_stream_command(
-    ip: &str,
-    key_path: Option<&str>,
-    user: &str,
-    command: &str,
-) -> Command {
-    let mut ssh = ssh_command(ip, key_path, user, command, &[]);
-    ssh.stdout(Stdio::piped()).stderr(Stdio::piped());
-    ssh
-}
-
-fn run_ssh(mut ssh: Command) -> Result<std::process::Output, CliError> {
-    ssh.output()
-        .map_err(|e| CliError::new(E_IO_003, format!("ssh exec: {e}")))
-}
-
-/// The `scp` arguments that copy `local` to `remote` on `ip` as `user`: [`ssh_options`] at
-/// `LogLevel=ERROR`, `-r` when `recursive`.
-fn scp_args(
-    ip: &str,
-    key_path: Option<&str>,
-    user: &str,
-    local: &str,
-    remote: &str,
-    recursive: bool,
-) -> Vec<String> {
-    let mut args = ssh_options(key_path, "ERROR");
-    if recursive {
-        args.push("-r".to_string());
-    }
-    args.push(local.to_string());
-    args.push(format!("{user}@{ip}:{remote}"));
-    args
-}
-
-fn scp_upload(
-    ip: &str,
-    key_path: Option<&str>,
-    user: &str,
-    local: &str,
-    remote: &str,
-    recursive: bool,
-) -> Result<(), CliError> {
-    let output = Command::new("scp")
-        .args(scp_args(ip, key_path, user, local, remote, recursive))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| CliError::new(E_IO_003, format!("scp: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if host_key::verification_failed(&stderr) {
-            return Err(host_key::verification_failed_error(&stderr));
-        }
-        return Err(CliError::new(
-            E_DEPLOY_003,
-            format!(
-                "scp upload to {user}@{ip}:{remote} failed: {}",
-                stderr.trim()
-            ),
-        ));
-    }
-    Ok(())
 }
 
 // ─── the login's privilege, and the target handle ────────────────────────────
@@ -991,73 +821,60 @@ fn privilege_refusal_message(user: &str, host: &str, sudo_answer: Option<&str>) 
     )
 }
 
-/// The target as deploy reaches it once the login's privilege is known: the host, key and login
-/// user every `ssh` and `scp` uses, and the [`Elevation`] of every command that touches the
-/// target's system.
+/// The target as deploy reaches it once the login's privilege is known: the host and login user,
+/// the [`SshSession`] every `ssh` and `scp` goes through, and the [`Elevation`] of every command
+/// that touches the target's system.
 struct Target<'a> {
     host: &'a str,
-    key: Option<&'a str>,
     user: &'a str,
+    session: &'a SshSession,
     elevation: Elevation,
 }
 
 impl Target<'_> {
     /// Runs `command` as root ([`Elevation::apply`]); a non-zero exit is `E-DEPLOY-003`.
     fn exec(&self, command: &str) -> Result<String, CliError> {
-        ssh_exec(
-            self.host,
-            self.key,
-            self.user,
-            &self.elevation.apply(command),
-        )
+        require_success(self.session.output(&self.elevation.apply(command))?)
     }
 
     /// [`Self::exec`] for a command that changes the host: its `ssh` runs in a process group of
     /// its own, so a terminal's Ctrl-C does not end it. A killed `ssh` client leaves its command
-    /// running on the host, where it would still write after the cleanup had looked.
+    /// running on the host, where it would still write after the cleanup had looked. A hung
+    /// connection is given up by the session's master (`ServerAliveInterval`), which ends this
+    /// client with it.
     fn exec_to_completion(&self, command: &str) -> Result<String, CliError> {
         require_success(self.exec_output_to_completion(command)?)
     }
 
     /// [`Self::exec_to_completion`], handing back its output whatever the status.
     fn exec_output_to_completion(&self, command: &str) -> Result<std::process::Output, CliError> {
-        let mut ssh = ssh_command(
-            self.host,
-            self.key,
-            self.user,
-            &self.elevation.apply(command),
-            // Ctrl-C cannot end a hung connection, so `ssh` gives one up itself.
-            &["-o", "ServerAliveInterval=15"],
-        );
-        std::os::unix::process::CommandExt::process_group(&mut ssh, 0);
-        run_ssh(ssh)
+        self.session
+            .output_to_completion(&self.elevation.apply(command))
     }
 
     /// Runs `command` as root, handing back its output whatever the status.
     fn exec_output(&self, command: &str) -> Result<std::process::Output, CliError> {
-        ssh_exec_output(
-            self.host,
-            self.key,
-            self.user,
-            &self.elevation.apply(command),
-        )
+        self.session.output(&self.elevation.apply(command))
     }
 
     /// Runs `command` as the login user; a non-zero exit is `E-DEPLOY-003`.
     fn exec_as_login(&self, command: &str) -> Result<String, CliError> {
-        ssh_exec(self.host, self.key, self.user, command)
+        require_success(self.session.output(command)?)
     }
 
     /// Copies `local` to `remote` as the login user.
     fn upload(&self, local: &Path, remote: &str, recursive: bool) -> Result<(), CliError> {
-        scp_upload(
-            self.host,
-            self.key,
-            self.user,
-            &local.to_string_lossy(),
-            remote,
-            recursive,
-        )
+        self.session.upload(local, remote, recursive)
+    }
+
+    /// How the teardown reaches the host: the same session and elevation.
+    fn login(&self) -> Login<'_> {
+        Login {
+            host: self.host,
+            user: self.user,
+            session: self.session,
+            elevation: self.elevation,
+        }
     }
 }
 
@@ -3440,13 +3257,7 @@ impl HostCleanup<'_> {
         if !std::mem::take(&mut self.armed) {
             return None;
         }
-        let target = self.target;
-        let login = Login {
-            host: target.host,
-            user: target.user,
-            key: target.key,
-            elevation: target.elevation,
-        };
+        let login = self.target.login();
         let plan = TeardownPlan {
             copy_records: self.started,
             shared: true,
@@ -4184,12 +3995,7 @@ impl<'a> Replacement<'a> {
     ) -> Result<(), CliError> {
         self.stage = ReplaceStage::Settled;
         let target = self.target;
-        let login = Login {
-            host: target.host,
-            user: target.user,
-            key: target.key,
-            elevation: target.elevation,
-        };
+        let login = target.login();
         let torn_down = replace_deployments(&login, &self.replaced, port, &mut print);
         let kept: Vec<String> = self
             .kept_binary
@@ -4799,39 +4605,80 @@ pub(crate) fn run_deploy(
     // refuse is refused before anything is sent to the host.
     check_model_limits(&runtime_manifest, &staged, host)?;
 
-    // ── 3. The host's SSH key, then wait for SSH ──────────────────────────────
-    // Keep this check ahead of every command sent to the host, `--replace`'s own steps included: a
-    // key other than the one pinned for the host, or held by this machine's records on --host, is
-    // refused (`E-DEPLOY-016`) with nothing sent. A first contact pins the key in
-    // ~/.murmur/known_hosts, which every later `ssh` and `scp` checks strictly.
+    // ── 3. One SSH connection: the host's key, then the login ─────────────────
+    // Every `ssh` and `scp` from here goes through one control master, opened here and closed
+    // when the session drops (after every guard below, which is declared after it). Its key is
+    // checked before any command is sent: a key other than the one pinned for the host, or held by
+    // this machine's records on --host, is refused (`E-DEPLOY-016`) with nothing sent, `--replace`'s
+    // own steps included. A first contact pins the key in ~/.murmur/known_hosts, which every later
+    // `ssh` and `scp` checks strictly. Until 3.25 a caught signal ends `mur` by that signal once
+    // the `ssh` in flight returns, the connection closed first.
     activate_step(&ssh_pb, &spinner_style, "SSH  connecting...");
     // The host the capsule's URL names: the address an SSH config alias points to, which resolves
     // on any machine. Read locally from `ssh -G`, which connects to nothing; SSH, `scp`, the
     // record's `ip` and the host marker keep --host as typed.
     let url_host = resolve_url_host(host, key_ref, ssh_user);
+    capsule_runtime::formation_launch::catch_launcher_signals().map_err(|error| {
+        CliError::new(
+            E_IO_003,
+            format!("failed to catch SIGINT, SIGTERM and SIGHUP for the deploy: {error}"),
+        )
+    })?;
+    let session = SshSession::new(host, ssh_user, key_ref)?;
     let expected: Vec<String> = on_host
         .iter()
         .filter_map(|record| record.host_key_fingerprint.clone())
         .collect();
-    let (host_key, host_key_note) = await_host_key(
+    let print_note = |note: Option<String>| {
+        if let Some(note) = note {
+            multi.suspend(|| capsule_runtime::report_eprintln!("{note}"));
+        }
+    };
+    if session.choose_mode(&expected, accept_host_key.is_some())? == HostKeyMode::ProbeFirst {
+        let (_, note) = await_host_key(
+            ssh_user,
+            host,
+            SSH_READY_TIMEOUT,
+            || {
+                let checked = host_key::check_host_key(
+                    host,
+                    ssh_user,
+                    &expected,
+                    accept_host_key,
+                    Retry::Deploy { host },
+                );
+                session.die_if_interrupted();
+                checked
+            },
+            |pause| session.sleep(pause),
+        )?;
+        print_note(note);
+    }
+    let key_check = KeyCheck {
+        expected: &expected,
+        accept: accept_host_key,
+        retry: Retry::Deploy { host },
+    };
+    await_ssh(
         ssh_user,
         host,
         SSH_READY_TIMEOUT,
         || {
-            host_key::check_host_key(
-                host,
-                ssh_user,
-                &expected,
-                accept_host_key,
-                Retry::Deploy { host },
-            )
+            let opened = session.try_open(&key_check);
+            print_note(session.take_note());
+            match opened? {
+                MasterAttempt::Up => session.ready_attempt(&format!("echo {SSH_READY_MARKER}")),
+                MasterAttempt::Failed(attempt) => Ok(attempt),
+            }
         },
-        std::thread::sleep,
+        |pause| session.sleep(pause),
     )?;
-    if let Some(note) = host_key_note {
-        multi.suspend(|| capsule_runtime::report_eprintln!("{note}"));
-    }
-    wait_for_ssh(host, key_ref, ssh_user)?;
+    let host_key = session.presented().ok_or_else(|| {
+        CliError::new(
+            E_DEPLOY_003,
+            format!("the SSH connection to {host} named no host key"),
+        )
+    })?;
     finish_step(
         &ssh_pb,
         &done_style,
@@ -4841,31 +4688,27 @@ pub(crate) fn run_deploy(
 
     // ── 3.1. The login must be root or have passwordless sudo ─────────────────
     // Asked as the login user, before anything is uploaded: deploy installs a system service.
-    let elevation = match read_privilege_probe(&ssh_exec(
-        host,
-        key_ref,
-        ssh_user,
-        &build_privilege_probe(),
-    )?) {
-        Privilege::Root => Elevation::None,
-        Privilege::Sudo => Elevation::Sudo,
-        Privilege::Refused(answer) => {
-            return Err(CliError::new(
-                E_DEPLOY_009,
-                privilege_refusal_message(ssh_user, host, Some(&answer)),
-            ))
-        }
-        Privilege::NoSudo => {
-            return Err(CliError::new(
-                E_DEPLOY_009,
-                privilege_refusal_message(ssh_user, host, None),
-            ))
-        }
-    };
+    let elevation =
+        match read_privilege_probe(&require_success(session.output(&build_privilege_probe())?)?) {
+            Privilege::Root => Elevation::None,
+            Privilege::Sudo => Elevation::Sudo,
+            Privilege::Refused(answer) => {
+                return Err(CliError::new(
+                    E_DEPLOY_009,
+                    privilege_refusal_message(ssh_user, host, Some(&answer)),
+                ))
+            }
+            Privilege::NoSudo => {
+                return Err(CliError::new(
+                    E_DEPLOY_009,
+                    privilege_refusal_message(ssh_user, host, None),
+                ))
+            }
+        };
     let target = Target {
         host,
-        key: key_ref,
         user: ssh_user,
+        session: &session,
         elevation,
     };
 
@@ -4954,14 +4797,9 @@ pub(crate) fn run_deploy(
     // ── 3.25. From the first write to the host, a failure or an interrupt cleans up ─────
     // From here `SIGINT`, `SIGTERM` and `SIGHUP` do not end `mur`: the remote step in flight
     // fails or ends, the check after it stops the deploy, and the cleanup below runs before it
-    // exits. A step that changes the host must run through `Target::exec_to_completion`, so it
-    // has finished by the time the cleanup looks.
-    capsule_runtime::formation_launch::catch_launcher_signals().map_err(|error| {
-        CliError::new(
-            E_IO_003,
-            format!("failed to catch SIGINT, SIGTERM and SIGHUP for the deploy: {error}"),
-        )
-    })?;
+    // exits, over the session's connection. A step that changes the host must run through
+    // `Target::exec_to_completion`, so it has finished by the time the cleanup looks.
+    session.hand_signals_to_caller();
     let unit = deploy_unit_name(&deployment_id);
     let remote_deploy_dir = remote_deploy_dir(&deployment_id);
     let remote_state_dir = remote_state_dir(&deployment_id);
@@ -7741,7 +7579,76 @@ mod tests {
             classify_ssh_attempt(&attempt(Some(0), "motd\nmur-ssh-ok\n", "")),
             SshClass::Ready
         );
+
+        // The shared connection's master logs at DEBUG1; without its `debug` lines it reads, and
+        // is worded, as the same failure of one `ssh` at INFO. Both captured from OpenSSH 9.6.
+        for (row, master_log, info) in [
+            ("refused port", MASTER_REFUSED_PORT, INFO_REFUSED_PORT),
+            ("key not accepted", MASTER_KEY_REFUSED, INFO_KEY_REFUSED),
+            (
+                "key not accepted after a banner",
+                MASTER_KEY_REFUSED_BANNER,
+                INFO_KEY_REFUSED_BANNER,
+            ),
+        ] {
+            let master = attempt(
+                Some(255),
+                "",
+                &super::super::ssh_session::without_debug(master_log),
+            );
+            let info = attempt(Some(255), "", info);
+            let class = classify_ssh_attempt(&info);
+            assert_ne!(class, SshClass::Ready, "{row}");
+            assert_eq!(classify_ssh_attempt(&master), class, "{row}");
+            assert_eq!(
+                ssh_failure_message(class, &master, "agape", "127.0.0.1", SSH_READY_TIMEOUT),
+                ssh_failure_message(class, &info, "agape", "127.0.0.1", SSH_READY_TIMEOUT),
+                "{row}"
+            );
+        }
     }
+
+    const MASTER_REFUSED_PORT: &str = "\
+debug1: Reading configuration data /dev/null\r
+debug1: Connecting to 127.0.0.1 [127.0.0.1] port 22978.\r
+debug1: connect to address 127.0.0.1 port 22978: Connection refused\r
+ssh: connect to host 127.0.0.1 port 22978: Connection refused\r
+";
+    const INFO_REFUSED_PORT: &str =
+        "ssh: connect to host 127.0.0.1 port 22978: Connection refused\r\n";
+    const MASTER_KEY_REFUSED: &str = "\
+debug1: Connecting to 127.0.0.1 [127.0.0.1] port 22977.\r
+debug1: Connection established.\r
+debug1: Authenticating to 127.0.0.1:22977 as 'agape'\r
+debug1: Server host key: ssh-ed25519 SHA256:dGlWqtWYplUdqH4YOw8rkzLgvTB1A8YMSgSCd90D888\r
+debug1: checking without port identifier\r
+Warning: Permanently added '[127.0.0.1]:22977' (ED25519) to the list of known hosts.\r
+debug1: SSH2_MSG_SERVICE_ACCEPT received\r
+debug1: Authentications that can continue: publickey,password,keyboard-interactive\r
+debug1: Offering public key: /tmp/c07ee/cap/client ED25519 SHA256:B7mdvlU0IBYT+wYtd6G/KxVM4YNkYqr/u0ZAHprJlzs explicit\r
+debug1: No more authentication methods to try.\r
+agape@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\r
+";
+    const INFO_KEY_REFUSED: &str = "\
+Warning: Permanently added '[127.0.0.1]:22977' (ED25519) to the list of known hosts.\r
+agape@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\r
+";
+    const MASTER_KEY_REFUSED_BANNER: &str = "\
+debug1: Connecting to 127.0.0.1 [127.0.0.1] port 22977.\r
+debug1: Server host key: ssh-ed25519 SHA256:dGlWqtWYplUdqH4YOw8rkzLgvTB1A8YMSgSCd90D888\r
+Warning: Permanently added '[127.0.0.1]:22977' (ED25519) to the list of known hosts.\r
+debug1: SSH2_MSG_SERVICE_ACCEPT received\r
+Authorized access only.
+debug1: SSH2_MSG_EXT_INFO received\r
+debug1: Authentications that can continue: publickey,password,keyboard-interactive\r
+debug1: No more authentication methods to try.\r
+agape@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\r
+";
+    const INFO_KEY_REFUSED_BANNER: &str = "\
+Warning: Permanently added '[127.0.0.1]:22977' (ED25519) to the list of known hosts.\r
+Authorized access only.
+agape@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\r
+";
 
     /// The probe loop stops at once on a login that refuses commands or a refused host key,
     /// retries a refused login key and an unreachable host, and gives up on them once the bound
@@ -8006,73 +7913,6 @@ mod tests {
             assert_eq!(dir.join("murmur.yaml").exists(), placed, "{output:?}");
             assert_eq!(fs::read(&mur).unwrap(), bytes, "the binary was touched");
         }
-
-        // Every ssh and scp checks the host key strictly against mur's file and the user's own,
-        // all under `HOME`, a path with whitespace quoted; none turns the check off.
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().join("my home");
-        fs::create_dir(&home).unwrap();
-        let _guard = crate::config::test_env::EnvGuard::set_up(&home, &std::env::temp_dir());
-        let h = home.display();
-        let known = format!(
-            "UserKnownHostsFile=\"{h}/.murmur/known_hosts\" \"{h}/.ssh/known_hosts\" \
-             \"{h}/.ssh/known_hosts2\""
-        );
-        let ssh = ssh_args_base(Some("/k"), "ubuntu", "203.0.113.9");
-        assert!(ssh.contains(&"BatchMode=yes".to_string()), "{ssh:?}");
-        assert!(ssh.contains(&"LogLevel=ERROR".to_string()), "{ssh:?}");
-        let probe = ssh_probe_args(None, "ubuntu", "203.0.113.9");
-        assert!(probe.contains(&"BatchMode=yes".to_string()), "{probe:?}");
-        assert!(probe.contains(&"LogLevel=INFO".to_string()), "{probe:?}");
-        assert_eq!(probe.last().map(String::as_str), Some("echo mur-ssh-ok"));
-        let scp = scp_args("203.0.113.9", Some("/k"), "ubuntu", "/l", "/r", true);
-        let scratch = home.join(".murmur/.known_hosts-probe-x");
-        let host_key_probe = host_key::probe_args("ubuntu", "203.0.113.9", &scratch, false);
-        let accept_probe = host_key::probe_args("ubuntu", "203.0.113.9", &scratch, true);
-        for (name, args) in [("ssh", &ssh), ("readiness", &probe), ("scp", &scp)] {
-            assert!(
-                args.contains(&"StrictHostKeyChecking=yes".to_string()),
-                "{name}: {args:?}"
-            );
-            assert!(args.contains(&known), "{name}: {args:?}");
-        }
-        assert!(
-            host_key_probe.contains(&format!(
-                "UserKnownHostsFile=\"{}\" {}",
-                scratch.display(),
-                known.trim_start_matches("UserKnownHostsFile=")
-            )),
-            "{host_key_probe:?}"
-        );
-        assert!(
-            accept_probe.contains(&format!("GlobalKnownHostsFile=\"{}\"", scratch.display())),
-            "{accept_probe:?}"
-        );
-        for probe in [&host_key_probe, &accept_probe] {
-            for option in [
-                "StrictHostKeyChecking=accept-new",
-                "PubkeyAuthentication=no",
-                "PasswordAuthentication=no",
-                "KbdInteractiveAuthentication=no",
-                "HostbasedAuthentication=no",
-                "GSSAPIAuthentication=no",
-                "LogLevel=DEBUG1",
-            ] {
-                assert!(probe.contains(&option.to_string()), "{option}: {probe:?}");
-            }
-            assert!(!probe.contains(&"-i".to_string()), "{probe:?}");
-        }
-        for args in [&ssh, &probe, &scp, &host_key_probe, &accept_probe] {
-            // Every host-key check is `yes` or `accept-new`; no known-hosts file is the null device.
-            assert!(
-                args.iter()
-                    .all(|a| match a.strip_prefix("StrictHostKeyChecking=") {
-                        Some(value) => value == "yes" || value == "accept-new",
-                        None => !a.contains("/dev/null"),
-                    }),
-                "{args:?}"
-            );
-        }
     }
 
     // ─── remote deploy dir name ───────────────────────────────────────────────
@@ -8123,19 +7963,13 @@ mod tests {
         // parallel threads, this test must not share a run with another that touches PATH.
         unsafe { std::env::set_var("PATH", &patched) };
 
-        let result = scp_upload(
-            "127.0.0.1",
-            None,
-            "root",
-            &local_file.to_string_lossy(),
-            "/tmp/sentinel-test.txt",
-            false,
-        );
+        let session = SshSession::new("127.0.0.1", "root", None).unwrap();
+        let result = session.upload(&local_file, "/tmp/sentinel-test.txt", false);
 
         // SAFETY: as above; restores the PATH this test started with.
         unsafe { std::env::set_var("PATH", &orig_path) };
 
-        let err = result.expect_err("scp_upload must fail when scp exits non-zero");
+        let err = result.expect_err("an upload must fail when scp exits non-zero");
         assert!(
             err.message.contains("scp-stderr-sentinel"),
             "error must include captured scp stderr; got: {}",

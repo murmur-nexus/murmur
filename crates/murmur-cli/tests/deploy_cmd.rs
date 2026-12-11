@@ -450,9 +450,13 @@ fn missing_artifact_fails_before_ssh_attempt() {
     )
     .unwrap();
 
+    // The loopback shims count every SSH connection: none may open.
+    let target = crate::common::loopback_target::LoopbackTarget::new();
     let out = Command::cargo_bin("mur")
         .unwrap()
         .env("HOME", dir.path())
+        .env("TMPDIR", crate::common::deployer::tmp_dir(dir.path()))
+        .env("PATH", target.path_env())
         .args([
             "deploy",
             "run",
@@ -474,6 +478,8 @@ fn missing_artifact_fails_before_ssh_attempt() {
         !stderr.contains("E-MAN-003"),
         "the name is valid, got: {stderr}"
     );
+    assert_eq!(target.connections(), 0, "{stderr}");
+    assert!(crate::common::deployer::control_dirs(dir.path()).is_empty());
 }
 
 /// A capsule whose lifecycle ends it on its own is warned about once, before staging and SSH, and

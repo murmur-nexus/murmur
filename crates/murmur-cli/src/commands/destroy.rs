@@ -1,7 +1,8 @@
 //! `mur destroy`: takes a deployment down on its host, keeps its session records on this machine,
 //! then forgets it.
 //!
-//! For a `manual` deployment three SSH commands run on the host as root, in this order:
+//! For a `manual` deployment three SSH commands run on the host as root, in this order, all
+//! through one SSH connection ([`SshSession`]) that is closed when destroy ends:
 //!
 //! 1. [`build_stop_script`] stops the capsule's service, then the service of its `mur-roost` when
 //!    the capsule spawns, and removes their unit files, so nothing of either comes back at the
@@ -33,15 +34,15 @@ use crate::error::{CliError, E_IO_003};
 
 use super::deploy::{
     deploy_roost_unit_name, deploy_unit_name, dnat_rule, one_line, remote_deploy_dir,
-    remote_state_dir, shell_quote, ssh_exec_output, ssh_stream_command, unit_file_path,
-    without_ssh_noise, Elevation, HostDeployment, HOST_LEDGER, HOST_MARKER_FILE, REMOTE_MUR,
-    STDERR_LINE_CHARS,
+    remote_state_dir, shell_quote, unit_file_path, without_ssh_noise, Elevation, HostDeployment,
+    HOST_LEDGER, HOST_MARKER_FILE, REMOTE_MUR, STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, load_deployments, record_port,
     remove_deployment, save_deployments, DeploymentRecord,
 };
-use super::host_key::{self, Checked, Retry, E_DEPLOY_016};
+use super::host_key::{self, Checked, Presented, Retry, E_DEPLOY_016};
+use super::ssh_session::{HostKeyMode, KeyCheck, MasterAttempt, SshSession};
 
 /// Destroy could not take everything of a deployment down: a teardown step failed on the host, the
 /// host could not be reached, its records could not be copied to this machine, or the deployment
@@ -639,13 +640,13 @@ fn elevation_for(user: &str) -> Elevation {
     }
 }
 
-/// How a teardown reaches the host: its address, the login, its key (the agent and default keys
-/// when `None`) and how root commands run for that login.
-#[derive(Debug, Clone, Copy)]
+/// How a teardown reaches the host: its address, the login, the [`SshSession`] every command
+/// goes through, and how root commands run for that login.
+#[derive(Clone, Copy)]
 pub(crate) struct Login<'a> {
     pub host: &'a str,
     pub user: &'a str,
-    pub key: Option<&'a str>,
+    pub session: &'a SshSession,
     pub elevation: Elevation,
 }
 
@@ -761,7 +762,11 @@ fn stream_into(
     let command = login
         .elevation
         .apply(&build_copy_command(&remote_deploy_dir(deployment_id)));
-    let mut ssh = ssh_stream_command(login.host, login.key, login.user, &command)
+    let mut ssh = login
+        .session
+        .command(&command)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start ssh: {e}"))?;
     let ssh_stdout = ssh.stdout.take().expect("piped stdout");
@@ -789,7 +794,9 @@ fn stream_into(
             return Err(format!("cannot start tar on this machine: {e}").into());
         }
     };
-    let ssh_status = ssh.wait().map_err(|e| format!("ssh: {e}"))?;
+    let ssh_status = ssh.wait().map_err(|e| format!("ssh: {e}"));
+    login.session.die_if_interrupted();
+    let ssh_status = ssh_status?;
     let ssh_stderr = stderr_reader.join().unwrap_or_default();
     let tar = tar.map_err(|e| format!("tar on this machine: {e}"))?;
     match ssh_status.code() {
@@ -895,14 +902,7 @@ pub(crate) fn tear_down_on(
     port: Option<u16>,
     plan: TeardownPlan,
 ) -> Result<Teardown, CliError> {
-    let run = |script: &str| {
-        ssh_exec_output(
-            login.host,
-            login.key,
-            login.user,
-            &login.elevation.apply(script),
-        )
-    };
+    let run = |script: &str| login.session.output(&login.elevation.apply(script));
     let stop = run(&build_stop_script(
         &deploy_unit_name(deployment_id),
         &deploy_roost_unit_name(deployment_id),
@@ -965,22 +965,15 @@ pub(crate) fn tear_down_on(
     Ok(teardown)
 }
 
-/// [`tear_down_on`] for the `manual` deployment `record`, logging in as `user` with `key`. A URL
-/// with no port fails the forward and ufw steps without sending them.
+/// [`tear_down_on`] for the `manual` deployment `record` over `login`. A URL with no port fails
+/// the forward and ufw steps without sending them.
 pub(crate) fn tear_down(
     record: &DeploymentRecord,
-    user: &str,
-    key: Option<&str>,
+    login: &Login<'_>,
     plan: TeardownPlan,
 ) -> Result<Teardown, CliError> {
     let port = record_port(record);
-    let login = Login {
-        host: &record.ip,
-        user,
-        key,
-        elevation: elevation_for(user),
-    };
-    let mut teardown = tear_down_on(&login, &record.deployment_id, port, plan)?;
+    let mut teardown = tear_down_on(login, &record.deployment_id, port, plan)?;
     if port.is_none() && teardown.never_ran().is_none() {
         let reason = format!("the record's URL {} names no port", record.url);
         teardown.forward = Outcome::Failed(reason.clone());
@@ -1251,26 +1244,31 @@ pub(crate) fn run_destroy(
         .map(|path| path.to_string_lossy().into_owned())
         .or_else(|| record.ssh_key.clone());
 
-    // The host's SSH key, before any login. A refused key sends nothing; an unreachable host is
-    // left to the teardown, which reports it.
-    let expected: Vec<String> = record.host_key_fingerprint.iter().cloned().collect();
-    match host_key::check_host_key(
-        &record.ip,
+    // One SSH connection carries the whole teardown, its host key checked before any command. A
+    // refused key sends nothing; an unreachable host fails every step, which the lines below
+    // report. Until destroy returns, a caught signal ends `mur` by that signal once the `ssh` in
+    // flight returns, the connection closed first.
+    capsule_runtime::formation_launch::catch_launcher_signals().map_err(|error| {
+        CliError::new(
+            E_IO_003,
+            format!("failed to catch SIGINT, SIGTERM and SIGHUP for the destroy: {error}"),
+        )
+    })?;
+    let session = SshSession::new(&record.ip, user, key.as_deref())?;
+    let login = Login {
+        host: &record.ip,
         user,
-        &expected,
-        accept_host_key,
-        Retry::Destroy { id },
-    ) {
-        Ok(Checked::Trusted { presented, note }) => {
-            if let Some(note) = note {
-                capsule_runtime::report_eprintln!("{note}");
-            }
-            if record.host_key_fingerprint.is_none() || accept_host_key.is_some() {
-                record.host_key_fingerprint = Some(presented.fingerprint);
-                save_host_key_fingerprint(&record)?;
-            }
-        }
-        Ok(Checked::Unreachable { .. }) => {}
+        session: &session,
+        elevation: elevation_for(user),
+    };
+    let expected: Vec<String> = record.host_key_fingerprint.iter().cloned().collect();
+    let check = KeyCheck {
+        expected: &expected,
+        accept: accept_host_key,
+        retry: Retry::Destroy { id },
+    };
+    let reached = match reach(&session, &check) {
+        Ok(reached) => reached,
         Err(error) if error.code == E_DEPLOY_016 && forget => {
             forget_deployment(id)?;
             capsule_runtime::report_println!(
@@ -1281,13 +1279,22 @@ pub(crate) fn run_destroy(
             return Ok(());
         }
         Err(error) => return Err(error),
-    }
+    };
 
     let plan = TeardownPlan {
         copy_records: !discard_records,
         shared: true,
     };
-    let teardown = tear_down(&record, user, key.as_deref(), plan)?;
+    let teardown = match reached {
+        Reached::Up(presented) => {
+            if record.host_key_fingerprint.is_none() || accept_host_key.is_some() {
+                record.host_key_fingerprint = Some(presented.fingerprint);
+                save_host_key_fingerprint(&record)?;
+            }
+            tear_down(&record, &login, plan)?
+        }
+        Reached::Unreachable(stderr) => Teardown::all_failed(&login.unreachable(stderr.as_bytes())),
+    };
     let subject = Subject::of(&record, discard_records);
     for line in teardown_lines(&subject, &teardown) {
         capsule_runtime::report_println!("{line}");
@@ -1309,6 +1316,49 @@ pub(crate) fn run_destroy(
         record.ip
     );
     Ok(())
+}
+
+/// Whether destroy's connection to the host is up.
+enum Reached {
+    /// The master is up; the host presented this key, which the check accepted.
+    Up(Presented),
+    /// No connection: `ssh`'s stderr, as one `ssh` at `LogLevel=INFO` printed it.
+    Unreachable(String),
+}
+
+/// Opens `session`'s connection once, the host key checked as `check` says: by the host-key probe
+/// first when [`SshSession::choose_mode`] asks for it, then on the master. Prints the line about a
+/// key the check pinned. A refused key is `E-DEPLOY-016`, nothing sent.
+fn reach(session: &SshSession, check: &KeyCheck<'_>) -> Result<Reached, CliError> {
+    if session.choose_mode(check.expected, check.accept.is_some())? == HostKeyMode::ProbeFirst {
+        let checked = host_key::check_host_key(
+            session.host(),
+            session.user(),
+            check.expected,
+            check.accept,
+            check.retry,
+        );
+        session.die_if_interrupted();
+        match checked? {
+            Checked::Trusted { note, .. } => {
+                if let Some(note) = note {
+                    capsule_runtime::report_eprintln!("{note}");
+                }
+            }
+            Checked::Unreachable { last_line, .. } => return Ok(Reached::Unreachable(last_line)),
+        }
+    }
+    let opened = session.try_open(check);
+    if let Some(note) = session.take_note() {
+        capsule_runtime::report_eprintln!("{note}");
+    }
+    match opened? {
+        MasterAttempt::Up => Ok(session
+            .presented()
+            .map(Reached::Up)
+            .unwrap_or_else(|| Reached::Unreachable(String::new()))),
+        MasterAttempt::Failed(attempt) => Ok(Reached::Unreachable(attempt.stderr)),
+    }
 }
 
 /// Writes `record`'s `host_key_fingerprint` into its entry in `deployments.json`.

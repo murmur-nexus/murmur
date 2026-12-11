@@ -384,6 +384,10 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
         let enabled = target.unit_enabled_state(&units[0]);
         assert!(!enabled.starts_with("enabled"), "{row}: {enabled}");
         target.await_no_processes(Duration::from_secs(10));
+        // One SSH connection carried the deploy and its cleanup, and it is closed.
+        assert_eq!(target.connections(), 1, "{row}");
+        assert!(target.masters_running().is_empty(), "{row}");
+        assert!(deployer.control_dirs().is_empty(), "{row}");
     }
 }
 
@@ -711,6 +715,10 @@ fn an_interrupted_deploy_removes_what_it_put_on_the_host() {
             left.is_empty(),
             "{row}: left on the target: {left:?}\n{stderr}"
         );
+        // The cleanup went through the deploy's one connection, which is closed.
+        assert_eq!(target.connections(), 1, "{row}: {stderr}");
+        assert!(target.masters_running().is_empty(), "{row}");
+        assert!(deployer.control_dirs().is_empty(), "{row}");
     }
 }
 

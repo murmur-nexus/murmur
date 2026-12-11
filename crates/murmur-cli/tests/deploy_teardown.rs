@@ -25,8 +25,8 @@ use std::{
 
 use common::{
     deployer::{
-        door_command, mur_against as mur, real_mur, target_mur, wait_until, Deployer,
-        AUTHENTICATED, EXITS_BEFORE_STARTUP_LINE, SKILL, STAYS_UP, VERSION,
+        control_dirs, door_command, mur_against as mur, real_mur, target_mur, tmp_dir, wait_until,
+        Deployer, AUTHENTICATED, EXITS_BEFORE_STARTUP_LINE, SKILL, STAYS_UP, VERSION,
     },
     deployments::{
         deploy_keys_dir, deploy_staging_dir, deployments_json_path, enable_deploy_beta,
@@ -687,6 +687,7 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
         fs::write(&others_trace, "{}\n").unwrap();
         let rules_before = target.iptables_rules();
         let commands_before = target.commands().len();
+        let connections_before = target.connections();
         let mut args = vec!["destroy", seeded.id.as_str()];
         match row {
             "iptables -D fails" => target.fail_verb_on_target("iptables", "-D", SENTINEL),
@@ -736,6 +737,14 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
 
         let out = mur(home.path(), &target, &args);
         let stderr = String::from_utf8_lossy(&out.stderr);
+        // One connection carried the whole destroy, and it is closed; none for a provider's VM.
+        assert_eq!(
+            target.connections() - connections_before,
+            usize::from(row != "provider"),
+            "{row}: {stderr}"
+        );
+        assert!(target.masters_running().is_empty(), "{row}");
+        assert!(control_dirs(home.path()).is_empty(), "{row}");
         let kept = || {
             assert_eq!(
                 read_deployments(home.path()).len(),
@@ -926,6 +935,90 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
     }
 }
 
+/// Ctrl-C while the stop script runs on the host: `mur destroy` ends by `SIGINT`, as it would
+/// with no handler, and leaves neither its SSH connection's master nor its private directory.
+#[test]
+fn an_interrupted_destroy_ends_by_its_signal_and_closes_the_connection() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    const NAME: &str = "an_interrupted_destroy_ends_by_its_signal_and_closes_the_connection";
+    if skip_without_user_manager(NAME) {
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    enable_deploy_beta(home.path());
+    let target = LoopbackTarget::new();
+    let seeded = seed_manual_deployment(
+        &target,
+        home.path(),
+        "dep_019f00000000700080000000000d15c0",
+        1,
+        true,
+    );
+    // The first `systemctl` the stop script runs waits for the gate's release.
+    let gate = TempDir::new().unwrap();
+    let systemctl = target.path().join("noop-bin/systemctl");
+    let held = target.path().join("noop-bin/systemctl.held");
+    fs::rename(&systemctl, &held).unwrap();
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh
+if [ ! -e '{running}' ]; then
+  : > '{running}'
+  \
+             while [ ! -e '{release}' ]; do sleep 0.05; done
+fi
+exec '{held}' \"$@\"\n",
+            running = gate.path().join("running").display(),
+            release = gate.path().join("release").display(),
+            held = held.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .env("HOME", home.path())
+        .env("TMPDIR", tmp_dir(home.path()))
+        .env("PATH", target.path_env())
+        .args(["destroy", &seeded.id])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !gate.path().join("running").exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "destroy ended before its stop script ran"
+        );
+        assert!(Instant::now() < deadline, "the stop script did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: `kill` takes no pointers; the group is the destroy's own, led by the child.
+    assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+    fs::write(gate.path().join("release"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the interrupted destroy did not end"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+    assert!(target.masters_running().is_empty());
+    assert!(control_dirs(home.path()).is_empty());
+    assert_eq!(read_deployments(home.path()).len(), 1, "the record went");
+}
+
 #[test]
 fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     const NAME: &str = "a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first";
@@ -958,6 +1051,10 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         .root()
         .join(format!("mur-{}", &a_id[a_id.len() - 6..]));
     let a_port: u16 = a.url.rsplit(':').next().unwrap().parse().unwrap();
+    // One connection, closed when the deploy ended.
+    assert_eq!(target.connections(), 1);
+    assert!(target.masters_running().is_empty());
+    assert!(deployer.control_dirs().is_empty());
     // The first contact pinned the host's key, and the record keeps its fingerprint.
     let known_hosts = home.join(".murmur/known_hosts");
     assert_eq!(records[0]["host_key_fingerprint"], HOST_KEY_A_FP);
@@ -998,6 +1095,7 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         "an upload reached the host"
     );
     assert_eq!(deployer.records().len(), 1);
+    assert_eq!(target.connections(), 1, "the refused deploy connected");
 
     // A's records group is on the host, and a running record when its session had no time to
     // end; the record-seal key once a session was sealed.
@@ -1033,7 +1131,9 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         .map(|file| fs::read(file).unwrap_or_default())
     };
     let before = files();
-    for (row, extra, named) in [
+    // (row, --accept-host-key, named, connections): the strict connection the host refuses; the
+    // accept probe, once per key type when the host presents another key than the one accepted.
+    for (row, extra, named, connections) in [
         (
             "no --accept-host-key",
             None,
@@ -1042,13 +1142,16 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
                 HOST_KEY_B_FP,
                 format!("--accept-host-key {HOST_KEY_B_FP}").as_str(),
             ],
+            1,
         ),
         (
             "another key accepted",
             Some(HOST_KEY_C_FP),
             [HOST_KEY_B_FP, HOST_KEY_C_FP, HOST_KEY_C_FP],
+            4,
         ),
     ] {
+        let connected = target.connections();
         let mut args = vec!["--replace", "--no-precompile"];
         args.extend(
             extra
@@ -1067,6 +1170,9 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
             assert!(stderr.contains(text), "{row}: {text} missing: {stderr}");
         }
         assert!(files() == before, "{row}: a file changed");
+        assert_eq!(target.connections() - connected, connections, "{row}");
+        assert!(target.masters_running().is_empty(), "{row}");
+        assert!(deployer.control_dirs().is_empty(), "{row}");
         assert!(a_dir.is_dir(), "{row}: A's directory is gone");
         assert!(
             target.unit_file(&a_unit).exists(),
@@ -1075,6 +1181,8 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
     }
 
     // ── --replace, accepting the new key, tears A down once B is recorded ────
+    // Two connections: the accept probe, then the one that carries the deploy.
+    let connected = target.connections();
     let b = deployer.deploy(
         &target,
         &real_mur(),
@@ -1086,6 +1194,9 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         ],
         None,
     );
+    assert_eq!(target.connections() - connected, 2);
+    assert!(target.masters_running().is_empty());
+    assert!(deployer.control_dirs().is_empty());
     let first = b.stdout.lines().next().unwrap_or_default();
     assert!(
         first.contains(&a_id),
@@ -1140,6 +1251,7 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         .join(format!("mur-{}", &b_id[b_id.len() - 6..]));
     assert!(target.unit_active(&b_unit), "--replace stopped B");
     assert!(b_dir.is_dir(), "--replace removed B's directory");
+    let connected = target.connections();
     let out = mur(home, &target, &["destroy", &b_id]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -1147,6 +1259,9 @@ fn a_second_deploy_to_a_host_is_refused_until_it_replaces_the_first() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(target.connections() - connected, 1);
+    assert!(target.masters_running().is_empty());
+    assert!(deployer.control_dirs().is_empty());
     assert!(stdout.contains("copied the records of"), "{stdout}");
     assert!(stdout.contains("removed /usr/local/bin/mur"), "{stdout}");
     await_inactive(&target, &b_unit);
@@ -1212,7 +1327,14 @@ fn a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file() {
     let mut tasks = 0;
 
     // ── A: a fresh host gets the binary ───────────────────────────────────────
+    // Each command sends everything through one SSH connection, closed when it ends.
+    let closed = |what: &str| {
+        assert!(target.masters_running().is_empty(), "{what}");
+        assert!(deployer.control_dirs().is_empty(), "{what}");
+    };
     let a = deployer.deploy(&target, &real, &["--no-precompile"], None);
+    assert_eq!(target.connections(), 1, "A");
+    closed("A");
     assert_eq!(mur_uploads_since(0), 1, "{:?}", target.scp_destinations());
     assert_eq!(
         lines_naming(&a.stderr, &prefix(&real_bytes)),
@@ -1230,6 +1352,8 @@ fn a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file() {
     let scps = target.scp_destinations().len();
     let commands = target.commands().len();
     let b = deployer.deploy(&target, &real, &["--replace", "--no-precompile"], None);
+    assert_eq!(target.connections(), 2, "B");
+    closed("B");
     assert_eq!(
         mur_uploads_since(scps),
         0,
@@ -1318,6 +1442,21 @@ fn a_redeploy_uploads_mur_only_when_the_host_lacks_that_very_file() {
         deployer.serve_one_task(&out.url, tasks);
         tasks += 1;
     }
+
+    // ── destroy the last deployment ───────────────────────────────────────────
+    let last = deployer.records()[0]["deployment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let connected = target.connections();
+    let out = mur(deployer.home.path(), &target, &["destroy", &last]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(target.connections() - connected, 1, "destroy");
+    closed("destroy");
 }
 
 /// What a refused deploy must leave as it was on `target`, A's capsule being `a_unit` in `a_dir`:
@@ -1844,6 +1983,7 @@ fn a_failed_replace_keeps_the_working_deployment() {
     ];
     for (row, mur, extra, code) in rows {
         let commands = target.commands().len();
+        let connected = target.connections();
         let stderr = if code == "E-DEPLOY-014" {
             let mut child = deployer
                 .deploy_process(&target.path_env(), mur, extra)
@@ -1893,6 +2033,11 @@ fn a_failed_replace_keeps_the_working_deployment() {
             stderr
         };
         assert!(stderr.contains(code), "{row}: {stderr}");
+        // Parking, the cleanup and A's restart all went through the deploy's one connection,
+        // closed when it ended.
+        assert_eq!(target.connections() - connected, 1, "{row}");
+        assert!(target.masters_running().is_empty(), "{row}");
+        assert!(deployer.control_dirs().is_empty(), "{row}");
         // A's line closes the message, after the failed deployment's cleanup.
         let lines: Vec<&str> = stderr.lines().collect();
         let recorded = lines
@@ -1926,12 +2071,20 @@ fn a_failed_replace_keeps_the_working_deployment() {
 
     // ── a replace on A's port: A goes only once B is proven ───────────────────
     let commands = target.commands().len();
+    let connected = target.connections();
     let b = deployer.deploy(
         &target,
         &real_mur(),
         &["--replace", "--port", &port_arg, "--no-precompile"],
         None,
     );
+    assert_eq!(
+        target.connections() - connected,
+        1,
+        "B's deploy and A's teardown"
+    );
+    assert!(target.masters_running().is_empty());
+    assert!(deployer.control_dirs().is_empty());
     let records = deployer.records();
     assert_eq!(records.len(), 1, "{records:?}");
     let b_id = id_of(&records[0]);

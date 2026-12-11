@@ -423,20 +423,7 @@ pub(crate) fn check_host_key(
     accept: Option<&str>,
     retry: Retry<'_>,
 ) -> Result<Checked, CliError> {
-    let mur_file = mur_known_hosts();
-    let murmur_dir = mur_file
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    capsule_runtime::murmur_home::hold_private_dir(&murmur_dir).map_err(|reason| {
-        CliError::new(
-            E_IO_003,
-            format!(
-                "failed to hold {} owner-only: {reason}",
-                murmur_dir.display()
-            ),
-        )
-    })?;
+    let murmur_dir = hold_murmur_dir()?;
     let mut probe = run_probe(host, user, &murmur_dir, accept.is_some(), None)?;
     // A host with keys of several types presents the one `ssh` prefers. With no pin to prefer
     // (an accept lists none), that need not be the type the refusal named, so ask for each type.
@@ -453,23 +440,67 @@ pub(crate) fn check_host_key(
             }
         }
     }
-    let pinned_text = read_known_hosts(&mur_file)?;
-    decide(
+    conclude(
         host,
         probe.reading,
         probe.status,
         &probe.added,
-        &pinned_text,
         expected,
         accept,
         retry,
     )
-    .and_then(|decision| match decision {
+}
+
+/// `~/.murmur`, held owner-only (`0700`), created when missing.
+fn hold_murmur_dir() -> Result<PathBuf, CliError> {
+    let murmur_dir = mur_known_hosts()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    capsule_runtime::murmur_home::hold_private_dir(&murmur_dir).map_err(|reason| {
+        CliError::new(
+            E_IO_003,
+            format!(
+                "failed to hold {} owner-only: {reason}",
+                murmur_dir.display()
+            ),
+        )
+    })?;
+    Ok(murmur_dir)
+}
+
+/// [`check_host_key`]'s verdict on one `ssh` that reached the host: its exit `status`, what its
+/// stderr says ([`read_probe`]) and the known-hosts lines it wrote to its scratch file (`added`,
+/// empty for an `ssh` that lists none). The probe and deploy's shared connection
+/// ([`super::ssh_session`]) both end here, so a key is refused, pinned and reported in one way.
+/// A key this verdict pins is written to `~/.murmur/known_hosts`.
+pub(crate) fn conclude(
+    host: &str,
+    reading: ProbeReading,
+    status: Option<i32>,
+    added: &[String],
+    expected: &[String],
+    accept: Option<&str>,
+    retry: Retry<'_>,
+) -> Result<Checked, CliError> {
+    let mur_file = mur_known_hosts();
+    let pinned_text = read_known_hosts(&mur_file)?;
+    match decide(
+        host,
+        reading,
+        status,
+        added,
+        &pinned_text,
+        expected,
+        accept,
+        retry,
+    )? {
         Decision::Pin {
             pinned,
             presented,
             note,
         } => {
+            hold_murmur_dir()?;
             write_known_hosts(&mur_file, &pinned)?;
             Ok(Checked::Trusted {
                 presented,
@@ -477,7 +508,26 @@ pub(crate) fn check_host_key(
             })
         }
         Decision::Done(checked) => Ok(checked),
-    })
+    }
+}
+
+/// The known-hosts lines of the scratch file at `path`, blank and comment lines left out.
+pub(crate) fn scratch_lines(path: &Path) -> Result<Vec<String>, CliError> {
+    Ok(read_known_hosts(path)?
+        .lines()
+        .filter(|line| names_of(line).is_some())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The fingerprint of each line of `~/.murmur/known_hosts` that lists `name` (`host`, or
+/// `[host]:port`) among its names, in file order; `None` for a line whose key cannot be read.
+pub(crate) fn pinned_fingerprints(name: &str) -> Result<Vec<Option<String>>, CliError> {
+    Ok(read_known_hosts(&mur_known_hosts())?
+        .lines()
+        .filter(|line| names_of(line).is_some_and(|names| names.contains(&name)))
+        .map(fingerprint_of_line)
+        .collect())
 }
 
 /// One run of the host-key probe.
@@ -515,11 +565,7 @@ fn run_probe(
         .stdin(Stdio::null())
         .output()
         .map_err(|e| CliError::new(E_IO_003, format!("ssh: {e}")))?;
-    let added = read_known_hosts(scratch.path())?
-        .lines()
-        .filter(|line| names_of(line).is_some())
-        .map(str::to_string)
-        .collect();
+    let added = scratch_lines(scratch.path())?;
     Ok(Probe {
         status: output.status.code(),
         reading: read_probe(
