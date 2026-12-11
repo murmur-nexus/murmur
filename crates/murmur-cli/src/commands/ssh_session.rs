@@ -15,16 +15,14 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use capsule_runtime::formation_launch::caught_signal;
 
+use super::deploy::E_DEPLOY_003;
 use super::host_key::{self, Checked, Presented, ProbeReading, Retry};
 use crate::error::{CliError, E_IO_003};
-
-/// `ssh` itself failed, or a command it ran failed; the deploy error code a failed upload has.
-const E_DEPLOY_003: &str = "E-DEPLOY-003";
 
 /// How long a master lives without clients once `mur` is gone without closing it (a `SIGKILL`).
 const CONTROL_PERSIST_SECS: u32 = 120;
@@ -33,7 +31,11 @@ const CLOSE_BOUND: Duration = Duration::from_secs(5);
 /// How often a wait in this module looks again.
 const POLL: Duration = Duration::from_millis(20);
 /// The longest a readiness back-off sleeps before it looks for a caught signal.
-pub(crate) const SLEEP_SLICE: Duration = Duration::from_millis(250);
+const SLEEP_SLICE: Duration = Duration::from_millis(250);
+/// The longest temp dir a session's directory goes in. `ssh` binds `<temp>/mur-ssh-XXXXXX/m` with
+/// 17 more bytes of its own on the end, and macOS holds a Unix socket path in 104 bytes, the NUL
+/// included.
+const MAX_TEMP_DIR_BYTES: usize = 69;
 
 /// One run of the SSH readiness probe: `ssh`'s exit status (`None` when a signal ended it), stdout
 /// and stderr.
@@ -135,6 +137,20 @@ pub(crate) fn without_debug(log: &str) -> String {
         .collect()
 }
 
+/// Where a session's directory is made: `temp`, or `/tmp` when `ssh` cannot take a socket under
+/// `temp`: a path too long to bind, or one with a character `-o ControlPath=` reads as syntax.
+fn control_parent(temp: &Path) -> &Path {
+    let usable = temp.to_str().is_some_and(|path| {
+        path.len() <= MAX_TEMP_DIR_BYTES
+            && !path.contains(|c: char| c.is_whitespace() || "%$\"'\\".contains(c))
+    });
+    if usable {
+        temp
+    } else {
+        Path::new("/tmp")
+    }
+}
+
 /// The connection to one login on one host that every `ssh` and `scp` of a deploy or destroy goes
 /// through. It owns the private directory that holds the master's socket (`m`), its log
 /// (`master.log`) and a first contact's scratch known-hosts file.
@@ -154,19 +170,21 @@ pub(crate) struct SshSession {
 impl SshSession {
     /// A session for `user@host` with `key` (the agent and default keys when `None`), its private
     /// directory made, no connection yet. The master checks the host key strictly until
-    /// [`Self::set_mode`] says otherwise. A caught signal ends `mur` until
+    /// [`Self::choose_mode`] says otherwise. A caught signal ends `mur` until
     /// [`Self::hand_signals_to_caller`].
     pub(crate) fn new(host: &str, user: &str, key: Option<&str>) -> Result<Self, CliError> {
+        let temp = std::env::temp_dir();
+        let parent = control_parent(&temp);
         let dir = tempfile::Builder::new()
             .prefix("mur-ssh-")
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(parent)
             .map_err(|e| {
                 CliError::new(
                     E_IO_003,
                     format!(
                         "failed to create a private directory in {}: {e}",
-                        std::env::temp_dir().display()
+                        parent.display()
                     ),
                 )
             })?;
@@ -424,9 +442,9 @@ impl SshSession {
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr))
             // The backgrounded master holds none of `mur`'s descriptors, and a terminal's Ctrl-C
-            // does not reach it: `mur` closes it.
+            // does not reach it: `mur` ends it.
             .process_group(0);
-        let status = ssh.status();
+        let status = ssh.spawn().and_then(|child| self.await_login(child));
         self.die_if_interrupted();
         let status = status
             .map_err(|e| CliError::new(E_IO_003, format!("ssh: {e}")))?
@@ -489,6 +507,23 @@ impl SshSession {
         } else {
             self.close_master();
             Ok(failed())
+        }
+    }
+
+    /// Waits for the `ssh -f` that opens the master to exit. A caught signal the session acts on
+    /// kills it and ends `mur`: it can sit in a login for as long as the host or the SSH agent
+    /// does not answer, and no Ctrl-C reaches it.
+    fn await_login(&self, mut child: Child) -> std::io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if self.raise_on_signal.get() && caught_signal().is_some() {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.die_if_interrupted();
+            }
+            std::thread::sleep(POLL);
         }
     }
 
@@ -863,5 +898,21 @@ mod tests {
         }
         session.close();
         assert!(!dir.exists());
+
+        // The socket stays under `$TMPDIR` only where `ssh` can bind and name it there.
+        let longest = format!("/{}", "t".repeat(MAX_TEMP_DIR_BYTES - 1));
+        for temp in ["/tmp", "/var/folders/ab/cdef/T/", longest.as_str()] {
+            assert_eq!(control_parent(Path::new(temp)), Path::new(temp), "{temp}");
+        }
+        let too_long = format!("{longest}t");
+        for temp in [
+            too_long.as_str(),
+            "/home/u/my tmp",
+            "/tmp/50%",
+            "/tmp/$x",
+            "/tmp/\"q",
+        ] {
+            assert_eq!(control_parent(Path::new(temp)), Path::new("/tmp"), "{temp}");
+        }
     }
 }

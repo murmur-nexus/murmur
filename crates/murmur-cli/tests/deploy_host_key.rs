@@ -273,7 +273,15 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
     // leaves neither its master nor its private directory.
     let connected = |before: usize, opened: usize, step: &str| {
         assert_eq!(connections(d) - before, opened, "{step}");
-        let (dirs, processes) = connection_leftovers(home.path());
+        // The master removes its socket just before it exits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (dirs, processes) = loop {
+            let left = connection_leftovers(home.path());
+            if left.1.is_empty() || Instant::now() >= deadline {
+                break left;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert!(dirs.is_empty(), "{step}: {dirs:?}");
         assert!(processes.is_empty(), "{step}: {processes:?}");
     };

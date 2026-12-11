@@ -317,12 +317,12 @@ impl Deployer {
         command
     }
 
-    /// The records `deployments.json` holds; none when it does not exist.
     /// The `mur-ssh-*` directories this deployer's `mur` runs left in their `TMPDIR`.
     pub fn control_dirs(&self) -> Vec<PathBuf> {
         control_dirs(self.home.path())
     }
 
+    /// The records `deployments.json` holds; none when it does not exist.
     pub fn records(&self) -> Vec<serde_json::Value> {
         fs::read_to_string(self.home.path().join(".murmur/deployments.json"))
             .ok()

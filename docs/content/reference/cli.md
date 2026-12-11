@@ -3774,9 +3774,9 @@ An IPv6 address is written in brackets: `http://[2001:db8::7]:8080`.
 
 ### The host's SSH key { #deploy-host-key }
 
-`mur deploy run` and `mur destroy` check the host's SSH key before they log in, and every `ssh`
-and `scp` they run refuses a host whose key does not match. A key is trusted from these known-hosts
-files:
+`mur deploy run` and `mur destroy` check the host's SSH key before they send it anything, and
+every `ssh` and `scp` they run refuses a host whose key does not match. A key is trusted from these
+known-hosts files:
 
 | File | Read | Written |
 |---|---|---|
@@ -3831,7 +3831,7 @@ connection before anything is sent, as [The host's SSH key](#deploy-host-key) de
 | | |
 |---|---|
 | Connection | An OpenSSH control master (`ControlMaster`), with your ssh config applied to `--host` |
-| Control socket | In a directory of its own under `$TMPDIR` (mode `0700`, named `mur-ssh-*`) |
+| Control socket | In a directory of its own (mode `0700`, named `mur-ssh-*`) under `$TMPDIR`. Under `/tmp` instead when `$TMPDIR` is longer than 69 bytes, or holds a space, a quote, a backslash, `%` or `$`, which `ssh` cannot use for a socket |
 | Closed | When the command ends: on success, on failure and on `Ctrl-C`. The directory is removed with it |
 | A connection that hangs | The master asks the host every 15 s (`ServerAliveInterval=15`) and ends a connection the host stopped answering, and every command on it with it |
 

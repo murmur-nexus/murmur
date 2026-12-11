@@ -42,7 +42,7 @@ use super::ssh_session::{
 
 // ─── error codes ─────────────────────────────────────────────────────────────
 
-const E_DEPLOY_003: &str = "E-DEPLOY-003";
+pub(crate) const E_DEPLOY_003: &str = "E-DEPLOY-003";
 const E_DEPLOY_004: &str = "E-DEPLOY-004";
 /// No `mur` or `mur-roost` binary to upload: the release has none for the platform, could not be
 /// fetched, or the version is a development build, or (for a capsule that spawns, given
@@ -7581,7 +7581,7 @@ mod tests {
         );
 
         // The shared connection's master logs at DEBUG1; without its `debug` lines it reads, and
-        // is worded, as the same failure of one `ssh` at INFO. Both captured from OpenSSH 9.6.
+        // is worded, as the same failure of one `ssh` at INFO.
         for (row, master_log, info) in [
             ("refused port", MASTER_REFUSED_PORT, INFO_REFUSED_PORT),
             ("key not accepted", MASTER_KEY_REFUSED, INFO_KEY_REFUSED),

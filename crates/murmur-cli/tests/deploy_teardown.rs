@@ -935,8 +935,9 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
     }
 }
 
-/// Ctrl-C while the stop script runs on the host: `mur destroy` ends by `SIGINT`, as it would
-/// with no handler, and leaves neither its SSH connection's master nor its private directory.
+/// Ctrl-C ends `mur destroy` by `SIGINT`, as it would with no handler, and leaves neither its SSH
+/// connection's master nor its private directory: while a command runs on the host, and while the
+/// connection is still logging in, which the terminal's signal does not reach.
 #[test]
 fn an_interrupted_destroy_ends_by_its_signal_and_closes_the_connection() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -945,78 +946,91 @@ fn an_interrupted_destroy_ends_by_its_signal_and_closes_the_connection() {
     if skip_without_user_manager(NAME) {
         return;
     }
-    let home = TempDir::new().unwrap();
-    enable_deploy_beta(home.path());
-    let target = LoopbackTarget::new();
-    let seeded = seed_manual_deployment(
-        &target,
-        home.path(),
-        "dep_019f00000000700080000000000d15c0",
-        1,
-        true,
-    );
-    // The first `systemctl` the stop script runs waits for the gate's release.
-    let gate = TempDir::new().unwrap();
-    let systemctl = target.path().join("noop-bin/systemctl");
-    let held = target.path().join("noop-bin/systemctl.held");
-    fs::rename(&systemctl, &held).unwrap();
-    fs::write(
-        &systemctl,
-        format!(
-            "#!/bin/sh
+    for row in ["while the stop script runs", "while logging in"] {
+        let home = TempDir::new().unwrap();
+        enable_deploy_beta(home.path());
+        let target = LoopbackTarget::new();
+        let seeded = seed_manual_deployment(
+            &target,
+            home.path(),
+            "dep_019f00000000700080000000000d15c0",
+            1,
+            true,
+        );
+        // The first `systemctl` the stop script runs waits for the gate's release.
+        let gate = TempDir::new().unwrap();
+        let (running, release) = (gate.path().join("running"), gate.path().join("release"));
+        if row == "while logging in" {
+            target.hold_logins();
+        } else {
+            let systemctl = target.path().join("noop-bin/systemctl");
+            let held = target.path().join("noop-bin/systemctl.held");
+            fs::rename(&systemctl, &held).unwrap();
+            fs::write(
+                &systemctl,
+                format!(
+                    "#!/bin/sh
 if [ ! -e '{running}' ]; then
   : > '{running}'
-  \
-             while [ ! -e '{release}' ]; do sleep 0.05; done
+  while [ ! -e '{release}' ]; do sleep 0.05; done
 fi
 exec '{held}' \"$@\"\n",
-            running = gate.path().join("running").display(),
-            release = gate.path().join("release").display(),
-            held = held.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
-        .env("HOME", home.path())
-        .env("TMPDIR", tmp_dir(home.path()))
-        .env("PATH", target.path_env())
-        .args(["destroy", &seeded.id])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let group = child.id() as i32;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while !gate.path().join("running").exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "destroy ended before its stop script ran"
-        );
-        assert!(Instant::now() < deadline, "the stop script did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // SAFETY: `kill` takes no pointers; the group is the destroy's own, led by the child.
-    assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
-    fs::write(gate.path().join("release"), "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
+                    running = running.display(),
+                    release = release.display(),
+                    held = held.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert!(
-            Instant::now() < deadline,
-            "the interrupted destroy did not end"
+
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+            .env("HOME", home.path())
+            .env("TMPDIR", tmp_dir(home.path()))
+            .env("PATH", target.path_env())
+            .args(["destroy", &seeded.id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !(running.exists() || target.login_waiting()) {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{row}: destroy ended before it got there"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "{row}: destroy did not get there"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: `kill` takes no pointers; the group is the destroy's own, led by the child.
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+        fs::write(&release, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                panic!("{row}: the interrupted destroy did not end");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{row}: {status:?}");
+        assert!(target.masters_running().is_empty(), "{row}");
+        assert!(control_dirs(home.path()).is_empty(), "{row}");
+        assert_eq!(
+            read_deployments(home.path()).len(),
+            1,
+            "{row}: the record went"
         );
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
-    assert!(target.masters_running().is_empty());
-    assert!(control_dirs(home.path()).is_empty());
-    assert_eq!(read_deployments(home.path()).len(), 1, "the record went");
+    }
 }
 
 #[test]

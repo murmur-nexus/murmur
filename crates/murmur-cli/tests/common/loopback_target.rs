@@ -64,6 +64,7 @@
 //!   check` prints `Master running (pid=N)` or exits 255; `-O exit` ends the holder and removes
 //!   the socket and pid files. [`LoopbackTarget::connections`] counts the `connect` lines and
 //!   [`LoopbackTarget::masters_running`] lists the holders still alive.
+//!   [`LoopbackTarget::hold_logins`] hangs each later master before it is logged in.
 //! - [`LoopbackTarget::refuse_ssh`] makes every later connection the `ssh` shim opens exit 255 with
 //!   `ssh: connect to host 127.0.0.1 port 22: Connection refused`, after counting it and before
 //!   its host-key check, logging and running nothing; a client of a live master is not refused.
@@ -297,6 +298,10 @@ case "$cmaster" in
     fi
     echo connect >> "$T/connections.log"
     refused
+    if [ -f "$T/login-held" ]; then
+      : > "$T/login-waiting"
+      while [ -f "$T/login-held" ]; do sleep 0.05; done
+    fi
     check_key || exit $?
     if [ "$pubkey" = no ]; then
       echo "$login@$host: Permission denied (publickey)." >&2
@@ -1040,6 +1045,17 @@ impl LoopbackTarget {
             self.path().join("shim").display(),
             std::env::var("PATH").unwrap_or_default()
         )
+    }
+
+    /// Makes every later master the `ssh` shim is asked to open hang in its login for as long as
+    /// the target lives, as one whose SSH agent never answers does.
+    pub fn hold_logins(&self) {
+        fs::write(self.path().join("login-held"), "").unwrap();
+    }
+
+    /// Whether a master is hanging in the login [`Self::hold_logins`] holds.
+    pub fn login_waiting(&self) -> bool {
+        self.path().join("login-waiting").exists()
     }
 
     /// How many SSH connections the shims opened: a master, the host-key probe, and each `ssh`
