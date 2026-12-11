@@ -30,8 +30,9 @@ use super::deploy_state::{
     append_deployment, deployments_on_host, load_deployments, record_port, DeploymentRecord,
 };
 use super::destroy::{
-    clip, deployments_to_replace, remote_records_group, replace_deployments, step_lines,
-    tear_down_on, Login, Outcome, Subject, Teardown, TeardownPlan, TeardownStep,
+    clip, deployments_to_replace, refuse_unmanaged, remote_records_group, replace_deployments,
+    step_lines, tear_down_on, Login, Outcome, Replaced, Subject, Teardown, TeardownPlan,
+    TeardownStep, E_DEPLOY_013, ONE,
 };
 use super::host_key::{self, Checked, Retry};
 use super::precompile::PrecompileReport;
@@ -961,6 +962,11 @@ impl Target<'_> {
     /// its own, so a terminal's Ctrl-C does not end it. A killed `ssh` client leaves its command
     /// running on the host, where it would still write after the cleanup had looked.
     fn exec_to_completion(&self, command: &str) -> Result<String, CliError> {
+        require_success(self.exec_output_to_completion(command)?)
+    }
+
+    /// [`Self::exec_to_completion`], handing back its output whatever the status.
+    fn exec_output_to_completion(&self, command: &str) -> Result<std::process::Output, CliError> {
         let mut ssh = ssh_command(
             self.host,
             self.key,
@@ -970,7 +976,7 @@ impl Target<'_> {
             &["-o", "ServerAliveInterval=15"],
         );
         std::os::unix::process::CommandExt::process_group(&mut ssh, 0);
-        require_success(run_ssh(ssh)?)
+        run_ssh(ssh)
     }
 
     /// Runs `command` as root, handing back its output whatever the status.
@@ -1169,6 +1175,48 @@ impl Drop for RemoteStagingGuard<'_> {
 }
 
 // ─── artifact helpers ─────────────────────────────────────────────────────────
+
+/// The model-limits check `mur run` makes at staging
+/// ([`resolve_installed_model_limits`](super::resolve_installed_model_limits)), made on the
+/// `staged` artifacts before anything is sent to `host`. A refusal is `mur run`'s own code
+/// (`E-RUN-052`, `-054`, `-055` or `-068`), its message ending in `nothing was sent to <host>`.
+/// Under `transport: process`, or when a choice's driver is not staged or its `murmur.yaml`
+/// cannot be read, nothing is checked here and the host's `mur run` decides.
+fn check_model_limits(
+    manifest: &RuntimeManifest,
+    staged: &[StagedArtifact],
+    host: &str,
+) -> Result<(), CliError> {
+    let Some(inference) = manifest
+        .inference
+        .as_ref()
+        .filter(|inference| inference.transport == "http")
+    else {
+        return Ok(());
+    };
+    let installed: Vec<(String, String, String)> = staged
+        .iter()
+        .filter_map(|artifact| {
+            let manifest_yaml =
+                murmur_artifact::load_manifest_yaml_from_artifact_bytes(&artifact.bytes).ok()?;
+            Some((
+                artifact.name.as_str().to_string(),
+                format!("{}@{}", artifact.name, artifact.version),
+                manifest_yaml,
+            ))
+        })
+        .collect();
+    let Ok(Err(error)) =
+        super::resolve_installed_model_limits(inference, manifest.context.as_ref(), &installed)
+    else {
+        return Ok(());
+    };
+    let mut refusal = crate::error::model_limits_error(&error);
+    refusal
+        .message
+        .push_str(&format!("\n  nothing was sent to {host}"));
+    Err(refusal)
+}
 
 /// Collect (name, version) pairs for every artifact in the manifest.
 ///
@@ -2134,7 +2182,7 @@ fn read_binary_probe(stdout: &str) -> Option<String> {
 /// The file in a deployment's [`HOST_LEDGER`] entry that says its deploy succeeded: the
 /// deployment's [`Deployed`] object, written by [`build_host_marker_command`] as the deploy's last
 /// command on the host.
-const HOST_MARKER_FILE: &str = "deployment.json";
+pub(crate) const HOST_MARKER_FILE: &str = "deployment.json";
 /// The last line of [`build_host_deployments_probe`]'s answer; an answer without it is unknown.
 const HOST_DEPLOYMENTS_END: &str = "mur-deployments-listed";
 /// How many characters of an unreadable probe answer `E-DEPLOY-003` quotes.
@@ -3456,6 +3504,636 @@ impl Drop for HostCleanup<'_> {
     }
 }
 
+// ─── --replace: the deployments the new one takes over ───────────────────────
+
+/// How long a deployment started again after a failed `--replace` has to answer on its door,
+/// polled once a second after its settle check.
+const RESTORE_DOOR_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The last line of [`build_park_command`]'s answer: every unit was parked.
+const PARKED_END: &str = "parked";
+
+/// One deployment the host reported that a `--replace` deploy takes over: stopped ("parked")
+/// just before the uploads are placed, torn down once the new deployment is recorded, and started
+/// again when the deploy fails in between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parked {
+    deployment_id: String,
+    /// Its port, as [`deployments_to_replace`] took it: this machine's record, else the host's
+    /// root-written ledger. The new deployment's cleanup never touches this port's rules.
+    port: Option<u16>,
+    /// Where it answered: this machine's record's URL, else the `--host` and port of its marker.
+    url: Option<String>,
+    /// The host probe saw its capsule unit running.
+    running: bool,
+    /// The park stopped `mur-<id>.service`, so a failed deploy starts it again.
+    capsule_stopped: bool,
+    /// The park stopped `mur-<id>-roost.service`.
+    roost_stopped: bool,
+}
+
+/// Where a `--replace` deploy is with the deployments it takes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplaceStage {
+    /// Nothing of them was touched yet: they run as before.
+    Untouched,
+    /// Parked: a failed deploy puts them back ([`Replacement::restore`]).
+    Parked,
+    /// Put back, or replaced for good: nothing more to do or say.
+    Settled,
+}
+
+/// The deployments a `--replace` deploy takes over, from the host probe ([`HostDeployment`]) and
+/// this machine's records alone, never from anything a capsule can write. Declared before the
+/// new deployment's [`HostCleanup`], so on a panic that cleanup drops first and this guard then
+/// puts the parked deployments back, silently.
+struct Replacement<'a> {
+    target: &'a Target<'a>,
+    /// The new deployment's id, which names the kept binary copy ([`kept_binary_path`]).
+    deployment_id: &'a str,
+    /// Every deployment to replace ([`deployments_to_replace`]), the host's and this machine's
+    /// records alike: what [`replace_deployments`] tears down once the new one is recorded.
+    replaced: Vec<Replaced>,
+    /// Those of them the host reported, in the same order: what is parked.
+    parked: Vec<Parked>,
+    /// The copy of [`REMOTE_MUR`] the park kept, when the new deploy replaces the binary.
+    kept_binary: Option<String>,
+    /// The folder ([`kept_store_path`]) where the park kept the store files the place command
+    /// overwrites with other bytes, when there were any.
+    kept_store: Option<String>,
+    /// The place command was sent, so [`REMOTE_MUR`] and the store files may be the new deploy's.
+    placed: bool,
+    stage: ReplaceStage,
+}
+
+/// `<ledger>/mur.kept.<short id>`: where the park of the deploy `deployment_id` keeps the
+/// [`REMOTE_MUR`] the parked deployments run, while that deploy replaces it. In the root-only
+/// [`HOST_LEDGER`], under a name no listing of deployments matches (`dep_*`).
+fn kept_binary_path(deployment_id: &str) -> String {
+    format!("{HOST_LEDGER}/mur.kept.{}", deploy_short_id(deployment_id))
+}
+
+/// `<ledger>/store.kept.<short id>`: where the park of the deploy `deployment_id` keeps the files
+/// of the target's store that the place command overwrites with other bytes (an artifact rebuilt
+/// under the same version), laid out as the store is. In the root-only [`HOST_LEDGER`], under a
+/// name no listing of deployments matches (`dep_*`).
+fn kept_store_path(deployment_id: &str) -> String {
+    format!(
+        "{HOST_LEDGER}/store.kept.{}",
+        deploy_short_id(deployment_id)
+    )
+}
+
+/// The command, run as root, that parks a deployment whose units are `units`, in order (each
+/// capsule before its `mur-roost`). Prints one line per step and exits 0:
+///
+/// 1. With `kept` (the new deploy replaces the binary): when [`REMOTE_MUR`] exists (a symlink
+///    too), the [`HOST_LEDGER`] is created `0700` if missing and `cp -Pp` copies it, a symlink as
+///    a symlink, to `kept` → `kept=ok`; `kept=absent` when there is none; `kept=failed <text>`,
+///    the partial copy removed, ends the script before any unit is stopped.
+/// 2. When the staging directory `staging` holds `artifacts/`: every regular file under it whose
+///    counterpart in the target's store is a file with other bytes (`cmp`) has that store file
+///    copied (`cp -p`) to the same relative path under `kept_store` → `store=kept`; `store=same`
+///    when no file differs; `store=failed <text>`, `kept_store` removed, ends the script before
+///    any unit is stopped. A file the store does not hold yet is not kept.
+/// 3. Per unit: its `ActiveState` read with `systemctl show`; when `active`, `activating`,
+///    `reloading` or `deactivating`, `systemctl stop`, then `systemctl is-active` must say it is
+///    not → `unit <unit> stopped`; any other state → `unit <unit> idle`. A `show` or a stop that
+///    fails prints `unit <unit> failed <text>` and ends the script.
+/// 4. [`PARKED_END`].
+///
+/// Unit files, enablement, files, rules, the ledger entry and records are not touched. Read by
+/// [`read_park_command`].
+fn build_park_command(
+    units: &[String],
+    kept: Option<&str>,
+    staging: &str,
+    kept_store: &str,
+) -> String {
+    let mut script = format!(
+        "{ONE}park() {{ u=$1; \
+         if ! st=$(systemctl show -p ActiveState --value \"$u\" 2>&1); then \
+         echo \"unit $u failed $(one \"${{st:-systemctl show exited non-zero}}\")\"; exit 0; fi; \
+         case \"$st\" in active|activating|reloading|deactivating) \
+         if out=$(systemctl stop \"$u\" 2>&1) && ! systemctl is-active --quiet \"$u\"; then \
+         echo \"unit $u stopped\"; \
+         else echo \"unit $u failed $(one \"${{out:-it is still active}}\")\"; exit 0; fi ;; \
+         *) echo \"unit $u idle\" ;; esac; }}; "
+    );
+    if let Some(kept) = kept {
+        script.push_str(&format!(
+            "if [ -e {REMOTE_MUR} ] || [ -L {REMOTE_MUR} ]; then \
+             if out=$(mkdir -p -m 0700 {HOST_LEDGER} 2>&1 && cp -Pp {REMOTE_MUR} {kept} 2>&1); \
+             then echo kept=ok; \
+             else rm -f {kept}; echo \"kept=failed $(one \"$out\")\"; exit 0; fi; \
+             else echo kept=absent; fi; "
+        ));
+    }
+    let store = remote_store().root().display().to_string();
+    script.push_str(&format!(
+        "if [ -d {staging}/artifacts ]; then ks={kept_store}; \
+         if out=$(mkdir -p -m 0700 {HOST_LEDGER} 2>&1 && cd {staging}/artifacts 2>&1 \
+         && find . -type f | while IFS= read -r f; do t={store}/\"$f\"; \
+         if [ -f \"$t\" ] && ! cmp -s \"$f\" \"$t\"; then \
+         mkdir -p -m 0700 \"$ks/${{f%/*}}\" && cp -p \"$t\" \"$ks/$f\" || exit 1; fi; \
+         done 2>&1); then \
+         if [ -d \"$ks\" ]; then echo store=kept; else echo store=same; fi; \
+         else rm -rf \"$ks\"; echo \"store=failed $(one \"${{out:-the copy failed}}\")\"; \
+         exit 0; fi; fi; "
+    ));
+    for unit in units {
+        script.push_str(&format!("park {}; ", shell_quote(unit)));
+    }
+    script.push_str(&format!("echo {PARKED_END}"));
+    script
+}
+
+/// What [`build_park_command`] printed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ParkAnswer {
+    /// `kept=ok`: the binary was copied.
+    kept: bool,
+    /// `store=kept`: store files were copied.
+    store_kept: bool,
+    /// The units it stopped, in order.
+    stopped: Vec<String>,
+    /// The first step that failed: [`REMOTE_MUR`] or the unit, and the reason.
+    failed: Option<(String, String)>,
+    /// It printed [`PARKED_END`].
+    complete: bool,
+}
+
+/// [`ParkAnswer`] from [`build_park_command`]'s stdout. Lines of no known kind are skipped.
+fn read_park_command(stdout: &str) -> ParkAnswer {
+    let mut answer = ParkAnswer::default();
+    for line in stdout.lines().map(str::trim) {
+        if line == PARKED_END {
+            answer.complete = true;
+        } else if line == "kept=ok" {
+            answer.kept = true;
+        } else if line == "store=kept" {
+            answer.store_kept = true;
+        } else if let Some(reason) = line.strip_prefix("kept=failed") {
+            answer
+                .failed
+                .get_or_insert((REMOTE_MUR.to_string(), clip(reason.trim())));
+        } else if let Some(reason) = line.strip_prefix("store=failed") {
+            answer.failed.get_or_insert((
+                remote_store().root().display().to_string(),
+                clip(reason.trim()),
+            ));
+        } else if let Some(rest) = line.strip_prefix("unit ") {
+            let (unit, status) = rest.split_once(' ').unwrap_or((rest, ""));
+            if status == "stopped" {
+                answer.stopped.push(unit.to_string());
+            } else if let Some(reason) = status.strip_prefix("failed") {
+                answer
+                    .failed
+                    .get_or_insert((unit.to_string(), clip(reason.trim())));
+            }
+        }
+    }
+    answer
+}
+
+/// What [`Replacement::start_again`] starts of `parked`, as (`mur-roost` unit, capsule unit): the
+/// `mur-roost` unit when the park stopped it; the capsule unit when the park stopped it, or when
+/// the host probe saw it running (a park that failed before stopping it left it running: starting
+/// an active unit changes nothing, and the probes that follow say whether it still answers).
+/// Neither only for a deployment that was not running before the deploy.
+fn units_to_start(parked: &Parked) -> (bool, bool) {
+    (
+        parked.roost_stopped,
+        parked.capsule_stopped || parked.running,
+    )
+}
+
+/// The command, run as root, that puts the kept binary `kept` back as [`REMOTE_MUR`]: copied
+/// beside it as `/usr/local/bin/.mur-<short id>.restore` (`cp -Pp`, a symlink as a symlink), then
+/// renamed over it (atomic, and safe while a capsule runs the other binary), then `kept` removed.
+fn build_restore_binary_command(kept: &str, deployment_id: &str) -> String {
+    let restore = format!(
+        "/usr/local/bin/.mur-{}.restore",
+        deploy_short_id(deployment_id)
+    );
+    format!("cp -Pp {kept} {restore} && mv -fT {restore} {REMOTE_MUR} && rm -f {kept}")
+}
+
+/// The command, run as root, that puts each file kept under `kept_store` ([`build_park_command`])
+/// back over its counterpart in the target's store (`cp -p`, files only, so the store's folders
+/// keep their modes), then removes `kept_store`. Does nothing when `kept_store` is absent; a copy
+/// that fails stops it with `kept_store` left in place.
+fn build_restore_store_command(kept_store: &str) -> String {
+    let store = remote_store().root().display().to_string();
+    format!(
+        "[ ! -d {kept_store} ] || {{ ( cd {kept_store} && find . -type f | while IFS= read -r f; \
+         do cp -p \"$f\" {store}/\"$f\" || exit 1; done ) && rm -rf {kept_store}; }}"
+    )
+}
+
+impl<'a> Replacement<'a> {
+    /// The deployments `replaced`; those `on_target` reported are the ones parked.
+    fn new(
+        target: &'a Target<'a>,
+        deployment_id: &'a str,
+        replaced: Vec<Replaced>,
+        on_target: &[HostDeployment],
+    ) -> Self {
+        let parked = replaced
+            .iter()
+            .filter_map(|deployment| {
+                let found = on_target
+                    .iter()
+                    .find(|found| found.deployment_id == deployment.deployment_id)?;
+                let url = match &deployment.record {
+                    Some(record) => Some(record.url.clone()),
+                    None => found
+                        .deployed_as
+                        .as_ref()
+                        .zip(deployment.port)
+                        .map(|(host, port)| format!("http://{host}:{port}")),
+                };
+                Some(Parked {
+                    deployment_id: deployment.deployment_id.clone(),
+                    port: deployment.port,
+                    url,
+                    running: found.running,
+                    capsule_stopped: false,
+                    roost_stopped: false,
+                })
+            })
+            .collect();
+        Replacement {
+            target,
+            deployment_id,
+            replaced,
+            parked,
+            kept_binary: None,
+            kept_store: None,
+            placed: false,
+            stage: ReplaceStage::Untouched,
+        }
+    }
+
+    /// Whether `port` is a parked deployment's: its forwarding and `ufw` rules are that
+    /// deployment's, and the new deployment's cleanup leaves them.
+    fn holds_port(&self, port: u16) -> bool {
+        self.parked.iter().any(|parked| parked.port == Some(port))
+    }
+
+    /// Parks every deployment the host reported ([`build_park_command`]), keeping [`REMOTE_MUR`]
+    /// aside first when `keep_binary` (the new deploy replaces it), and the store files the uploads
+    /// in the staging directory `staging` would overwrite. Whatever the answer, notes which units
+    /// it stopped and what was kept, and from here a failure puts them back ([`Self::restore`]). A
+    /// step that failed, or an answer cut short (when every capsule unit the host had running
+    /// counts as stopped), is `E-DEPLOY-013`.
+    fn park(&mut self, keep_binary: bool, staging: &str) -> Result<(), CliError> {
+        self.stage = ReplaceStage::Parked;
+        if self.parked.is_empty() {
+            return Ok(());
+        }
+        let target = self.target;
+        let units: Vec<String> = self
+            .parked
+            .iter()
+            .flat_map(|parked| {
+                [
+                    deploy_unit_name(&parked.deployment_id),
+                    deploy_roost_unit_name(&parked.deployment_id),
+                ]
+            })
+            .collect();
+        let kept = keep_binary.then(|| kept_binary_path(self.deployment_id));
+        let kept_store = kept_store_path(self.deployment_id);
+        let (answer, unreadable) = match target.exec_output_to_completion(&build_park_command(
+            &units,
+            kept.as_deref(),
+            staging,
+            &kept_store,
+        )) {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let answer = read_park_command(&stdout);
+                let reason = if output.status.code() == Some(255) {
+                    format!(
+                        "ssh to {}@{} failed: {}",
+                        target.user,
+                        target.host,
+                        super::destroy::last_ssh_error(&String::from_utf8_lossy(&output.stderr))
+                    )
+                } else {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let printed: Vec<&str> = stdout
+                        .lines()
+                        .chain(without_ssh_noise(&stderr))
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    clip(&format!(
+                        "the host's answer was cut short; it printed: {}",
+                        if printed.is_empty() {
+                            "nothing".to_string()
+                        } else {
+                            printed.join(" | ")
+                        }
+                    ))
+                };
+                (answer, reason)
+            }
+            Err(error) => (ParkAnswer::default(), one_line(&error.message)),
+        };
+        let cut_short = !answer.complete && answer.failed.is_none();
+        for parked in &mut self.parked {
+            let id = &parked.deployment_id;
+            parked.capsule_stopped =
+                answer.stopped.contains(&deploy_unit_name(id)) || (cut_short && parked.running);
+            parked.roost_stopped = answer.stopped.contains(&deploy_roost_unit_name(id));
+        }
+        if answer.kept || cut_short {
+            self.kept_binary = kept;
+        }
+        if answer.store_kept || cut_short {
+            self.kept_store = Some(kept_store);
+        }
+        if answer.complete && answer.failed.is_none() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = self
+            .parked
+            .iter()
+            .map(|parked| parked.deployment_id.as_str())
+            .collect();
+        let reason = match answer.failed {
+            Some((what, reason)) => format!("{what}: {reason}"),
+            None => unreadable,
+        };
+        Err(CliError::new(
+            E_DEPLOY_013,
+            format!(
+                "could not stop {} on {} to replace it, so nothing of this deploy was placed \
+                 there: {reason}",
+                ids.join(" and "),
+                target.host
+            ),
+        ))
+    }
+
+    /// Notes that the place command, which may replace [`REMOTE_MUR`] and store files, is about
+    /// to be sent.
+    fn placing(&mut self) {
+        self.placed = true;
+    }
+
+    /// For a failed deploy, once its own cleanup ran: one line per deployment it was to replace.
+    /// Not yet parked, each is named as untouched. Parked, the kept binary and store files are put
+    /// back (or, when nothing was placed, their copies removed), then each deployment's
+    /// `mur-roost` and capsule unit that the park stopped are started again, as is the capsule unit
+    /// of one that ran and was not stopped, and, unless `quiet`, the capsule's settle check and
+    /// door probe on its port must pass. Runs once.
+    fn restore(&mut self, quiet: bool) -> Vec<String> {
+        let Target {
+            host,
+            user,
+            elevation,
+            ..
+        } = *self.target;
+        match self.stage {
+            ReplaceStage::Settled => return Vec::new(),
+            ReplaceStage::Untouched => {
+                return self
+                    .parked
+                    .iter()
+                    .map(|parked| {
+                        let id = &parked.deployment_id;
+                        if parked.running {
+                            format!("{id} on {host} was not touched and is still running")
+                        } else {
+                            format!("{id} on {host} was not touched")
+                        }
+                    })
+                    .collect()
+            }
+            ReplaceStage::Parked => self.stage = ReplaceStage::Settled,
+        }
+        let sudo = elevation.person_prefix();
+        let mut lines = Vec::new();
+        if let Some(kept) = self.kept_binary.take() {
+            let command = if self.placed {
+                build_restore_binary_command(&kept, self.deployment_id)
+            } else {
+                format!("rm -f {kept}")
+            };
+            if let Err(error) = self.target.exec_to_completion(&command) {
+                let reason = one_line(&error.message);
+                lines.push(if self.placed {
+                    format!(
+                        "could not put back the {REMOTE_MUR} the replaced deployment ran, kept \
+                         at {kept} on {host}: {reason}\n    put it back with: ssh {user}@{host} \
+                         {sudo}mv -f {kept} {REMOTE_MUR}"
+                    )
+                } else {
+                    format!(
+                        "left a copy of {REMOTE_MUR} at {kept} on {host}: {reason}\n    remove it \
+                         with: ssh {user}@{host} {sudo}rm -f {kept}"
+                    )
+                });
+            }
+        }
+        if let Some(kept) = self.kept_store.take() {
+            let command = if self.placed {
+                build_restore_store_command(&kept)
+            } else {
+                format!("rm -rf {kept}")
+            };
+            if let Err(error) = self.target.exec_to_completion(&command) {
+                let reason = one_line(&error.message);
+                let store = remote_store().root().display().to_string();
+                lines.push(if self.placed {
+                    format!(
+                        "could not put back the files of {store} the replaced deployment ran, \
+                         kept at {kept} on {host}: {reason}\n    put them back with: ssh \
+                         {user}@{host} {sudo}cp -R {kept}/. {store}/"
+                    )
+                } else {
+                    format!(
+                        "left a copy of files of {store} at {kept} on {host}: {reason}\n    \
+                         remove it with: ssh {user}@{host} {sudo}rm -rf {kept}"
+                    )
+                });
+            }
+        }
+        for parked in &self.parked {
+            lines.push(self.start_again(parked, quiet));
+        }
+        lines
+    }
+
+    /// Starts `parked` again as [`Self::restore`] does and says how that went.
+    fn start_again(&self, parked: &Parked, quiet: bool) -> String {
+        let target = self.target;
+        let Target {
+            host,
+            user,
+            elevation,
+            ..
+        } = *target;
+        let id = &parked.deployment_id;
+        let (start_roost, start_capsule) = units_to_start(parked);
+        if !start_roost && !start_capsule {
+            return format!("left {id} on {host} as it was: it was not running before this deploy");
+        }
+        let unit = deploy_unit_name(id);
+        let roost = deploy_roost_unit_name(id);
+        let start = |unit: &str| {
+            target
+                .exec_to_completion(&format!("systemctl start {unit}"))
+                .map(drop)
+                .map_err(|error| one_line(&error.message))
+        };
+        let mut started = Ok(());
+        if start_roost {
+            started = start(&roost);
+        }
+        if started.is_ok() && start_capsule {
+            started = start(&unit);
+        }
+        if quiet {
+            return String::new();
+        }
+        let up = started.and_then(|()| {
+            if !start_capsule {
+                return Ok(());
+            }
+            let settled = target
+                .exec_output(&build_settle_check(&unit))
+                .map(|output| read_settle_check(&String::from_utf8_lossy(&output.stdout)))
+                .unwrap_or(false);
+            if !settled {
+                return Err(format!(
+                    "{unit} did not stay active for {} s",
+                    SETTLE.as_secs()
+                ));
+            }
+            let Some(port) = parked.port else {
+                return Ok(());
+            };
+            let deadline = Instant::now() + RESTORE_DOOR_TIMEOUT;
+            loop {
+                let answered = target
+                    .exec_output(&build_door_probe(&port.to_string()))
+                    .map(|output| read_door_probe(&String::from_utf8_lossy(&output.stdout)))
+                    .unwrap_or(false);
+                if answered {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "its door on port {port} did not answer within {} s",
+                        RESTORE_DOOR_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        match up {
+            Ok(()) => {
+                let mut line = if parked.capsule_stopped || parked.roost_stopped {
+                    format!("{id} is running again on {host}")
+                } else {
+                    format!("{id} was not stopped and is still running on {host}")
+                };
+                if let Some(port) = parked.port {
+                    line.push_str(&format!(", port {port}"));
+                }
+                if let Some(url) = &parked.url {
+                    line.push_str(&format!(", at {url}"));
+                }
+                line
+            }
+            Err(reason) => {
+                let sudo = elevation.person_prefix();
+                let mut command = format!("ssh {user}@{host} {sudo}systemctl start {unit}");
+                if start_roost {
+                    command =
+                        format!("ssh {user}@{host} {sudo}systemctl start {roost}, then {command}");
+                }
+                format!(
+                    "could not start {id} on {host} again: {reason}\n    start it with: {command}"
+                )
+            }
+        }
+    }
+
+    /// Once the new deployment `new_id` is recorded at `url`, serving on `port`: tears down every
+    /// deployment it replaced ([`replace_deployments`], `print` getting its lines), then removes
+    /// the kept binary and store copies. A teardown that cannot finish is its `E-DEPLOY-013`,
+    /// which then also says the new deployment runs; copies that cannot be removed are a line on
+    /// stderr.
+    fn tear_down(
+        &mut self,
+        new_id: &str,
+        url: &str,
+        port: u16,
+        mut print: impl FnMut(&str),
+    ) -> Result<(), CliError> {
+        self.stage = ReplaceStage::Settled;
+        let target = self.target;
+        let login = Login {
+            host: target.host,
+            user: target.user,
+            key: target.key,
+            elevation: target.elevation,
+        };
+        let torn_down = replace_deployments(&login, &self.replaced, port, &mut print);
+        let kept: Vec<String> = self
+            .kept_binary
+            .take()
+            .into_iter()
+            .chain(self.kept_store.take())
+            .collect();
+        if !kept.is_empty() {
+            let kept = kept.join(" ");
+            if let Err(error) = target.exec_to_completion(&format!("rm -rf {kept}")) {
+                capsule_runtime::report_eprintln!(
+                    "left the copies kept for the replaced deployment, {kept}, on {host}: \
+                     {reason}\n    remove them with: ssh {user}@{host} {sudo}rm -rf {kept}",
+                    host = target.host,
+                    user = target.user,
+                    sudo = target.elevation.person_prefix(),
+                    reason = one_line(&error.message)
+                );
+            }
+        }
+        torn_down.map_err(|mut error| {
+            let ids: Vec<&str> = self
+                .parked
+                .iter()
+                .map(|parked| parked.deployment_id.as_str())
+                .collect();
+            error.message.push_str(&format!(
+                "\n  the new deployment {new_id} is running at {url} and recorded"
+            ));
+            if !ids.is_empty() {
+                error.message.push_str(&format!(
+                    "; {} {} stopped, and what is listed above is left of {}",
+                    ids.join(" and "),
+                    if ids.len() == 1 { "is" } else { "are" },
+                    if ids.len() == 1 { "it" } else { "them" },
+                ));
+            }
+            error
+        })
+    }
+}
+
+impl Drop for Replacement<'_> {
+    fn drop(&mut self) {
+        if self.stage == ReplaceStage::Parked {
+            let _ = self.restore(true);
+        }
+    }
+}
+
 /// Fails the step when [`catch_launcher_signals`](capsule_runtime::formation_launch) caught a
 /// signal; the deploy's error handling turns it into `E-DEPLOY-014`.
 fn stop_if_interrupted() -> Result<(), CliError> {
@@ -3466,12 +4144,14 @@ fn stop_if_interrupted() -> Result<(), CliError> {
 }
 
 /// The error of a deploy that failed with `error` after it began writing to the host: the
-/// cleanup has run, so its outcome closes the message. A caught signal makes it `E-DEPLOY-014`,
-/// whatever step failed.
+/// cleanup has run, then the deployments a `--replace` deploy parked were put back, so the
+/// outcome of both closes the message, one line per deployment it was to replace last. A caught
+/// signal makes it `E-DEPLOY-014`, whatever step failed.
 fn failed_deploy_error(
     error: CliError,
     cleanup: &mut HostCleanup<'_>,
     staging: &mut RemoteStagingGuard<'_>,
+    replacement: &mut Replacement<'_>,
 ) -> CliError {
     let host = cleanup.target.host;
     let mut error = match caught_signal() {
@@ -3487,6 +4167,7 @@ fn failed_deploy_error(
     let mut lines = cleanup.clean_up();
     lines.extend(staging.clean_up());
     lines.push("no deployment was recorded".to_string());
+    lines.extend(replacement.restore(false));
     for line in lines {
         error.message.push_str("\n  ");
         error.message.push_str(&line);
@@ -4007,8 +4688,13 @@ pub(crate) fn run_deploy(
         None
     };
 
+    // ── 2.3. The model limits `mur run` checks at staging ────────────────────
+    // Made here on the staged drivers' own `murmur.yaml`, so a capsule the host's `mur run` would
+    // refuse is refused before anything is sent to the host.
+    check_model_limits(&runtime_manifest, &staged, host)?;
+
     // ── 3. The host's SSH key, then wait for SSH ──────────────────────────────
-    // Keep this check ahead of every command sent to the host, `--replace`'s teardown included: a
+    // Keep this check ahead of every command sent to the host, `--replace`'s own steps included: a
     // key other than the one pinned for the host, or held by this machine's records on --host, is
     // refused (`E-DEPLOY-016`) with nothing sent. A first contact pins the key in
     // ~/.murmur/known_hosts, which every later `ssh` and `scp` checks strictly.
@@ -4087,11 +4773,11 @@ pub(crate) fn run_deploy(
         ));
     }
 
-    // ── 3.205. The host holds no deployment, or --replace takes it down ───────
+    // ── 3.205. The host holds no deployment, or --replace takes it over ───────
     // Read-only, and before 3.25, the first command that changes a file on the host: a refused
-    // deploy changes nothing there. An answer that cannot be read stops the deploy. The teardown
-    // comes after every local step that can fail, so a deploy that would fail anyway leaves the
-    // old deployment running, and before the first upload, so a failed teardown uploads nothing.
+    // deploy changes nothing there. An answer that cannot be read stops the deploy. With
+    // --replace, the deployments to take over are only noted here: they keep running through the
+    // uploads, are parked just before step 7 and torn down once this deployment is recorded.
     let probe = target.exec_output(&build_host_deployments_probe())?;
     let probe_stdout = String::from_utf8_lossy(&probe.stdout);
     let Some(on_target) =
@@ -4112,7 +4798,7 @@ pub(crate) fn run_deploy(
             host_holds_message(host, &on_target, &load_deployments()?),
         ));
     }
-    if replace {
+    let replaced = if replace {
         let replaced = deployments_to_replace(&on_host, &on_target, &load_deployments()?);
         // A deployment the host reported, recorded here under another --host with another key:
         // the name may reach a host other than the one that record trusts.
@@ -4137,26 +4823,17 @@ pub(crate) fn run_deploy(
                 ));
             }
         }
-        let login = Login {
-            host,
-            user: ssh_user,
-            key: key_ref,
-            elevation,
-        };
-        multi.suspend(|| {
-            replace_deployments(&login, &replaced, |line| {
-                if json {
-                    capsule_runtime::report_eprintln!("{line}");
-                } else {
-                    capsule_runtime::report_println!("{line}");
-                }
-            })
-        })?;
-    }
+        replaced
+    } else {
+        Vec::new()
+    };
+    refuse_unmanaged(&replaced)?;
+    // Declared before `cleanup`, so a panic drops that first and then puts these back.
+    let mut replacement = Replacement::new(&target, &deployment_id, replaced, &on_target);
 
     // ── 3.21. Is the target's mur already this binary? ────────────────────────
-    // Read-only, and after every refusal and the --replace teardown. Any doubt (a failed `ssh`, a
-    // non-zero exit, an answer that is not a digest, another digest) uploads it as usual.
+    // Read-only, and after every refusal. Any doubt (a failed `ssh`, a non-zero exit, an answer
+    // that is not a digest, another digest) uploads it as usual.
     let binary_unchanged = target
         .exec_output(&build_binary_probe())
         .ok()
@@ -4444,10 +5121,17 @@ pub(crate) fn run_deploy(
             stop_if_interrupted()?;
         }
 
+        // ── 6.5. Park the deployments --replace takes over ───────────────────────
+        // Their units stop only now, once every upload is done, and the binary they run is kept
+        // aside when step 7 replaces it. From here on, a failure starts them again.
+        replacement.park(!binary_unchanged, &remote_staging)?;
+        stop_if_interrupted()?;
+
         // ── 7. Place the uploads as root, then remove the staging directory ───────
         // Armed before the place command, which can fail half way with the `.env` already placed:
         // from here on, any failure tears down what this deploy put on the host.
         cleanup.armed = true;
+        replacement.placing();
         target.exec_to_completion(&build_place_command(
             &remote_staging,
             &remote_deploy_dir,
@@ -4887,17 +5571,23 @@ pub(crate) fn run_deploy(
         {
             Ok(stdout) => {
                 let exposure = read_exposure_script(&stdout);
-                // A forwarding rule exists only once the iptables step went through.
-                if exposure.iter().any(|(step, result)| {
-                    *step == ExposureStep::Iptables && *result == StepResult::Ok
-                }) {
+                // A forwarding rule exists only once the iptables step went through. A parked
+                // deployment's port keeps its rules: they are that deployment's.
+                if !replacement.holds_port(port)
+                    && exposure.iter().any(|(step, result)| {
+                        *step == ExposureStep::Iptables && *result == StepResult::Ok
+                    })
+                {
                     cleanup.port = Some(port);
                 }
                 exposure
             }
             Err(error) => {
-                // The script may have stopped anywhere: tear the port's rules down too.
-                cleanup.port = Some(port);
+                // The script may have stopped anywhere: tear the port's rules down too, unless
+                // they are a parked deployment's.
+                if !replacement.holds_port(port) {
+                    cleanup.port = Some(port);
+                }
                 abandon_step(
                     &start_pb,
                     &done_style,
@@ -5102,8 +5792,10 @@ pub(crate) fn run_deploy(
             host_key_fingerprint: Some(host_key.fingerprint.clone()),
         };
         append_deployment(record)?;
-        // Recorded: the capsule stays up now, whatever happens to this process.
+        // Recorded: the capsule stays up now, whatever happens to this process, and the parked
+        // deployments are not put back.
         cleanup.armed = false;
+        replacement.stage = ReplaceStage::Settled;
         Ok(Up {
             port,
             public_url,
@@ -5116,8 +5808,30 @@ pub(crate) fn run_deploy(
         token_hints,
     } = match placed {
         Ok(up) => up,
-        Err(error) => return Err(failed_deploy_error(error, &mut cleanup, &mut staging_guard)),
+        Err(error) => {
+            return Err(failed_deploy_error(
+                error,
+                &mut cleanup,
+                &mut staging_guard,
+                &mut replacement,
+            ))
+        }
     };
+
+    // ── 10.1. Tear down what --replace took over ──────────────────────────────
+    // As `mur destroy` does, keeping what the deployments share and the rules of the port this
+    // deployment now uses. Its lines come before the deploy's own output.
+    if replace {
+        multi.suspend(|| {
+            replacement.tear_down(&deployment_id, &public_url, port, |line| {
+                if json {
+                    capsule_runtime::report_eprintln!("{line}");
+                } else {
+                    capsule_runtime::report_println!("{line}");
+                }
+            })
+        })?;
+    }
 
     // ── 11. Where the capsule is ──────────────────────────────────────────────
     // Every bar is finished; dropping the progress clears its line before stdout is written.
@@ -7777,5 +8491,32 @@ mod tests {
             !script.contains(capsule_runtime::READINESS_TOKENS_FLAG),
             "{script}"
         );
+    }
+
+    /// A failed `--replace` starts again what the park stopped, and the capsule of a deployment
+    /// that ran but was never stopped (its park failed first), so only a deployment that was not
+    /// running is left as it was.
+    #[test]
+    fn a_failed_replace_starts_what_ran_before_it() {
+        let parked = |running, capsule_stopped, roost_stopped| Parked {
+            deployment_id: "dep_0193ab00000000000000000000c0ffee".to_string(),
+            port: Some(9000),
+            url: None,
+            running,
+            capsule_stopped,
+            roost_stopped,
+        };
+        for (running, capsule_stopped, roost_stopped, expected) in [
+            (true, true, true, (true, true)),
+            (true, true, false, (false, true)),
+            (true, false, false, (false, true)),
+            (false, false, false, (false, false)),
+        ] {
+            assert_eq!(
+                units_to_start(&parked(running, capsule_stopped, roost_stopped)),
+                expected,
+                "running {running}, capsule stopped {capsule_stopped}, roost stopped {roost_stopped}"
+            );
+        }
     }
 }

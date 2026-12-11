@@ -11,7 +11,8 @@
 //!    [`copy_records`] unpacks into `~/.murmur/records/deployments/<deployment id>/` here, so
 //!    `mur trace show` and `mur trace verify --public-key` work once the host is gone. Skipped
 //!    with `--discard-records`, and when the stop failed.
-//! 3. [`build_remove_script`] removes the port forwarding, the `ufw` rule the deployment added, its
+//! 3. [`build_remove_script`] removes the port forwarding and the `ufw` rule the deployment added
+//!    (both left to the deployment a `--replace` deploy put on the same port), its
 //!    directory, its state directory (which holds its door key) and its [`HOST_LEDGER`] entry, the
 //!    running-session records its sessions left, its records group, and, when no other deployment
 //!    is on the host, what the ledger says deploy created there: `/usr/local/bin/mur`,
@@ -33,7 +34,8 @@ use crate::error::{CliError, E_IO_003};
 use super::deploy::{
     deploy_roost_unit_name, deploy_unit_name, dnat_rule, one_line, remote_deploy_dir,
     remote_state_dir, shell_quote, ssh_exec_output, ssh_stream_command, unit_file_path,
-    without_ssh_noise, Elevation, HostDeployment, HOST_LEDGER, REMOTE_MUR, STDERR_LINE_CHARS,
+    without_ssh_noise, Elevation, HostDeployment, HOST_LEDGER, HOST_MARKER_FILE, REMOTE_MUR,
+    STDERR_LINE_CHARS,
 };
 use super::deploy_state::{
     deploy_keys_dir, deploy_staging_dir, find_deployment, load_deployments, record_port,
@@ -144,7 +146,8 @@ pub(crate) enum Outcome {
     /// did not add, no ledger, records not copied by choice, a step not sent. Never printed.
     Untouched,
     /// What the deployments share was kept: the other deployments' paths on the host, as the
-    /// script printed them.
+    /// script printed them. For the forward and ufw steps: the port's rules were left to the
+    /// deployment that uses the port now, its id.
     Kept(String),
     /// What the deployments share was removed: `mur`, `home`, `route_localnet:<value>` and
     /// `ledger`, those that applied, in that order.
@@ -234,7 +237,7 @@ impl Teardown {
 }
 
 /// `one`: prints its argument on one line, newlines turned to spaces.
-const ONE: &str = "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ";
+pub(crate) const ONE: &str = "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; ";
 
 /// Sets `$g` to the records group of the deployment directory `$d`, derived on the host, never
 /// sent as a literal: `/root/.murmur/records` followed by `$d` made absolute and canonical, as the
@@ -320,13 +323,20 @@ pub(crate) struct RemovePlan {
 /// `<key>=<status>` line per step, each on one line, in this order (only a [`GROUP`] that cannot
 /// be resolved exits 1, before any step):
 ///
-/// 1. `forward=`: while `iptables -C` finds the DNAT rule for `port`, `-D` it, at most
+/// Before either port step, the ledger is searched for another deployment's entry whose
+/// [`HOST_MARKER_FILE`] names `port`: a `--replace` deploy that took the port over. When there is
+/// one, its id is `<id>` below, and the port's rules are left for it.
+///
+/// 1. `forward=`: `kept <id>` when another deployment uses the port. Otherwise, while
+///    `iptables -C` finds the DNAT rule for `port`, `-D` it, at most
 ///    [`MAX_FORWARD_DELETES`] times → `removed <n>`, `absent`, or `failed <text>` (a `-D` failed,
 ///    the rule still checks present after the bound, or `-C` exited with anything but 0 or 1:
 ///    only 1 means the rule is missing, a lock or permission error exits 4). No `iptables` →
 ///    `absent`.
-/// 2. `ufw=`: no `ufw` on the `PATH`, or a ledger entry without `ufw-port` (this deploy added no
-///    rule) → `none`. Otherwise `ufw delete allow <port>/tcp` → `removed`, `absent` (ufw's `Could
+/// 2. `ufw=`: when another deployment uses the port, the entry's `ufw-port` moves to that
+///    deployment's entry (unless it holds one) → `kept <id>`, `none` for an entry without
+///    `ufw-port`, or `failed <text>`; nothing is sent to `ufw`. Otherwise: no `ufw` on the `PATH`,
+///    or a ledger entry without `ufw-port` (this deploy added no rule) → `none`. Otherwise `ufw delete allow <port>/tcp` → `removed`, `absent` (ufw's `Could
 ///    not delete non-existent rule`), or `failed <text>`; a deployment with no ledger entry reads
 ///    `ufw status` first and prints `removed-inactive` for a rule removed while ufw is not
 ///    active.
@@ -371,7 +381,12 @@ pub(crate) fn build_remove_script(
     if let Some(port) = port {
         let rule = dnat_rule(port);
         script.push_str(&format!(
-            "if command -v iptables >/dev/null 2>&1; then n=0; f=; \
+            "k=; for x in \"$L\"/dep_*; do \
+             [ -d \"$x\" ] && [ ! -L \"$x\" ] && [ \"$x\" != \"$e\" ] || continue; \
+             m=\"$x/{HOST_MARKER_FILE}\"; [ -f \"$m\" ] && [ ! -L \"$m\" ] \
+             && grep -qE '\"port\":{port}[,}}]' \"$m\" && {{ k=${{x##*/}}; break; }}; done; \
+             if [ -n \"$k\" ]; then echo \"forward=kept $k\"; \
+             elif command -v iptables >/dev/null 2>&1; then n=0; f=; \
              while :; do \
              if out=$(iptables -t nat -C PREROUTING {rule} 2>&1); then s=0; else s=$?; fi; \
              [ \"$s\" = 1 ] && break; \
@@ -384,7 +399,13 @@ pub(crate) fn build_remove_script(
              elif [ \"$n\" -gt 0 ]; then echo \"forward=removed $n\"; \
              else echo forward=absent; fi; \
              else echo forward=absent; fi; \
-             if ! command -v ufw >/dev/null 2>&1; then echo ufw=none; \
+             if [ -n \"$k\" ]; then \
+             if [ -f \"$e/ufw-port\" ] && [ ! -L \"$e/ufw-port\" ]; then \
+             if [ -e \"$L/$k/ufw-port\" ] \
+             || out=$(mv -f \"$e/ufw-port\" \"$L/$k/ufw-port\" 2>&1); then \
+             echo \"ufw=kept $k\"; else echo \"ufw=failed $(one \"$out\")\"; h=${{h:-ufw}}; fi; \
+             elif [ -d \"$e\" ]; then echo ufw=none; else echo \"ufw=kept $k\"; fi; \
+             elif ! command -v ufw >/dev/null 2>&1; then echo ufw=none; \
              elif [ -d \"$e\" ] && [ ! -f \"$e/ufw-port\" ]; then echo ufw=none; \
              else a='Status: active'; \
              [ -d \"$e\" ] || a=$(LC_ALL=C ufw status 2>/dev/null | head -n 1); \
@@ -537,6 +558,14 @@ fn read_status(step: TeardownStep, status: &str) -> Outcome {
         (Ufw | Files | Records, "removed") => Outcome::Changed(1),
         (Ufw, "removed-inactive") => Outcome::ChangedInactive,
         (Ufw | Shared, "none") => Outcome::Untouched,
+        (Forward | Ufw, status) if status.starts_with("kept ") => {
+            let id = status["kept ".len()..].trim();
+            if id.is_empty() {
+                unreadable(step, status)
+            } else {
+                Outcome::Kept(clip(id))
+            }
+        }
         (Service | Roost | Forward | Ufw | Files | Sessions | Records, "absent") => Outcome::Absent,
         (Forward | Sessions, status) => {
             count(status).map_or_else(|| unreadable(step, status), Outcome::Changed)
@@ -1038,6 +1067,12 @@ pub(crate) fn step_lines(
             if *n == 1 { "" } else { "s" }
         ),
         (S::Forward, Outcome::Absent) => format!("no port forwarding for port {port}"),
+        (S::Forward, Outcome::Kept(id)) => {
+            format!("kept the port forwarding for port {port}: {id} uses that port now")
+        }
+        (S::Ufw, Outcome::Kept(id)) => {
+            format!("kept the ufw rule allowing {port}/tcp: {id} uses that port now")
+        }
         (S::Ufw, Outcome::Changed(_)) => format!("removed the ufw rule allowing {port}/tcp"),
         (S::Ufw, Outcome::ChangedInactive) => format!(
             "removed the ufw rule allowing {port}/tcp (ufw is inactive; the rule had no effect)"
@@ -1336,17 +1371,36 @@ pub(crate) fn deployments_to_replace(
     replaced
 }
 
+/// Refuses, with [`provider_error`], a `--replace` deploy that would take over a deployment
+/// recorded here under a provider other than `manual`: no client exists to take it down. Called
+/// before the deploy changes anything on the host.
+pub(crate) fn refuse_unmanaged(replaced: &[Replaced]) -> Result<(), CliError> {
+    match replaced
+        .iter()
+        .filter_map(|deployment| deployment.record.as_ref())
+        .find(|record| record.provider != "manual")
+    {
+        Some(record) => Err(provider_error(record)),
+        None => Ok(()),
+    }
+}
+
 /// Tears down every deployment in `replaced` on the host `login` reaches (the login a `--replace`
-/// deploy has just checked, whatever host name or login a record holds) as [`run_destroy`] does,
-/// records copied first to `~/.murmur/records/deployments/<id>/`, but keeps what the deployments
-/// on the host share: the deploy that follows needs it. A deployment with no known port has its
-/// forward and ufw steps left out, and `print` is told no firewall rule was touched. Each one
-/// recorded here is forgotten once nothing of it is left. `print` receives the same lines `mur
-/// destroy` prints. The first deployment that cannot be taken down entirely, its records copy
-/// included, stops it with `E-DEPLOY-013`.
+/// deploy checked, whatever host name or login a record holds) as [`run_destroy`] does, records
+/// copied first to `~/.murmur/records/deployments/<id>/`, but keeps what the deployments on the
+/// host share: the deployment that replaced them runs on it. Called once that deployment is
+/// recorded, serving on `new_port`. A port it now uses keeps its rules ([`build_remove_script`]).
+/// A deployment with no known port has its forward and ufw steps left out, and `print` is told no
+/// firewall rule was touched. Each one recorded here is forgotten once nothing of it is left.
+/// `print` receives the same lines `mur destroy` prints. The first deployment that cannot be taken
+/// down entirely, its records copy included, stops it with `E-DEPLOY-013`, saying what is left and
+/// how to remove it (by hand, for one this machine has no record of, with its firewall rules
+/// unless its port is `new_port`); [`refuse_unmanaged`] has refused every record of another
+/// provider before.
 pub(crate) fn replace_deployments(
     login: &Login<'_>,
     replaced: &[Replaced],
+    new_port: u16,
     mut print: impl FnMut(&str),
 ) -> Result<(), CliError> {
     let plan = TeardownPlan {
@@ -1355,13 +1409,6 @@ pub(crate) fn replace_deployments(
     };
     for deployment in replaced {
         let id = deployment.deployment_id.as_str();
-        if let Some(record) = deployment
-            .record
-            .as_ref()
-            .filter(|r| r.provider != "manual")
-        {
-            return Err(provider_error(record));
-        }
         let teardown = tear_down_on(login, id, deployment.port, plan)?;
         let subject = Subject {
             id,
@@ -1381,13 +1428,13 @@ pub(crate) fn replace_deployments(
         if !teardown.failures().is_empty() {
             let copy_failed =
                 matches!(teardown.copy, Outcome::Failed(_)) && teardown.never_ran().is_none();
-            let mut error = match &deployment.record {
+            let error = match &deployment.record {
                 Some(_) => {
                     let mut error = teardown_failure_error(&subject, &teardown);
                     if copy_failed {
                         error.message.push_str(&format!(
-                            "\n  to replace it without keeping its records, run `mur destroy \
-                             {id} --discard-records`, then deploy again"
+                            "\n  to remove it without keeping its records, run `mur destroy \
+                             {id} --discard-records`"
                         ));
                     }
                     error
@@ -1416,25 +1463,17 @@ pub(crate) fn replace_deployments(
                         message.push_str(&line);
                     }
                     message.push_str(
-                        "\n  this machine holds no record of it: fix the cause and deploy again \
-                         with --replace",
+                        "\n  this machine holds no record of it, so `mur destroy` cannot name it; \
+                         remove what is left by hand:",
                     );
-                    if copy_failed {
-                        message.push_str(&format!(
-                            "\n  to replace it without keeping its records, remove them first \
-                             with: ssh {user}@{host} {sudo}rm -rf {group}",
-                            user = login.user,
-                            host = login.host,
-                            sudo = login.elevation.person_prefix(),
-                            group = remote_records_group(id),
-                        ));
+                    let rules_port = deployment.port.filter(|port| *port != new_port);
+                    for command in manual_teardown_commands(login, id, rules_port) {
+                        message.push_str("\n    ");
+                        message.push_str(&command);
                     }
                     CliError::new(E_DEPLOY_013, message)
                 }
             };
-            error
-                .message
-                .push_str("\n  the deploy stopped before uploading anything");
             return Err(error);
         }
         if deployment.record.is_some() {
@@ -1443,6 +1482,53 @@ pub(crate) fn replace_deployments(
         }
     }
     Ok(())
+}
+
+/// The commands a person runs to take down by hand the deployment `id` on the host `login`
+/// reaches: what [`tear_down_on`] does but the records copy, so its records go uncopied (copy them
+/// first with `scp` when they matter). With `port`, they first delete its DNAT rule and the `ufw`
+/// rule its ledger entry says it added; without, they leave every firewall rule (a port another
+/// deployment now uses, or one not known).
+fn manual_teardown_commands(login: &Login<'_>, id: &str, port: Option<u16>) -> Vec<String> {
+    let ssh = format!(
+        "ssh {}@{} {}",
+        login.user,
+        login.host,
+        login.elevation.person_prefix()
+    );
+    let unit = deploy_unit_name(id);
+    let roost = deploy_roost_unit_name(id);
+    let mut commands = vec![format!("{ssh}systemctl disable --now {unit} {roost}")];
+    if let Some(port) = port {
+        commands.push(format!(
+            "{ssh}iptables -t nat -D PREROUTING {}",
+            dnat_rule(port)
+        ));
+        // One double-quoted argument: `ssh` joins its arguments with spaces, so single quotes
+        // alone are gone before the host's shell reads the `||`, which then runs `ufw` whatever
+        // the test said, and without `sudo`.
+        commands.push(format!(
+            "ssh {}@{} \"{}sh -c 'test ! -f {HOST_LEDGER}/{id}/ufw-port || ufw delete allow \
+             {port}/tcp'\"",
+            login.user,
+            login.host,
+            login.elevation.person_prefix()
+        ));
+    }
+    commands.extend([
+        format!(
+            "{ssh}rm -f {} {}",
+            unit_file_path(&unit),
+            unit_file_path(&roost)
+        ),
+        format!(
+            "{ssh}rm -rf {} {} {} {HOST_LEDGER}/{id}",
+            remote_deploy_dir(id),
+            remote_state_dir(id),
+            remote_records_group(id)
+        ),
+    ]);
+    commands
 }
 
 #[cfg(test)]
@@ -1518,8 +1604,14 @@ mod tests {
                 "|| { echo \"cannot resolve $d with realpath\" >&2; exit 1; }; ",
                 "g=\"/root/.murmur/records$rd\"; ",
                 "one() { printf '%s' \"$1\" | tr '\\n' ' '; }; h=; ",
+                // another deployment's port
+                "k=; for x in \"$L\"/dep_*; do ",
+                "[ -d \"$x\" ] && [ ! -L \"$x\" ] && [ \"$x\" != \"$e\" ] || continue; ",
+                "m=\"$x/deployment.json\"; [ -f \"$m\" ] && [ ! -L \"$m\" ] ",
+                "&& grep -qE '\"port\":9000[,}]' \"$m\" && { k=${x##*/}; break; }; done; ",
                 // forward
-                "if command -v iptables >/dev/null 2>&1; then n=0; f=; ",
+                "if [ -n \"$k\" ]; then echo \"forward=kept $k\"; ",
+                "elif command -v iptables >/dev/null 2>&1; then n=0; f=; ",
                 "while :; do ",
                 "if out=$(iptables -t nat -C PREROUTING -p tcp --dport 9000 -j DNAT ",
                 "--to-destination 127.0.0.1:9000 2>&1); then s=0; else s=$?; fi; ",
@@ -1535,7 +1627,13 @@ mod tests {
                 "else echo forward=absent; fi; ",
                 "else echo forward=absent; fi; ",
                 // ufw
-                "if ! command -v ufw >/dev/null 2>&1; then echo ufw=none; ",
+                "if [ -n \"$k\" ]; then ",
+                "if [ -f \"$e/ufw-port\" ] && [ ! -L \"$e/ufw-port\" ]; then ",
+                "if [ -e \"$L/$k/ufw-port\" ] ",
+                "|| out=$(mv -f \"$e/ufw-port\" \"$L/$k/ufw-port\" 2>&1); then ",
+                "echo \"ufw=kept $k\"; else echo \"ufw=failed $(one \"$out\")\"; h=${h:-ufw}; fi; ",
+                "elif [ -d \"$e\" ]; then echo ufw=none; else echo \"ufw=kept $k\"; fi; ",
+                "elif ! command -v ufw >/dev/null 2>&1; then echo ufw=none; ",
                 "elif [ -d \"$e\" ] && [ ! -f \"$e/ufw-port\" ]; then echo ufw=none; ",
                 "else a='Status: active'; ",
                 "[ -d \"$e\" ] || a=$(LC_ALL=C ufw status 2>/dev/null | head -n 1); ",
