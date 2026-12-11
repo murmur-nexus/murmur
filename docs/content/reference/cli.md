@@ -3826,7 +3826,9 @@ sends nothing to the host.
 `mur deploy run`, `mur deploy run --replace` and `mur destroy` each open one SSH connection to the
 host and send every command and every upload through it. The host's key is checked on that
 connection before anything is sent, as [The host's SSH key](#deploy-host-key) describes; an
-`--accept-host-key` run first checks the key with one more connection that never logs in.
+`--accept-host-key` run first checks the key over a separate connection that never logs in, and
+when the host presents another key than the one named, over one more per key type (Ed25519, ECDSA,
+RSA).
 
 | | |
 |---|---|
