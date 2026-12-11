@@ -1,9 +1,10 @@
 """Fail the build when a page enables or disables a beta feature mur does not have.
 
 Every `mur beta enable <word>` and `mur beta disable <word>` in a page's source
-must name a row of KNOWN_BETA_FEATURES in crates/murmur-cli/src/beta.rs, the
-table `mur beta` itself checks names against. A renamed or misspelled feature in
-the docs is a command that fails for whoever copies it.
+must name a row of KNOWN_BETA_FEATURES or GRADUATED_BETA_FEATURES in
+crates/murmur-cli/src/beta.rs, the tables `mur beta` itself checks names against:
+a former beta feature's name is accepted there too. A renamed or misspelled
+feature in the docs is a command that fails for whoever copies it.
 
 Skipped, so a page may write them freely:
 
@@ -28,6 +29,9 @@ BETA_RS = "crates/murmur-cli/src/beta.rs"
 # The table's body: from `static KNOWN_BETA_FEATURES … = &[` to the `];` that ends it,
 # alone on its line. Field declarations of the BetaFeature struct above it are outside.
 TABLE = re.compile(r"static\s+KNOWN_BETA_FEATURES\b[^=]*=\s*&\[(.*?)^\];", re.DOTALL | re.MULTILINE)
+# The former beta features, which `mur beta enable` and `disable` still accept. The table may
+# be absent or empty.
+GRADUATED = re.compile(r"static\s+GRADUATED_BETA_FEATURES\b[^=]*=\s*&\[(.*?)\];", re.DOTALL)
 NAME = re.compile(r'\bname:\s*"([^"]+)"')
 
 # A `<` starts a placeholder; a name is letters, digits, `_` and `-`. Anything else after
@@ -54,6 +58,9 @@ def _load_names(root: Path) -> list[str]:
     names = NAME.findall(table.group(1))
     if not names:
         raise RuntimeError(f"beta_names hook: KNOWN_BETA_FEATURES in {BETA_RS} holds no beta feature names")
+    graduated = GRADUATED.search(source)
+    if graduated is not None:
+        names += NAME.findall(graduated.group(1))
     return names
 
 

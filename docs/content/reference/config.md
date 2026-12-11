@@ -376,14 +376,16 @@ editing `<cwd>/.murmur/config.yaml` by hand.
 beta:
   enabled:
     - mur-new
-    - mur-deploy
+    - mur-topology
 ```
 
 | Key | Type | Description |
 |---|---|---|
-| `enabled` | array of strings | Feature names opted into: `mur-new`, `mur-deploy`, `mur-topology`. An absent `beta:` section is equivalent to `enabled: []` |
+| `enabled` | array of strings | Feature names opted into: `mur-new`, `mur-topology`. An absent `beta:` section is equivalent to `enabled: []` |
 
-A name saved here has no effect in a `mur` that does not include the feature.
+A name saved here has no effect in a `mur` that does not include the feature. `mur-deploy`, if
+saved, loads without error and is ignored: [`mur deploy`](cli.md#mur-deploy-run) and
+[`mur destroy`](cli.md#mur-destroy) are in every build. `mur beta disable mur-deploy` removes it.
 [`mur beta`](cli.md#mur-beta) says which builds include them, and
 [`mur beta list`](cli.md#mur-beta-list) shows which ones yours does.
 

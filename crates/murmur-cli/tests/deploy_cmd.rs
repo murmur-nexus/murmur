@@ -1,7 +1,6 @@
 // Integration tests for mur deploy run/deploy ls/destroy.
 // Tests cover argument validation and state file I/O.
 // No real VMs are provisioned.
-#![cfg(feature = "beta-mur-deploy")]
 
 use std::fs;
 
@@ -11,8 +10,8 @@ use tempfile::tempdir;
 
 use crate::common::{
     deployments::{
-        deploy_keys_dir, deploy_staging_dir, enable_deploy_beta, read_deployments,
-        seed_deployment_dirs, write_deployments,
+        deploy_keys_dir, deploy_staging_dir, read_deployments, seed_deployment_dirs,
+        write_deployments,
     },
     github_release::MockGitHub,
 };
@@ -45,7 +44,6 @@ fn write_deployment(home: &std::path::Path, deployment_id: &str, ip: &str) {
 #[test]
 fn deploy_ls_empty_home_prints_no_deployments() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     let out = Command::cargo_bin("mur")
         .unwrap()
         .env("HOME", dir.path())
@@ -61,7 +59,6 @@ fn deploy_ls_empty_home_prints_no_deployments() {
 #[test]
 fn deploy_ls_lists_deployment_from_json() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     write_deployment(dir.path(), DEPLOYMENT_ID, "1.2.3.4");
 
     // `--no-check` probes nothing, so the listing never reaches 1.2.3.4.
@@ -86,7 +83,6 @@ fn deploy_ls_lists_deployment_from_json() {
 #[test]
 fn ps_lists_local_capsules_and_never_deployments() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     write_deployment(dir.path(), DEPLOYMENT_ID, "1.2.3.4");
 
     let out = Command::cargo_bin("mur")
@@ -114,7 +110,6 @@ fn ps_lists_local_capsules_and_never_deployments() {
 #[test]
 fn flat_deploy_form_is_rejected_by_the_parser() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
 
     let out = Command::cargo_bin("mur")
         .unwrap()
@@ -173,7 +168,6 @@ fn the_contained_launch_probe_separates_a_mur_that_knows_the_flag() {
 #[test]
 fn destroy_by_ambiguous_prefix_removes_nothing() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     write_deployments(
         dir.path(),
         &[(AMBIGUOUS_ID_A, "10.0.0.1"), (AMBIGUOUS_ID_B, "10.0.0.2")],
@@ -223,7 +217,6 @@ fn destroy_by_ambiguous_prefix_removes_nothing() {
 #[test]
 fn destroy_unknown_id_points_at_deploy_ls() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     write_deployment(dir.path(), DEPLOYMENT_ID, "1.2.3.4");
 
     let out = Command::cargo_bin("mur")
@@ -241,68 +234,53 @@ fn destroy_unknown_id_points_at_deploy_ls() {
     );
 }
 
-// ─── beta gating ──────────────────────────────────────────────────────────────
+// ─── every build ──────────────────────────────────────────────────────────────
 
-/// The runtime opt-in is checked before clap parses, on the whole `deploy` group and `destroy`, so
-/// every subcommand, its `--help` and `mur help <command>` get the same refusal naming the flag,
-/// a typo of the command keeps clap's own error, and `mur --help` advertises neither command.
+/// `deploy` and `destroy` are in every build with nothing enabled: from an empty `HOME` their
+/// help and `mur deploy ls` answer, `mur --help` lists both, and a typo keeps clap's own error.
 #[test]
-fn deploy_group_is_hidden_until_the_beta_is_enabled() {
+fn deploy_group_runs_from_an_empty_home() {
     let dir = tempdir().unwrap();
-
-    for args in [
-        vec!["deploy", "ls"],
-        vec!["deploy", "run", "--host", "1.2.3.4"],
-        vec!["destroy", "dep_01954a3b"],
-        vec!["deploy", "run", "--help"],
-        vec!["deploy", "--help"],
-        vec!["help", "deploy"],
-        vec!["destroy", "--help"],
-    ] {
-        let out = Command::cargo_bin("mur")
+    let mur = |args: &[&str]| {
+        Command::cargo_bin("mur")
             .unwrap()
             .env("HOME", dir.path())
-            .args(&args)
+            .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    };
 
+    for args in [
+        &["deploy", "--help"][..],
+        &["deploy", "run", "--help"],
+        &["help", "deploy"],
+        &["destroy", "--help"],
+        &["deploy", "ls"],
+    ] {
+        let out = mur(args);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{args:?} got: {stderr}");
-        assert!(
-            stderr.contains("mur beta enable mur-deploy"),
-            "{args:?} got: {stderr}"
-        );
-        assert!(
-            !stderr.contains("unrecognized subcommand"),
-            "{args:?} got: {stderr}"
-        );
-        assert!(
-            String::from_utf8_lossy(&out.stdout).is_empty(),
-            "{args:?} wrote to stdout"
-        );
+        assert_eq!(out.status.code(), Some(0), "{args:?} got: {stderr}");
+        assert!(!stderr.contains("beta"), "{args:?} got: {stderr}");
     }
+    let run_help = mur(&["deploy", "run", "--help"]);
+    assert!(
+        String::from_utf8_lossy(&run_help.stdout).contains("--host"),
+        "{run_help:?}"
+    );
 
-    let typo = Command::cargo_bin("mur")
-        .unwrap()
-        .env("HOME", dir.path())
-        .args(["deplyo", "ls"])
-        .output()
-        .unwrap();
+    let typo = mur(&["deplyo", "ls"]);
     let stderr = String::from_utf8_lossy(&typo.stderr);
     assert_eq!(typo.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
 
-    let help = Command::cargo_bin("mur")
-        .unwrap()
-        .env("HOME", dir.path())
-        .arg("--help")
-        .output()
-        .unwrap();
+    let help = mur(&["--help"]);
     let stdout = String::from_utf8_lossy(&help.stdout);
-    for hidden in ["deploy", "destroy"] {
+    for listed in ["deploy", "destroy"] {
         assert!(
-            !stdout.lines().any(|l| l.trim_start().starts_with(hidden)),
-            "--help lists {hidden}: {stdout}"
+            stdout
+                .lines()
+                .any(|l| l.split_whitespace().next() == Some(listed)),
+            "--help does not list {listed}: {stdout}"
         );
     }
 }
@@ -312,7 +290,6 @@ fn deploy_group_is_hidden_until_the_beta_is_enabled() {
 #[test]
 fn missing_manifest_fails_before_connecting() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
 
     let out = Command::cargo_bin("mur")
         .unwrap()
@@ -339,7 +316,6 @@ fn missing_manifest_fails_before_connecting() {
 #[test]
 fn missing_workdir_fails_before_connecting() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     let manifest = make_manifest(dir.path());
 
     let out = Command::cargo_bin("mur")
@@ -369,7 +345,6 @@ fn missing_workdir_fails_before_connecting() {
 #[test]
 fn missing_mur_binary_fails_before_connecting() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     let manifest = make_manifest(dir.path());
 
     let out = Command::cargo_bin("mur")
@@ -399,7 +374,6 @@ fn missing_mur_binary_fails_before_connecting() {
 #[test]
 fn invalid_env_var_format_fails_before_connecting() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     let manifest = make_manifest(dir.path());
 
     let out = Command::cargo_bin("mur")
@@ -433,14 +407,9 @@ fn missing_artifact_fails_before_ssh_attempt() {
     let dir = tempdir().unwrap();
 
     // Write config with no sources — chain is empty, staging fails immediately without network.
-    // Also enable mur-deploy so the binary accepts the deploy subcommand.
     let config_dir = dir.path().join(".murmur");
     fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.yaml"),
-        "registry:\n  sources: []\nbeta:\n  enabled:\n    - mur-deploy\n",
-    )
-    .unwrap();
+    fs::write(config_dir.join("config.yaml"), "registry:\n  sources: []\n").unwrap();
 
     // Manifest that declares an artifact which cannot be resolved (no sources, no local file)
     let manifest_p = dir.path().join("murmur.yaml");
@@ -500,11 +469,7 @@ fn lifecycle_warning_prints_before_staging_unless_the_capsule_serves_or_may_exit
         let dir = tempdir().unwrap();
         let config_dir = dir.path().join(".murmur");
         fs::create_dir_all(&config_dir).unwrap();
-        fs::write(
-            config_dir.join("config.yaml"),
-            "registry:\n  sources: []\nbeta:\n  enabled:\n    - mur-deploy\n",
-        )
-        .unwrap();
+        fs::write(config_dir.join("config.yaml"), "registry:\n  sources: []\n").unwrap();
         let manifest_p = dir.path().join("murmur.yaml");
         fs::write(
             &manifest_p,
@@ -551,7 +516,6 @@ fn lifecycle_warning_prints_before_staging_unless_the_capsule_serves_or_may_exit
 #[test]
 fn missing_local_artifact_fails_without_asking_a_source() {
     let dir = tempdir().unwrap();
-    enable_deploy_beta(dir.path());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let api_base = format!("http://{}", listener.local_addr().unwrap());
 
@@ -609,7 +573,7 @@ fn a_mur_binary_that_cannot_be_downloaded_names_the_fix_that_applies() {
         fs::create_dir_all(home.path().join(".murmur")).unwrap();
         fs::write(
             home.path().join(".murmur").join("config.yaml"),
-            "beta:\n  enabled:\n    - mur-deploy\nregistry:\n  sources: []\n",
+            "registry:\n  sources: []\n",
         )
         .unwrap();
         let manifest = home.path().join("murmur.yaml");
@@ -699,11 +663,7 @@ fn deploy_refuses_a_top_level_mur_version_with_a_hint_naming_deploy_mur_version(
     let dir = tempdir().unwrap();
     let config_dir = dir.path().join(".murmur");
     fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.yaml"),
-        "registry:\n  sources: []\nbeta:\n  enabled:\n    - mur-deploy\n",
-    )
-    .unwrap();
+    fs::write(config_dir.join("config.yaml"), "registry:\n  sources: []\n").unwrap();
     let manifest_p = dir.path().join("murmur.yaml");
     fs::write(
         &manifest_p,
@@ -748,14 +708,9 @@ fn missing_system_prompt_file_fails_before_ssh_attempt() {
     let dir = tempdir().unwrap();
 
     // Write config with no sources so artifact staging is a no-op (fast fail path).
-    // Also enable mur-deploy so the binary accepts the deploy subcommand.
     let config_dir = dir.path().join(".murmur");
     fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.yaml"),
-        "registry:\n  sources: []\nbeta:\n  enabled:\n    - mur-deploy\n",
-    )
-    .unwrap();
+    fs::write(config_dir.join("config.yaml"), "registry:\n  sources: []\n").unwrap();
 
     // Manifest that references instructions.md via system_prompt_file — do NOT create the file.
     let manifest_p = dir.path().join("murmur.yaml");

@@ -6171,8 +6171,12 @@ mur beta disable <feature>
 | Feature | Cargo feature | Commands it unlocks |
 |---|---|---|
 | `mur-new` | `beta-mur-new` | [`mur new "<task description>"`](#mur-new-task) |
-| `mur-deploy` | `beta-mur-deploy` | [`mur deploy`](#mur-deploy-run), [`mur destroy`](#mur-destroy) |
 | `mur-topology` | `beta-mur-topology` | [`mur topology`](#mur-topology) |
+
+[`mur deploy`](#mur-deploy-run) and [`mur destroy`](#mur-destroy) are in every build and need no
+beta feature. `mur beta enable mur-deploy` and `mur beta disable mur-deploy`, which older
+instructions name, exit `0`: the first writes nothing, and the second removes `mur-deploy` from
+`beta.enabled` when the file holds it.
 
 ### Running a beta command { #beta-refusals }
 
@@ -6185,9 +6189,9 @@ same answer as the command itself. `mur --help` lists a beta command only once i
 | Was built without the feature | `which this build of mur does not include` | Install a release after 0.14.0 with the [install script](../getting-started/install.md) or `cargo install murmur-cli`, or rebuild without `--no-default-features`; then enable it |
 
 ```bash
-mur deploy ls
-# error: `mur deploy` belongs to the beta feature mur-deploy, which is not enabled
-#   hint: run `mur beta enable mur-deploy` to enable it
+mur topology
+# error: `mur topology` belongs to the beta feature mur-topology, which is not enabled
+#   hint: run `mur beta enable mur-topology` to enable it
 ```
 
 ### `mur beta list`
@@ -6199,8 +6203,7 @@ feature enabled in either `~/.murmur/config.yaml` or `<cwd>/.murmur/config.yaml`
 ```text
 Beta features:
 
-  mur-new        built in   disabled   LLM-powered manifest generation from a task description
-  mur-deploy     built in   enabled    Deploy a capsule over SSH to a Linux VM you already run; mur creates and deletes no VMs (the A2A door answers any caller unless network.authentication is declared)
+  mur-new        built in   enabled    LLM-powered manifest generation from a task description
   mur-topology   built in   disabled   Capsule session graph viewer — requires a running Grafana Tempo OTel backend
 
 Use `mur beta enable <name>` or `mur beta disable <name>` to opt in or out.
@@ -6223,11 +6226,11 @@ name is saved, exit `0`, and the output says it has no effect in this build.
 A name that is not in the table of beta features is refused with exit `2`, and nothing is written:
 
 ```bash
-mur beta enable deploy
-# error: 'deploy' is not a beta feature of mur
+mur beta enable topology
+# error: 'topology' is not a beta feature of mur
 #
-#   tip: did you mean 'mur-deploy'?
-#   known beta features: mur-new, mur-deploy, mur-topology
+#   tip: did you mean 'mur-topology'?
+#   known beta features: mur-new, mur-topology
 ```
 
 ### `mur beta disable <feature>`

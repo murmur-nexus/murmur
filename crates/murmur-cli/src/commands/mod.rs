@@ -8,17 +8,12 @@ pub(crate) mod config_cmd;
 pub(crate) mod control;
 pub(crate) mod conversation;
 pub(crate) mod declared_needs;
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) mod deploy;
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) mod deploy_ls;
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) mod deploy_state;
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) mod destroy;
 pub(crate) mod doctor;
 pub(crate) mod eval;
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) mod host_key;
 pub(crate) mod index;
 pub(crate) mod install;
@@ -36,7 +31,6 @@ pub(crate) mod run;
 pub(crate) mod run_output;
 pub(crate) mod run_roster;
 pub(crate) mod search;
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) mod ssh_session;
 pub(crate) mod stop;
 pub(crate) mod token;

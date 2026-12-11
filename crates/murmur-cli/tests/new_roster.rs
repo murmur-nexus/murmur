@@ -1690,22 +1690,14 @@ fn a_build_without_beta_features_has_only_the_roster_form() {
 /// `mur beta list` lists all of them as not built, and a command a missing feature owns is
 /// refused naming that feature, not parsed as an unknown subcommand or argument. Every one of
 /// those messages names the route to a build that has the features: the install one-liner and
-/// rebuilding without `--no-default-features`.
-#[cfg(not(any(
-    feature = "beta-mur-new",
-    feature = "beta-mur-deploy",
-    feature = "beta-mur-topology"
-)))]
+/// rebuilding without `--no-default-features`. `mur deploy` and `mur destroy`, no longer beta,
+/// answer in this build too, and `mur beta list` has no row for their former feature.
+#[cfg(not(any(feature = "beta-mur-new", feature = "beta-mur-topology")))]
 #[test]
 fn a_build_without_beta_features_names_every_beta_feature_and_the_build_it_needs() {
     let refused = [
-        (
-            vec!["deploy", "run", "--host", "1.2.3.4"],
-            "beta-mur-deploy",
-        ),
-        (vec!["deploy", "--help"], "beta-mur-deploy"),
-        (vec!["help", "destroy"], "beta-mur-deploy"),
         (vec!["topology"], "beta-mur-topology"),
+        (vec!["help", "topology"], "beta-mur-topology"),
         (vec!["new", "summarise a doc"], "beta-mur-new"),
     ];
     let check_gates = |scratch: &Scratch| {
@@ -1727,25 +1719,42 @@ fn a_build_without_beta_features_names_every_beta_feature_and_the_build_it_needs
             "{}",
             typo.stderr
         );
+        for args in [
+            &["deploy", "--help"][..],
+            &["destroy", "--help"],
+            &["deploy", "ls"],
+        ] {
+            let out = scratch.run(args);
+            out.assert_code(0);
+            assert!(!out.stderr.contains("beta"), "{args:?}: {}", out.stderr);
+        }
     };
 
     let scratch = Scratch::new();
     check_gates(&scratch);
 
-    let enable = scratch.run(&["beta", "enable", "mur-deploy"]);
+    let enable = scratch.run(&["beta", "enable", "mur-topology"]);
     enable.assert_code(0);
     let said = format!("{}{}", enable.stdout, enable.stderr);
     assert!(!said.contains("enabled"), "{said}");
-    assert!(said.contains("beta-mur-deploy"), "{said}");
+    assert!(said.contains("beta-mur-topology"), "{said}");
     assert!(said.contains("install.murmur.rs"), "{said}");
     let config = std::fs::read_to_string(scratch.config_path()).unwrap();
-    assert!(config.contains("mur-deploy"), "{config}");
+    assert!(config.contains("mur-topology"), "{config}");
 
     let list = scratch.run(&["beta", "list"]);
     list.assert_code(0);
     assert!(!list.stdout.contains("enabled"), "{}", list.stdout);
     assert!(list.stdout.contains("install.murmur.rs"), "{}", list.stdout);
-    for name in ["mur-new", "mur-deploy", "mur-topology"] {
+    assert!(
+        !list
+            .stdout
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("mur-deploy")),
+        "{}",
+        list.stdout
+    );
+    for name in ["mur-new", "mur-topology"] {
         let line = list
             .stdout
             .lines()
@@ -1753,7 +1762,7 @@ fn a_build_without_beta_features_names_every_beta_feature_and_the_build_it_needs
             .unwrap_or_else(|| panic!("no line for {name}: {}", list.stdout));
         let words: Vec<&str> = line.split_whitespace().collect();
         assert_eq!(&words[1..3], ["not", "built"], "{line}");
-        if name == "mur-deploy" {
+        if name == "mur-topology" {
             assert_eq!(words[3], "saved", "{line}");
         } else {
             assert_eq!(&words[3..5], ["not", "saved"], "{line}");

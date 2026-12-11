@@ -5,7 +5,6 @@
 //! Every deploy here goes to a [`LoopbackTarget`]: the real `mur deploy run` and the real target
 //! `mur`, with `ssh` and `scp` shimmed onto a temp dir and the capsule's service run by this user's
 //! systemd user manager. The capsule is the [`Deployer`]'s agent capsule.
-#![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 

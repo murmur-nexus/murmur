@@ -52,7 +52,6 @@ pub(crate) fn deployments_path() -> Result<PathBuf, CliError> {
     Ok(murmur_home()?.join("deployments.json"))
 }
 
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn deploy_keys_dir(deployment_id: &str) -> Result<PathBuf, CliError> {
     Ok(murmur_home()?.join("deploy_keys").join(deployment_id))
 }
@@ -79,7 +78,6 @@ pub(crate) fn load_deployments() -> Result<Vec<DeploymentRecord>, CliError> {
 }
 
 /// Create `path` if missing and hold it at `0700`, as `E-IO-003` naming the path on failure.
-#[cfg(feature = "beta-mur-deploy")]
 fn hold_private_dir(path: &std::path::Path) -> Result<(), CliError> {
     capsule_runtime::murmur_home::hold_private_dir(path).map_err(|reason| {
         CliError::new(
@@ -90,7 +88,6 @@ fn hold_private_dir(path: &std::path::Path) -> Result<(), CliError> {
 }
 
 /// Writes `~/.murmur/deployments.json` at `0600` inside a `~/.murmur` held at `0700`.
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn save_deployments(records: &[DeploymentRecord]) -> Result<(), CliError> {
     let path = deployments_path()?;
     hold_private_dir(&murmur_home()?)?;
@@ -113,7 +110,6 @@ pub(crate) fn save_deployments(records: &[DeploymentRecord]) -> Result<(), CliEr
 /// Creates [`deploy_staging_dir`] for `deployment_id`, holding `~/.murmur`, `deploy_staging` and
 /// the deployment's own directory at `0700`, oldest first. The tree receives a copy of the
 /// manifest, the workdir and the `mur` binary.
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn create_deploy_staging_dir(deployment_id: &str) -> Result<PathBuf, CliError> {
     let staging = deploy_staging_dir(deployment_id)?;
     hold_private_dir(&murmur_home()?)?;
@@ -124,7 +120,6 @@ pub(crate) fn create_deploy_staging_dir(deployment_id: &str) -> Result<PathBuf, 
     Ok(staging)
 }
 
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn append_deployment(record: DeploymentRecord) -> Result<(), CliError> {
     let mut records = load_deployments()?;
     records.push(record);
@@ -134,7 +129,6 @@ pub(crate) fn append_deployment(record: DeploymentRecord) -> Result<(), CliError
 /// The record `id_or_prefix` names: the one whose id it is, else the only one whose id starts with
 /// it. `None` when no record matches; an `E-IO-003` listing the candidates when a prefix matches
 /// more than one. Changes nothing.
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn find_deployment(id_or_prefix: &str) -> Result<Option<DeploymentRecord>, CliError> {
     let records = load_deployments()?;
     if let Some(exact) = records.iter().find(|r| r.deployment_id == id_or_prefix) {
@@ -168,7 +162,6 @@ pub(crate) fn find_deployment(id_or_prefix: &str) -> Result<Option<DeploymentRec
 /// status. This is deploy's local, literal pre-check, made before anything is sent: a hostname and
 /// the address it resolves to are different hosts here. Which deployments a host holds, whatever
 /// name reaches it, the host itself answers (`deploy.rs`, `build_host_deployments_probe`).
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn deployments_on_host(host: &str) -> Result<Vec<DeploymentRecord>, CliError> {
     Ok(load_deployments()?
         .into_iter()
@@ -177,7 +170,6 @@ pub(crate) fn deployments_on_host(host: &str) -> Result<Vec<DeploymentRecord>, C
 }
 
 /// Removes the record whose id is exactly `deployment_id`, when there is one.
-#[cfg(feature = "beta-mur-deploy")]
 pub(crate) fn remove_deployment(deployment_id: &str) -> Result<(), CliError> {
     let mut records = load_deployments()?;
     records.retain(|r| r.deployment_id != deployment_id);
@@ -226,10 +218,8 @@ mod tests {
         assert!(json.contains("\"deployment_id\""), "got: {json}");
     }
 
-    #[cfg(feature = "beta-mur-deploy")]
     use crate::config::test_env::{mode_of, set_mode, EnvGuard};
 
-    #[cfg(feature = "beta-mur-deploy")]
     #[test]
     fn save_deployments_writes_an_owner_only_file_in_an_owner_only_home() {
         let home = tempfile::tempdir().unwrap();
@@ -248,7 +238,6 @@ mod tests {
         assert_eq!(load_deployments().unwrap().len(), 1);
     }
 
-    #[cfg(feature = "beta-mur-deploy")]
     #[test]
     fn deploy_staging_dir_is_created_owner_only() {
         let home = tempfile::tempdir().unwrap();

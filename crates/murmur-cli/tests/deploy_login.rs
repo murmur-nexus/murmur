@@ -6,7 +6,6 @@
 //! Every deploy here goes to a [`LoopbackTarget`], whose `ssh` shim gives each login its own
 //! `HOME`, whose `id` stand-in reports `root` as uid 0, and whose `sudo` is a stand-in chosen per
 //! target.
-#![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 

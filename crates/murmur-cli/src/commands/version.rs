@@ -20,7 +20,6 @@ pub(crate) const MACHINE_COMMANDS: &[(&str, u32)] = &[
     ("control show --json", 1),
     ("conversation ls --json", 1),
     ("conversation show --json", 1),
-    #[cfg(feature = "beta-mur-deploy")]
     ("deploy run --json", 1),
     ("doctor --json", 1),
     ("eval diff --run --json", 1),

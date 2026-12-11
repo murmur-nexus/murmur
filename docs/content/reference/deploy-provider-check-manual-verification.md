@@ -24,11 +24,11 @@ firewall or IP. So a check of the cloud providers is a check of two things:
 CLI, runs the real `mur deploy run` and `mur destroy`, deletes everything it created, and lists
 the account to show nothing from the run is left.
 
-## The rule for the beta description
+## What the deploy docs may say about a provider
 
-| Outcome of a provider's run | What `mur beta list` may say about that provider |
+| Outcome of a provider's run | What `mur deploy --help` and the deploy docs may say about that provider |
 |---|---|
-| `result=FAIL`, or not run | Nothing: the provider stays out of the `mur-deploy` description |
+| `result=FAIL`, or not run | Nothing: the provider is not named |
 | `result=PASS` | It may be named as a place deploy was tested on, never as provisioning |
 
 ## Prerequisites
@@ -43,8 +43,7 @@ the account to show nothing from the run is left.
     | DigitalOcean | `doctl` | `DIGITALOCEAN_ACCESS_TOKEN` (honoured only in doctl's `default` context) |
 
 - `ssh`, `ssh-keygen`, `curl` and `python3` on `PATH`.
-- A `mur` with `mur-deploy` compiled in (`--features beta-mur-deploy`) and enabled
-  (`mur beta enable mur-deploy`). A dev build cannot download its own release for the VM: pass
+- A `mur` that includes `mur deploy`: check with `mur deploy --help`. A dev build cannot download its own release for the VM: pass
   `--mur-binary` with a Linux x86_64 `mur`.
 - A project directory holding the manifest from Step 2 of
   [Deploy a capsule to a cloud VM](../how-to/deploy-capsule-cloud.md), with

@@ -79,11 +79,10 @@ default = ["beta-all"]
 beta = []
 # Per-feature Cargo gates are added here as features land:
 beta-mur-new = ["beta"]
-beta-mur-deploy = ["beta"]
 beta-mur-topology = ["beta"]
 # Every beta feature, enabled by `default` and named by CI and scripts/test.sh. `beta::tests`
 # fails when a `beta-*` feature is missing from it or `default` stops enabling it.
-beta-all = ["beta-mur-new", "beta-mur-deploy", "beta-mur-topology"]
+beta-all = ["beta-mur-new", "beta-mur-topology"]
 # beta-blueprint = ["beta"]
 # beta-dag-topology = ["beta"]
 # Mutually exclusive in effect, not in Cargo: `--all-features` turns both on, and

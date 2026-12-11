@@ -1,10 +1,5 @@
 # How to deploy a capsule to the cloud
 
-!!! warning "Beta feature"
-
-    `mur deploy` and `mur destroy` belong to the beta feature `mur-deploy`. Step 1 enables it.
-    Behavior and flags may change in future releases.
-
 `mur deploy run` logs in to a Linux VM you have already created, installs `mur` and your capsule
 on it, and starts the capsule as a service that keeps running after you log out. The capsule
 answers A2A requests on a port you choose (its *door*), and only from callers that present a token
@@ -38,35 +33,28 @@ The relevant manifest options are:
 ## Step 1 — get `mur deploy`
 
 Install `mur` from the [install script](../getting-started/install.md) or with
-`cargo install murmur-cli`. Every release after 0.14.0 includes `mur deploy`. Check that yours
-does:
+`cargo install murmur-cli`. Check that yours includes `mur deploy`:
 
 ```bash
-mur beta list
-```
-
-The `mur-deploy` row's second column reads `built in`. Anything else means your `mur` cannot
-deploy:
-
-| `mur beta list` shows | Your `mur` | Do this |
-|---|---|---|
-| `not built` in the `mur-deploy` row | Was built with `--no-default-features` | Rebuild without that flag |
-| `This build has no beta features.` | Is a release up to 0.14.0 | Install a newer release |
-
-See [`mur beta`](../reference/cli.md#mur-beta).
-
-Enable the feature:
-
-```bash
-mur beta enable mur-deploy
+mur deploy --help
 ```
 
 ```text
-Beta feature 'mur-deploy' enabled.
+Deploy capsules over SSH to Linux VMs you already run (mur creates and deletes no VMs), and list what is deployed
+
+Usage: mur deploy <COMMAND>
+
+Commands:
+  run   Upload a capsule to an existing VM and start it
+  ls    List every deployment and whether its capsule answers now
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
 ```
 
-The flag is saved in `~/.murmur/config.yaml` and unlocks `mur deploy run`, `mur deploy ls` and
-`mur destroy`.
+An older `mur` refuses `mur deploy`, as an unrecognized subcommand or as a command of a beta
+feature. Install the newest release with the [install script](../getting-started/install.md).
 
 ---
 
@@ -836,7 +824,7 @@ starts.
 
 | Feature | How it works |
 |---|---|
-| Getting it | A release after 0.14.0 includes `mur deploy`; `mur beta list` shows `mur-deploy` as `built in`; `mur beta enable mur-deploy` turns it on |
+| Getting it | Every `mur` includes `mur deploy` and `mur destroy`; `mur deploy --help` lists `run` and `ls` |
 | VM | Ubuntu 22.04 or 24.04 LTS on x86_64 with systemd, created by you; login `root` or a passwordless-`sudo` user such as AWS's `ubuntu` (`--ssh-user ubuntu`), with a key |
 | Cloud firewall | Open TCP 22 and the `--port` port before deploying; deploy handles `ufw` on the VM, and fails with `E-DEPLOY-015` when the port does not answer from your machine |
 | Private network | `--reach-check '<command>'` replaces the check from your machine; exit `0` means reachable |

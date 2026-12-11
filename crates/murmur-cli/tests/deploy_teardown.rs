@@ -9,7 +9,6 @@
 //! Every host here is a [`LoopbackTarget`], whose `iptables` and `ufw` stand-ins keep their rules
 //! in files and whose system manager is this user's systemd user manager. The one probe that
 //! leaves loopback is the unroutable `192.0.2.1`.
-#![cfg(feature = "beta-mur-deploy")]
 
 use crate::common;
 
@@ -29,8 +28,8 @@ use common::{
         Deployer, AUTHENTICATED, EXITS_BEFORE_STARTUP_LINE, SKILL, STAYS_UP, VERSION,
     },
     deployments::{
-        deploy_keys_dir, deploy_staging_dir, deployments_json_path, enable_deploy_beta,
-        read_deployments, record, seed_deployment_dirs, write_records,
+        deploy_keys_dir, deploy_staging_dir, deployments_json_path, read_deployments, record,
+        seed_deployment_dirs, write_records,
     },
     free_port,
     loopback_target::{
@@ -117,7 +116,6 @@ impl Door {
 #[test]
 fn deploy_ls_probes_every_door_at_once_and_no_check_probes_none() {
     let home = TempDir::new().unwrap();
-    enable_deploy_beta(home.path());
     let target = LoopbackTarget::new();
 
     let answering = Door::start(Some(
@@ -458,7 +456,6 @@ fn destroy_takes_a_manual_deployment_down_on_its_host_and_names_each_change() {
         return;
     }
     let home = TempDir::new().unwrap();
-    enable_deploy_beta(home.path());
     let target = LoopbackTarget::new();
     let seeded = seed_manual_deployment(
         &target,
@@ -660,7 +657,6 @@ fn destroy_that_cannot_change_something_keeps_the_record() {
         "host key changed",
     ] {
         let home = TempDir::new().unwrap();
-        enable_deploy_beta(home.path());
         let target = LoopbackTarget::new();
         let seeded = seed_manual_deployment(
             &target,
@@ -948,7 +944,6 @@ fn an_interrupted_destroy_ends_by_its_signal_and_closes_the_connection() {
     }
     for row in ["while the stop script runs", "while logging in"] {
         let home = TempDir::new().unwrap();
-        enable_deploy_beta(home.path());
         let target = LoopbackTarget::new();
         let seeded = seed_manual_deployment(
             &target,

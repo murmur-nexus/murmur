@@ -23,8 +23,8 @@
 #                     create and exits 2
 #   --manifest        the manifest to deploy (default ./murmur.yaml)
 #   --env-file        passed to `mur deploy run --env-file`
-#   --mur             the mur to run (default `mur` on PATH); it needs mur-deploy compiled in
-#                     (--features beta-mur-deploy) and enabled (mur beta enable mur-deploy)
+#   --mur             the mur to run (default `mur` on PATH); it needs `mur deploy`, which an
+#                     older mur may lack
 #   --mur-binary      passed to `mur deploy run --mur-binary` (a dev build cannot download its
 #                     own release)
 #   --ssh-user        default ubuntu for aws, root for hetzner and digitalocean
@@ -69,7 +69,7 @@
 #   0  result=PASS, or --help
 #   1  result=FAIL: a step failed, the run was interrupted, or a resource is left behind
 #   2  refused before any provider call: bad usage, a missing credential, region, tool,
-#      manifest or mur-deploy, or no --confirm
+#      manifest or `mur deploy`, or no --confirm
 
 set -euo pipefail
 
@@ -199,7 +199,7 @@ if [ -n "$DOOR_TOKEN_ENV" ]; then
 fi
 
 if ! "$MUR" deploy ls --no-check >/dev/null 2>&1 </dev/null; then
-    refuse "$MUR has no 'mur deploy': build it with --features beta-mur-deploy and run 'mur beta enable mur-deploy'"
+    refuse "$MUR has no 'mur deploy': install the newest mur release (curl -fsSL https://install.murmur.rs | sh)"
 fi
 
 if [ -z "$ALLOW_CIDR" ]; then
