@@ -1301,6 +1301,7 @@ Ahead of the checklist it prints these blocks. A block changes the exit code onl
 |---|---|
 | `AppArmor / user namespaces` | The running binary's resolved path and the profile confining it. AppArmor attaches profiles by executable path, so a `mur` run from a build output or any other unusual location is told that no profile attaches to it, and which paths the shipped profile does attach to. Then the `userns grant:` line, and a `network namespace:` line with the answer of the probe `mur run` uses for [`E-CAP-005`](diagnostics.md#e-cap-005): `created`, or `refused — <failed call> failed with <ERRNO>`. See [Where the user namespace comes from](containment.md#userns-grant) |
 | `Landlock` | The kernel's Landlock ABI and the ABI a capsule's ruleset is built at (the kernel's, capped at 3). Below ABI 2 it adds that moving or hard-linking a file between folders inside the workdir fails with `EXDEV` on this host; below ABI 3, that `truncate(2)` on a file outside the workdir is not refused. See [Which Landlock ABI the ruleset is built at](containment.md#landlock-abi) |
+| `mur on PATH` | Every `mur` on `PATH` with its version, and the running binary. Printed only when `PATH` holds more than one `mur`, or when [`W-RUN-023`](diagnostics.md#w-run-023) fires. See [mur on PATH](#doctor-mur-on-path) |
 | `Filesystem preopens` | One line per `runtime: tool`, `runtime: driver` and `runtime: hook` entry, naming the directory that artifact works out of — see [The filesystem default](../concepts/access-control.md#filesystem-default). An entry whose `capabilities.filesystem.scope` `mur run` would refuse prints `<unresolved>`, with an [`E-CAP-002`](diagnostics.md#e-cap-002) error on stderr naming it |
 | `Routes` | The `Routes` block `mur run --explain-scope` prints, on the tier the project's declared floor installs here: every route the capsule runs code on and what holds it — see [Routes and what holds each](containment.md#routes). A `scoped` or `sealed` floor with a route outside the class also prints [`W-SEC-034`](diagnostics.md#w-sec-034) to stderr |
 | `Process harness` | On a `transport: process` capsule only, after `Routes`: the driver, the harness binary and its `#!` interpreter, and each path, host and environment need with its status (`granted` / `missing` / `refused` for a path, `allowed` / `refused` for a host and environment variable) and the manifest entry that allows it. A need the manifest does not allow reads `refused` with its reason; `--explain-scope` still exits `0`. See [The process harness](containment.md#process-harness) |
@@ -1515,7 +1516,7 @@ lines: errors in print order, then warnings in print order. When `verdict` is `r
 | `project` | Finding the project and reading `murmur.yaml` |
 | `capabilities` | The manifest's `capabilities`: [`E-CAP-016`](diagnostics.md#e-cap-016), [`E-CAP-023`](diagnostics.md#e-cap-023), [`E-CAP-004`](diagnostics.md#e-cap-004), [`E-CAP-006`](diagnostics.md#e-cap-006) |
 | `containment` | The containment stance: [`E-RUN-059`](diagnostics.md#e-run-059) |
-| `host` | The host's network namespace: [`E-CAP-005`](diagnostics.md#e-cap-005) |
+| `host` | The host's network namespace: [`E-CAP-005`](diagnostics.md#e-cap-005). The [`mur on PATH`](#doctor-mur-on-path) block: [`W-RUN-023`](diagnostics.md#w-run-023) |
 | `roost` | The `mur-roost` daemon: [`E-RUN-019`](diagnostics.md#e-run-019) |
 | `environment` | `Environment requirements`: [`E-CAP-014`](diagnostics.md#e-cap-014), [`E-CAP-015`](diagnostics.md#e-cap-015), [`W-REG-002`](diagnostics.md#w-reg-002), and an unreadable `.env` as `E-IO-003` |
 | `roster` | [`Roster`](#doctor-roster): its `E-ROS-*` refusal and [`W-ROS-001`](diagnostics.md#w-ros-001) |
@@ -1691,6 +1692,74 @@ refused document have no `cgroup_host` key.
 ```bash
 mur doctor --json 2>/dev/null | jq -r '.cgroup_host.fix // "ready"'
 ```
+
+A doctor run that prints the [`mur on PATH`](#doctor-mur-on-path) block, in a project or a
+formation directory, adds a `mur_on_path` array last. Without the block, and in an early refused
+document, there is no `mur_on_path` key.
+
+```json
+  "mur_on_path": [
+    {
+      "path": "/home/dev/.local/bin/mur",
+      "version": "0.14.0",
+      "first_on_path": true,
+      "this_binary": false,
+      "on_path": true
+    },
+    {
+      "path": "/home/dev/.cargo/bin/mur",
+      "version": "0.15.0",
+      "first_on_path": false,
+      "this_binary": true,
+      "on_path": true
+    }
+  ]
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `mur_on_path[].path` | string | The path as found on `PATH`; for the running binary when `PATH` does not hold it, its resolved path |
+| `mur_on_path[].version` | string or `null` | The version its `--version` printed; `null` when it could not be read |
+| `mur_on_path[].first_on_path` | boolean | Whether this is the `mur` typing `mur` runs |
+| `mur_on_path[].this_binary` | boolean | Whether this is the binary running `mur doctor` |
+| `mur_on_path[].on_path` | boolean | Whether `PATH` holds it. Only the running binary can be `false` |
+
+### mur on PATH { #doctor-mur-on-path }
+
+`mur doctor` looks for an executable file named `mur` in every `PATH` directory, in `PATH` order.
+Two directories that resolve to one file list it once, at the first. It runs each file other than
+itself with `--version`, stdin and stderr closed, and reads the version from the last word of the
+first line printed. A `--version` that runs longer than 5 seconds is killed, with its process
+group, and its version is unknown.
+
+The block is printed after `Landlock`, and in a formation directory before `Roster`, when `PATH`
+holds two or more `mur` files, or when the warning below fires:
+
+```text
+mur on PATH
+  /home/dev/.local/bin/mur  0.14.0  (first on PATH: what `mur` runs)
+  /home/dev/.cargo/bin/mur  0.15.0  (this binary)
+```
+
+| Mark | Meaning |
+|---|---|
+| ``first on PATH: what `mur` runs`` | The first `mur` on `PATH` |
+| `this binary` | The binary running `mur doctor` |
+| `not on PATH` | The running binary, listed last when `PATH` does not hold it |
+
+An entry whose version could not be read shows `version unknown (<reason>)` in place of the
+version.
+
+| First `mur` on `PATH` | Result |
+|---|---|
+| Older, by semver precedence, than another `mur` listed | [`W-RUN-023`](diagnostics.md#w-run-023), naming the newest one listed |
+| Not the running binary, and its version could not be read | `W-RUN-023`, naming the running binary |
+| The same version as the newest, or newer | No warning |
+
+A different file of the same version, such as a `cargo install`ed `mur` beside a build output's,
+is listed and not warned about. With one `mur` on `PATH` that is the running binary, nothing is
+printed. Outside a project and a formation directory doctor stops before its checks and prints no
+block.
 
 ### Process harness { #doctor-process-harness }
 
@@ -2097,13 +2166,14 @@ store and then the global store, and checks each one against `murmur.lock`, as d
 `roster.yaml` there is no block.
 
 In a formation directory, one holding `roster.yaml` and no `murmur.yaml`, the `Roster` block is
-the whole check. It admits the roster exactly as `mur run --roster <dir>` does, from the
+the whole check of the directory. It admits the roster exactly as `mur run --roster <dir>` does, from the
 directory's own `.murmur/artifacts` store, then the global store, and against the directory's
 `murmur.lock`:
 
 1. One line, `No murmur.yaml in <dir>: checking its roster.yaml. Run mur doctor in a member's source directory to check that member's artifacts.`, then a blank line.
-2. The `Roster` block.
-3. The tally:
+2. The [`mur on PATH`](#doctor-mur-on-path) block, when it applies.
+3. The `Roster` block.
+4. The tally:
 
     | Roster | Tally | Exit code |
     |---|---|---:|

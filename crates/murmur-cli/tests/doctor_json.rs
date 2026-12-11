@@ -186,13 +186,31 @@ fn a_missing_artifact_and_a_warning_are_refused() {
 
 /// S2: nothing found is `ready`, exit `0`, no findings, and the text report still ends
 /// `All checks passed.` on stderr.
+/// A directory holding `mur`, a symlink to the binary under test.
+fn this_mur_in(dir: &Path) {
+    std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("mur"), dir.join("mur")).unwrap();
+}
+
+/// A directory holding `mur`, a script that prints `murmur-cli <version>` as an older release's
+/// `--version` does.
+fn older_mur_in(dir: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("mur");
+    fs::write(&script, format!("#!/bin/sh\necho 'murmur-cli {version}'\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn a_clean_project_is_ready() {
     let home = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_manifest(project.path(), "artifacts: []\n");
+    // One `mur` on `PATH`, the one running, whatever the host's own `PATH` holds.
+    let only = TempDir::new().unwrap();
+    this_mur_in(only.path());
+    let path = format!("{}:/usr/bin:/bin", only.path().display());
 
-    let output = doctor(home.path(), project.path(), true, &[]);
+    let output = doctor(home.path(), project.path(), true, &[("PATH", &path)]);
     let report = common::json_document(&output);
     assert_consistent(&output, &report);
     assert_eq!(output.status.code(), Some(0));
@@ -201,11 +219,86 @@ fn a_clean_project_is_ready() {
     assert_eq!(report["errors"], 0);
     assert_eq!(report["warnings"], 0);
     assert_eq!(report["findings"], serde_json::json!([]));
+    assert!(report.get("mur_on_path").is_none(), "{report:#}");
     assert!(
         stderr(&output).ends_with("All checks passed.\n"),
         "{}",
         stderr(&output)
     );
+}
+
+/// An older `mur` first on `PATH` is one counted `W-RUN-023` warning naming both, and listed in
+/// `mur_on_path`; with the running binary first, both are still listed and nothing is warned.
+#[test]
+fn an_older_mur_first_on_path_is_one_counted_warning() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    write_manifest(project.path(), "artifacts: []\n");
+    let old = TempDir::new().unwrap();
+    older_mur_in(old.path(), "0.1.0");
+    let new = TempDir::new().unwrap();
+    this_mur_in(new.path());
+    let (old_mur, new_mur) = (old.path().join("mur"), new.path().join("mur"));
+    let (old_mur, new_mur) = (old_mur.to_str().unwrap(), new_mur.to_str().unwrap());
+    let this_version = env!("CARGO_PKG_VERSION");
+
+    for older_first in [true, false] {
+        let (first, second) = if older_first {
+            (old.path(), new.path())
+        } else {
+            (new.path(), old.path())
+        };
+        let path = format!("{}:{}:/usr/bin:/bin", first.display(), second.display());
+        let output = doctor(home.path(), project.path(), true, &[("PATH", &path)]);
+        let report = common::json_document(&output);
+        assert_consistent(&output, &report);
+        assert_eq!(output.status.code(), Some(0), "{report:#}");
+
+        let old_entry = serde_json::json!({
+            "path": old_mur, "version": "0.1.0", "first_on_path": older_first,
+            "this_binary": false, "on_path": true,
+        });
+        let new_entry = serde_json::json!({
+            "path": new_mur, "version": this_version, "first_on_path": !older_first,
+            "this_binary": true, "on_path": true,
+        });
+        let entries = if older_first {
+            serde_json::json!([old_entry, new_entry])
+        } else {
+            serde_json::json!([new_entry, old_entry])
+        };
+        assert_eq!(report["mur_on_path"], entries, "older first: {older_first}");
+
+        if !older_first {
+            assert_eq!(report["warnings"], 0, "{report:#}");
+            assert_eq!(report["findings"], serde_json::json!([]), "{report:#}");
+            continue;
+        }
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{report:#}");
+        let finding = &findings[0];
+        assert_eq!(finding["severity"], "warning");
+        assert_eq!(finding["code"], "W-RUN-023");
+        assert_eq!(finding["block"], "host");
+        assert_eq!(finding["subject"], old_mur);
+        let message = finding["message"].as_str().unwrap();
+        for named in [old_mur, new_mur, "0.1.0", this_version] {
+            assert!(message.contains(named), "{named} not in {message}");
+        }
+        let fix = finding["fix"].as_str().unwrap();
+        assert!(fix.contains(old_mur), "{fix}");
+        assert!(fix.contains(new.path().to_str().unwrap()), "{fix}");
+
+        let text = doctor(home.path(), project.path(), false, &[("PATH", &path)]);
+        assert_eq!(text.status.code(), Some(0));
+        let (counts, fixes) = text_tally(&stdout(&text));
+        assert_eq!(counts[1..], [0, 1], "one warning: {}", stdout(&text));
+        assert!(
+            fixes.iter().any(|fix| fix.contains(old_mur)),
+            "{}",
+            stdout(&text)
+        );
+    }
 }
 
 /// This process's `RLIMIT_NOFILE` hard limit, `None` for unlimited.

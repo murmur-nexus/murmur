@@ -1755,6 +1755,7 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "rustls-webpki",
+ "semver",
  "serde",
  "serde_json",
  "serde_norway",

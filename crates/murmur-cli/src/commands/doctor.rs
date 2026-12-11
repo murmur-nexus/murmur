@@ -36,6 +36,7 @@ use murmur_artifact::{
 };
 
 use crate::commands::install::find_project_root;
+use crate::commands::mur_on_path::{assess_this_host, MurOnPath};
 use crate::commands::run::{artifact_presence, ArtifactPresence};
 use crate::commands::{
     read_optional_lockfile, resolve_installed_model_limits, runtime_manifest_error_to_cli,
@@ -151,6 +152,9 @@ struct Findings {
     /// The host setup the `Cgroup scope` block printed: `cgroup_host` in `mur doctor --json`.
     /// Set by every project doctor that reaches its tally, never by a formation's.
     cgroup_host: Option<LaunchHostReport>,
+    /// Every `mur` the `mur on PATH` block listed: `mur_on_path` in `mur doctor --json`. `None`
+    /// when the block was not printed.
+    mur_on_path: Option<Vec<MurOnPath>>,
 }
 
 impl Findings {
@@ -561,6 +565,36 @@ fn report_landlock_abi() {
     for line in landlock_doctor_lines(detect_landlock_abi()) {
         capsule_runtime::report_println!("  {line}");
     }
+}
+
+/// Prints the `mur on PATH` block when `PATH` holds more than one `mur`, or when the one typing
+/// `mur` runs is older than another doctor found or has a version it cannot read; the latter two
+/// also print and count `W-RUN-023`. With one `mur` on `PATH` that is this binary, prints and
+/// records nothing.
+fn report_mur_on_path(findings: &mut Findings) {
+    let Some(assessment) = assess_this_host() else {
+        return;
+    };
+    if !assessment.shows_block() {
+        return;
+    }
+    for line in assessment.block_lines() {
+        capsule_runtime::report_println!("{line}");
+    }
+    if let Some((subject, message, fix)) = assessment.warning_text() {
+        capsule_runtime::report_eprintln!(
+            "[mur doctor] warning[{}]: {message}",
+            murmur_artifact::W_RUN_023
+        );
+        findings.warning(
+            murmur_artifact::W_RUN_023,
+            DoctorBlock::Host,
+            Some(subject),
+            message,
+            fix,
+        );
+    }
+    findings.mur_on_path = Some(assessment.entries);
 }
 
 /// Prints the AppArmor/user-namespace block, and emits `W-SEC-013` when this host's user
@@ -1826,6 +1860,7 @@ fn check_formation(formation_dir: &Path) -> Result<(u32, Findings), CliError> {
         formation_dir.display()
     );
     capsule_runtime::report_println!();
+    report_mur_on_path(&mut findings);
     let lock = read_optional_lockfile(formation_dir)?;
     report_roster(
         formation_dir,
@@ -2461,6 +2496,10 @@ struct DoctorReport {
     /// reached its tally, absent for a formation and in an early refused document.
     #[serde(skip_serializing_if = "Option::is_none")]
     cgroup_host: Option<LaunchHostReport>,
+    /// Every `mur` the `mur on PATH` block listed; absent when the block was not printed, so a
+    /// host with one `mur` on `PATH` that is this binary gets the document unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mur_on_path: Option<Vec<MurOnPath>>,
 }
 
 /// One entry of [`DoctorReport::findings`]. Serialized keys keep the field order.
@@ -2515,6 +2554,7 @@ impl DoctorReport {
                 .collect(),
             programs: findings.programs.clone(),
             cgroup_host: findings.cgroup_host.clone(),
+            mur_on_path: findings.mur_on_path.clone(),
         }
     }
 
@@ -2537,6 +2577,7 @@ impl DoctorReport {
             }],
             programs: None,
             cgroup_host: None,
+            mur_on_path: None,
         }
     }
 
@@ -3026,6 +3067,10 @@ fn check_project(
     // between two folders of its own workdir, which breaks any tool that renames a file into place
     // with no hint of why.
     report_landlock_abi();
+
+    // Which `mur` typing `mur` runs, when that is not simply this one: an older release first on
+    // `PATH` answers every newer subcommand with `unrecognized subcommand`.
+    report_mur_on_path(&mut findings);
 
     // The modes of everything under `~/.murmur`, which holds provider credentials and deploy keys
     // whatever the project in front of doctor declares.

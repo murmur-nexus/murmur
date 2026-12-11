@@ -177,6 +177,17 @@ pub const W_RUN_021: &str = "W-RUN-021";
 /// names both folders. The entry is stored all the same.
 pub const W_RUN_022: &str = "W-RUN-022";
 
+/// `mur doctor` found the first `mur` on `PATH`, the one typing `mur` runs, older by semver
+/// precedence than another `mur` it found: the running binary or a later `PATH` entry. Also fired
+/// when that first `mur` is not the running binary and its `--version` could not be read. The
+/// warning names both paths and both versions, or the reason the version is unknown. A different
+/// file of the same version is not warned about.
+///
+/// Counted in the doctor tally, and nothing is refused: the verdict stays `ready` and the exit
+/// status `0`. Printed by `mur doctor`, once per project or formation; `mur run` does not print
+/// it.
+pub const W_RUN_023: &str = "W-RUN-023";
+
 /// Builds the doc link for a `W-RUN-*` code, e.g. `.../diagnostics/#w-run-001`.
 pub fn runtime_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -193,7 +204,7 @@ mod tests {
         let codes = [
             W_RUN_001, W_RUN_002, W_RUN_003, W_RUN_004, W_RUN_007, W_RUN_008, W_RUN_009, W_RUN_010,
             W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016, W_RUN_017, W_RUN_018,
-            W_RUN_019, W_RUN_020, W_RUN_021, W_RUN_022,
+            W_RUN_019, W_RUN_020, W_RUN_021, W_RUN_022, W_RUN_023,
         ];
         for code in codes {
             assert!(code.starts_with("W-RUN-"), "malformed code: {code}");
