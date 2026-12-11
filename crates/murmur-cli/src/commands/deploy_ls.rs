@@ -44,20 +44,73 @@ impl Liveness {
     }
 }
 
-/// Probes the door at `url` from this machine, giving up at `deadline`: connects to its host and
-/// port, sends one `GET /.well-known/agent-card.json HTTP/1.0`, and reads up to five bytes.
+/// What a door probe found, finer than [`Liveness`]: `E-DEPLOY-015` names the cause from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoorFinding {
+    /// The door answered with an HTTP status line, any status.
+    Answered,
+    /// Every address refused or reset the connection, or one did and none connected.
+    Refused,
+    /// A connection, but no HTTP status line within the bound.
+    NoHttpAnswer,
+    /// The URL has no host and port, the name lookup failed, or it gave no address.
+    Unresolved,
+    /// No connection before the bound: the connect timed out, or the bound passed before one.
+    TimedOut,
+    /// The host or network is unreachable, or the connect failed some other way.
+    NoRoute,
+}
+
+impl DoorFinding {
+    /// The [`Liveness`] `mur deploy ls` shows for this finding.
+    pub(crate) fn liveness(self) -> Liveness {
+        match self {
+            DoorFinding::Answered => Liveness::Running,
+            DoorFinding::Refused | DoorFinding::NoHttpAnswer => Liveness::NotAnswering,
+            DoorFinding::Unresolved | DoorFinding::TimedOut | DoorFinding::NoRoute => {
+                Liveness::Unreachable
+            }
+        }
+    }
+}
+
+/// What a failed connect says about the door: [`DoorFinding::Refused`],
+/// [`DoorFinding::TimedOut`] or, for any other error, [`DoorFinding::NoRoute`].
+fn classify_connect_error(error: &std::io::Error) -> DoorFinding {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => DoorFinding::Refused,
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => DoorFinding::TimedOut,
+        _ => DoorFinding::NoRoute,
+    }
+}
+
+/// Probes the door at `url` from this machine, giving up at `deadline`, as [`find_door`] does.
 pub(crate) fn probe_door(url: &str, deadline: Instant) -> Liveness {
+    find_door(url, deadline).liveness()
+}
+
+/// Probes the door at `url` from this machine, giving up at `deadline`: connects to its host and
+/// port, sends one `GET /.well-known/agent-card.json HTTP/1.0`, and reads up to five bytes. When
+/// no address connects, a refusal on any of them is [`DoorFinding::Refused`]; otherwise the last
+/// connect error decides.
+pub(crate) fn find_door(url: &str, deadline: Instant) -> DoorFinding {
     let Some((host, port)) = url_host_port(url) else {
-        return Liveness::Unreachable;
+        return DoorFinding::Unresolved;
     };
     let Ok(addresses) = (host.as_str(), port).to_socket_addrs() else {
-        return Liveness::Unreachable;
+        return DoorFinding::Unresolved;
     };
     let addresses: Vec<SocketAddr> = addresses.collect();
+    if addresses.is_empty() {
+        return DoorFinding::Unresolved;
+    }
     let mut refused = false;
+    let mut failed = DoorFinding::TimedOut;
     let mut stream = None;
     for address in &addresses {
         let Some(left) = remaining(deadline) else {
+            failed = DoorFinding::TimedOut;
             break;
         };
         match TcpStream::connect_timeout(address, left) {
@@ -66,23 +119,21 @@ pub(crate) fn probe_door(url: &str, deadline: Instant) -> Liveness {
                 break;
             }
             Err(error) => {
-                refused |= matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                );
+                failed = classify_connect_error(&error);
+                refused |= failed == DoorFinding::Refused;
             }
         }
     }
     let Some(mut stream) = stream else {
         return if refused {
-            Liveness::NotAnswering
+            DoorFinding::Refused
         } else {
-            Liveness::Unreachable
+            failed
         };
     };
     let request = format!("GET /.well-known/agent-card.json HTTP/1.0\r\nHost: {host}\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
-        return Liveness::NotAnswering;
+        return DoorFinding::NoHttpAnswer;
     }
     let mut answer = Vec::with_capacity(5);
     let mut buf = [0u8; 5];
@@ -99,9 +150,9 @@ pub(crate) fn probe_door(url: &str, deadline: Instant) -> Liveness {
         }
     }
     if read_door_probe(&String::from_utf8_lossy(&answer)) {
-        Liveness::Running
+        DoorFinding::Answered
     } else {
-        Liveness::NotAnswering
+        DoorFinding::NoHttpAnswer
     }
 }
 
@@ -189,4 +240,63 @@ pub(crate) fn run_deploy_ls(no_check: bool) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use std::net::TcpListener;
+
+    #[test]
+    fn door_probe_findings_name_why_no_door_answered() {
+        // A failed connect is refused, timed out or no route.
+        for (kind, finding) in [
+            (ErrorKind::TimedOut, DoorFinding::TimedOut),
+            (ErrorKind::ConnectionRefused, DoorFinding::Refused),
+            (ErrorKind::ConnectionReset, DoorFinding::Refused),
+            (ErrorKind::HostUnreachable, DoorFinding::NoRoute),
+            (ErrorKind::NetworkUnreachable, DoorFinding::NoRoute),
+            (ErrorKind::PermissionDenied, DoorFinding::NoRoute),
+        ] {
+            assert_eq!(
+                classify_connect_error(&Error::from(kind)),
+                finding,
+                "{kind:?}"
+            );
+        }
+
+        // A name that does not resolve.
+        let soon = || Instant::now() + Duration::from_millis(300);
+        assert_eq!(
+            find_door("http://mur-unresolvable.invalid:9", soon()),
+            DoorFinding::Unresolved
+        );
+
+        // A port that accepts the connection and sends nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = format!("http://{}", listener.local_addr().unwrap());
+        let probe = std::thread::spawn(move || find_door(&silent, soon()));
+        let held = listener.accept().unwrap();
+        assert_eq!(probe.join().unwrap(), DoorFinding::NoHttpAnswer);
+        drop(held);
+
+        // A closed port.
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        assert_eq!(find_door(&closed, soon()), DoorFinding::Refused);
+
+        for (finding, liveness) in [
+            (DoorFinding::Answered, Liveness::Running),
+            (DoorFinding::Refused, Liveness::NotAnswering),
+            (DoorFinding::NoHttpAnswer, Liveness::NotAnswering),
+            (DoorFinding::Unresolved, Liveness::Unreachable),
+            (DoorFinding::TimedOut, Liveness::Unreachable),
+            (DoorFinding::NoRoute, Liveness::Unreachable),
+        ] {
+            assert_eq!(finding.liveness(), liveness, "{finding:?}");
+        }
+    }
 }

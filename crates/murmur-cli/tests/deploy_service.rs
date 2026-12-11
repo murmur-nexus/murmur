@@ -388,9 +388,11 @@ fn a_capsule_that_is_not_up_fails_the_deploy_and_leaves_nothing_behind() {
 }
 
 /// A deploy succeeds only once the capsule answers at the URL it reports, probed from this machine
-/// or checked by `--reach-check`. `--host 127.0.0.2` stands for a port a cloud firewall drops: the
+/// or checked by `--reach-check`. `--host 127.0.0.2` stands for a port a firewall rejects: the
 /// shims still reach the target and the door answers on 127.0.0.1 there, but nothing listens on
-/// 127.0.0.2. A failed check leaves the host as any other failed deploy does.
+/// 127.0.0.2, which refuses the connection. `--host mur-unresolvable.invalid` stands for a name
+/// SSH reaches that does not resolve on this machine. A failed probe names what it found; a failed
+/// check leaves the host as any other failed deploy does.
 #[test]
 fn a_deploy_succeeds_only_when_its_reach_check_answers() {
     const NAME: &str = "a_deploy_succeeds_only_when_its_reach_check_answers";
@@ -406,6 +408,10 @@ fn a_deploy_succeeds_only_when_its_reach_check_answers() {
         passes: bool,
         /// A line the failed deploy quotes from the check's stderr, followed by the URL.
         quoted: Option<&'a str>,
+        /// The words naming what the probe from this machine found.
+        cause: Option<&'a str>,
+        /// The flag the `fix:` line for that finding points to.
+        fix: Option<&'a str>,
     }
     let rows = [
         Row {
@@ -414,6 +420,17 @@ fn a_deploy_succeeds_only_when_its_reach_check_answers() {
             reach_check: None,
             passes: false,
             quoted: None,
+            cause: Some("refused"),
+            fix: Some("--port"),
+        },
+        Row {
+            row: "name does not resolve",
+            host: "mur-unresolvable.invalid",
+            reach_check: None,
+            passes: false,
+            quoted: None,
+            cause: Some("does not resolve"),
+            fix: Some("--host"),
         },
         Row {
             row: "stated check fails",
@@ -423,6 +440,8 @@ fn a_deploy_succeeds_only_when_its_reach_check_answers() {
             ),
             passes: false,
             quoted: Some("sentinel: the bastion cannot reach "),
+            cause: None,
+            fix: None,
         },
         Row {
             row: "stated check passes",
@@ -432,6 +451,8 @@ fn a_deploy_succeeds_only_when_its_reach_check_answers() {
             ),
             passes: true,
             quoted: None,
+            cause: None,
+            fix: None,
         },
     ];
     for Row {
@@ -440,6 +461,8 @@ fn a_deploy_succeeds_only_when_its_reach_check_answers() {
         reach_check,
         passes,
         quoted,
+        cause,
+        fix,
     } in rows
     {
         let target = LoopbackTarget::new();
@@ -473,6 +496,16 @@ fn a_deploy_succeeds_only_when_its_reach_check_answers() {
                 stderr.contains(&format!("{quoted}{url}")),
                 "{row}: {stderr}"
             );
+        }
+        if let Some(cause) = cause {
+            assert!(stderr.contains(cause), "{row}: {stderr}");
+        }
+        if let Some(fix) = fix {
+            let fix_line = stderr
+                .lines()
+                .find(|line| line.trim_start().starts_with("fix:"))
+                .unwrap_or_default();
+            assert!(fix_line.contains(fix), "{row}: {stderr}");
         }
         assert!(stdout.is_empty(), "{row}: {stdout}");
         assert!(

@@ -173,9 +173,11 @@ capsule starts, too late to open it. The firewall on the VM itself is handled by
 firewall is outside the VM, where deploy cannot reach.
 
 Deploy checks the result: once the port is open, it fetches the agent card at
-`http://<host>:<port>` from your machine, for up to 15 s. A port the cloud firewall does not open to
-your address fails the deploy with `E-DEPLOY-015`, naming the port; the capsule is stopped and
-nothing is recorded. Open the port and deploy again.
+`http://<host>:<port>` from your machine, for up to 15 s. When `--host` is an alias in your ssh
+config, the URL names the alias's `HostName`, so it works from machines without your config. A port
+the cloud firewall does not open to your address fails the deploy with `E-DEPLOY-015`, naming the
+port and what the check found; the capsule is stopped and nothing is recorded. Open the port and
+deploy again.
 
 When the capsule is served only on a private network, which your machine reaches over SSH through a
 jump host but not on the capsule's port, state the check yourself with `--reach-check`. Deploy runs
