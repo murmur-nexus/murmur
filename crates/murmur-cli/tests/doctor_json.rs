@@ -184,8 +184,6 @@ fn a_missing_artifact_and_a_warning_are_refused() {
     );
 }
 
-/// S2: nothing found is `ready`, exit `0`, no findings, and the text report still ends
-/// `All checks passed.` on stderr.
 /// A directory holding `mur`, a symlink to the binary under test.
 fn this_mur_in(dir: &Path) {
     std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("mur"), dir.join("mur")).unwrap();
@@ -200,6 +198,8 @@ fn older_mur_in(dir: &Path, version: &str) {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// S2: nothing found is `ready`, exit `0`, no findings, and the text report still ends
+/// `All checks passed.` on stderr.
 #[test]
 fn a_clean_project_is_ready() {
     let home = TempDir::new().unwrap();
