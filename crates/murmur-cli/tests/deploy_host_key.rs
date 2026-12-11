@@ -40,8 +40,14 @@ impl Drop for Sshd {
 }
 
 /// Starts `sshd` on `port` with `host_keys`, and waits up to 10 s for the port to accept. `Err`
-/// says why it could not.
+/// says why it could not. It logs at `VERBOSE`, one `Connection from` line per TCP connection,
+/// appending to `<dir>/sshd.log` ([`connections`]).
 fn start_sshd(dir: &Path, port: u16, host_keys: &[&str]) -> Result<Sshd, String> {
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("sshd.log"))
+        .map_err(|e| format!("sshd.log: {e}"))?;
     let mut command = Command::new(SSHD);
     command.args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()]);
     for key in host_keys {
@@ -63,21 +69,78 @@ fn start_sshd(dir: &Path, port: u16, host_keys: &[&str]) -> Result<Sshd, String>
             "AuthorizedKeysFile={}",
             dir.join("authorized_keys").display()
         ))
-        .args(["-o", "ForceCommand=echo mur-ssh-ok"])
+        .args([
+            "-o",
+            "ForceCommand=echo mur-ssh-ok",
+            "-o",
+            "LogLevel=VERBOSE",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(log))
         .spawn()
         .map_err(|e| format!("{SSHD}: {e}"))?;
     let sshd = Sshd(child);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+    let probe = loop {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+            break stream;
+        }
         if Instant::now() >= deadline {
             return Err(format!("{SSHD} did not accept on port {port} within 10 s"));
         }
         std::thread::sleep(Duration::from_millis(50));
+    };
+    // This probe is a connection too: wait until `sshd` has logged it, so [`connections`] counts
+    // only the ones that follow.
+    let logged = format!(
+        "Connection from 127.0.0.1 port {} ",
+        probe.local_addr().unwrap().port()
+    );
+    drop(probe);
+    while !fs::read_to_string(dir.join("sshd.log")).is_ok_and(|log| log.contains(&logged)) {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{SSHD} did not log its first connection within 10 s"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
     Ok(sshd)
+}
+
+/// How many TCP connections the `sshd`s started in `dir` accepted so far.
+fn connections(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("sshd.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("Connection from "))
+        .count()
+}
+
+/// What a destroy against `home` left of its SSH connection: the `mur-ssh-*` directories in its
+/// `TMPDIR`, and the pids of processes whose arguments name that `TMPDIR`.
+fn connection_leftovers(home: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let tmp = home.join("tmp");
+    let dirs = fs::read_dir(&tmp)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("mur-ssh-"))
+        .map(|entry| entry.path())
+        .collect();
+    let needle = format!("{}/mur-ssh-", tmp.display());
+    let processes = fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().parse::<u32>().is_ok()
+                && fs::read(entry.path().join("cmdline"))
+                    .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline).contains(&needle))
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    (dirs, processes)
 }
 
 /// Generates a key pair of `key_type` at `path`; `Err` when `ssh-keygen` cannot.
@@ -117,8 +180,11 @@ fn key_of(path: &Path) -> String {
 }
 
 fn destroy(home: &Path, bin: &Path, extra: &[&str]) -> (bool, String) {
+    let tmp = home.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
     let out = Command::new(assert_cmd::cargo::cargo_bin("mur"))
         .env("HOME", home)
+        .env("TMPDIR", &tmp)
         .env(
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -203,8 +269,27 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
     let fp2 = fingerprint(&d.join("host2.pub"));
     let recorded = || read_deployments(home.path())[0]["host_key_fingerprint"].clone();
 
+    // Each destroy opens one connection that carries everything (the accept's probe aside), and
+    // leaves neither its master nor its private directory.
+    let connected = |before: usize, opened: usize, step: &str| {
+        assert_eq!(connections(d) - before, opened, "{step}");
+        // The master removes its socket just before it exits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (dirs, processes) = loop {
+            let left = connection_leftovers(home.path());
+            if left.1.is_empty() || Instant::now() >= deadline {
+                break left;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(dirs.is_empty(), "{step}: {dirs:?}");
+        assert!(processes.is_empty(), "{step}: {processes:?}");
+    };
+
     // 1. The first contact pins host key 1; the teardown that follows fails on the forced command.
+    let before = connections(d);
     let (ok, stderr) = destroy(home.path(), &bin, &[]);
+    connected(before, 1, "first contact");
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("E-DEPLOY-013"), "{stderr}");
     assert_eq!(
@@ -218,7 +303,9 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
     let sshd = start_sshd(d, port, &["host2"]).expect("sshd restarts");
     let pins = fs::read(&known_hosts).unwrap();
     let records = fs::read(home.path().join(".murmur/deployments.json")).unwrap();
+    let before = connections(d);
     let (ok, stderr) = destroy(home.path(), &bin, &[]);
+    connected(before, 1, "rotated key");
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("E-DEPLOY-016"), "{stderr}");
     assert!(stderr.contains(&fp1) && stderr.contains(&fp2), "{stderr}");
@@ -229,7 +316,9 @@ fn destroy_pins_refuses_and_accepts_a_real_sshd_host_key() {
     );
 
     // 3. Accepting key 2 replaces the pin and the record's fingerprint.
+    let before = connections(d);
     let (ok, stderr) = destroy(home.path(), &bin, &["--accept-host-key", &fp2]);
+    connected(before, 2, "accepted key");
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("E-DEPLOY-013"), "{stderr}");
     assert_eq!(

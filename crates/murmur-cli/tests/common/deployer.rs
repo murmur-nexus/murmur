@@ -87,11 +87,32 @@ pub fn mur_against(home: &Path, target: &LoopbackTarget, args: &[&str]) -> std::
     Command::cargo_bin("mur")
         .unwrap()
         .env("HOME", home)
+        .env("TMPDIR", tmp_dir(home))
         .env("PATH", target.path_env())
         .args(args)
         .timeout(Duration::from_secs(120))
         .output()
         .unwrap()
+}
+
+/// `<home>/tmp`, created: the `TMPDIR` every `mur` a test runs against `home` gets, so the
+/// private directories its SSH connections leave can be listed ([`control_dirs`]).
+pub fn tmp_dir(home: &Path) -> PathBuf {
+    let tmp = home.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    tmp
+}
+
+/// The `mur-ssh-*` directories (a connection's control socket and log) left in the `TMPDIR` of
+/// the `mur` runs against `home`.
+pub fn control_dirs(home: &Path) -> Vec<PathBuf> {
+    fs::read_dir(home.join("tmp"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("mur-ssh-"))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 const END_TURN: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
@@ -280,6 +301,7 @@ impl Deployer {
         let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"));
         command
             .env("HOME", self.home.path())
+            .env("TMPDIR", tmp_dir(self.home.path()))
             .env("PATH", path_env)
             .env_remove(CEILING_ENV)
             .current_dir(self.project.path())
@@ -293,6 +315,11 @@ impl Deployer {
             ])
             .args(extra);
         command
+    }
+
+    /// The `mur-ssh-*` directories this deployer's `mur` runs left in their `TMPDIR`.
+    pub fn control_dirs(&self) -> Vec<PathBuf> {
+        control_dirs(self.home.path())
     }
 
     /// The records `deployments.json` holds; none when it does not exist.

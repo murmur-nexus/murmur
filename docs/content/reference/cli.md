@@ -3469,7 +3469,7 @@ for people.
 
 1. Validate `--manifest`, `--workdir`, `--mur-binary` and every `--env` entry (no network calls). Refuse with `E-DEPLOY-012` when `~/.murmur/deployments.json` already holds a deployment whose `ip` is exactly `--host`, naming each one's ID and URL, unless `--replace` is given; nothing is sent to the host. This match is on the literal `--host` string and is a first check only: step 5 asks the host itself, whatever name reaches it. Then check the manifest's [`lifecycle`](manifest.md#idle-timeout): when it ends the capsule on its own — every combination but `task_acceptance: queue` with `after_task: sleep` — print [`W-DEPLOY-003`](diagnostics.md#w-deploy-003) on stderr, unless `--allow-exit` is given; the deploy continues
 2. Resolve every declared artifact, and the `mur` binary for `--deploy-platform`. For a capsule that declares `capabilities.spawn.allow`, also resolve what [A capsule that spawns](#deploy-spawn) adds, from the global store, and the `mur-roost` binary; a missing piece is refused before anything is sent. Then resolve each driver choice's output cap, context window and input budget as `mur run` does when it stages the capsule, from each driver's bundled `murmur.yaml` in the local store. A refusal has `mur run`'s own code ([`E-RUN-052`](diagnostics.md#e-run-052), `E-RUN-054`, `E-RUN-055` or [`E-RUN-068`](diagnostics.md#e-run-068)) and ends with `nothing was sent to <host>`
-3. Check the host's SSH key before any login, as [The host's SSH key](#deploy-host-key) describes: a host that presents a key other than the one this machine trusts for it is refused with `E-DEPLOY-016`, and nothing is sent to it. Then wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
+3. Open the deploy's one [SSH connection](#deploy-ssh-connection), which carries every later step, and check the host's SSH key on it before any command, as [The host's SSH key](#deploy-host-key) describes: a host that presents a key other than the one this machine trusts for it is refused with `E-DEPLOY-016`, and nothing is sent to it. Then wait up to 30s for the login to work. A host that does not answer fails with `E-DEPLOY-003` beginning `host unreachable`. A login the server refuses fails with `E-DEPLOY-003` beginning `login refused`, quoting what the server said and naming the `--ssh-user` to try; a login that accepts the key but does not run deploy's command fails at once. Deploy authenticates with a key (`--ssh-key` or the ssh agent) and never prompts for a password
 4. Check that the login user is `root` or can run `sudo -n` without a password. Any other user is refused with `E-DEPLOY-009` before anything is uploaded. For a user that is not root, every later command that needs root runs through `sudo`
 5. Check that the VM runs a systemd system manager: `/run/systemd/system` exists and `systemctl` is on its `PATH`. A VM without one is refused with `E-DEPLOY-008` before anything is uploaded. Then list, with one read-only command as root, the deployments the VM holds, whatever `--host` and whatever machine deployed them:
 
@@ -3774,9 +3774,9 @@ An IPv6 address is written in brackets: `http://[2001:db8::7]:8080`.
 
 ### The host's SSH key { #deploy-host-key }
 
-`mur deploy run` and `mur destroy` check the host's SSH key before they log in, and every `ssh`
-and `scp` they run refuses a host whose key does not match. A key is trusted from these known-hosts
-files:
+`mur deploy run` and `mur destroy` check the host's SSH key before they send it anything, and
+every `ssh` and `scp` they run refuses a host whose key does not match. A key is trusted from these
+known-hosts files:
 
 | File | Read | Written |
 |---|---|---|
@@ -3820,6 +3820,25 @@ the old key is pinned in `~/.ssh/known_hosts`, your own `ssh` keeps refusing the
 
 `mur destroy --forget` of a deployment whose host presents another key removes the record and
 sends nothing to the host.
+
+### The SSH connection { #deploy-ssh-connection }
+
+`mur deploy run`, `mur deploy run --replace` and `mur destroy` each open one SSH connection to the
+host and send every command and every upload through it. The host's key is checked on that
+connection before anything is sent, as [The host's SSH key](#deploy-host-key) describes; an
+`--accept-host-key` run first checks the key over a separate connection that never logs in, and
+when the host presents another key than the one named, over one more per key type (Ed25519, ECDSA,
+RSA).
+
+| | |
+|---|---|
+| Connection | An OpenSSH control master (`ControlMaster`), with your ssh config applied to `--host` |
+| Control socket | In a directory of its own (mode `0700`, named `mur-ssh-*`) under `$TMPDIR`. Under `/tmp` instead when `$TMPDIR` is longer than 69 bytes, or holds a space, a quote, a backslash, `%` or `$`, which `ssh` cannot use for a socket |
+| Closed | When the command ends: on success, on failure and on `Ctrl-C`. The directory is removed with it |
+| A connection that hangs | The master asks the host every 15 s (`ServerAliveInterval=15`) and ends a connection the host stopped answering, and every command on it with it |
+
+A `mur` killed with `SIGKILL` cannot close its connection; the master then ends itself after
+120 s without a command.
 
 ### Getting the `mur` binary { #deploy-mur-binary }
 
@@ -3897,7 +3916,8 @@ mur destroy <deployment_id> [--ssh-user <user>] [--ssh-key <path>] [--forget] [-
 | `--accept-host-key` | — | Trust the SSH host key the host presents in place of the one pinned for it, when its fingerprint is this one, and record it. See [The host's SSH key](#deploy-host-key) |
 
 **A manual deployment** (every one `mur deploy run` records) is taken down in three SSH commands,
-as root: stop, copy, remove. Nothing is deleted before the copy has landed. Before them, destroy
+as root, through one [SSH connection](#deploy-ssh-connection): stop, copy, remove. Nothing is
+deleted before the copy has landed. Before them, destroy
 checks the host's SSH key as [The host's SSH key](#deploy-host-key) describes; a record without a
 `host_key_fingerprint` gets the one the host presents.
 

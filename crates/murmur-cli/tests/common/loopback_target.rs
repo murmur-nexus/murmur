@@ -4,8 +4,8 @@
 //! `T/tmp`. Deploy reaches it through `ssh` and `scp` shims that [`LoopbackTarget::path_env`]
 //! puts first on the deploying process's `PATH`:
 //!
-//! - `ssh` drops every option but those the host-key check below reads, keeps the login and the
-//!   host of the `user@host` word, appends the command it was
+//! - `ssh` drops every option but those the host-key check and the connection sharing below read,
+//!   keeps the login and the host of the `user@host` word, appends the command it was
 //!   given to `T/commands.log` as one NUL-terminated record, rewrites `/root/`, `/usr/local/bin`
 //!   and `/tmp/` into `T` and `/etc/systemd/system/` into the user manager's [`unit_dir`] in one
 //!   pass (a path already under `T`, such as one the target printed, is left alone), turns a unit
@@ -50,10 +50,24 @@
 //! - `ssh -G` prints the configuration `ssh` would use and connects to nothing, as OpenSSH's does:
 //!   `host <host>`, `hostname <mapped>`, `user <login>` and `port 22`, then exits 0, before the
 //!   host-key check, logging and running nothing. `<mapped>` is the hostname
-//!   [`LoopbackTarget::ssh_alias`] gave the host, else the host itself.
-//! - [`LoopbackTarget::refuse_ssh`] makes the `ssh` shim exit 255 with `ssh: connect to host
-//!   127.0.0.1 port 22: Connection refused`, before its host-key check, logging and running
-//!   nothing.
+//!   [`LoopbackTarget::ssh_alias`] gave the host, else the host itself. Both shims look `<mapped>`
+//!   up in the known-hosts files, as OpenSSH does for a `Host` entry with a `HostName`.
+//! - Connection sharing, as OpenSSH's `ControlMaster`: a master (`-o ControlMaster=yes`, or
+//!   `-M`) exits 97 with `loopback ssh: control directory open to others: <dir>` unless its `ControlPath`'s directory is mode
+//!   `0700` and owned by this user; otherwise it appends `connect` to `T/connections.log`, checks
+//!   the host key, creates the `ControlPath` file, starts a holder process (`sleep`, in a session
+//!   of its own) whose pid goes in `<ControlPath>.pid` and `T/masters`, and exits 0. A client
+//!   passing `ControlMaster` other than `no` exits 97 (`loopback ssh: client opens a master`). A
+//!   client whose `ControlPath` names a live master runs its command with only the host-key
+//!   guard (exit 97 below) and logs no `connect`; any other `ssh` or `scp` (no `ControlPath`,
+//!   `ControlPath=none`, a master gone) appends `connect` and connects as described below. `-O
+//!   check` prints `Master running (pid=N)` or exits 255; `-O exit` ends the holder and removes
+//!   the socket and pid files. [`LoopbackTarget::connections`] counts the `connect` lines and
+//!   [`LoopbackTarget::masters_running`] lists the holders still alive.
+//!   [`LoopbackTarget::hold_logins`] hangs each later master before it is logged in.
+//! - [`LoopbackTarget::refuse_ssh`] makes every later connection the `ssh` shim opens exit 255 with
+//!   `ssh: connect to host 127.0.0.1 port 22: Connection refused`, after counting it and before
+//!   its host-key check, logging and running nothing; a client of a live master is not refused.
 //!   [`LoopbackTarget::refuse_ssh_for`] does the same for each command holding a given text, after
 //!   logging it.
 //! - `id -u` answers `0` for the `root` login, which the test process is not; anything else goes
@@ -119,6 +133,7 @@ fi
 /// variables: `strict`, `known` (with `known_set`), `global` (with `global_set`), `loglevel` and
 /// `pubkey`.
 const READ_OPTIONS: &str = r#"strict=; known=; known_set=; global=; global_set=; loglevel=; pubkey=
+cmaster=; cpath=
 read_option() {
   case "$1" in
     StrictHostKeyChecking=*) [ -n "$strict" ] || strict=${1#*=} ;;
@@ -126,7 +141,23 @@ read_option() {
     GlobalKnownHostsFile=*) [ -n "$global_set" ] || { global=${1#*=}; global_set=1; } ;;
     LogLevel=*) [ -n "$loglevel" ] || loglevel=${1#*=} ;;
     PubkeyAuthentication=*) [ -n "$pubkey" ] || pubkey=${1#*=} ;;
+    ControlMaster=*) [ -n "$cmaster" ] || cmaster=${1#*=} ;;
+    ControlPath=*) [ -n "$cpath" ] || cpath=${1#*=} ;;
   esac
+}
+# The `HostName` `ssh-aliases` gives host $1, else $1.
+hostname_of() {
+  if [ -f "$T/ssh-aliases" ]; then
+    while read -r name to; do
+      if [ "$name" = "$1" ]; then echo "$to"; return; fi
+    done < "$T/ssh-aliases"
+  fi
+  echo "$1"
+}
+# Whether the master behind `ControlPath` is up: its socket stand-in and its holder alive.
+master_live() {
+  [ -n "$cpath" ] && [ "$cpath" != none ] && [ -f "$cpath" ] && [ -f "$cpath.pid" ] \
+    && kill -0 "$(cat "$cpath.pid")" 2>/dev/null
 }"#;
 
 /// The host-key check both shims run before anything else reaches the target, as OpenSSH 9.6
@@ -135,7 +166,7 @@ read_option() {
 /// `accept-new`), 255 for a refused one, 97 when the options turn the check off.
 const HOST_KEY_CHECK: &str = r#"#!/bin/sh
 T=@T@
-strict=$1 known_set=$2 known=$3 global_set=$4 global=$5 loglevel=$6 host=$7
+strict=$1 known_set=$2 known=$3 global_set=$4 global=$5 loglevel=$6 host=$7 guard_only=$8
 disabled() {
   echo "loopback ssh: host key checking disabled: $1" >&2
   exit 97
@@ -149,6 +180,7 @@ set -f
 for file in $known $global; do
   [ "$file" = /dev/null ] && disabled "a known-hosts file is /dev/null"
 done
+[ -z "$guard_only" ] || exit 0
 key=$(cat "$T/host_key")
 fp=$(cat "$T/host_key.fp")
 type=${key%% *}
@@ -207,12 +239,15 @@ exit 255
 const SSH: &str = r#"#!/bin/sh
 T=@T@
 @READ_OPTIONS@
-config=
+op=; dump=
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) read_option "$2"; shift 2 ;;
-    -i|-p|-l|-F) shift 2 ;;
-    -G) config=1; shift ;;
+    -O) op=$2; shift 2 ;;
+    -S) [ -n "$cpath" ] || cpath=$2; shift 2 ;;
+    -i|-p|-l|-F|-E) shift 2 ;;
+    -M) [ -n "$cmaster" ] || cmaster=yes; shift ;;
+    -G) dump=1; shift ;;
     -*) shift ;;
     *) break ;;
   esac
@@ -220,22 +255,73 @@ done
 login="${1%@*}"
 host="${1##*@}"
 shift
-if [ -n "$config" ]; then
-  mapped=$host
-  if [ -f "$T/ssh-aliases" ]; then
-    while read -r name to; do
-      if [ "$name" = "$host" ]; then mapped=$to; break; fi
-    done < "$T/ssh-aliases"
-  fi
+mapped=$(hostname_of "$host")
+if [ -n "$dump" ]; then
   printf 'host %s\nhostname %s\nuser %s\nport 22\n' "$host" "$mapped" "$login"
   exit 0
 fi
-if [ -f "$T/ssh-refuses" ]; then
-  echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2
-  exit 255
+case "$op" in
+  check)
+    if master_live; then
+      echo "Master running (pid=$(cat "$cpath.pid"))" >&2
+      exit 0
+    fi
+    echo "Control socket connect($cpath): No such file or directory" >&2
+    exit 255 ;;
+  exit)
+    if [ -f "$cpath.pid" ]; then
+      kill "$(cat "$cpath.pid")" 2>/dev/null
+      rm -f "$cpath" "$cpath.pid"
+      echo "Exit request sent." >&2
+      exit 0
+    fi
+    echo "Control socket connect($cpath): No such file or directory" >&2
+    exit 255 ;;
+  ?*) echo "loopback ssh: unknown -O $op" >&2; exit 97 ;;
+esac
+check_key() {
+  "$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" \
+    "$mapped" "$@"
+}
+refused() {
+  if [ -f "$T/ssh-refuses" ]; then
+    echo "ssh: connect to host 127.0.0.1 port 22: Connection refused" >&2
+    exit 255
+  fi
+}
+case "$cmaster" in
+  yes)
+    dir=$(dirname "$cpath")
+    if [ "$(stat -c '%a %u' "$dir" 2>/dev/null)" != "700 $(id -u)" ]; then
+      echo "loopback ssh: control directory open to others: $dir" >&2
+      exit 97
+    fi
+    echo connect >> "$T/connections.log"
+    refused
+    if [ -f "$T/login-held" ]; then
+      : > "$T/login-waiting"
+      while [ -f "$T/login-held" ]; do sleep 0.05; done
+    fi
+    check_key || exit $?
+    if [ "$pubkey" = no ]; then
+      echo "$login@$host: Permission denied (publickey)." >&2
+      exit 255
+    fi
+    : > "$cpath"
+    setsid sleep 120 </dev/null >/dev/null 2>&1 &
+    echo $! > "$cpath.pid"
+    echo $! >> "$T/masters"
+    exit 0 ;;
+  ''|no) ;;
+  *) echo "loopback ssh: client opens a master: ControlMaster=$cmaster" >&2; exit 97 ;;
+esac
+if master_live; then
+  check_key guard || exit $?
+else
+  echo connect >> "$T/connections.log"
+  refused
+  check_key || exit $?
 fi
-"$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" "$host" \
-  || exit $?
 if [ "$pubkey" = no ]; then
   echo "$login@$host: Permission denied (publickey)." >&2
   exit 255
@@ -291,7 +377,7 @@ recursive=
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) read_option "$2"; shift 2 ;;
-    -i|-P|-F) shift 2 ;;
+    -i|-P|-F|-S) shift 2 ;;
     -r) recursive=-r; shift ;;
     -*) shift ;;
     *) break ;;
@@ -301,8 +387,19 @@ source="$1"
 remote="${2#*:}"
 host="${2%%:*}"
 host="${host##*@}"
-"$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" "$host" \
-  || exit $?
+host=$(hostname_of "$host")
+case "$cmaster" in
+  ''|no) ;;
+  *) echo "loopback scp: opens a master: ControlMaster=$cmaster" >&2; exit 97 ;;
+esac
+if master_live; then
+  "$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" \
+    "$host" guard || exit $?
+else
+  echo connect >> "$T/connections.log"
+  "$T/host-key-check" "$strict" "$known_set" "$known" "$global_set" "$global" "$loglevel" \
+    "$host" || exit $?
+fi
 echo "scp${recursive:+ -r} $remote" >> "$T/scp.log"
 case "$remote" in
   "$T"/*) local="$remote" ;;
@@ -838,8 +935,9 @@ impl LoopbackTarget {
         writeln!(aliases, "{alias} {hostname}").unwrap();
     }
 
-    /// Makes every later `ssh` to the target fail as a refused connection does: exit 255 with
-    /// `ssh: connect to host 127.0.0.1 port 22: Connection refused`, logging and running nothing.
+    /// Makes every later connection the `ssh` shim opens fail as a refused connection does: exit
+    /// 255 with `ssh: connect to host 127.0.0.1 port 22: Connection refused`, logging and running
+    /// nothing. A client of a master already up is not refused.
     pub fn refuse_ssh(&self) {
         fs::write(self.path().join("ssh-refuses"), "").unwrap();
     }
@@ -947,6 +1045,36 @@ impl LoopbackTarget {
             self.path().join("shim").display(),
             std::env::var("PATH").unwrap_or_default()
         )
+    }
+
+    /// Makes every later master the `ssh` shim is asked to open hang in its login for as long as
+    /// the target lives, as one whose SSH agent never answers does.
+    pub fn hold_logins(&self) {
+        fs::write(self.path().join("login-held"), "").unwrap();
+    }
+
+    /// Whether a master is hanging in the login [`Self::hold_logins`] holds.
+    pub fn login_waiting(&self) -> bool {
+        self.path().join("login-waiting").exists()
+    }
+
+    /// How many SSH connections the shims opened: a master, the host-key probe, and each `ssh`
+    /// or `scp` that went through no live master. A refused connection counts.
+    pub fn connections(&self) -> usize {
+        lines_of(&self.path().join("connections.log")).len()
+    }
+
+    /// The pids of the masters the `ssh` shim started that are still running.
+    pub fn masters_running(&self) -> Vec<u32> {
+        lines_of(&self.path().join("masters"))
+            .iter()
+            .filter_map(|line| line.parse::<u32>().ok())
+            .filter(|&pid| {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                let state = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start());
+                !matches!(state.and_then(|s| s.chars().next()), None | Some('Z'))
+            })
+            .collect()
     }
 
     /// Every command the `ssh` shim was given, verbatim, in the order it was given them.

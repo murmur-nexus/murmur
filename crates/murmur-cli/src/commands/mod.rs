@@ -35,6 +35,8 @@ pub(crate) mod run;
 pub(crate) mod run_output;
 pub(crate) mod run_roster;
 pub(crate) mod search;
+#[cfg(feature = "beta-mur-deploy")]
+pub(crate) mod ssh_session;
 pub(crate) mod stop;
 pub(crate) mod token;
 #[cfg(feature = "beta-mur-topology")]
