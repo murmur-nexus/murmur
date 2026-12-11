@@ -563,7 +563,8 @@ fn generator_provider(config: &InferenceConfig) -> &'static Provider {
 
 /// The generator capsule's manifest, pinning exactly `versions`. Its `capabilities.network.allow`
 /// lists [`REGISTRY_SEARCH_ORIGINS`], then `extra_network_allow`. It sets `inference.max_tokens`,
-/// so it launches whether or not the pinned driver's `models:` table lists the model.
+/// so it has an output cap on a model the pinned driver declares no limits for: one on a driver
+/// that lists no models or declares `serves_only_listed_models: false`.
 pub(crate) fn build_meta_manifest(
     config: &InferenceConfig,
     versions: &GeneratorVersions,
@@ -835,8 +836,8 @@ mod tests {
         let yaml = build_meta_manifest(&config, &test_versions(), &[]);
         let runtime_manifest = RuntimeManifest::from_yaml_str(&yaml)
             .expect("build_meta_manifest should produce a valid runtime manifest without any env var present");
-        // The generator sets its own output cap, so it launches whether or not the pinned
-        // driver's `models:` table lists the model.
+        // The generator sets its own output cap, so it launches on a model the pinned driver
+        // declares no limits for, where that driver serves the model at all.
         assert_eq!(
             runtime_manifest
                 .inference

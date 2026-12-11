@@ -19,7 +19,7 @@ The relevant manifest options are:
 
 ## Step 1 — create murmur.yaml with context.max_tokens and the compaction artifact
 
-Compaction requires two things: a context window, and `murmur/hook-compact` declared as a hook artifact. The window is the one the driver's [`models:`](../reference/manifest.md#driver-models) table declares for the model; setting `context.max_tokens` overrides it, and gives a window to a model the table does not list. Create a `murmur.yaml` file:
+Compaction requires two things: a context window, and `murmur/hook-compact` declared as a hook artifact. The window is the one the driver's [`models:`](../reference/manifest.md#driver-models) table declares for the model; setting `context.max_tokens` overrides it, and gives a window to a model the driver serves without listing it. Create a `murmur.yaml` file:
 
 === "Anthropic"
 
@@ -102,7 +102,7 @@ Compaction requires two things: a context window, and `murmur/hook-compact` decl
         artifact: murmur/driver-deepseek
     ```
 
-Set `context.max_tokens` from your model's documentation when the driver does not list the model; most current frontier models support between 400,000 and 1,000,000 tokens. [`mur doctor`](../reference/cli.md#mur-doctor) prints the window each driver choice resolves to and where it came from.
+Set `context.max_tokens` from your model's documentation when the driver serves the model without listing it; most current frontier models support between 400,000 and 1,000,000 tokens. [`mur doctor`](../reference/cli.md#mur-doctor) prints the window each driver choice resolves to and where it came from.
 
 Using `runtime: hook` ensures the model never sees `murmur/hook-compact` as a callable tool — the runtime invokes it directly at fixed lifecycle points.
 

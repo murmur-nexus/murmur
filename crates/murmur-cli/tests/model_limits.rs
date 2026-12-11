@@ -33,6 +33,8 @@ const CEILING_ABOVE_WINDOW: &str = "models:\n  test-model:\n    max_output_token
 /// A driver table that lists a model, but not `test-model`.
 const OTHER_TABLE: &str = "models:\n  other-model:\n    max_output_tokens: 1000\n    \
                            context_window: 2000\n";
+/// The line that opts a driver listing models out of serving only those.
+const OPT_OUT: &str = "serves_only_listed_models: false\n";
 
 // ── Scripted provider responses ───────────────────────────────────────────────
 
@@ -365,11 +367,12 @@ fn manifest_overrides() {
     }
 }
 
-/// A model the driver's table does not list runs on the manifest's cap with no window, and says so
-/// once; with `context.max_tokens` also set, it has nothing to say.
+/// A model the table of a driver declaring `serves_only_listed_models: false` does not list runs
+/// on the manifest's cap with no window, and says so once; with `context.max_tokens` also set, it
+/// has nothing to say.
 #[test]
 fn unknown_model_warns_once() {
-    let home = home_with_driver(OTHER_TABLE);
+    let home = home_with_driver(&format!("{OPT_OUT}{OTHER_TABLE}"));
     let server = common::ScriptedServer::start(script(1));
     let project = project(&manifest(&server.endpoint, "  max_tokens: 4096\n", ""));
     let run = run(&home, &project);
@@ -402,12 +405,14 @@ fn unknown_model_warns_once() {
     assert!(run.lines("W-RUN-009").is_empty(), "{}", run.context());
 }
 
-/// A model the driver's table does not list, with no `inference.max_tokens`, is refused before any
-/// request leaves, naming the choice, the model, the driver and the key to set.
+/// A model the driver declares no limits for, with no `inference.max_tokens`, is refused before
+/// any request leaves, naming the choice, the model, the driver and the key to set: on a driver
+/// that lists no models, and on one that lists others and declares `serves_only_listed_models:
+/// false`.
 #[test]
 fn unknown_model_without_cap_is_refused() {
-    for table in ["", OTHER_TABLE] {
-        let home = home_with_driver(table);
+    for table in [String::new(), format!("{OPT_OUT}{OTHER_TABLE}")] {
+        let home = home_with_driver(&table);
         let server = common::ScriptedServer::start(script(0));
         let project = project(&manifest(&server.endpoint, "", ""));
         let run = run(&home, &project);
@@ -431,24 +436,53 @@ fn unknown_model_without_cap_is_refused() {
     }
 }
 
-/// A driver declaring `serves_only_listed_models: true` refuses a capsule on a model its table
-/// does not list, whatever `inference.max_tokens` and `context.max_tokens` say, before any session
-/// starts or request leaves; a listed model starts.
+/// A driver whose table lists models refuses a capsule on a model it does not list, whatever
+/// `inference.max_tokens` and `context.max_tokens` say, before any session starts or request
+/// leaves, unless it declares `serves_only_listed_models: false`; a listed model starts.
 #[test]
 fn unserved_model_is_refused_at_launch() {
-    const FLAG: &str = "serves_only_listed_models: true\n";
-    for (row, table, inference_extra, top_extra, refused) in [
+    const ONLY_LISTED: &str = "serves_only_listed_models: true\n";
+    let both_keys = ("  max_tokens: 4096\n", "context:\n  max_tokens: 9000\n");
+    for (row, flag, table, (inference_extra, top_extra), refused) in [
         (
             "unlisted, both keys set",
+            ONLY_LISTED,
             OTHER_TABLE,
-            "  max_tokens: 4096\n",
-            "context:\n  max_tokens: 9000\n",
+            both_keys,
             true,
         ),
-        ("listed", TABLE, "", "", false),
-        ("unlisted, no cap: not E-RUN-052", OTHER_TABLE, "", "", true),
+        (
+            "unlisted, both keys set, key absent",
+            "",
+            OTHER_TABLE,
+            both_keys,
+            true,
+        ),
+        ("listed", ONLY_LISTED, TABLE, ("", ""), false),
+        ("listed, key absent", "", TABLE, ("", ""), false),
+        (
+            "unlisted, no cap: not E-RUN-052",
+            ONLY_LISTED,
+            OTHER_TABLE,
+            ("", ""),
+            true,
+        ),
+        (
+            "unlisted, no cap, key absent: not E-RUN-052",
+            "",
+            OTHER_TABLE,
+            ("", ""),
+            true,
+        ),
+        (
+            "unlisted, opted out",
+            OPT_OUT,
+            OTHER_TABLE,
+            both_keys,
+            false,
+        ),
     ] {
-        let home = home_with_driver(&format!("{FLAG}{table}"));
+        let home = home_with_driver(&format!("{flag}{table}"));
         let server = common::ScriptedServer::start(script(0));
         let project = project(&manifest(&server.endpoint, inference_extra, top_extra));
         let run = run(&home, &project);
@@ -723,7 +757,7 @@ fn doctor_prints_the_limits_a_known_model_resolves_to() {
 /// `mur doctor` prints the `W-RUN-009` a launch prints, in the same words.
 #[test]
 fn doctor_warns_for_an_unknown_model_with_a_cap() {
-    let home = home_with_driver(OTHER_TABLE);
+    let home = home_with_driver(&format!("{OPT_OUT}{OTHER_TABLE}"));
     let project = doctor_project("  max_tokens: 4096\n");
     let doctor = doctor(&home, &project);
     assert!(
@@ -771,7 +805,7 @@ fn doctor_warns_for_an_unknown_model_with_a_cap() {
 /// non-zero.
 #[test]
 fn doctor_fixes_an_unknown_model_without_a_cap() {
-    let home = home_with_driver(OTHER_TABLE);
+    let home = home_with_driver(&format!("{OPT_OUT}{OTHER_TABLE}"));
     let run = doctor(&home, &doctor_project(""));
     assert_eq!(run.output.status.code(), Some(1), "{}", run.context());
     assert!(
