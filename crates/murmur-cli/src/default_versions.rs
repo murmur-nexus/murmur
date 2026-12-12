@@ -234,6 +234,7 @@ mod tests {
                     kind: "driver".to_string(),
                     description: String::new(),
                     tags: Vec::new(),
+                    auth: None,
                     versions,
                 }],
             },

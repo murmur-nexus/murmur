@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use capsule_runtime::served_wit_level;
 use murmur_artifact::{
-    compare_versions, version_fit, ArtifactIndex, ArtifactIndexError, ArtifactMeta, FitSubject,
-    LocalRegistry, Registry, VersionFit, MAP_FACTS_URL,
+    compare_versions, version_fit, ArtifactIndex, ArtifactIndexError, ArtifactMeta,
+    AuthRequirement, FitSubject, LocalRegistry, Registry, VersionFit, MAP_FACTS_URL,
 };
 
 use crate::{
@@ -26,6 +26,9 @@ struct SearchEntry {
     runtime: String,
     description: Option<String>,
     tags: Vec<String>,
+    /// The index entry's `auth.requirement`; `None` when it declares none, and always for an
+    /// entry from the global store.
+    auth: Option<AuthRequirement>,
     /// Newest first, each with its fit for this `mur` on this host.
     versions: Vec<(String, VersionFit)>,
 }
@@ -208,6 +211,7 @@ fn index_entries(index: ArtifactIndex) -> Vec<SearchEntry> {
             runtime: artifact.kind,
             description: Some(artifact.description).filter(|text| !text.is_empty()),
             tags: artifact.tags,
+            auth: artifact.auth,
         })
         .collect()
 }
@@ -241,6 +245,7 @@ fn scan_local() -> Result<Vec<SearchEntry>, CliError> {
                 runtime: newest.artifact_runtime,
                 description: newest.description,
                 tags: newest.tags,
+                auth: None,
                 versions,
             }
         })
@@ -255,16 +260,18 @@ fn print_results(entries: &[&SearchEntry], policy: Option<&ScopePolicy>) {
     const H_NAME: &str = "NAME";
     const H_VERSION: &str = "VERSION";
     const H_RUNTIME: &str = "RUNTIME";
+    const H_AUTH: &str = "AUTH";
     const H_DESC: &str = "DESCRIPTION";
     const NONE: &str = "\u{2014}";
 
-    let rows: Vec<[String; 4]> = entries
+    let rows: Vec<[String; 5]> = entries
         .iter()
         .map(|e| {
             [
                 e.full_name.as_str(),
                 e.newest_fitting().unwrap_or(NONE),
                 e.runtime.as_str(),
+                e.auth.map(AuthRequirement::as_str).unwrap_or(NONE),
                 e.description.as_deref().unwrap_or(NONE),
             ]
             .map(terminal_text)
@@ -280,10 +287,15 @@ fn print_results(entries: &[&SearchEntry], policy: Option<&ScopePolicy>) {
     let nw = width(0, H_NAME);
     let vw = width(1, H_VERSION);
     let rw = width(2, H_RUNTIME);
+    let aw = width(3, H_AUTH);
 
-    capsule_runtime::report_println!("{H_NAME:<nw$}  {H_VERSION:<vw$}  {H_RUNTIME:<rw$}  {H_DESC}");
-    for [name, version, runtime, desc] in &rows {
-        capsule_runtime::report_println!("{name:<nw$}  {version:<vw$}  {runtime:<rw$}  {desc}");
+    capsule_runtime::report_println!(
+        "{H_NAME:<nw$}  {H_VERSION:<vw$}  {H_RUNTIME:<rw$}  {H_AUTH:<aw$}  {H_DESC}"
+    );
+    for [name, version, runtime, auth, desc] in &rows {
+        capsule_runtime::report_println!(
+            "{name:<nw$}  {version:<vw$}  {runtime:<rw$}  {auth:<aw$}  {desc}"
+        );
     }
 
     let mut notes: Vec<String> = entries.iter().filter_map(|e| e.note()).collect();
@@ -315,7 +327,7 @@ fn terminal_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use murmur_artifact::VersionFit;
+    use murmur_artifact::{AuthRequirement, VersionFit};
 
     use super::{search_entries, terminal_text, IndexSource, DEFAULT_SEARCH_INDEX_URL};
 
@@ -351,6 +363,58 @@ mod tests {
         assert!(matches!(entry.versions[0].1, VersionFit::Unserved(_)));
         assert_eq!(entry.newest_fitting(), Some("0.2.0"));
         assert!(entry.matches("does x"));
+    }
+
+    #[test]
+    fn auth_reads_as_declared_or_not_at_all() {
+        let cases: [(&str, Option<AuthRequirement>); 11] = [
+            (
+                r#"{"requirement": "required"}"#,
+                Some(AuthRequirement::Required),
+            ),
+            (
+                r#"{"requirement": "optional"}"#,
+                Some(AuthRequirement::Optional),
+            ),
+            (
+                r#"{"requirement": "none"}"#,
+                Some(AuthRequirement::NoneNeeded),
+            ),
+            ("", None),
+            (r#""required""#, None),
+            (r#"["required"]"#, None),
+            ("{}", None),
+            (r#"{"requirement": 7}"#, None),
+            (r#"{"requirement": "Required"}"#, None),
+            (r#"{"requirement": "mandatory"}"#, None),
+            (r#"{"requirement": "required\u001b[2J"}"#, None),
+        ];
+        let sha = "a".repeat(64);
+        let artifacts: Vec<String> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (auth, _))| {
+                let auth = if auth.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#""auth": {auth},"#)
+                };
+                format!(
+                    r#"{{"scope": "ana", "name": "tool-{i}", "kind": "tool", "description": "",
+                    "tags": [], {auth} "version": "0.1.0", "release": "v1", "sha256": "{sha}",
+                    "exports": [], "imports": [], "previous_versions": []}}"#
+                )
+            })
+            .collect();
+        let index = format!(r#"{{"schema": 1, "artifacts": [{}]}}"#, artifacts.join(","));
+        let entries = match search_entries("facts.json", &index) {
+            Ok(entries) => entries,
+            Err(error) => panic!("{}", error.message),
+        };
+        for (i, (auth, expected)) in cases.iter().enumerate() {
+            assert_eq!(entries[i].full_name, format!("ana/tool-{i}"));
+            assert_eq!(entries[i].auth, *expected, "auth: {auth}");
+        }
     }
 
     #[test]

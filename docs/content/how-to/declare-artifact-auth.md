@@ -261,8 +261,10 @@ block:
 | The `oauth2` block | The `oauth2` method with its `credential`, `endpoint`, `scopes`, `expires` and `supplied_by: "controller"` |
 | No `auth:` block | No `auth` field. A reader learns nothing about the credential |
 
-`mur search` shows no `auth`. The index `mur index` writes does not carry it either; see
-[MAP's index](../reference/artifact-index.md#map).
+`mur search` shows the requirement in its `AUTH` column: `required`, `optional`, `none`, or `—`
+when the entry has no `auth`. It never shows the credential name or the methods. The index
+`mur index` writes does not carry `auth`; see [MAP's index](../reference/artifact-index.md#map)
+and [`mur search`](../reference/cli.md#mur-search).
 
 ## Summary
 

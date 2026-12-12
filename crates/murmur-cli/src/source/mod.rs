@@ -1454,6 +1454,7 @@ pub(crate) mod memory {
                         kind: "tool".to_string(),
                         description: String::new(),
                         tags: Vec::new(),
+                        auth: None,
                         versions: Vec::new(),
                     });
                     self.index.artifacts.last_mut().unwrap()

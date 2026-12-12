@@ -28,7 +28,7 @@ use thiserror::Error;
 use crate::{
     artifact::ArtifactError, artifact_name_format_error, is_reserved_version,
     load_manifest_from_artifact_bytes, read_component_contracts, sha256_hex, version_fit,
-    FitSubject, RuntimeType, VersionFit, WitLevel, LOCAL_SCOPE,
+    AuthRequirement, FitSubject, RuntimeType, VersionFit, WitLevel, LOCAL_SCOPE,
 };
 
 /// The `schema` [`ArtifactIndex::from_json`] reads and [`ArtifactIndex::to_json`] writes.
@@ -65,6 +65,10 @@ pub struct IndexedArtifact {
     /// written by the artifact's author.
     pub description: String,
     pub tags: Vec<String>,
+    /// The entry's `auth.requirement`; `None` when the entry declares none or the value is not
+    /// one of the three words. Only an index such as MAP's carries it: [`index_directory`] sets
+    /// `None` and [`ArtifactIndex::to_json`] never writes it.
+    pub auth: Option<AuthRequirement>,
     /// Newest first by semver precedence; never empty. The first is written inline in the
     /// artifact's entry, the rest under `previous_versions`.
     pub versions: Vec<IndexedVersion>,
@@ -134,8 +138,9 @@ pub struct MergeReport {
 impl ArtifactIndex {
     /// Read an index, checking `schema` before anything else, then every constraint of the
     /// format: part-rule scopes and names, artifacts unique by scope and name, versions that parse
-    /// as semver newest first, release tags, and 64-character lowercase digests. Keys the format
-    /// does not define are ignored.
+    /// as semver newest first, release tags, and 64-character lowercase digests. An entry's
+    /// `auth.requirement` is read and never refused: any other shape reads as undeclared. Keys the
+    /// format does not define are ignored.
     pub fn from_json(text: &str) -> Result<Self, ArtifactIndexError> {
         let value: Value = serde_json::from_str(text)
             .map_err(|error| ArtifactIndexError::Malformed(error.to_string()))?;
@@ -487,6 +492,7 @@ pub fn index_directory(
                 kind,
                 description,
                 tags,
+                auth: None,
                 versions,
             }
         })
@@ -614,6 +620,7 @@ pub fn merge_indexes(
             artifact.kind = old.kind;
             artifact.description = old.description;
             artifact.tags = old.tags;
+            artifact.auth = old.auth;
         }
         merged.insert(artifact.name.clone(), artifact);
     }
@@ -781,12 +788,20 @@ fn read_artifact(value: &Value, at: &str) -> Result<IndexedArtifact, ArtifactInd
         versions.push(version);
     }
 
+    let auth = obj
+        .get("auth")
+        .and_then(Value::as_object)
+        .and_then(|auth| auth.get("requirement"))
+        .and_then(Value::as_str)
+        .and_then(AuthRequirement::parse);
+
     Ok(IndexedArtifact {
         scope,
         name,
         kind,
         description,
         tags,
+        auth,
         versions,
     })
 }
@@ -917,6 +932,7 @@ mod tests {
             kind: "tool".to_string(),
             description: String::new(),
             tags: derived_tags("tool", name),
+            auth: None,
             versions,
         }
     }
@@ -1027,6 +1043,7 @@ mod tests {
             "file_url": "https://github.com/ana/murmur-artifacts/releases/download/v2/tool-x-0.2.0.mur.zip",
             "source_repo": "ana/murmur-artifacts", "release": "v2",
             "published_at": "2026-11-13T00:04:57Z", "immutable": true, "attested": true,
+            "auth": {"requirement": "required", "methods": [{"kind": "api_key", "credential": "TAVILY_API_KEY", "endpoint": "https://api.tavily.com"}]},
             "previous_versions": [{
               "version": "0.1.0",
               "sha256": "be94f88da990515f6b63164a797d97e8bd7aa3888e76f3abc25affc800cf60dc",

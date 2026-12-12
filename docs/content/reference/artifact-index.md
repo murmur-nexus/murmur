@@ -68,7 +68,8 @@ An index with a WASM tool at two versions, the older one kept from an earlier re
 | `artifacts[].version` | string | yes | The newest version. The [version fields](#version-fields) of that version sit beside it in the entry |
 | `artifacts[].previous_versions` | array | yes | Every older version, newest first by semver precedence, each an object of [version fields](#version-fields). Empty for an artifact with one version |
 
-A reader ignores keys these tables do not list.
+A reader ignores keys these tables do not list. The one exception is
+[`auth.requirement` in MAP's index](#map), which `mur search` reads.
 
 ### Version fields { #version-fields }
 
@@ -94,7 +95,12 @@ download URL and whether its release is attested. `mur` reads none of them.
 
 The index `mur index` writes does not carry an artifact's [`auth:` block](manifest.md#artifact-auth).
 MAP's `facts.json` format has an `auth` field for it, holding the block as the publisher declares
-it. MAP's crawler does not read the block, so no entry holds the field.
+it. MAP's crawler does not read the block, so no entry holds the field. `mur` reads one key of it,
+from any index that holds it:
+
+| Field | Read by | Value |
+|---|---|---|
+| `auth.requirement` | `mur search`, for its [`AUTH` column](cli.md#mur-search) | `required`, `optional` or `none`. Any other value, or an `auth` that is not an object, reads as undeclared and never makes the index invalid |
 
 ## How `mur index` derives each field { #derivation }
 

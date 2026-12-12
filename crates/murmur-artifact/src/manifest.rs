@@ -953,6 +953,13 @@ impl AuthRequirement {
             Self::NoneNeeded => "none",
         }
     }
+
+    /// The requirement `text` spells exactly, case included; `None` for any other text.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|requirement| requirement.as_str() == text)
+    }
 }
 
 /// One way to present the credential. The variant is the method's `kind`; only `oauth2` carries
@@ -1160,10 +1167,8 @@ pub fn parse_auth(manifest_yaml: &str) -> Result<Option<ArtifactAuth>, ManifestE
     let requirement_field = format!("{AUTH_KEY}.requirement");
     let requirement_text =
         required_string(block, "requirement").map_err(|err| prefix_field(err, AUTH_KEY))?;
-    let requirement = AuthRequirement::ALL
-        .into_iter()
-        .find(|requirement| requirement.as_str() == requirement_text)
-        .ok_or_else(|| ManifestError::InvalidValue {
+    let requirement =
+        AuthRequirement::parse(&requirement_text).ok_or_else(|| ManifestError::InvalidValue {
             field: requirement_field,
             message: format!(
                 "is '{requirement_text}', which is not a requirement; it is one of: {}",
