@@ -177,6 +177,19 @@ The operator of a capsule that uses your artifact binds the credential in the ca
 | `requirement: none`, with `upstream_auth:` | `gateway:` with the upstream and `keyless: true` | Nothing |
 | `oauth2`, `supplied_by: controller` | `gateway:` with the upstream and `api_key: ${GOOGLE_CALENDAR_TOKEN}`, and the name in `control.secrets` | Supplies the token with `mur control secret` while the capsule runs |
 
+When the operator installs your artifact, `mur install` reads your `auth:` block from the packed
+`murmur.yaml` and prints, after everything else, the credential it names and how to provide it:
+
+```text
+murmur/tool-tavily@{{ v.murmur_tool_tavily }} needs a credential (required)
+  API key  TAVILY_API_KEY  for https://api.tavily.com
+  Set it:  mur config set -g credentials.TAVILY_API_KEY <key>
+```
+
+An `oauth2` method with `supplied_by: controller`, or an `env_token` method, names the credential
+and gives no command; `requirement: none` prints nothing.
+[`mur install`](../reference/cli.md#mur-install) lists what is printed for each case.
+
 For the API key, the operator's entry for `murmur/tool-tavily`:
 
 ```yaml
