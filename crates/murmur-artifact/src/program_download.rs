@@ -37,8 +37,8 @@ pub const PINNED_DOWNLOAD_PLATFORMS: [&str; 4] = [
 /// The keys of one platform's download.
 const DOWNLOAD_ENTRY_KEYS: [&str; 3] = ["url", "sha256", "run"];
 
-/// The hosts an `http://` download URL may name.
-const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "[::1]", "localhost"];
+/// The hosts an `http://` URL may name, in a pinned download and in an `auth:` method's `endpoint`.
+pub(crate) const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "[::1]", "localhost"];
 
 /// This host's platform as [`PINNED_DOWNLOAD_PLATFORMS`] spells it, or `None` on a platform no
 /// download may be pinned for.

@@ -878,9 +878,11 @@ fn retired_block_without_a_gateway_is_never_read() {
     );
 }
 
-/// The runtime never reads `gateway:` from an artifact's own bundled `murmur.yaml`: both tools
-/// bundle one naming a decoy, the operator's entry for the first names the real upstream, and the
-/// second's entry names none. The decoy is never reached, and the second tool gets no gateway.
+/// The runtime never reads `gateway:` or `auth:` from an artifact's own bundled `murmur.yaml`:
+/// both tools bundle a `gateway:` naming a decoy and an `auth:` method whose `endpoint` names the
+/// same decoy and whose `credential` names the bound credential. The operator's entry for the
+/// first names the real upstream, and the second's entry names none. The decoy is never reached,
+/// and the second tool gets no gateway.
 #[test]
 fn bundled_gateway_is_ignored() {
     let decoy = RecordingUpstream::replying(UPSTREAM_REPLY);
@@ -888,8 +890,10 @@ fn bundled_gateway_is_ignored() {
     let mut project = Project::new();
     project.set_credential(CREDENTIAL, MARKER);
     let bundled = format!(
-        "{BEARER_AUTH}gateway:\n  endpoint: {}/v1\n  api_key: ${{{CREDENTIAL}}}\n",
-        decoy.endpoint
+        "{BEARER_AUTH}gateway:\n  endpoint: {decoy}/v1\n  api_key: ${{{CREDENTIAL}}}\n\
+         auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      \
+         credential: {CREDENTIAL}\n      endpoint: {decoy}/v1\n",
+        decoy = decoy.endpoint
     );
     project.publish_tool(TOOL, &bundled);
     project.publish_tool(TOOL_B, &bundled);

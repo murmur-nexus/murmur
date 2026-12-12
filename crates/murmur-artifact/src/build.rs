@@ -14,8 +14,8 @@ use zip::{
 use crate::build_info::{BuildInfo, BUILD_INFO_FILE};
 use crate::fit::newest_fitting_level;
 use crate::manifest::{
-    load_manifest, parse_model_limits, parse_provider_tool, refuse_retired_auth_block, Manifest,
-    ManifestError,
+    load_manifest, parse_auth, parse_model_limits, parse_provider_tool, refuse_retired_auth_block,
+    Manifest, ManifestError,
 };
 use crate::manifest_path::{resolve_manifest_path, MANIFEST_FILENAME};
 use crate::payload_shape::{select_root_wasm_from_entries, PayloadShapeError};
@@ -138,6 +138,10 @@ pub enum BuildError {
     /// refuse every launch that declares it.
     #[error(transparent)]
     ProgramNeeds(ManifestError),
+    /// The manifest's `auth:` block is malformed. Nothing outside `mur build` reads the block,
+    /// so this is the only place a malformed one is refused.
+    #[error(transparent)]
+    Auth(ManifestError),
 }
 
 /// One file the packer will write into the archive.
@@ -207,6 +211,7 @@ pub fn build_artifact(
     parse_model_limits(&manifest_yaml).map_err(BuildError::ModelLimits)?;
     parse_provider_tool(&manifest_yaml).map_err(BuildError::ProviderTool)?;
     crate::parse_program_needs(&manifest_yaml).map_err(BuildError::ProgramNeeds)?;
+    parse_auth(&manifest_yaml).map_err(BuildError::Auth)?;
 
     // Everything that decides *what* ships — name validation, per-entry path safety, curation
     // and archive-name collisions — happens here, and is the same computation the build lints

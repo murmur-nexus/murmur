@@ -902,6 +902,580 @@ pub fn parse_provider_tool(manifest_yaml: &str) -> Result<Option<ProviderTool>, 
     ProviderTool::from_manifest_value(&parse_manifest_value(manifest_yaml)?)
 }
 
+/// The top-level key under which an artifact's own `murmur.yaml` declares the credential it
+/// needs.
+pub const AUTH_KEY: &str = "auth";
+
+/// The credential an artifact declares it needs, from the top-level `auth:` block of its bundled
+/// `murmur.yaml`:
+///
+/// ```yaml
+/// auth:
+///   requirement: required
+///   methods:
+///     - kind: api_key
+///       credential: TAVILY_API_KEY
+///       endpoint: https://api.tavily.com
+/// ```
+///
+/// A declaration for people and tools that read the packed manifest. `mur build` checks it; the
+/// runtime, `mur install` and `mur index` never read it. The credential gateway's endpoint and
+/// header come from the capsule entry's `gateway:` and the artifact's `upstream_auth:` alone.
+/// No field holds a secret: `credential` names the variable that holds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactAuth {
+    pub requirement: AuthRequirement,
+    /// Any one method satisfies the requirement. Empty exactly when `requirement` is
+    /// [`AuthRequirement::NoneNeeded`].
+    pub methods: Vec<AuthMethod>,
+}
+
+/// Whether the artifact needs a credential to work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRequirement {
+    Required,
+    /// The artifact works without a credential and does more with one.
+    Optional,
+    /// `requirement: none`: the artifact needs no credential. An artifact without an `auth:`
+    /// block has declared nothing, which is not this.
+    NoneNeeded,
+}
+
+impl AuthRequirement {
+    /// Every requirement, in the order a refusal lists them.
+    const ALL: [Self; 3] = [Self::Required, Self::Optional, Self::NoneNeeded];
+
+    /// The requirement as `auth.requirement` spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+            Self::NoneNeeded => "none",
+        }
+    }
+}
+
+/// One way to present the credential. The variant is the method's `kind`; only `oauth2` carries
+/// `scopes`, `expires` and `supplied_by`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// `kind: api_key`: a static key the upstream accepts.
+    ApiKey {
+        /// The name of the variable that holds the key, matching `^[A-Z][A-Z0-9_]*$`.
+        credential: String,
+        /// The upstream the key is for: `https://`, or `http://` to a loopback host.
+        endpoint: Option<String>,
+        /// At most [`AUTH_NOTE_MAX_CHARS`] characters, no control character.
+        note: Option<String>,
+    },
+    /// `kind: oauth2`: an OAuth 2.0 access token.
+    OAuth2 {
+        credential: String,
+        endpoint: Option<String>,
+        /// The scopes the token must grant, each a non-empty string.
+        scopes: Option<Vec<String>>,
+        /// Whether the token expires and has to be refreshed.
+        expires: Option<bool>,
+        supplied_by: Option<SuppliedBy>,
+        note: Option<String>,
+    },
+    /// `kind: env_token`: a token the artifact reads from its environment.
+    EnvToken {
+        credential: Option<String>,
+        endpoint: Option<String>,
+        note: Option<String>,
+    },
+}
+
+impl AuthMethod {
+    /// Every kind, in the order a refusal lists them.
+    const KINDS: [&'static str; 3] = ["api_key", "oauth2", "env_token"];
+
+    /// The method's `kind` as the manifest spells it.
+    #[must_use]
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::ApiKey { .. } => "api_key",
+            Self::OAuth2 { .. } => "oauth2",
+            Self::EnvToken { .. } => "env_token",
+        }
+    }
+}
+
+/// Who obtains an `oauth2` method's token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuppliedBy {
+    /// Whoever launches the capsule supplies the token.
+    Controller,
+    /// Reserved for a built-in OAuth credential type of the credential gateway, which has none.
+    Gateway,
+}
+
+impl SuppliedBy {
+    const ALL: [Self; 2] = [Self::Controller, Self::Gateway];
+
+    /// The value as `supplied_by` spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Gateway => "gateway",
+        }
+    }
+}
+
+/// The most characters, counted as Unicode scalar values, an `auth:` method's `note` may hold.
+pub const AUTH_NOTE_MAX_CHARS: usize = 200;
+
+const AUTH_BLOCK_KEYS: [&str; 2] = ["requirement", "methods"];
+const AUTH_METHOD_KEYS: [&str; 4] = ["kind", "credential", "endpoint", "note"];
+const AUTH_OAUTH2_ONLY_KEYS: [&str; 3] = ["scopes", "expires", "supplied_by"];
+
+impl ArtifactAuth {
+    /// The block as a YAML document whose only top-level key is `auth`, keys in the order
+    /// `requirement`, `methods`, and per method `kind`, `credential`, `endpoint`, `scopes`,
+    /// `expires`, `supplied_by`, `note`. An absent optional field is omitted; `methods` is
+    /// omitted when it is empty. [`parse_auth`] reads it back to the same value.
+    #[must_use]
+    pub fn to_manifest_yaml(&self) -> String {
+        fn put(map: &mut serde_norway::Mapping, key: &str, value: Value) {
+            map.insert(Value::String(key.to_string()), value);
+        }
+        fn put_text(map: &mut serde_norway::Mapping, key: &str, value: Option<&String>) {
+            if let Some(value) = value {
+                put(map, key, Value::String(value.clone()));
+            }
+        }
+        let mut block = serde_norway::Mapping::new();
+        put(
+            &mut block,
+            "requirement",
+            Value::String(self.requirement.as_str().to_string()),
+        );
+        if !self.methods.is_empty() {
+            let methods = self
+                .methods
+                .iter()
+                .map(|method| {
+                    let mut entry = serde_norway::Mapping::new();
+                    put(
+                        &mut entry,
+                        "kind",
+                        Value::String(method.kind_str().to_string()),
+                    );
+                    match method {
+                        AuthMethod::ApiKey {
+                            credential,
+                            endpoint,
+                            note,
+                        } => {
+                            put_text(&mut entry, "credential", Some(credential));
+                            put_text(&mut entry, "endpoint", endpoint.as_ref());
+                            put_text(&mut entry, "note", note.as_ref());
+                        }
+                        AuthMethod::OAuth2 {
+                            credential,
+                            endpoint,
+                            scopes,
+                            expires,
+                            supplied_by,
+                            note,
+                        } => {
+                            put_text(&mut entry, "credential", Some(credential));
+                            put_text(&mut entry, "endpoint", endpoint.as_ref());
+                            if let Some(scopes) = scopes {
+                                let scopes = scopes.iter().cloned().map(Value::String).collect();
+                                put(&mut entry, "scopes", Value::Sequence(scopes));
+                            }
+                            if let Some(expires) = expires {
+                                put(&mut entry, "expires", Value::Bool(*expires));
+                            }
+                            if let Some(supplied_by) = supplied_by {
+                                put(
+                                    &mut entry,
+                                    "supplied_by",
+                                    Value::String(supplied_by.as_str().to_string()),
+                                );
+                            }
+                            put_text(&mut entry, "note", note.as_ref());
+                        }
+                        AuthMethod::EnvToken {
+                            credential,
+                            endpoint,
+                            note,
+                        } => {
+                            put_text(&mut entry, "credential", credential.as_ref());
+                            put_text(&mut entry, "endpoint", endpoint.as_ref());
+                            put_text(&mut entry, "note", note.as_ref());
+                        }
+                    }
+                    Value::Mapping(entry)
+                })
+                .collect();
+            put(&mut block, "methods", Value::Sequence(methods));
+        }
+        let mut root = serde_norway::Mapping::new();
+        put(&mut root, AUTH_KEY, Value::Mapping(block));
+        serde_norway::to_string(&Value::Mapping(root))
+            .expect("a mapping of strings, booleans and sequences serializes")
+    }
+}
+
+/// Reads the top-level `auth:` block from an artifact's bundled manifest text.
+///
+/// `Ok(None)` means the manifest has no `auth` key: the artifact has declared nothing, which is
+/// not `requirement: none`. `Err` names the dotted field at fault (`auth.methods[0].credential`):
+/// the block not a mapping, or holding a key other than `requirement` and `methods`;
+/// `requirement` missing or not one of `required`, `optional`, `none`; `methods` present under
+/// `none`, or missing, empty or not a sequence of mappings under `required` and `optional`; a
+/// method's `kind` missing or not one of `api_key`, `oauth2`, `env_token` (the message lists
+/// them); `credential` missing on `api_key` or `oauth2`, or not an upper-case variable name;
+/// `endpoint` not `https://` (or `http://` to a loopback host), without a host, or carrying user
+/// information, a query or a fragment; `scopes`, `expires` or `supplied_by` on a method that is
+/// not `oauth2`, or of the wrong shape; a `note` over [`AUTH_NOTE_MAX_CHARS`] characters or
+/// holding a control character; any other key in a method. A refusal never echoes a
+/// `credential` or `endpoint` value, which may be a secret written in the wrong place.
+pub fn parse_auth(manifest_yaml: &str) -> Result<Option<ArtifactAuth>, ManifestError> {
+    let value = parse_manifest_value(manifest_yaml)?;
+    let Some(block) = value
+        .as_mapping()
+        .and_then(|root| root.get(Value::String(AUTH_KEY.to_string())))
+    else {
+        return Ok(None);
+    };
+    let block = block
+        .as_mapping()
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: AUTH_KEY.to_string(),
+            expected: "mapping".to_string(),
+            got: yaml_type_name(block),
+        })?;
+    if let Some(extra) = unknown_key(block, &AUTH_BLOCK_KEYS) {
+        return Err(ManifestError::InvalidValue {
+            field: format!("{AUTH_KEY}.{extra}"),
+            message: "is not a key of the auth block; it holds requirement and methods".to_string(),
+        });
+    }
+
+    let requirement_field = format!("{AUTH_KEY}.requirement");
+    let requirement_text =
+        required_string(block, "requirement").map_err(|err| prefix_field(err, AUTH_KEY))?;
+    let requirement = AuthRequirement::ALL
+        .into_iter()
+        .find(|requirement| requirement.as_str() == requirement_text)
+        .ok_or_else(|| ManifestError::InvalidValue {
+            field: requirement_field,
+            message: format!(
+                "is '{requirement_text}', which is not a requirement; it is one of: {}",
+                list(AuthRequirement::ALL.map(AuthRequirement::as_str))
+            ),
+        })?;
+
+    let methods_field = format!("{AUTH_KEY}.methods");
+    let methods_value = block.get(Value::String("methods".to_string()));
+    if requirement == AuthRequirement::NoneNeeded {
+        if methods_value.is_some() {
+            return Err(ManifestError::InvalidValue {
+                field: methods_field,
+                message: "must be absent when requirement is none".to_string(),
+            });
+        }
+        return Ok(Some(ArtifactAuth {
+            requirement,
+            methods: Vec::new(),
+        }));
+    }
+    let methods_value = methods_value.ok_or_else(|| ManifestError::MissingField {
+        field: methods_field.clone(),
+    })?;
+    let entries = methods_value
+        .as_sequence()
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: methods_field.clone(),
+            expected: "sequence of mappings".to_string(),
+            got: yaml_type_name(methods_value),
+        })?;
+    if entries.is_empty() {
+        return Err(ManifestError::InvalidValue {
+            field: methods_field,
+            message: format!(
+                "lists no method; requirement: {} needs at least one",
+                requirement.as_str()
+            ),
+        });
+    }
+    let methods = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| parse_auth_method(&format!("{methods_field}[{index}]"), entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(ArtifactAuth {
+        requirement,
+        methods,
+    }))
+}
+
+/// The first key of `block` outside `known`, as a field name shows it.
+fn unknown_key(block: &serde_norway::Mapping, known: &[&str]) -> Option<String> {
+    block
+        .keys()
+        .find(|key| !key.as_str().is_some_and(|key| known.contains(&key)))
+        .map(|key| {
+            key.as_str()
+                .map_or_else(|| yaml_type_name(key), str::to_string)
+        })
+}
+
+fn list<const N: usize>(items: [&str; N]) -> String {
+    items.join(", ")
+}
+
+fn parse_auth_method(field: &str, entry: &Value) -> Result<AuthMethod, ManifestError> {
+    let method = entry
+        .as_mapping()
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: field.to_string(),
+            expected: "mapping".to_string(),
+            got: yaml_type_name(entry),
+        })?;
+    let kind = required_string(method, "kind").map_err(|err| prefix_field(err, field))?;
+    if !AuthMethod::KINDS.contains(&kind.as_str()) {
+        return Err(ManifestError::InvalidValue {
+            field: format!("{field}.kind"),
+            message: format!(
+                "is '{kind}', which is not an auth method kind; the known kinds are: {}",
+                list(AuthMethod::KINDS)
+            ),
+        });
+    }
+    let oauth2 = kind == "oauth2";
+    for key in method.keys() {
+        let Some(name) = key.as_str() else {
+            return Err(ManifestError::InvalidValue {
+                field: format!("{field}.{}", yaml_type_name(key)),
+                message: "is not a key of an auth method".to_string(),
+            });
+        };
+        if AUTH_METHOD_KEYS.contains(&name) || (oauth2 && AUTH_OAUTH2_ONLY_KEYS.contains(&name)) {
+            continue;
+        }
+        let message = if AUTH_OAUTH2_ONLY_KEYS.contains(&name) {
+            format!("is only valid on an oauth2 method; this one is kind: {kind}")
+        } else {
+            "is not a key of an auth method; it holds kind, credential, endpoint and note, and \
+             on oauth2 also scopes, expires and supplied_by"
+                .to_string()
+        };
+        return Err(ManifestError::InvalidValue {
+            field: format!("{field}.{name}"),
+            message,
+        });
+    }
+
+    let credential = auth_credential(field, method)?;
+    let endpoint = auth_endpoint(field, method)?;
+    let note = auth_note(field, method)?;
+    let required_credential = |credential: Option<String>| {
+        credential.ok_or_else(|| ManifestError::MissingField {
+            field: format!("{field}.credential"),
+        })
+    };
+    Ok(match kind.as_str() {
+        "api_key" => AuthMethod::ApiKey {
+            credential: required_credential(credential)?,
+            endpoint,
+            note,
+        },
+        "oauth2" => AuthMethod::OAuth2 {
+            credential: required_credential(credential)?,
+            endpoint,
+            scopes: auth_scopes(field, method)?,
+            expires: auth_expires(field, method)?,
+            supplied_by: auth_supplied_by(field, method)?,
+            note,
+        },
+        _ => AuthMethod::EnvToken {
+            credential,
+            endpoint,
+            note,
+        },
+    })
+}
+
+/// A method's optional string field: `Ok(None)` when absent, `InvalidType` when not a string.
+fn auth_string(
+    field: &str,
+    method: &serde_norway::Mapping,
+    key: &str,
+) -> Result<Option<String>, ManifestError> {
+    let Some(value) = method.get(Value::String(key.to_string())) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(|text| Some(text.to_string()))
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: format!("{field}.{key}"),
+            expected: "string".to_string(),
+            got: yaml_type_name(value),
+        })
+}
+
+fn auth_credential(
+    field: &str,
+    method: &serde_norway::Mapping,
+) -> Result<Option<String>, ManifestError> {
+    let credential = auth_string(field, method, "credential")?;
+    if let Some(name) = &credential {
+        let mut chars = name.chars();
+        let valid = chars.next().is_some_and(|first| first.is_ascii_uppercase())
+            && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !valid {
+            return Err(ManifestError::InvalidValue {
+                field: format!("{field}.credential"),
+                message: "must name the variable that holds the credential, never the \
+                          credential itself: an upper-case letter, then upper-case letters, \
+                          digits or underscores"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(credential)
+}
+
+fn auth_endpoint(
+    field: &str,
+    method: &serde_norway::Mapping,
+) -> Result<Option<String>, ManifestError> {
+    let endpoint = auth_string(field, method, "endpoint")?;
+    if let Some(text) = &endpoint {
+        if let Some(problem) = endpoint_refusal(text) {
+            return Err(ManifestError::InvalidValue {
+                field: format!("{field}.endpoint"),
+                message: problem.to_string(),
+            });
+        }
+    }
+    Ok(endpoint)
+}
+
+/// Why `text` is not an endpoint an `auth:` method may name. The reason never quotes `text`.
+fn endpoint_refusal(text: &str) -> Option<&'static str> {
+    const WHERE: &str = "must be an https URL, or an http URL to 127.0.0.1, [::1] or localhost";
+    let Ok(url) = url::Url::parse(text) else {
+        return Some(WHERE);
+    };
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "https" => {}
+        "http" if crate::program_download::LOOPBACK_HOSTS.contains(&host) => {}
+        _ => return Some(WHERE),
+    }
+    if host.is_empty() {
+        return Some("is a URL with no host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("carries user information before its host; an endpoint names no credential");
+    }
+    if url.query().is_some() {
+        return Some("carries a query; an endpoint names no credential and no parameter");
+    }
+    if url.fragment().is_some() {
+        return Some("carries a fragment; an endpoint names nothing after '#'");
+    }
+    None
+}
+
+fn auth_note(field: &str, method: &serde_norway::Mapping) -> Result<Option<String>, ManifestError> {
+    let note = auth_string(field, method, "note")?;
+    if let Some(text) = &note {
+        if text.chars().count() > AUTH_NOTE_MAX_CHARS || text.chars().any(char::is_control) {
+            return Err(ManifestError::InvalidValue {
+                field: format!("{field}.note"),
+                message: format!(
+                    "must be at most {AUTH_NOTE_MAX_CHARS} characters with no control character"
+                ),
+            });
+        }
+    }
+    Ok(note)
+}
+
+fn auth_scopes(
+    field: &str,
+    method: &serde_norway::Mapping,
+) -> Result<Option<Vec<String>>, ManifestError> {
+    let scopes_field = format!("{field}.scopes");
+    let Some(value) = method.get(Value::String("scopes".to_string())) else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_sequence()
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: scopes_field.clone(),
+            expected: "sequence of strings".to_string(),
+            got: yaml_type_name(value),
+        })?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let entry_field = format!("{scopes_field}[{index}]");
+            let scope = entry.as_str().ok_or_else(|| ManifestError::InvalidType {
+                field: entry_field.clone(),
+                expected: "string".to_string(),
+                got: yaml_type_name(entry),
+            })?;
+            if scope.is_empty() {
+                return Err(ManifestError::InvalidValue {
+                    field: entry_field,
+                    message: "is empty; a scope is a non-empty string".to_string(),
+                });
+            }
+            Ok(scope.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+fn auth_expires(
+    field: &str,
+    method: &serde_norway::Mapping,
+) -> Result<Option<bool>, ManifestError> {
+    let Some(value) = method.get(Value::String("expires".to_string())) else {
+        return Ok(None);
+    };
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: format!("{field}.expires"),
+            expected: "boolean".to_string(),
+            got: yaml_type_name(value),
+        })
+}
+
+fn auth_supplied_by(
+    field: &str,
+    method: &serde_norway::Mapping,
+) -> Result<Option<SuppliedBy>, ManifestError> {
+    let Some(text) = auth_string(field, method, "supplied_by")? else {
+        return Ok(None);
+    };
+    SuppliedBy::ALL
+        .into_iter()
+        .find(|supplied_by| supplied_by.as_str() == text)
+        .map(Some)
+        .ok_or_else(|| ManifestError::InvalidValue {
+            field: format!("{field}.supplied_by"),
+            message: format!(
+                "is '{text}'; it is one of: {}",
+                list(SuppliedBy::ALL.map(SuppliedBy::as_str))
+            ),
+        })
+}
+
 #[cfg(test)]
 mod provider_tool_tests {
     use super::*;
@@ -1040,6 +1614,282 @@ mod provider_tool_tests {
                      this one is runtime: {runtime}"
                 )),
                 "{runtime}: {message}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod artifact_auth_tests {
+    use super::*;
+
+    const TOOL: &str = "name: search\nversion: 0.1.0\nruntime: tool\n";
+
+    /// The block in its three documented shapes, as an author writes them, comments included.
+    const API_KEY: &str = "auth:\n  requirement: required        # required | optional | none\n  \
+        methods:                     # any one method satisfies the requirement\n    \
+        - kind: api_key            # api_key | oauth2 | env_token\n      \
+        credential: TAVILY_API_KEY\n      endpoint: https://api.tavily.com\n";
+    const OAUTH2: &str = "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+        credential: GOOGLE_CALENDAR_TOKEN\n      endpoint: https://www.googleapis.com\n      \
+        scopes: [https://www.googleapis.com/auth/calendar.readonly]\n      expires: true\n      \
+        supplied_by: controller    # controller | gateway\n";
+    const NONE: &str = "auth:\n  requirement: none\n";
+
+    fn tool(block: &str) -> String {
+        format!("{TOOL}{block}")
+    }
+
+    /// An `api_key` method with `extra` appended to it.
+    fn api_key_with(extra: &str) -> String {
+        tool(&format!(
+            "auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      \
+             credential: TAVILY_API_KEY\n{extra}"
+        ))
+    }
+
+    fn method_with(kind: &str, extra: &str) -> String {
+        tool(&format!(
+            "auth:\n  requirement: optional\n  methods:\n    - kind: {kind}\n{extra}"
+        ))
+    }
+
+    #[test]
+    fn artifact_auth_the_card_examples_parse_and_round_trip() {
+        let cases = [
+            (
+                API_KEY,
+                ArtifactAuth {
+                    requirement: AuthRequirement::Required,
+                    methods: vec![AuthMethod::ApiKey {
+                        credential: "TAVILY_API_KEY".to_string(),
+                        endpoint: Some("https://api.tavily.com".to_string()),
+                        note: None,
+                    }],
+                },
+            ),
+            (
+                OAUTH2,
+                ArtifactAuth {
+                    requirement: AuthRequirement::Required,
+                    methods: vec![AuthMethod::OAuth2 {
+                        credential: "GOOGLE_CALENDAR_TOKEN".to_string(),
+                        endpoint: Some("https://www.googleapis.com".to_string()),
+                        scopes: Some(vec![
+                            "https://www.googleapis.com/auth/calendar.readonly".to_string()
+                        ]),
+                        expires: Some(true),
+                        supplied_by: Some(SuppliedBy::Controller),
+                        note: None,
+                    }],
+                },
+            ),
+            (
+                NONE,
+                ArtifactAuth {
+                    requirement: AuthRequirement::NoneNeeded,
+                    methods: Vec::new(),
+                },
+            ),
+            (
+                "auth:\n  requirement: optional\n  methods:\n    - kind: env_token\n    \
+                 - kind: oauth2\n      credential: T\n      supplied_by: gateway\n      \
+                 scopes: []\n      expires: false\n      note: \"refresh: weekly, über 'x'\"\n    \
+                 - kind: api_key\n      credential: K_2\n      endpoint: http://[::1]:9/v1\n",
+                ArtifactAuth {
+                    requirement: AuthRequirement::Optional,
+                    methods: vec![
+                        AuthMethod::EnvToken {
+                            credential: None,
+                            endpoint: None,
+                            note: None,
+                        },
+                        AuthMethod::OAuth2 {
+                            credential: "T".to_string(),
+                            endpoint: None,
+                            scopes: Some(Vec::new()),
+                            expires: Some(false),
+                            supplied_by: Some(SuppliedBy::Gateway),
+                            note: Some("refresh: weekly, über 'x'".to_string()),
+                        },
+                        AuthMethod::ApiKey {
+                            credential: "K_2".to_string(),
+                            endpoint: Some("http://[::1]:9/v1".to_string()),
+                            note: None,
+                        },
+                    ],
+                },
+            ),
+        ];
+        for (block, expected) in cases {
+            assert_eq!(
+                parse_auth(&tool(block)).unwrap(),
+                Some(expected.clone()),
+                "{block}"
+            );
+            let written = expected.to_manifest_yaml();
+            assert_eq!(parse_auth(&written).unwrap(), Some(expected), "{written}");
+        }
+        assert_eq!(parse_auth(TOOL).unwrap(), None);
+        assert_eq!(parse_auth("").unwrap(), None);
+
+        for endpoint in [
+            "http://127.0.0.1:8080",
+            "http://[::1]",
+            "http://localhost",
+            "https://api.tavily.com/v1/search",
+        ] {
+            parse_auth(&api_key_with(&format!("      endpoint: {endpoint}\n")))
+                .unwrap_or_else(|err| panic!("{endpoint}: {err}"));
+        }
+        let longest = "é".repeat(AUTH_NOTE_MAX_CHARS);
+        parse_auth(&api_key_with(&format!("      note: {longest}\n"))).unwrap();
+    }
+
+    #[test]
+    fn artifact_auth_a_malformed_block_is_refused_naming_the_field() {
+        let long_note = format!("      note: {}\n", "a".repeat(AUTH_NOTE_MAX_CHARS + 1));
+        let cases: Vec<(String, &str)> = vec![
+            (tool("auth:\n"), "'auth'"),
+            (tool("auth: required\n"), "'auth'"),
+            (tool("auth:\n  methods: []\n"), "'auth.requirement'"),
+            (tool("auth:\n  requirement: maybe\n"), "'auth.requirement'"),
+            (tool("auth:\n  requirement: [none]\n"), "'auth.requirement'"),
+            (
+                tool("auth:\n  requirement: none\n  methods: []\n"),
+                "'auth.methods'",
+            ),
+            (tool("auth:\n  requirement: required\n"), "'auth.methods'"),
+            (
+                tool("auth:\n  requirement: required\n  methods: []\n"),
+                "'auth.methods'",
+            ),
+            (
+                tool("auth:\n  requirement: optional\n  methods: api_key\n"),
+                "'auth.methods'",
+            ),
+            (
+                tool("auth:\n  requirement: required\n  methods:\n    - api_key\n"),
+                "'auth.methods[0]'",
+            ),
+            (
+                tool("auth:\n  requirement: required\n  methods:\n    - credential: K\n"),
+                "'auth.methods[0].kind'",
+            ),
+            (
+                method_with("bearer", "      credential: K\n"),
+                "'auth.methods[0].kind'",
+            ),
+            (method_with("api_key", ""), "'auth.methods[0].credential'"),
+            (method_with("oauth2", ""), "'auth.methods[0].credential'"),
+            (
+                method_with("api_key", "      credential: tavily_api_key\n"),
+                "'auth.methods[0].credential'",
+            ),
+            (
+                method_with("api_key", "      credential: sk-live-abc123\n"),
+                "'auth.methods[0].credential'",
+            ),
+            (
+                method_with("api_key", "      credential: \"${TAVILY_API_KEY}\"\n"),
+                "'auth.methods[0].credential'",
+            ),
+            (
+                method_with("env_token", "      credential: _TOKEN\n"),
+                "'auth.methods[0].credential'",
+            ),
+            (
+                api_key_with("      endpoint: http://api.tavily.com\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: ftp://x\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: api.tavily.com\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: https://user:sk-live-pw@api.tavily.com\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: https://api.tavily.com/?key=sk-live-q\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: https://api.tavily.com/#k\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      scopes: [read]\n"),
+                "'auth.methods[0].scopes'",
+            ),
+            (
+                method_with("env_token", "      expires: true\n"),
+                "'auth.methods[0].expires'",
+            ),
+            (
+                api_key_with("      supplied_by: controller\n"),
+                "'auth.methods[0].supplied_by'",
+            ),
+            (
+                method_with("oauth2", "      credential: T\n      supplied_by: me\n"),
+                "'auth.methods[0].supplied_by'",
+            ),
+            (
+                method_with("oauth2", "      credential: T\n      expires: \"yes\"\n"),
+                "'auth.methods[0].expires'",
+            ),
+            (
+                method_with("oauth2", "      credential: T\n      scopes: read\n"),
+                "'auth.methods[0].scopes'",
+            ),
+            (
+                method_with(
+                    "oauth2",
+                    "      credential: T\n      scopes: [read, \"\"]\n",
+                ),
+                "'auth.methods[0].scopes[1]'",
+            ),
+            (
+                method_with("oauth2", "      credential: T\n      scopes: [7]\n"),
+                "'auth.methods[0].scopes[0]'",
+            ),
+            (api_key_with(&long_note), "'auth.methods[0].note'"),
+            (
+                api_key_with("      note: \"one\\ntwo\"\n"),
+                "'auth.methods[0].note'",
+            ),
+            (
+                api_key_with("      header: Authorization\n"),
+                "'auth.methods[0].header'",
+            ),
+            (
+                tool("auth:\n  requirement: none\n  extra: 1\n"),
+                "'auth.extra'",
+            ),
+            (
+                tool(
+                    "auth:\n  requirement: optional\n  methods:\n    - kind: env_token\n    \
+                     - kind: api_key\n",
+                ),
+                "'auth.methods[1].credential'",
+            ),
+        ];
+        for (manifest, field) in cases {
+            let message = parse_auth(&manifest)
+                .expect_err("the block is refused")
+                .to_string();
+            assert!(
+                message.contains(field),
+                "{manifest:?}: expected {field} in {message}"
+            );
+            // A credential or endpoint value may be a secret written in the wrong place.
+            assert!(
+                !message.contains("sk-live"),
+                "{manifest:?} echoes a value: {message}"
             );
         }
     }
