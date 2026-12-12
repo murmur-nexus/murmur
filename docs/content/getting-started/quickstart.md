@@ -163,30 +163,65 @@ Pin every artifact to an exact version and the manifest becomes an execution con
 
 ## Want to use a subscription?
 
-A capsule can drive inference through a harness CLI you are already logged into, spending that login instead of an API key. Set `inference.transport: process`, declare a [process driver](../reference/manifest.md#process-driver) artifact — the component that knows how to drive that one CLI — and declare the variables it needs in `capabilities.env.allow`. There is no `capabilities.network` and no `api_key`: the harness reaches its provider with its own credentials.
+A capsule can drive inference through a harness CLI you are already logged into, spending that login instead of an API key. Set `inference.transport: process`, declare a [process driver](../reference/manifest.md#process-driver) artifact — the component that knows how to drive that one CLI — declare the variables it needs in `capabilities.env.allow`, and grant the login folder and hosts it declares its harness needs in `capabilities.harness.paths` and `capabilities.network.allow`. There is no `api_key`: the harness reaches its provider with its own credentials.
 
 This is a secondary path; [`transport: http`](#step-1-declare-the-capsule-in-murmuryaml) remains the primary, fuller-featured way to run a capsule. Before choosing it, read [Run a capsule on your subscription](../how-to/run-capsule-on-subscription.md), which states what this transport costs you.
 
 ### Create a manifest
 
-Create a `murmur.yaml` in an empty directory. `murmur/driver-claude-code` drives the Claude CLI:
+Log in to the CLI for your subscription first — `claude login` or `codex login` — then create a `murmur.yaml` in an empty directory:
 
-```yaml
-name: my-capsule
-version: "1.0.0"
-artifacts:
-  - name: murmur/driver-claude-code
-    version: "{{ v.murmur_driver_claude_code }}"
-    runtime: driver
-capabilities:
-  env:
-    allow: [HOME, PATH]   # every variable the driver's describe() requires
-inference:
-  transport: process
-  driver:
-    artifact: murmur/driver-claude-code
-  max_turns: 10
-```
+=== "Claude Code"
+
+    ```yaml
+    name: my-capsule
+    version: "1.0.0"
+    artifacts:
+      - name: murmur/driver-claude-code
+        version: "{{ v.murmur_driver_claude_code }}"
+        runtime: driver
+    capabilities:
+      env:
+        allow: [HOME, PATH]   # every variable the driver's describe() requires
+      harness:
+        paths:
+          - { path: ~/.claude, access: read-write }
+      network:
+        allow: [api.anthropic.com]
+    inference:
+      transport: process
+      driver:
+        artifact: murmur/driver-claude-code
+      max_turns: 10
+    ```
+
+=== "Codex CLI"
+
+    ```yaml
+    name: my-capsule
+    version: "1.0.0"
+    artifacts:
+      - name: murmur/driver-codex-cli
+        version: "{{ v.murmur_driver_codex_cli }}"
+        runtime: driver
+    capabilities:
+      env:
+        allow: [HOME, PATH]   # every variable the driver's describe() requires
+      harness:
+        paths:
+          - { path: ~/.codex, access: read-write }
+      network:
+        allow: [chatgpt.com, auth.openai.com]
+      shell:
+        allow: ["true"]   # grants the host's TLS trust store, which codex verifies chatgpt.com against
+    inference:
+      transport: process
+      driver:
+        artifact: murmur/driver-codex-cli
+      max_turns: 10
+    ```
+
+A folder or host the driver needs that the manifest does not grant refuses the launch with [`E-CAP-021`](../reference/diagnostics.md#e-cap-021).
 
 Install the driver before the first run:
 

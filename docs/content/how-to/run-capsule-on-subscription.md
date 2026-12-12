@@ -1,11 +1,11 @@
 # How to run a capsule on your subscription
 
-A capsule normally reaches a model over HTTPS with an API key you declare in its manifest. Under `transport: process` it instead drives a harness CLI you are already logged into — the `claude` binary on your machine — so the work is billed to that login rather than to a key. Murmur still owns the task, the tools, the trace and the A2A door; the harness owns the model calls and the conversation.
+A capsule normally reaches a model over HTTPS with an API key you declare in its manifest. Under `transport: process` it instead drives a harness CLI you are already logged into — `claude` for a Claude subscription, `codex` for a ChatGPT subscription — so the work is billed to that login rather than to a key. Murmur still owns the task, the tools, the trace and the A2A door; the harness owns the model calls and the conversation.
 
 ??? definition "What is a process driver?"
     A **process driver** is a WASM artifact declared with `runtime: driver` that knows how to drive one harness CLI: which executable to run, which arguments to pass, how to read its output, and what its exit codes mean. Murmur's runtime holds none of that — it resolves a binary, moves bytes, and records what the driver says happened.
 
-    A process driver is granted nothing: no environment, no files, no network, and no Murmur host interface. `murmur/driver-claude-code` is the driver for the Claude CLI.
+    A process driver is granted nothing: no environment, no files, no network, and no Murmur host interface. `murmur/driver-claude-code` drives the Claude CLI and `murmur/driver-codex-cli` drives the Codex CLI.
 
 The relevant manifest options are:
 
@@ -17,6 +17,8 @@ The relevant manifest options are:
 | [inference.max_turns](../reference/manifest.md#field-inference) | How many model steps one task may take |
 | [inference.system_prompt_file](../reference/manifest.md#inference-system-prompt) | The instructions the agent runs under |
 | [capabilities.env.allow](../reference/manifest.md#field-capabilities) | Every environment variable the harness process may see |
+| [capabilities.harness.paths](../reference/manifest.md#capabilities-harness) | The host folders the harness may read and write, such as its login folder |
+| [capabilities.network.allow](../reference/manifest.md#field-capabilities) | The hosts the harness may reach |
 | [lifecycle.conversation](../reference/manifest.md#lifecycle-conversation) | Whether tasks in one context continue the same harness session |
 
 ---
@@ -27,72 +29,153 @@ Read this before you choose it. Four things are true here that are not true of `
 
 | Cost | What it means |
 |---|---|
-| The harness runs under the capsule's class | The `claude` process runs under the same containment as a shell command: on `scoped` it is in the session's network and PID namespaces behind the egress proxy, under seccomp, Landlock, the session cgroup and rlimits; on `sealed` it also runs inside the composed root. What it needs beyond that — its install folder, its config and login folder, its inference host — the process driver declares and the manifest grants through [`capabilities.harness`](../reference/manifest.md#capabilities-harness) and `capabilities.network.allow`. See [The process harness](../reference/containment.md#process-harness). |
-| The capsule depends on your machine | It runs on your login and on whichever `claude` version is installed. The manifest pins neither, so the same manifest on two machines is not the same capsule. |
+| The harness runs under the capsule's class | The harness process runs under the same containment as a shell command: on `scoped` it is in the session's network and PID namespaces behind the egress proxy, under seccomp, Landlock, the session cgroup and rlimits; on `sealed` it also runs inside the composed root. What it needs beyond that — its install folder, its config and login folder, its inference host — the process driver declares and the manifest grants through [`capabilities.harness`](../reference/manifest.md#capabilities-harness) and `capabilities.network.allow`. See [The process harness](../reference/containment.md#process-harness). |
+| The capsule depends on your machine | It runs on your login and on whichever `claude` or `codex` version is installed. The manifest pins neither, so the same manifest on two machines is not the same capsule. |
 | Murmur counts what it is told | The harness reaches its provider with its own credentials, so no request passes through Murmur. The token counts in the trace are the harness's own report of what it spent, relayed by the driver — not requests Murmur measured. [inference.max_session_tokens](../reference/manifest.md#inference-max-session-tokens) and `spend.machine_tokens_per_day` are enforced against those reported numbers. |
-| The harness's own configuration does not load | The driver launches the harness with `--setting-sources ""`, so the harness reads none of its own configuration on this machine: its `CLAUDE.md`, its settings and its own hook scripts stay out. The agent's instructions come from the manifest, which can name files in the work folder, such as the repository's `AGENTS.md` or `CLAUDE.md`, through [inference.instruction_files](../reference/manifest.md#inference-instruction-files). The capsule's own `runtime: hook` artifacts run exactly as they do on `transport: http`. |
+| The harness's own configuration does not load | The driver launches the harness so that it reads none of its own configuration on this machine — `claude` with `--setting-sources ""`, keeping out its `CLAUDE.md`, settings and hook scripts; `codex` with `--ignore-user-config`, keeping out its config and project `AGENTS.md`. The agent's instructions come from the manifest, which can name files in the work folder, such as the repository's `AGENTS.md` or `CLAUDE.md`, through [inference.instruction_files](../reference/manifest.md#inference-instruction-files). The capsule's own `runtime: hook` artifacts run exactly as they do on `transport: http`. |
 
 These are the harness's own numbers, not Murmur's. On [`transport: http`](../reference/manifest.md#transport-http) Murmur builds every request and counts it before sending; here it counts what the harness said it spent, and a harness that reports nothing leaves the count absent rather than zero. A manifest that sets either ceiling against a driver that reports no usage is refused at launch with `E-RUN-038`, so a ceiling never stands over a run nothing could measure.
 
 ---
 
-## Step 1 — log in to the Claude CLI
+## Step 1 — log in to the harness CLI
 
-The capsule authenticates as you. Install the CLI and log in once:
+The capsule authenticates as you. Install the CLI for your subscription and log in once:
 
-```bash
-claude login
-```
+=== "Claude Code"
 
-```bash
-claude --version
-```
+    ```bash
+    claude login
+    claude --version
+    ```
 
-The version it prints is the version your capsule runs on — the manifest pins neither it nor your login.
+    The capsule reads the login out of `~/.claude` under the `HOME` it is given, which is why
+    `HOME` is one of the variables the driver requires.
 
-The capsule reads that login out of `~/.claude` under the `HOME` it is given, which is why `HOME` is one of the variables the driver requires. An API key cannot reach the harness through the manifest at all: `capabilities.env.allow` refuses every credential-shaped name with [E-CAP-016](../reference/diagnostics.md#e-cap-016), `ANTHROPIC_API_KEY` among them.
+    A run whose harness session reports an API key prints
+    [`warning[W-SEC-031]`](../reference/diagnostics.md#w-sec-031) and keeps going: the harness
+    still reports what it spent and both ceilings still count it, but the bill arrives against that
+    key rather than the subscription. On a subscription login the warning does not appear.
 
-A run whose harness session reports an API key anyway prints [`warning[W-SEC-031]`](../reference/diagnostics.md#w-sec-031) and keeps going: the harness still reports what it spent and both ceilings still count it, but the bill arrives against that key rather than the subscription. On a subscription login the warning does not appear.
+=== "Codex CLI"
+
+    ```bash
+    codex login
+    codex --version
+    ```
+
+    The capsule reads the login out of `~/.codex` under the `HOME` it is given, which is why
+    `HOME` is one of the variables the driver requires. A Codex moved elsewhere with `CODEX_HOME`
+    keeps its login where the harness cannot reach it.
+
+    Log in with your ChatGPT account. A login made with `codex login --with-api-key` is stored in
+    the same place, and every turn then bills that key; Codex does not say which kind of login a
+    turn used, so Murmur cannot warn you.
+
+The version `--version` prints is the version your capsule runs on — the manifest pins neither it
+nor your login. An API key cannot reach the harness through the manifest at all:
+`capabilities.env.allow` refuses every credential-shaped name with
+[E-CAP-016](../reference/diagnostics.md#e-cap-016), `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` among
+them.
 
 ## Step 2 — create murmur.yaml
 
-Create a `murmur.yaml` file. `inference.driver.artifact` is required under this transport, and every variable the driver's `describe()` requires must appear in `capabilities.env.allow`:
+Create a `murmur.yaml` file. `inference.driver.artifact` is required under this transport, every variable the driver's `describe()` requires must appear in `capabilities.env.allow`, and every folder and host it declares its harness needs must be granted:
 
-```yaml
-name: my-capsule
-version: "0.1.0"
+=== "Claude Code"
 
-artifacts:
-  - name: murmur/driver-claude-code
-    version: "{{ v.murmur_driver_claude_code }}"
-    runtime: driver
-  - name: murmur/tool-read
-    version: "{{ v.murmur_tool_read }}"
-    runtime: tool
-  - name: murmur/tool-write
-    version: "{{ v.murmur_tool_write }}"
-    runtime: tool
+    ```yaml
+    name: my-capsule
+    version: "0.1.0"
 
-capabilities:
-  env:
-    allow:
-      - HOME
-      - PATH
-  resources:
-    memory_bytes: 2147483648   # the RLIMIT_AS the harness runs under; raise it if a turn fails to start
+    artifacts:
+      - name: murmur/driver-claude-code
+        version: "{{ v.murmur_driver_claude_code }}"
+        runtime: driver
+      - name: murmur/tool-read
+        version: "{{ v.murmur_tool_read }}"
+        runtime: tool
+      - name: murmur/tool-write
+        version: "{{ v.murmur_tool_write }}"
+        runtime: tool
 
-inference:
-  transport: process
-  max_turns: 100
-  system_prompt_file: ./instructions.md
-  driver:
-    artifact: murmur/driver-claude-code
+    capabilities:
+      env:
+        allow:
+          - HOME
+          - PATH
+      harness:
+        paths:
+          - { path: ~/.claude, access: read-write }
+      network:
+        allow:
+          - api.anthropic.com
+      resources:
+        memory_bytes: 2147483648   # the RLIMIT_AS the harness runs under; raise it if a turn fails to start
 
-lifecycle:
-  conversation: threaded
-```
+    inference:
+      transport: process
+      max_turns: 100
+      system_prompt_file: ./instructions.md
+      driver:
+        artifact: murmur/driver-claude-code
 
-The harness runs under the capsule's class. A process driver built against `murmur:driver@0.6.0` declares what its harness needs beyond that — Claude Code's install folder, its config and login folder, and its inference host — and the manifest grants the matching directories under [`capabilities.harness.paths`](../reference/manifest.md#capabilities-harness) and the host under `capabilities.network.allow`. `mur run` refuses a process driver built against an earlier `murmur:driver` version with [`E-WIT-LEVEL-001`](../reference/diagnostics.md#e-wit-level-001) at every containment class, so install a `murmur/driver-claude-code` release built against `0.6.0`, then run `mur run --explain-scope` to see each need it declares and grant it. Leave `inference.model` out to run on whatever model your subscription defaults to.
+    lifecycle:
+      conversation: threaded
+    ```
+
+=== "Codex CLI"
+
+    ```yaml
+    name: my-capsule
+    version: "0.1.0"
+
+    artifacts:
+      - name: murmur/driver-codex-cli
+        version: "{{ v.murmur_driver_codex_cli }}"
+        runtime: driver
+      - name: murmur/tool-read
+        version: "{{ v.murmur_tool_read }}"
+        runtime: tool
+      - name: murmur/tool-write
+        version: "{{ v.murmur_tool_write }}"
+        runtime: tool
+
+    capabilities:
+      env:
+        allow:
+          - HOME
+          - PATH
+      harness:
+        paths:
+          - { path: ~/.codex, access: read-write }
+      network:
+        allow:
+          - chatgpt.com
+          - auth.openai.com
+      shell:
+        allow:
+          - "true"   # grants the host's TLS trust store, which codex verifies chatgpt.com against
+      resources:
+        memory_bytes: 2147483648   # the RLIMIT_AS the harness runs under; raise it if a turn fails to start
+
+    inference:
+      transport: process
+      max_turns: 100
+      system_prompt_file: ./instructions.md
+      driver:
+        artifact: murmur/driver-codex-cli
+
+    lifecycle:
+      conversation: threaded
+    ```
+
+    On Linux a command gets the host's [TLS trust store](../reference/containment.md#trust-store)
+    only when both `capabilities.shell.allow` and `capabilities.network.allow` are non-empty.
+    Without it every Codex request fails with `invalid peer certificate: UnknownIssuer`. `true` is
+    the smallest grant: the model is offered it as a tool that does nothing.
+
+The harness runs under the capsule's class. Each process driver declares what its harness needs beyond that — its login folder and its inference hosts — and the manifest grants them under [`capabilities.harness.paths`](../reference/manifest.md#capabilities-harness) and `capabilities.network.allow`. A need the manifest leaves out refuses the launch with [`E-CAP-021`](../reference/diagnostics.md#e-cap-021), naming it; `mur run --explain-scope` lists every need the driver declares. `mur run` refuses a process driver built against an earlier `murmur:driver` version than `0.6.0` with [`E-WIT-LEVEL-001`](../reference/diagnostics.md#e-wit-level-001) at every containment class. Leave `inference.model` out to run on whatever model your subscription defaults to.
 
 Create an `instructions.md` file next to it with the agent's instructions. That file is the whole of what the agent is told about its job.
 
@@ -160,7 +243,7 @@ Every call the harness makes is checked before it runs, in the same order as on 
 
 1. The tool's [input_schema](../reference/manifest.md#input-schema) — refused if the call's input lacks a field the schema lists in `required`.
 2. [capabilities.filesystem.read_only](../reference/manifest.md#field-capabilities) — refused if the call writes a protected path.
-3. An [`on-tool-call`](../concepts/hooks.md) policy hook, where the capsule declares one — refused if the hook denies the call.
+3. An [`on-tool-call`](../concepts/hooks.md) policy hook, or for a shell command an `on-shell` one, where the capsule declares one — refused if the hook denies the call. [Guard the shell](#guard-the-shell) sets one up.
 
 A refused call never runs. The model is handed a failed tool result carrying the refusal's reason, and `trace.jsonl` records the refusal.
 
@@ -215,9 +298,95 @@ Three limits bound a run, and none is a manifest setting.
 
 ---
 
-## A full manifest
+## Advanced — a full coding capsule
 
-A coding capsule with tool artifacts, a hook and a shell allowlist on this transport:
+The manifest from Step 2 runs a task. A capsule you hand real coding work to needs a few more
+pieces: tools to find and change files, a guard in front of the shell, and the repository's own
+instructions.
+
+### What the full manifest adds
+
+| Addition | What it gives the agent | Why it matters here |
+|---|---|---|
+| `murmur/tool-find` | A regex search across the work folder that skips `target`, `node_modules`, hidden folders and binary files, with a capped result | The harness's own search tools are stripped, so without it the agent searches with `grep` through the shell |
+| `murmur/tool-edit`, `murmur/tool-write` | `tool-edit` replaces exact text in an existing file; `tool-write` creates or replaces a whole file | `tool-edit` cannot create a file. Without `tool-write` a new file goes through `bash`, and `hook-diff-summary` never shows it |
+| `murmur/tool-code-graph` | Structural queries over a Rust or Python repository: callers, callees, a symbol's definition | Answers "what calls this" without reading files one by one |
+| `murmur/hook-diff-summary` | A unified diff of every file `tool-write` and `tool-edit` changed, at the end of each turn | Shows what the agent changed in the work folder |
+| `murmur/tool-corpus` | An append-only note store that survives between sessions | Keeps decisions and findings past the end of one conversation |
+| `murmur/hook-command-guard` | A policy hook that refuses a shell command matching a rule before it runs | See [Guard the shell](#guard-the-shell) |
+| `inference.instruction_files` | Work-folder files appended to the system prompt at launch | The harness's own `CLAUDE.md` or `AGENTS.md` does not load on this transport; this is how the repository's instructions reach the agent. A listed file that does not exist is skipped |
+| `capabilities.shell.allow` | One tool per binary, run in the work folder | The commands a coding agent needs: `git`, the file utilities, `python3` |
+| `capabilities.shell.strip_env` | Removes matching variables from what the shell commands and the harness see | Keeps an API key set in your shell from reaching the harness when you [run it unconfined](#run-it-unconfined) |
+| `lifecycle.task_acceptance: queue`, `after_task: sleep` | Tasks wait in a queue of up to `queue_depth` while one runs, and the capsule stays up between them | A long-running capsule you keep sending work to |
+
+### Guard the shell { #guard-the-shell }
+
+`capabilities.shell.allow` decides which programs may run, not what they are run with: a capsule
+that may run `rm` and `git` may also run `rm -rf ~` and `git push --force`.
+`murmur/hook-command-guard` is a second gate in front of it. It binds to `on-shell` with
+`commit_policy: deny`, which makes it a [policy hook](../concepts/hooks.md#policy-hooks): every
+shell command the harness asks for is put to it before it runs, on this transport as on
+`transport: http`.
+
+The guard has no built-in rules — an empty `config:` allows everything. Each rule names a program
+and the arguments that make it dangerous, and a `reason` the agent is shown instead of the
+command's output, so it can change course:
+
+| Config key | Refuses |
+|---|---|
+| `deny_programs` | A program outright, such as `mkfs` |
+| `rules` | A program with argument conditions: `all_flags`, `any_flag`, `subcommand`, `path_is`, `any_arg`, with `unless` for an exception |
+| `patterns` | A regular expression over the command line, for what a rule cannot say, such as a download piped into a shell |
+| `on_unclear` | What to do with a command the guard cannot read, such as `eval "$X"`: `deny`, the default, or `allow` |
+
+A refused command never runs, and `trace.jsonl` records a `call_denied` line naming the hook and
+the reason. The guard stops accidents and plain misuse, not a determined agent: a script the agent
+writes and then runs, or code handed to `python3 -c`, is not read. The artifact's
+[README](https://github.com/murmur-nexus/murmur-artifacts/tree/main/hooks/hook-command-guard)
+lists every rule key and limit.
+
+### Python's standard library
+
+On a contained capsule, `python3` reads its standard library from outside the work folder. On Linux
+the runtime grants CPython the folders it reports on its import path
+([Derived interpreter runtimes](../reference/containment.md#derived-interpreter-runtime)). Where
+it does not, name them under `capabilities.shell.interpreter_runtime` — they are specific to the
+host, so they are not in the manifest below. [Unconfined](#run-it-unconfined), it reads them as you do and needs no grant.
+
+### Run it unconfined { #run-it-unconfined }
+
+When the capsule is your own coding agent on your own machine, you can run it the way a local
+coding agent runs — as you:
+
+```bash
+mur run --unconfined --task task.md
+```
+
+The harness and every shell command then run with your `HOME`, your environment, your files and
+network, and `sudo` wherever your sudoers allows it. The agent uses your toolchains, caches, git
+configuration and SSH keys without a grant for each. `mur run` prints
+[`warning[W-SEC-036]`](../reference/diagnostics.md#w-sec-036) to say so. To make it every launch's
+default, set `containment: unconfined` in `~/.murmur/config.yaml`.
+
+| Still on | Gone |
+|---|---|
+| The trace, the spend ceilings, `inference.max_turns`, the `shell.allow` check, `filesystem.read_only` and policy hooks such as the command guard | The network namespace, seccomp, Landlock, `no_new_privs`, the session's own home folder and the stripped environment |
+
+Three things change how you write the manifest for it:
+
+| Point | What to do |
+|---|---|
+| The harness grants are still checked | Keep `capabilities.harness.paths` and `capabilities.network.allow`: a launch without them is refused with `E-CAP-021`, unconfined or not, though nothing confines the harness to them |
+| Your whole environment reaches the harness | An `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` exported in your shell can bill that key instead of your subscription. List them in `capabilities.shell.strip_env`, as the manifest below does. Claude Code prints `W-SEC-031` when a turn bills a key; Codex says nothing |
+| The command guard is the main gate | With no kernel boundary, a `hook-command-guard` rule is what stands between the agent and `rm -rf ~` |
+
+Only you choose the stance: a manifest cannot, and a manifest or config that declares a
+containment floor refuses it with [`E-RUN-059`](../reference/diagnostics.md#e-run-059). It is
+refused as root, with [`E-RUN-063`](../reference/diagnostics.md#e-run-063), and never spreads to a
+capsule your capsule delegates to. [Run a capsule on the host](run-capsule-on-the-host.md) covers it
+in full.
+
+### The full manifest
 
 ```yaml
 name: my-coding-capsule
@@ -233,6 +402,12 @@ artifacts:
   - name: murmur/tool-edit
     runtime: tool
     version: "{{ v.murmur_tool_edit }}"
+  - name: murmur/tool-write
+    runtime: tool
+    version: "{{ v.murmur_tool_write }}"
+  - name: murmur/tool-find
+    runtime: tool
+    version: "{{ v.murmur_tool_find }}"
   - name: murmur/tool-code-graph
     runtime: tool
     version: "{{ v.murmur_tool_code_graph }}"
@@ -262,12 +437,52 @@ artifacts:
               text: { type: string }
               tags: { type: array, items: { type: string } }
             additionalProperties: false
+  - name: murmur/hook-command-guard
+    runtime: hook
+    version: "{{ v.murmur_hook_command_guard }}"
+    config:
+      on_unclear: deny
+      deny_programs: [mkfs, "mkfs.*", mke2fs, wipefs]
+      rules:
+        - name: recursive-force-delete
+          program: rm
+          all_flags: [[-r, -R, --recursive], [-f, --force]]
+          reason: "rm -rf deletes without asking. Delete the files you mean by name, or ask the operator."
+        - name: delete-system-path
+          program: rm
+          any_flag: [[-r, -R, --recursive]]
+          path_is: ["/", "~", /bin, /boot, /etc, /home, /lib, /opt, /usr, /var]
+          reason: "A recursive delete of the root, the home folder or a system folder."
+        - name: force-push
+          program: git
+          subcommand: push
+          any_flag: [[-f, --force], --force-with-lease, --force-if-includes, --mirror]
+          reason: "A force push rewrites the remote's history. Push without force, or ask the operator."
+        - name: force-push-refspec
+          program: git
+          subcommand: push
+          any_arg: ['^\+']
+          reason: "A refspec starting with + force-pushes that branch."
+        - name: push-to-main
+          program: git
+          subcommand: push
+          any_arg: ['^\+?([^:]*:)?(refs/heads/)?(main|master)$']
+          reason: "Pushing to main or master is the operator's step. Push a feature branch instead."
+      patterns:
+        - pattern: '(curl|wget)\b[^|;&\n]*\|\s*(sudo\s+(-\S+\s+)*)?(env\s+)?(ba|da|z|k)?sh\b'
+          reason: "A download piped into a shell runs code nobody has read. Download it, read it, then run it."
 
 capabilities:
   env:
     allow:
       - HOME
       - PATH
+  harness:
+    paths:
+      - { path: ~/.claude, access: read-write }
+  network:
+    allow:
+      - api.anthropic.com
   shell:
     allow:
       - bash
@@ -286,11 +501,17 @@ capabilities:
       - rm
       - mkdir
       - python3
+    strip_env:
+      - ANTHROPIC_API_KEY
+      - OPENAI_API_KEY
+  resources:
+    memory_bytes: 2147483648
 
 inference:
   transport: process
   max_turns: 100
   system_prompt_file: ./instructions.md
+  instruction_files: [AGENTS.md, CLAUDE.md]
   driver:
     artifact: murmur/driver-claude-code
 
@@ -301,7 +522,7 @@ lifecycle:
   conversation: threaded
 ```
 
-It declares no compaction hook and no `context.max_tokens`: both are inert under this transport, and a manifest that named them would promise a mechanism that never runs.
+It declares no compaction hook and no `context.max_tokens`: both are inert under this transport, and a manifest that named them would promise a mechanism that never runs. Nor does it set `lifecycle.shell_grace_secs` above 45: on this transport the [bridged call bound](../reference/manifest.md#bridged-call-bound) caps it. For Codex, swap the driver entry and the `harness` and `network` grants for the ones in the Codex CLI tab of Step 2; this manifest's `shell.allow` already carries the trust store.
 
 ---
 
@@ -313,9 +534,13 @@ It declares no compaction hook and no `context.max_tokens`: both are inert under
 | `inference.driver.artifact` | Required — names the process driver for that harness |
 | `inference.command` | Overrides the executable the driver's `describe()` names |
 | `capabilities.env.allow` | The whole environment the harness sees; every variable the driver requires must appear, or the launch is refused with `E-CAP-019` |
+| `capabilities.harness.paths`, `capabilities.network.allow` | Grant the login folder and hosts the driver declares its harness needs; a missing one refuses the launch with `E-CAP-021` |
 | `capabilities.shell.allow` | Each binary becomes one tool the model may call through Murmur |
 | A tool's `input_schema` `required` list, `capabilities.filesystem.read_only`, an `on-tool-call` policy hook | All three govern every tool call the harness makes, the same way they govern one on `transport: http` |
 | `lifecycle.conversation: threaded` | Each A2A context resumes one harness session; the harness holds the history |
+| `inference.instruction_files` | Brings the repository's `AGENTS.md` or `CLAUDE.md` into the system prompt, since the harness's own does not load |
+| `murmur/hook-command-guard` | An `on-shell` policy hook that refuses a shell command matching a rule before it runs |
+| `mur run --unconfined` | Runs the harness and shell commands as you; trace, ceilings and policy hooks stay on; `strip_env` keeps an API key out of the harness |
 | `inference.max_session_tokens` | Enforced against the harness's own reported counts; the run stops at the first turn that reaches it |
 | `context.max_tokens`, `inference.compaction` | Parse but do nothing; the harness manages its own context |
 | Inactivity limit, 600 seconds | Fixed; a silent harness is killed with `E-RUN-035` |

@@ -14,6 +14,8 @@ This is the hand-wired path: you pin the worker's port, send it work with `curl`
     - **Orchestrator capsule** — the capsule that sends tasks to other capsules
     - **Worker capsule** — the capsule that accepts and processes incoming tasks
 
+    Read more in [The A2A door](../concepts/formations.md#door).
+
 The relevant manifest options are:
 
 | Option | Controls |
@@ -572,6 +574,8 @@ mur trace show 34af
 ```
 
 --8<-- "includes/mur-trace-show-info.md"
+
+--8<-- "includes/mur-trace-explore.md"
 
 The worker capsule trace includes an `a2a_task_received` event for each message it accepted, followed by that task's own `task_start` / `inference` / `task_end` block, all inside the launch's single `session_start` / `session_end` pair:
 

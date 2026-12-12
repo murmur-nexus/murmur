@@ -7,6 +7,8 @@ This guide uses a **coding capsule** — an agent that clones a repository, edit
 ??? definition "What is the capsule ceiling?"
     The **ceiling** is the capsule-wide top-level `capabilities:` block in `murmur.yaml`. It is the outer security boundary: the full set of hosts every artifact may reach, the filesystem scope every artifact may see, and the shell binaries the agent may invoke. A per-artifact grant can only ever *narrow* below it — subtract authority within the ceiling, never widen past it. The ceiling always wins.
 
+    Read more in [Per-tool narrowing](../concepts/access-control.md#per-tool-narrowing).
+
 The relevant manifest options are:
 
 | Option | Controls |

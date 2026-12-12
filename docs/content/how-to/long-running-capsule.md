@@ -266,6 +266,8 @@ mur trace show
 
 --8<-- "includes/mur-trace-show-info.md"
 
+--8<-- "includes/mur-trace-explore.md"
+
 For persistent capsules the output adds a **Tasks** section with a row per task:
 
 ```text

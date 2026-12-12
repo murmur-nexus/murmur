@@ -96,3 +96,16 @@
 *[code_mode.repl]: scope/name of one runtime: tool artifact · one instance per session · only artifact linked to bus
 *[code_mode.detach_after_secs]: seconds before model's call moves to background · returns work id · unset: runs until return
 *[code_mode.tools_visible]: true: model offered every tool · default | false: code mode tool only · plus background-command
+*[capabilities.session_status.read]: true: offers session-status tool | absent or false: no tool · default
+*[inference.system_prompt_artifact]: artifacts entry name · its payload bound as system prompt
+*[inference.compaction.system_prompt_file]: file passed verbatim as compaction prompt · relative to manifest · excludes system_prompt
+*[inference.compaction.dump_summaries]: true: each compaction appends to out/compaction-summaries.jsonl | false: default
+*[inference.max_session_tokens]: total inference tokens per session · absent: no ceiling
+*[lifecycle.input_timeout_secs]: seconds to wait for request-input reply · absent: wait indefinitely
+*[programs.<program>.download]: pinned download per platform · absent: default
+*[capabilities.resources.cgroup_pids_max]: pids.max · task count across command tree · default 256
+*[capabilities.filesystem.workdir_exec]: true: workdir files executable · caps at advisory | false: default
+*[capabilities.resources.workdir_max_bytes]: ceiling on workdir · temp · home together · crossing ends session E-RUN-013
+*[capabilities.harness.paths]: host folders process harness may use · path + read or read-write · must cover driver's declared needs
+*[deploy.mur_version]: mur release installed on target · default: running mur
+*[capabilities.resources]: per-command and cgroup limits · memory · cpu · pids · workdir size
