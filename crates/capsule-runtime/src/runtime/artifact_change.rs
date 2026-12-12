@@ -1689,6 +1689,7 @@ mod tests {
                         kind: role.to_string(),
                         description: "Edits files".to_string(),
                         tags: Vec::new(),
+                        auth: None,
                         versions: vec![IndexedVersion {
                             version: "0.3.0".to_string(),
                             release: "v1".to_string(),

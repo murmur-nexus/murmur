@@ -5971,10 +5971,10 @@ lists: `mur install` resolves each scope through
 **Output format:**
 
 ```text
-NAME                VERSION  RUNTIME  DESCRIPTION
-murmur/hook-old     —        hook     —
-murmur/tool-editor  0.7.0    tool     Read, write and patch files in the workdir.
-murmur/tool-git     0.2.0    tool     Structured git interface.
+NAME                VERSION  RUNTIME  AUTH  DESCRIPTION
+murmur/hook-old     —        hook     —     —
+murmur/tool-editor  0.7.0    tool     —     Read, write and patch files in the workdir.
+murmur/tool-git     0.2.0    tool     —     Structured git interface.
 
 murmur/hook-old: 1.0.0 needs murmur:hook/lifecycle@0.8.0, this mur serves murmur:hook@0.9.0
 murmur/tool-editor: 0.8.0 needs murmur:tool/run@0.3.0, this mur serves murmur:tool@0.2.0
@@ -5985,6 +5985,7 @@ murmur/tool-editor: 0.8.0 needs murmur:tool/run@0.3.0, this mur serves murmur:to
 | `NAME` | The full name, `<scope>/<name>` |
 | `VERSION` | The newest version that [fits](artifact-index.md#fit) this `mur` on this host, or `—` when none does |
 | `RUNTIME` | The artifact's role |
+| `AUTH` | `required`, `optional` or `none`, as the index entry's `auth.requirement` declares. `—` when the entry has no `auth` or its requirement is not one of those words, and always with `--index local`. The credential name and the rest of `auth` are never shown |
 | `DESCRIPTION` | The description, or `—` when there is none. A control character in any column prints as a space |
 
 Under the table, each artifact whose newest version does not fit gets one line naming that

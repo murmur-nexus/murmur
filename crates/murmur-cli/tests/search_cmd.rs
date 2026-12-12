@@ -48,8 +48,9 @@ fn tool_entry(name: &str) -> Value {
 }
 
 /// The index listing `entries` under the `murmur` scope. Each entry is written with `name`,
-/// `runtime`, an optional `description`, `tags` and `versions` newest first; the index carries the
-/// runtime as `kind`, the newest version inline and the rest as `previous_versions`.
+/// `runtime`, an optional `description`, `tags`, `versions` newest first and an optional `auth`;
+/// the index carries the runtime as `kind`, the newest version inline and the rest as
+/// `previous_versions`.
 fn index_json(entries: &[Value]) -> String {
     let mut entries = entries.to_vec();
     entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -67,6 +68,9 @@ fn index_json(entries: &[Value]) -> String {
             });
             for (key, value) in versions[0].as_object().unwrap() {
                 artifact[key] = value.clone();
+            }
+            if let Some(auth) = entry.get("auth") {
+                artifact["auth"] = auth.clone();
             }
             artifact
         })
@@ -239,6 +243,50 @@ fn search_index_query_matches_returns_row() {
     mur_search(&dir, &["git", "--index", &idx])
         .success()
         .stdout(predicate::str::contains("murmur/tool-git  1.0.0"));
+}
+
+/// The AUTH column holds each entry's `auth.requirement`, or a dash when it declares none, and
+/// nothing else of `auth`.
+#[test]
+fn the_auth_column_shows_what_each_entry_declares() {
+    let with_auth = |name: &str, auth: Value| {
+        let mut entry = tool_entry(name);
+        entry["auth"] = auth;
+        entry
+    };
+    let dir = TempDir::new().unwrap();
+    let idx = write_index(
+        &dir,
+        &[
+            with_auth(
+                "tool-key",
+                json!({
+                    "requirement": "required",
+                    "methods": [{"kind": "api_key", "credential": "TAVILY_API_KEY"}],
+                }),
+            ),
+            with_auth(
+                "tool-maybe",
+                json!({
+                    "requirement": "optional",
+                    "methods": [{"kind": "api_key", "credential": "MAYBE_API_KEY"}],
+                }),
+            ),
+            with_auth("tool-free", json!({"requirement": "none"})),
+            tool_entry("tool-plain"),
+        ],
+    );
+    let stdout = stdout_of(&mur_search(&dir, &["", "--index", &idx]).success());
+    assert_eq!(
+        stdout,
+        "\
+NAME               VERSION  RUNTIME  AUTH      DESCRIPTION
+murmur/tool-free   1.0.0    tool     none      The tool-free tool.
+murmur/tool-key    1.0.0    tool     required  The tool-key tool.
+murmur/tool-maybe  1.0.0    tool     optional  The tool-maybe tool.
+murmur/tool-plain  1.0.0    tool     \u{2014}         The tool-plain tool.
+"
+    );
 }
 
 /// Absolute index path: query doesn't match → "No results found", exits 0.

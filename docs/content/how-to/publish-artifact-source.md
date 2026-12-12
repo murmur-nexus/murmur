@@ -100,8 +100,8 @@ mur search editor --index https://github.com/ana/murmur-artifacts/releases/lates
 ```
 
 ```text
-NAME             VERSION  RUNTIME  DESCRIPTION
-ana/tool-editor  0.7.0    tool     Read, write and patch files in the workdir.
+NAME             VERSION  RUNTIME  AUTH  DESCRIPTION
+ana/tool-editor  0.7.0    tool     —     Read, write and patch files in the workdir.
 
 ana: not in registry.scopes.allow, so `mur install` refuses its artifacts
 ```

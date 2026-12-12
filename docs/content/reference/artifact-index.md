@@ -90,7 +90,11 @@ of them at `https://map.murmur.nexus/facts.json`. MAP hosts no payload, and an i
 reads its index: `mur install` resolves every artifact through the source of its scope.
 
 MAP's index adds fields only its crawl knows, such as each artifact's owner id, the payload's
-download URL and whether its release is attested. `mur` reads none of them.
+download URL and whether its release is attested. `mur` reads none of them, except one:
+
+| Field | Read by | Value |
+|---|---|---|
+| `auth.requirement` | `mur search`, for its [`AUTH` column](cli.md#mur-search) | `required`, `optional` or `none`. Any other value, or an `auth` that is not an object, reads as undeclared and never makes the index invalid. Nothing else of `auth` is read |
 
 The index `mur index` writes does not carry an artifact's [`auth:` block](manifest.md#artifact-auth).
 MAP's `facts.json` format has an `auth` field for it, holding the block as the publisher declares
