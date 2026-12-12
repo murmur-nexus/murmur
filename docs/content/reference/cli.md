@@ -879,7 +879,7 @@ Behavior:
     | A `note` | A third line, `Note:` and the note |
     | No `auth:` block, `requirement: none`, or a malformed block | Nothing |
 
-    `<key>` is printed as written: install never reads, prints or checks a credential, and the block never changes the exit status. An artifact that failed to install prints no block
+    `<key>` is printed as written. The block holds names only: install does not look up, print or check the credential's value, and the block never changes the exit status. An artifact that failed to install prints no block
 
 A `local/` artifact missing from the global store is refused without asking a source:
 

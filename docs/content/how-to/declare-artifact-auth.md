@@ -187,8 +187,8 @@ murmur/tool-tavily@{{ v.murmur_tool_tavily }} needs a credential (required)
 ```
 
 An `oauth2` method with `supplied_by: controller`, or an `env_token` method, names the credential
-and gives no command; `requirement: none` prints nothing. Every line is in
-[`mur install`](../reference/cli.md#mur-install), Behavior step 8.
+and gives no command; `requirement: none` prints nothing.
+[`mur install`](../reference/cli.md#mur-install) lists what is printed for each case.
 
 For the API key, the operator's entry for `murmur/tool-tavily`:
 

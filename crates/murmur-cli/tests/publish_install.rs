@@ -535,8 +535,8 @@ fn install_prints_the_credential_an_artifact_declares() {
 }
 
 /// An artifact without an `auth:` block, with `requirement: none`, or with a block `mur build`
-/// refuses changes nothing: install exits 0 and prints its one `Installed` line, and a control
-/// character in a refused block reaches neither stream.
+/// refuses changes nothing: install exits 0, prints its one `Installed` line and nothing on
+/// standard error, so a control character in a refused block reaches neither stream.
 #[test]
 fn install_prints_nothing_for_an_artifact_that_declares_no_credential() {
     let work = tempfile::tempdir().unwrap();
@@ -584,8 +584,7 @@ fn install_prints_nothing_for_an_artifact_that_declares_no_credential() {
             format!("Installed local/{name}@0.1.0 from {}\n", zip.display()),
             "{name}"
         );
-        assert!(!output.stdout.contains(&0x1b), "{name}");
-        assert!(!output.stderr.contains(&0x1b), "{name}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{name}");
     }
 }
 
