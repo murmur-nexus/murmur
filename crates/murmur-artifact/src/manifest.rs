@@ -4,6 +4,8 @@ use serde_norway::Value;
 use thiserror::Error;
 
 use crate::manifest_path::MANIFEST_FILENAME;
+use crate::program_download::{parse_remote_url, RemoteUrlFault};
+use crate::program_needs::key_text;
 use crate::RuntimeType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1131,8 +1133,8 @@ impl ArtifactAuth {
 /// `none`, or missing, empty or not a sequence of mappings under `required` and `optional`; a
 /// method's `kind` missing or not one of `api_key`, `oauth2`, `env_token` (the message lists
 /// them); `credential` missing on `api_key` or `oauth2`, or not an upper-case variable name;
-/// `endpoint` not `https://` (or `http://` to a loopback host), without a host, or carrying user
-/// information, a query or a fragment; `scopes`, `expires` or `supplied_by` on a method that is
+/// `endpoint` not written out as `https://` (or `http://` to a loopback host), without a host, or
+/// holding whitespace, a control character, a backslash, user information, a query or a fragment; `scopes`, `expires` or `supplied_by` on a method that is
 /// not `oauth2`, or of the wrong shape; a `note` over [`AUTH_NOTE_MAX_CHARS`] characters or
 /// holding a control character; any other key in a method. A refusal never echoes a
 /// `credential` or `endpoint` value, which may be a secret written in the wrong place.
@@ -1168,7 +1170,7 @@ pub fn parse_auth(manifest_yaml: &str) -> Result<Option<ArtifactAuth>, ManifestE
             field: requirement_field,
             message: format!(
                 "is '{requirement_text}', which is not a requirement; it is one of: {}",
-                list(AuthRequirement::ALL.map(AuthRequirement::as_str))
+                AuthRequirement::ALL.map(AuthRequirement::as_str).join(", ")
             ),
         })?;
 
@@ -1221,14 +1223,7 @@ fn unknown_key(block: &serde_norway::Mapping, known: &[&str]) -> Option<String> 
     block
         .keys()
         .find(|key| !key.as_str().is_some_and(|key| known.contains(&key)))
-        .map(|key| {
-            key.as_str()
-                .map_or_else(|| yaml_type_name(key), str::to_string)
-        })
-}
-
-fn list<const N: usize>(items: [&str; N]) -> String {
-    items.join(", ")
+        .map(key_text)
 }
 
 fn parse_auth_method(field: &str, entry: &Value) -> Result<AuthMethod, ManifestError> {
@@ -1245,7 +1240,7 @@ fn parse_auth_method(field: &str, entry: &Value) -> Result<AuthMethod, ManifestE
             field: format!("{field}.kind"),
             message: format!(
                 "is '{kind}', which is not an auth method kind; the known kinds are: {}",
-                list(AuthMethod::KINDS)
+                AuthMethod::KINDS.join(", ")
             ),
         });
     }
@@ -1253,7 +1248,7 @@ fn parse_auth_method(field: &str, entry: &Value) -> Result<AuthMethod, ManifestE
     for key in method.keys() {
         let Some(name) = key.as_str() else {
             return Err(ManifestError::InvalidValue {
-                field: format!("{field}.{}", yaml_type_name(key)),
+                field: format!("{field}.{}", key_text(key)),
                 message: "is not a key of an auth method".to_string(),
             });
         };
@@ -1363,28 +1358,36 @@ fn auth_endpoint(
 /// Why `text` is not an endpoint an `auth:` method may name. The reason never quotes `text`.
 fn endpoint_refusal(text: &str) -> Option<&'static str> {
     const WHERE: &str = "must be an https URL, or an http URL to 127.0.0.1, [::1] or localhost";
-    let Ok(url) = url::Url::parse(text) else {
+    // The block is packed and read as written, so `text` itself must be the URL: the parser would
+    // otherwise accept `https:host`, backslashes and embedded newlines by rewriting them.
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Some("holds whitespace, a control character or a backslash");
+    }
+    if !text
+        .split_once("://")
+        .is_some_and(|(_, rest)| !rest.starts_with('/'))
+    {
         return Some(WHERE);
-    };
-    let host = url.host_str().unwrap_or_default();
-    match url.scheme() {
-        "https" => {}
-        "http" if crate::program_download::LOOPBACK_HOSTS.contains(&host) => {}
-        _ => return Some(WHERE),
     }
-    if host.is_empty() {
-        return Some("is a URL with no host");
+    match parse_remote_url(text) {
+        Ok(url) if url.query().is_some() => {
+            Some("carries a query; an endpoint names no credential and no parameter")
+        }
+        Ok(url) if url.fragment().is_some() => {
+            Some("carries a fragment; an endpoint names nothing after '#'")
+        }
+        Ok(_) => None,
+        Err(RemoteUrlFault::NoHost) => Some("is a URL with no host"),
+        Err(RemoteUrlFault::UserInfo) => {
+            Some("carries user information before its host; an endpoint names no credential")
+        }
+        Err(
+            RemoteUrlFault::Unparsed(_) | RemoteUrlFault::Scheme(_) | RemoteUrlFault::PlainHttp,
+        ) => Some(WHERE),
     }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Some("carries user information before its host; an endpoint names no credential");
-    }
-    if url.query().is_some() {
-        return Some("carries a query; an endpoint names no credential and no parameter");
-    }
-    if url.fragment().is_some() {
-        return Some("carries a fragment; an endpoint names nothing after '#'");
-    }
-    None
 }
 
 fn auth_note(field: &str, method: &serde_norway::Mapping) -> Result<Option<String>, ManifestError> {
@@ -1471,7 +1474,7 @@ fn auth_supplied_by(
             field: format!("{field}.supplied_by"),
             message: format!(
                 "is '{text}'; it is one of: {}",
-                list(SuppliedBy::ALL.map(SuppliedBy::as_str))
+                SuppliedBy::ALL.map(SuppliedBy::as_str).join(", ")
             ),
         })
 }
@@ -1820,6 +1823,26 @@ mod artifact_auth_tests {
             ),
             (
                 api_key_with("      endpoint: https://api.tavily.com/#k\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: \"https:api.tavily.com\"\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: https:///api.tavily.com\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: 'https:\\\\api.tavily.com'\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: \" https://api.tavily.com\"\n"),
+                "'auth.methods[0].endpoint'",
+            ),
+            (
+                api_key_with("      endpoint: \"https://api.ta\\nvily.com\"\n"),
                 "'auth.methods[0].endpoint'",
             ),
             (

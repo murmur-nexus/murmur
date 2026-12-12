@@ -2925,8 +2925,7 @@ error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the 
   hint: auth: holds requirement (required, optional or none) and, unless it is none, methods: each with kind (api_key, oauth2 or env_token), credential (the upper-case name of the variable holding it, required on api_key and oauth2), an optional https endpoint, scopes, expires and supplied_by on oauth2 only, and a note of at most 200 characters; the runtime never reads the block — see https://docs.murmur.nexus/reference/manifest/#artifact-auth
 ```
 
-`mur build` refuses before writing the `.mur.zip`, naming the field. A refusal never repeats a
-`credential` or `endpoint` value.
+`mur build` refuses before writing the `.mur.zip`, naming the field.
 
 | `auth:` | Field named |
 |---|---|
@@ -2937,7 +2936,7 @@ error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the 
 | A method that is not a mapping | `auth.methods[<i>]` |
 | No `kind`, or one other than `api_key`, `oauth2` and `env_token` (the message lists the known kinds) | `auth.methods[<i>].kind` |
 | No `credential` on `api_key` or `oauth2`, or one that is not an upper-case variable name | `auth.methods[<i>].credential` |
-| An `endpoint` that is not `https`, or `http` to `127.0.0.1`, `[::1]` or `localhost`; or has no host, or carries user information, a query or a fragment | `auth.methods[<i>].endpoint` |
+| An `endpoint` that is not written as `https://`, or `http://` to `127.0.0.1`, `[::1]` or `localhost`; or has no host, or holds whitespace or a backslash, or carries user information, a query or a fragment | `auth.methods[<i>].endpoint` |
 | `scopes`, `expires` or `supplied_by` on a method that is not `oauth2` | `auth.methods[<i>].<key>` |
 | `scopes` not a list of non-empty strings | `auth.methods[<i>].scopes` or `auth.methods[<i>].scopes[<j>]` |
 | `expires` not a boolean | `auth.methods[<i>].expires` |
@@ -2945,8 +2944,7 @@ error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the 
 | A `note` over 200 characters or holding a control character | `auth.methods[<i>].note` |
 | Any other key | `auth.<key>` or `auth.methods[<i>].<key>` |
 
-The runtime never reads the block, so no `mur run` code exists for it. The block's shape is in
-[`auth:` block](manifest.md#artifact-auth).
+The block's shape is in [`auth:` block](manifest.md#artifact-auth).
 
 ### W-BLD-001 — declaration names a reserved archive entry { #w-bld-001 }
 

@@ -119,7 +119,7 @@ auth:
 | `auth.methods` | list<map> | no | The ways to present the credential; any one satisfies the requirement. Required, with at least one method, under `required` and `optional`; absent under `none`, an empty list included |
 | `auth.methods[].kind` | string | yes | `api_key`: a static key. `oauth2`: an OAuth 2.0 access token. `env_token`: a token the artifact reads from its environment |
 | `auth.methods[].credential` | string | no | The name of the variable that holds the credential, never the credential itself. An upper-case letter, then upper-case letters, digits or underscores (`^[A-Z][A-Z0-9_]*$`). Required on `api_key` and `oauth2`; optional on `env_token` |
-| `auth.methods[].endpoint` | string | no | The upstream the credential is for. An `https` URL, or an `http` URL to `127.0.0.1`, `[::1]` or `localhost`, with a host and no user information, query or fragment |
+| `auth.methods[].endpoint` | string | no | The upstream the credential is for. An `https://` URL, or an `http://` URL to `127.0.0.1`, `[::1]` or `localhost`, written out in full with a host and no whitespace, backslash, user information, query or fragment |
 | `auth.methods[].scopes` | list<string> | no | `oauth2` only. The scopes the token must grant, each a non-empty string |
 | `auth.methods[].expires` | boolean | no | `oauth2` only. Whether the token expires and has to be refreshed |
 | `auth.methods[].supplied_by` | string | no | `oauth2` only. `controller`: whoever launches the capsule supplies the token. `gateway` is reserved for a built-in OAuth credential type of the credential gateway, which does not exist |
@@ -132,7 +132,6 @@ No other key is accepted, in the block or in a method.
 | Block absent | Undeclared: the artifact says nothing about its credential, which is not `requirement: none` |
 | Block malformed | `mur build` refuses with [`E-BLD-010`](diagnostics.md#e-bld-010), naming the field |
 | `mur run`, `mur install`, `mur index` | The block is never read; an artifact carrying it, malformed or not, installs, runs and indexes as it would without it |
-| The credential gateway | Its endpoint and header come only from the capsule entry's `gateway:` and the artifact's `upstream_auth:`; `auth.methods[].endpoint` and `.credential` never reach it |
 
 ### `models:` block { #driver-models }
 
