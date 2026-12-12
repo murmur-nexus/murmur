@@ -268,6 +268,7 @@ pub const E_BLD_006: &str = "E-BLD-006"; // artifact manifest's provider_tool: b
 pub const E_BLD_007: &str = "E-BLD-007"; // artifact manifest declares implementation: native or execution: native
 pub const E_BLD_008: &str = "E-BLD-008"; // artifact manifest's programs: block names a need by host path, is malformed, or is on a driver, hook or skill
 pub const E_BLD_009: &str = "E-BLD-009"; // skill folder does not follow the Agent Skills standard
+pub const E_BLD_010: &str = "E-BLD-010"; // artifact manifest's auth: block is malformed
 
 // Host I/O
 pub const E_IO_001: &str = "E-IO-001"; // file or directory not found
@@ -1550,6 +1551,16 @@ impl From<BuildError> for CliError {
                  (fonts or ca_bundle) or etc (a name under /etc); a download: entry pins, per \
                  platform, an https url, its sha256 and optionally the file to run inside the zip \
                  — see https://docs.murmur.nexus/reference/manifest/#artifact-programs",
+            ),
+            error @ BuildError::Auth(_) => CliError::with_hint(
+                E_BLD_010,
+                error.to_string(),
+                "auth: holds requirement (required, optional or none) and, unless it is none, \
+                 methods: each with kind (api_key, oauth2 or env_token), credential (the \
+                 upper-case name of the variable holding it, required on api_key and oauth2), \
+                 an optional https endpoint, scopes, expires and supplied_by on oauth2 only, \
+                 and a note of at most 200 characters; the runtime never reads the block — see \
+                 https://docs.murmur.nexus/reference/manifest/#artifact-auth",
             ),
         }
     }

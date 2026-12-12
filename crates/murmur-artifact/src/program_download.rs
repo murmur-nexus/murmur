@@ -37,7 +37,7 @@ pub const PINNED_DOWNLOAD_PLATFORMS: [&str; 4] = [
 /// The keys of one platform's download.
 const DOWNLOAD_ENTRY_KEYS: [&str; 3] = ["url", "sha256", "run"];
 
-/// The hosts an `http://` download URL may name.
+/// The hosts an `http://` URL may name.
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "[::1]", "localhost"];
 
 /// This host's platform as [`PINNED_DOWNLOAD_PLATFORMS`] spells it, or `None` on a platform no
@@ -232,43 +232,67 @@ pub fn is_sha256_hex(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Why `text` may not be a download URL, or `None` when it may.
-fn url_refusal(text: &str) -> Option<String> {
-    const WHERE: &str =
-        "a pinned download is fetched over https, or over http from 127.0.0.1, [::1] or localhost";
-    let url = match url::Url::parse(text) {
-        Ok(url) => url,
-        Err(url::ParseError::EmptyHost) => return Some(format!("a URL with no host; {WHERE}")),
-        Err(err) => return Some(format!("not a URL ({err}); {WHERE}")),
-    };
+/// Why `text` may not name a party to talk to, for the rules a pinned download and an `auth:`
+/// method's `endpoint` share. Each caller words its own refusal.
+pub(crate) enum RemoteUrlFault {
+    Unparsed(url::ParseError),
+    /// A scheme other than `https` and `http`.
+    Scheme(String),
+    /// `http` to a host outside [`LOOPBACK_HOSTS`].
+    PlainHttp,
+    NoHost,
+    UserInfo,
+}
+
+/// `text` as a URL that is `https`, or `http` to a loopback host, with a host and no user
+/// information. A query or a fragment is left to the caller to judge. The parser normalizes what
+/// it reads (it drops tabs and newlines and trims spaces), so the URL it returns may differ from
+/// `text`.
+pub(crate) fn parse_remote_url(text: &str) -> Result<url::Url, RemoteUrlFault> {
+    let url = url::Url::parse(text).map_err(RemoteUrlFault::Unparsed)?;
     let host = url.host_str().unwrap_or_default();
     match url.scheme() {
         "https" => {}
         "http" if LOOPBACK_HOSTS.contains(&host) => {}
-        "http" => {
-            return Some(format!(
-                "an http URL to a host that is not loopback; {WHERE}"
-            ))
-        }
-        scheme => return Some(format!("a {scheme} URL; {WHERE}")),
+        "http" => return Err(RemoteUrlFault::PlainHttp),
+        scheme => return Err(RemoteUrlFault::Scheme(scheme.to_string())),
     }
     if host.is_empty() {
-        return Some(format!("a URL with no host; {WHERE}"));
+        return Err(RemoteUrlFault::NoHost);
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Some(
-            "a URL carrying user information before its host; a pinned download names no \
-             credential"
-                .to_string(),
-        );
+        return Err(RemoteUrlFault::UserInfo);
     }
-    if url.fragment().is_some() {
-        return Some(
-            "a URL with a fragment; a pinned download names the bytes to fetch, nothing after '#'"
-                .to_string(),
-        );
-    }
-    None
+    Ok(url)
+}
+
+/// Why `text` may not be a download URL, or `None` when it may.
+fn url_refusal(text: &str) -> Option<String> {
+    const WHERE: &str =
+        "a pinned download is fetched over https, or over http from 127.0.0.1, [::1] or localhost";
+    let problem = match parse_remote_url(text) {
+        Ok(url) => {
+            return url.fragment().is_some().then(|| {
+                "a URL with a fragment; a pinned download names the bytes to fetch, nothing \
+                 after '#'"
+                    .to_string()
+            })
+        }
+        Err(RemoteUrlFault::UserInfo) => {
+            return Some(
+                "a URL carrying user information before its host; a pinned download names no \
+                 credential"
+                    .to_string(),
+            )
+        }
+        Err(RemoteUrlFault::Unparsed(url::ParseError::EmptyHost) | RemoteUrlFault::NoHost) => {
+            "a URL with no host".to_string()
+        }
+        Err(RemoteUrlFault::Unparsed(err)) => format!("not a URL ({err})"),
+        Err(RemoteUrlFault::PlainHttp) => "an http URL to a host that is not loopback".to_string(),
+        Err(RemoteUrlFault::Scheme(scheme)) => format!("a {scheme} URL"),
+    };
+    Some(format!("{problem}; {WHERE}"))
 }
 
 /// `text` as a refusal shows it: a password in it is masked.

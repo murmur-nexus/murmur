@@ -423,13 +423,18 @@ fn provider_tool_malformed_blocks_fail_the_build_naming_the_field() {
     }
 }
 
-/// A well-formed `provider_tool:` block builds, and the manifest is packed byte for byte.
+/// Well-formed `provider_tool:` and `auth:` blocks build, and the manifest is packed byte for byte,
+/// comments included, so a crawler reads `auth:` from the packed `murmur.yaml`.
 #[test]
-fn provider_tool_a_good_block_builds_and_is_packed_byte_for_byte() {
+fn provider_tool_and_auth_good_blocks_build_and_are_packed_byte_for_byte() {
     let dir = tempdir().unwrap();
     let manifest = provider_tool_manifest(
         "tool",
-        "provider_tool:\n  kind: computer\n  display_width: 1280\n  display_height: 800\n",
+        "provider_tool:\n  kind: computer\n  display_width: 1280\n  display_height: 800\n\
+         auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+         credential: GOOGLE_CALENDAR_TOKEN\n      \
+         scopes: [https://www.googleapis.com/auth/calendar.readonly]\n      expires: true\n      \
+         supplied_by: controller    # controller | gateway\n",
     );
     fs::write(dir.path().join("murmur.yaml"), &manifest).unwrap();
     fs::write(dir.path().join("tool.wasm"), b"\0asm").unwrap();
@@ -444,6 +449,50 @@ fn provider_tool_a_good_block_builds_and_is_packed_byte_for_byte() {
         .read_to_string(&mut packed)
         .unwrap();
     assert_eq!(packed, manifest);
+}
+
+/// A tool manifest with `auth` as written, packing one `tool.wasm`.
+fn auth_manifest(block: &str) -> String {
+    format!("name: search\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - tool.wasm\n{block}")
+}
+
+/// A malformed `auth:` block is refused with `E-BLD-010` before anything is written, naming the
+/// field.
+#[test]
+fn auth_malformed_blocks_fail_the_build_naming_the_field() {
+    let api_key = |extra: &str| {
+        format!(
+            "auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      \
+             credential: TAVILY_API_KEY\n{extra}"
+        )
+    };
+    for (block, field) in [
+        (
+            "auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      \
+             credential: sk-live-abc123\n"
+                .to_string(),
+            "'auth.methods[0].credential'",
+        ),
+        (
+            api_key("      endpoint: http://api.tavily.com\n"),
+            "'auth.methods[0].endpoint'",
+        ),
+        (
+            api_key("      scopes: [read]\n"),
+            "'auth.methods[0].scopes'",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("murmur.yaml"), auth_manifest(&block)).unwrap();
+        fs::write(dir.path().join("tool.wasm"), b"\0asm").unwrap();
+        build_in(dir.path()).failure().stderr(
+            predicate::str::contains("error[E-BLD-010]:")
+                .and(predicate::str::contains(field))
+                .and(predicate::str::contains("hint: "))
+                .and(predicate::str::contains("sk-live-abc123").not()),
+        );
+        assert!(!dir.path().join("out.mur.zip").exists(), "{block}");
+    }
 }
 
 #[test]

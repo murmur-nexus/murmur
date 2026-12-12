@@ -17,6 +17,7 @@ section that explains it.
 | `E-BLD-007` | An artifact's `murmur.yaml` declares `implementation: native` or `execution: native` | [E-BLD-007](#e-bld-007) |
 | `E-BLD-008` | An artifact's `programs:` block names a need by host path, is malformed, or is declared on a `driver`, `hook` or `skill` artifact | [E-BLD-008](#e-bld-008) |
 | `E-BLD-009` | A skill folder does not follow the Agent Skills standard: its `SKILL.md` front block breaks a rule, its file is not named `SKILL.md` exactly, or a `murmur.yaml` sits beside it; or a `murmur.yaml` declaring `runtime: skill` was built | [E-BLD-009](#e-bld-009) |
+| `E-BLD-010` | An artifact's `auth:` block is malformed | [E-BLD-010](#e-bld-010) |
 | `E-CAP-001` | A `capabilities.network.allow` entry could not be parsed | [E-CAP-001](#e-cap-001) |
 | `E-CAP-002` | A `filesystem.scope` is not relative to the workdir, or escapes it via `..` | [E-CAP-002](#e-cap-002) |
 | `E-CAP-003` | Declared containment floor (`advisory`\|`scoped`\|`sealed`) is not achievable on this host, or a declared provider tool needs `sealed` and the effective floor is below it | [E-CAP-003](#e-cap-003) |
@@ -2916,6 +2917,34 @@ metadata:
   version: "1.0.0"
 ---
 ```
+
+### E-BLD-010 — malformed `auth:` block { #e-bld-010 }
+
+```text
+error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the variable that holds the credential, never the credential itself: an upper-case letter, then upper-case letters, digits or underscores
+  hint: auth: holds requirement (required, optional or none) and, unless it is none, methods: each with kind (api_key, oauth2 or env_token), credential (the upper-case name of the variable holding it, required on api_key and oauth2), an optional https endpoint, scopes, expires and supplied_by on oauth2 only, and a note of at most 200 characters; the runtime never reads the block — see https://docs.murmur.nexus/reference/manifest/#artifact-auth
+```
+
+`mur build` refuses before writing the `.mur.zip`, naming the field.
+
+| `auth:` | Field named |
+|---|---|
+| Not a mapping, an empty `auth:` included | `auth` |
+| No `requirement`, or one other than `required`, `optional` and `none` | `auth.requirement` |
+| `methods` present under `requirement: none`, an empty list included | `auth.methods` |
+| `methods` absent, empty or not a list under `required` or `optional` | `auth.methods` |
+| A method that is not a mapping | `auth.methods[<i>]` |
+| No `kind`, or one other than `api_key`, `oauth2` and `env_token` (the message lists the known kinds) | `auth.methods[<i>].kind` |
+| No `credential` on `api_key` or `oauth2`, or one that is not an upper-case variable name | `auth.methods[<i>].credential` |
+| An `endpoint` that is not written as `https://`, or `http://` to `127.0.0.1`, `[::1]` or `localhost`; or has no host, or holds whitespace or a backslash, or carries user information, a query or a fragment | `auth.methods[<i>].endpoint` |
+| `scopes`, `expires` or `supplied_by` on a method that is not `oauth2` | `auth.methods[<i>].<key>` |
+| `scopes` not a list of non-empty strings | `auth.methods[<i>].scopes` or `auth.methods[<i>].scopes[<j>]` |
+| `expires` not a boolean | `auth.methods[<i>].expires` |
+| `supplied_by` other than `controller` and `gateway` | `auth.methods[<i>].supplied_by` |
+| A `note` over 200 characters or holding a control character | `auth.methods[<i>].note` |
+| Any other key | `auth.<key>` or `auth.methods[<i>].<key>` |
+
+The block's shape is in [`auth:` block](manifest.md#artifact-auth).
 
 ### W-BLD-001 — declaration names a reserved archive entry { #w-bld-001 }
 

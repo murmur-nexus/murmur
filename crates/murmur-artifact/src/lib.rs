@@ -76,11 +76,13 @@ pub use lockfile::{
     MurmurLock, LOCK_VERSION,
 };
 pub use manifest::{
-    describe_yaml_shape, load_manifest, native_tool_message, parse_model_limits,
+    describe_yaml_shape, load_manifest, native_tool_message, parse_auth, parse_model_limits,
     parse_provider_tool, parse_upstream_auth, refuse_native_payload, refuse_native_tool,
-    refuse_retired_auth_block, serves_only_listed_models, Manifest, ManifestError, ModelLimits,
-    ProviderTool, ProviderToolKind, UpstreamAuth, PROVIDER_TOOL_KEY, REGISTRY_BLOCK_HINT,
-    REGISTRY_BLOCK_KEY, REGISTRY_BLOCK_MESSAGE, RETIRED_AUTH_BLOCK, UPSTREAM_AUTH_KEY_PLACEHOLDER,
+    refuse_retired_auth_block, serves_only_listed_models, ArtifactAuth, AuthMethod,
+    AuthRequirement, Manifest, ManifestError, ModelLimits, ProviderTool, ProviderToolKind,
+    SuppliedBy, UpstreamAuth, AUTH_KEY, AUTH_NOTE_MAX_CHARS, PROVIDER_TOOL_KEY,
+    REGISTRY_BLOCK_HINT, REGISTRY_BLOCK_KEY, REGISTRY_BLOCK_MESSAGE, RETIRED_AUTH_BLOCK,
+    UPSTREAM_AUTH_KEY_PLACEHOLDER,
 };
 pub use manifest_path::{resolve_manifest_path, MANIFEST_FILENAME};
 pub use payload_shape::{

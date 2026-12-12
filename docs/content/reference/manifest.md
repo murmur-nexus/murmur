@@ -21,6 +21,7 @@ The manifest that ships inside a `.mur.zip`, read by `mur build` and `mur publis
 | `requires_files` | list<string> | no | Companion files that must sit beside `murmur.yaml` — and the complete list of what `mur build` packages besides the manifest itself. Paths are relative to the source directory and may be nested (`assets/logo.png`). Default: empty. A skill has no `murmur.yaml` of its own and no `requires_files`: `mur build` packs every file in its folder — see [`mur build` skill packaging](cli.md#skill-packaging-skill). A missing file fails the build with `E-IO-003`, naming the first missing entry. Entries must be plain relative paths to real files: absolute paths, `..` components and symlinks are rejected with [`E-BLD-002`](diagnostics.md#e-bld-002). An artifact with a compiled payload must declare it here, or the built `.mur.zip` contains nothing but `murmur.yaml` — for a wasm artifact that is [`E-BLD-003`](diagnostics.md#e-bld-003). |
 | `input_schema` | string (JSON) or map | no | A `runtime: tool` artifact's parameters, as a JSON Schema object. Offered to the model as the tool's input; every name in its top-level `required` must be present in a call's input or the call is refused before the tool runs. Default: an object with no properties, and no field required. `input` is an accepted older spelling. See [`input_schema`](#input-schema). |
 | `upstream_auth` | map | no | How the artifact's upstream takes its key: `header` and a `value` template with `{key}` exactly once. Read only when the capsule's entry for this artifact declares [`gateway:`](#artifact-gateway); absent or malformed then refuses the launch with [`E-RUN-025`](diagnostics.md#e-run-025). See [`upstream_auth:` block](#upstream-auth). |
+| `auth` | map | no | The credential the artifact needs: whether it needs one, and by which methods. A declaration for people and tools that read the packed manifest; `mur run`, `mur install` and `mur index` never read it. Default: absent, nothing declared. A malformed block fails the build with [`E-BLD-010`](diagnostics.md#e-bld-010). See [`auth:` block](#artifact-auth). |
 | `models` | map | no | `runtime: driver` only. Each model id the driver serves, with its `max_output_tokens`, `context_window` and optionally `max_input_tokens` and `vision`. Default: empty. A capsule on the driver takes its output cap, context window and input ceiling from here. See [`models:` block](#driver-models). |
 | `serves_only_listed_models` | boolean | no | `runtime: driver` only. Whether the driver refuses every model its `models:` table does not list: a capsule on any other model is refused at launch with [`E-RUN-068`](diagnostics.md#e-run-068). Default: `true` when `models:` lists a model, `false` when it lists none. `false` is for a driver that serves models it does not list, such as a gateway or a self-hosted server that serves whatever model it is given. `true` is accepted, means the same as the default, and needs a non-empty `models:` table. See [`models:` block](#driver-models). |
 | `provider_tool` | map | no | `runtime: tool` only. Says the tool is one the model's provider defines itself: `kind: computer` with `display_width` and `display_height`. Default: absent, an ordinary tool. A capsule that declares such a tool must run `sealed`. See [`provider_tool:` block](#provider-tool). |
@@ -71,6 +72,66 @@ When the block is read and refused:
 | Capsule entry declares no `gateway:` | The block is never read |
 | Capsule entry declares `gateway:`, block absent or malformed | `mur run` refuses with [`E-RUN-025`](diagnostics.md#e-run-025) |
 | Artifact manifest declares `inference_auth:`, the block's former name, with or without `upstream_auth:` | `mur build` refuses with [`E-BLD-004`](diagnostics.md#e-bld-004); an artifact already packed refuses the launch with [`E-RUN-025`](diagnostics.md#e-run-025) when its entry declares `gateway:` |
+
+### `auth:` block { #artifact-auth }
+
+The credential an artifact needs, declared in its own `murmur.yaml` for the people who install it
+and the tools that list it. `mur build` checks the block and packs it into the `.mur.zip` as
+written. The runtime never reads it: the credential gateway's endpoint and header come from the
+capsule entry's [`gateway:`](#artifact-gateway) and the artifact's
+[`upstream_auth:`](#upstream-auth) block alone.
+
+A tool that needs an API key:
+
+```yaml
+auth:
+  requirement: required        # required | optional | none
+  methods:                     # any one method satisfies the requirement
+    - kind: api_key            # api_key | oauth2 | env_token
+      credential: TAVILY_API_KEY
+      endpoint: https://api.tavily.com
+```
+
+A tool that needs an OAuth 2.0 token:
+
+```yaml
+auth:
+  requirement: required
+  methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      expires: true
+      supplied_by: controller    # controller | gateway
+```
+
+A tool that needs no credential:
+
+```yaml
+auth:
+  requirement: none
+```
+
+| Field | Type | Required | Notes |
+|---|---|---:|---|
+| `auth.requirement` | string | yes | `required`: the artifact needs a credential. `optional`: it works without one and does more with one. `none`: it needs none |
+| `auth.methods` | list<map> | no | The ways to present the credential; any one satisfies the requirement. Required, with at least one method, under `required` and `optional`; absent under `none`, an empty list included |
+| `auth.methods[].kind` | string | yes | `api_key`: a static key. `oauth2`: an OAuth 2.0 access token. `env_token`: a token the artifact reads from its environment |
+| `auth.methods[].credential` | string | no | The name of the variable that holds the credential, never the credential itself. An upper-case letter, then upper-case letters, digits or underscores (`^[A-Z][A-Z0-9_]*$`). Required on `api_key` and `oauth2`; optional on `env_token` |
+| `auth.methods[].endpoint` | string | no | The upstream the credential is for. An `https://` URL, or an `http://` URL to `127.0.0.1`, `[::1]` or `localhost`, written out in full with a host and no whitespace, backslash, user information, query or fragment |
+| `auth.methods[].scopes` | list<string> | no | `oauth2` only. The scopes the token must grant, each a non-empty string |
+| `auth.methods[].expires` | boolean | no | `oauth2` only. Whether the token expires and has to be refreshed |
+| `auth.methods[].supplied_by` | string | no | `oauth2` only. `controller`: whoever launches the capsule supplies the token. `gateway` is reserved for a built-in OAuth credential type of the credential gateway, which does not exist |
+| `auth.methods[].note` | string | no | Anything else a person needs to know. At most 200 characters, no control character |
+
+No other key is accepted, in the block or in a method.
+
+| Case | Result |
+|---|---|
+| Block absent | Undeclared: the artifact says nothing about its credential, which is not `requirement: none` |
+| Block malformed | `mur build` refuses with [`E-BLD-010`](diagnostics.md#e-bld-010), naming the field |
+| `mur run`, `mur install`, `mur index` | The block is never read; an artifact carrying it, malformed or not, installs, runs and indexes as it would without it |
 
 ### `models:` block { #driver-models }
 
