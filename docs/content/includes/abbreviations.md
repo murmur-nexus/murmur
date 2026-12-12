@@ -109,3 +109,5 @@
 *[capabilities.harness.paths]: host folders process harness may use · path + read or read-write · must cover driver's declared needs
 *[deploy.mur_version]: mur release installed on target · default: running mur
 *[capabilities.resources]: per-command and cgroup limits · memory · cpu · pids · workdir size
+*[auth.requirement]: required: needs credential | optional: works without · does more with one | none: needs none · no methods | absent: undeclared
+*[auth.methods]: ways to present credential · any one satisfies · each: kind · credential name · endpoint | absent under requirement none

@@ -178,6 +178,7 @@ nav:
       - Run a capsule on your subscription: how-to/run-capsule-on-subscription.md
       - Run a capsule on the host as yourself: how-to/run-capsule-on-the-host.md
       - Publish your own artifact source: how-to/publish-artifact-source.md
+      - Declare how an artifact authenticates: how-to/declare-artifact-auth.md
       - Let a coding capsule pull the tools it needs: how-to/self-healing-coding-capsule.md
       - Run Node tests in a capsule: how-to/run-node-tests-in-capsule.md
       - Run a Playwright suite in a capsule: how-to/run-playwright-in-capsule.md
