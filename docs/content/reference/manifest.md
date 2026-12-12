@@ -58,6 +58,11 @@ requires_files:
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: TAVILY_API_KEY
 ```
 
 | Field | Type | Required | Notes |
@@ -131,6 +136,8 @@ No other key is accepted, in the block or in a method.
 |---|---|
 | Block absent | Undeclared: the artifact says nothing about its credential, which is not `requirement: none` |
 | Block malformed | `mur build` refuses with [`E-BLD-010`](diagnostics.md#e-bld-010), naming the field |
+| An `api_key` or `oauth2` method under `required` or `optional`, and no [`upstream_auth:`](#upstream-auth) block | `mur build` refuses with [`E-BLD-011`](diagnostics.md#e-bld-011) |
+| An [`upstream_auth:`](#upstream-auth) block, and no `auth:` block | `mur build` warns [`W-BLD-004`](diagnostics.md#w-bld-004) and builds |
 | `mur run`, `mur install`, `mur index` | The block is never read; an artifact carrying it, malformed or not, installs, runs and indexes as it would without it |
 
 ### `models:` block { #driver-models }

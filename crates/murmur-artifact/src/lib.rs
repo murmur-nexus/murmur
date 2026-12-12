@@ -66,7 +66,7 @@ pub use build::{
 pub use build_info::{build_info_from_artifact_bytes, BuildInfo, BuildInfoError, BUILD_INFO_FILE};
 pub use build_lints::{
     build_warning_link, lint_build_warnings, BuildWarning, RESERVED_ROOT_ENTRIES, W_BLD_001,
-    W_BLD_002, W_BLD_003,
+    W_BLD_002, W_BLD_003, W_BLD_004,
 };
 pub use docs_url::{diagnostic_link, DOCS_REFERENCE_URL};
 pub use dotenv::{dotenv_variable_names, load_dotenv_non_override, DotenvError};
@@ -76,8 +76,9 @@ pub use lockfile::{
     MurmurLock, LOCK_VERSION,
 };
 pub use manifest::{
-    describe_yaml_shape, load_manifest, native_tool_message, parse_auth, parse_model_limits,
-    parse_provider_tool, parse_upstream_auth, refuse_native_payload, refuse_native_tool,
+    declares_upstream_auth, describe_yaml_shape, load_manifest, native_tool_message, parse_auth,
+    parse_model_limits, parse_provider_tool, parse_upstream_auth,
+    refuse_key_method_without_upstream_auth, refuse_native_payload, refuse_native_tool,
     refuse_retired_auth_block, serves_only_listed_models, ArtifactAuth, AuthMethod,
     AuthRequirement, Manifest, ManifestError, ModelLimits, ProviderTool, ProviderToolKind,
     SuppliedBy, UpstreamAuth, AUTH_KEY, AUTH_NOTE_MAX_CHARS, PROVIDER_TOOL_KEY,
