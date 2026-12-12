@@ -160,7 +160,7 @@ Credentials appear in three places, written by two people:
 
 | Block | Written in | Says | Read by |
 |---|---|---|---|
-| [`auth:`](#artifact-auth) | The artifact's own `murmur.yaml`, by its publisher | Which credential the artifact needs, for people and tools | `mur build`, which checks it; MAP's [`facts.json`](artifact-index.md#map) carries it as declared. Never the runtime |
+| [`auth:`](#artifact-auth) | The artifact's own `murmur.yaml`, by its publisher | Which credential the artifact needs, for people and tools | `mur build`, which checks it, and anyone who opens the packed `murmur.yaml`. Never the runtime. MAP's index has a [field for it](artifact-index.md#map) |
 | [`upstream_auth:`](#upstream-auth) | The artifact's own `murmur.yaml`, by its publisher | How the key is attached: the header and its value template | The runtime, when the capsule entry declares `gateway:` |
 | [`gateway:`](#artifact-gateway) | The capsule's artifact entry, by its operator | The upstream, and the key bound to it | `mur run` |
 

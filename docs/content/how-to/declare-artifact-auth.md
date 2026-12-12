@@ -3,9 +3,9 @@
 An artifact that calls an upstream service with a credential has to tell the people who install it
 which credential to supply. The `auth:` block in the artifact's own `murmur.yaml` says it: whether
 the artifact needs a credential, which kind, and the name of the variable that holds it. `mur build`
-checks the block and packs it into the `.mur.zip`, and MAP's `facts.json` carries it, so a person or
-an agent can see what to supply before installing. The runtime never reads the block: the key
-reaches the upstream through the operator's `gateway:` entry and your `upstream_auth:` block.
+checks the block and packs it into the `.mur.zip`, where a person or an agent can read what to
+supply. The runtime never reads the block: the key reaches the upstream through the operator's
+`gateway:` entry and your `upstream_auth:` block.
 
 ??? definition "What is the credential gateway?"
     The **credential gateway** is the part of `mur run` that holds an artifact's key and attaches it
@@ -58,7 +58,7 @@ reference.
 `murmur/tool-tavily` searches the web with Tavily, which takes an API key as a bearer token. Its
 `murmur.yaml` already has the `upstream_auth:` block that names the header. Add an `auth:` block
 naming the key's variable and the upstream it is for. The tool's `murmur.yaml`, without its
-`version:` and `description:`:
+`version:`, `description:` and `input_schema:`:
 
 ```yaml
 name: tool-tavily
@@ -140,9 +140,10 @@ replaced while the capsule runs.
 
 ## Step 5 — build and check
 
-Build the artifact:
+Build the artifact into a `release/` directory. `--output` takes a directory only when it exists:
 
 ```bash
+mkdir -p release
 mur build ./tool-calendar --output release/
 ```
 
@@ -245,11 +246,13 @@ sent. When the token expires, the controller runs the same command with a new on
 [Controllable secrets](../reference/control-surface.md#secrets) and
 [`mur control`](../reference/cli.md#mur-control).
 
-## Step 7 — read what MAP's facts.json carries
+## Step 7 — know what MAP's facts.json holds
 
 MAP, the Murmur Artifact Proxy, publishes one index of the public artifact sources at
-`https://map.murmur.nexus/facts.json`. Each artifact's entry has an `auth` field holding the block
-you declared, copied as written:
+`https://map.murmur.nexus/facts.json`. The format of an artifact's entry has an `auth` field for the
+block you declare, copied as written. MAP's crawler does not read the block, so no published entry
+holds one, and a reader of MAP learns nothing about your credential. The field's value for each
+block:
 
 | Your `murmur.yaml` | `auth` in `facts.json` |
 |---|---|

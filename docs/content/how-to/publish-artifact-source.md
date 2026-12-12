@@ -22,7 +22,7 @@ The relevant artifact manifest options are:
 | [name](../reference/manifest.md#artifact-manifest) | The bare name the index lists the artifact under |
 | [version](../reference/manifest.md#artifact-manifest) | The version the index lists; a semantic version |
 | [description](../reference/manifest.md#artifact-manifest) | The description `mur search` shows, cut to its first sentence |
-| [auth](../reference/manifest.md#artifact-auth) | The credential the artifact needs, which MAP's `facts.json` carries |
+| [auth](../reference/manifest.md#artifact-auth) | The credential the artifact needs, for the people and tools that install it |
 
 The examples use the repository `ana/murmur-artifacts` and the release tag `v1.1.0`. Artifacts from
 it install under the scope `ana`.
