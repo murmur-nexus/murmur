@@ -18,6 +18,7 @@ section that explains it.
 | `E-BLD-008` | An artifact's `programs:` block names a need by host path, is malformed, or is declared on a `driver`, `hook` or `skill` artifact | [E-BLD-008](#e-bld-008) |
 | `E-BLD-009` | A skill folder does not follow the Agent Skills standard: its `SKILL.md` front block breaks a rule, its file is not named `SKILL.md` exactly, or a `murmur.yaml` sits beside it; or a `murmur.yaml` declaring `runtime: skill` was built | [E-BLD-009](#e-bld-009) |
 | `E-BLD-010` | An artifact's `auth:` block is malformed | [E-BLD-010](#e-bld-010) |
+| `E-BLD-011` | An artifact's `auth:` block names an `api_key` or `oauth2` method and the manifest has no `upstream_auth:` block | [E-BLD-011](#e-bld-011) |
 | `E-CAP-001` | A `capabilities.network.allow` entry could not be parsed | [E-CAP-001](#e-cap-001) |
 | `E-CAP-002` | A `filesystem.scope` is not relative to the workdir, or escapes it via `..` | [E-CAP-002](#e-cap-002) |
 | `E-CAP-003` | Declared containment floor (`advisory`\|`scoped`\|`sealed`) is not achievable on this host, or a declared provider tool needs `sealed` and the effective floor is below it | [E-CAP-003](#e-cap-003) |
@@ -196,6 +197,7 @@ section that explains it.
 | `W-BLD-001` | A declaration names an archive entry the packer already fills | [W-BLD-001](#w-bld-001) |
 | `W-BLD-002` | `capsule.wasm` shadows another root `*.wasm` | [W-BLD-002](#w-bld-002) |
 | `W-BLD-003` | A compiled artifact packages build inputs | [W-BLD-003](#w-bld-003) |
+| `W-BLD-004` | An artifact declares `upstream_auth:` and no `auth:` block | [W-BLD-004](#w-bld-004) |
 | `W-DEPLOY-001` | A deploy's target compiled none, or not all, of the uploaded artifacts; those compile on the capsule's first launch | [W-DEPLOY-001](#w-deploy-001) |
 | `W-DEPLOY-002` | A deploy's target runs under a different `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` from the deploying machine | [W-DEPLOY-002](#w-deploy-002) |
 | `W-DEPLOY-003` | The deployed capsule's lifecycle ends it on its own: it ends after a task, or when no task arrives in its idle window | [W-DEPLOY-003](#w-deploy-003) |
@@ -2650,7 +2652,7 @@ Pick a `--keep` that starts the kept messages at a user message.
 
 ## Build lints
 
-`mur build` checks the file set it is about to pack before it writes a byte of zip. What it
+`mur build` checks the manifest and file set it is about to pack before it writes a byte of zip. What it
 finds is reported two ways:
 
 - **`E-BLD-NNN` errors** stop the build. No `.mur.zip` is written — not a partial one, not an
@@ -2946,6 +2948,32 @@ error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the 
 
 The block's shape is in [`auth:` block](manifest.md#artifact-auth).
 
+### E-BLD-011 — `auth:` names a key the manifest never says how to send { #e-bld-011 }
+
+```text
+error[E-BLD-011]: murmur.yaml: field 'auth.methods[0].kind' is 'api_key', a key the credential gateway presents, and the manifest has no 'upstream_auth' block saying how; a capsule entry that gives this artifact a 'gateway:' is refused at launch with E-RUN-025
+  hint: add an upstream_auth: block naming the header and a value template holding {key}, or, if the artifact reads the token from its own environment, declare the method as kind: env_token — see https://docs.murmur.nexus/reference/manifest/#upstream-auth
+```
+
+The artifact's [`auth:` block](manifest.md#artifact-auth) says it needs a key the credential
+gateway presents, and its `murmur.yaml` has no [`upstream_auth:` block](manifest.md#upstream-auth)
+naming the header the key goes in. A capsule entry that gives the artifact a `gateway:` is refused
+at launch with [`E-RUN-025`](#e-run-025), so the artifact could only run without the key it
+declares. `mur build` refuses before writing the `.mur.zip`.
+
+| `auth:` | Without `upstream_auth:` |
+|---|---|
+| `requirement: required` or `optional`, with a method of `kind: api_key` or `kind: oauth2` | Refused, naming the first such method's `auth.methods[<i>].kind` |
+| `requirement: required` or `optional`, with only `kind: env_token` methods | Builds: the artifact reads that token from its own environment |
+| `requirement: none` | Builds |
+
+Fix it in one of two ways:
+
+- Add an `upstream_auth:` block with the `header` the upstream reads and a `value` template
+  holding `{key}`.
+- If the artifact reads the token from its own environment, declare the method as
+  `kind: env_token`.
+
 ### W-BLD-001 — declaration names a reserved archive entry { #w-bld-001 }
 
 ```text
@@ -2982,6 +3010,31 @@ A wasm artifact declares an obvious build input in `requires_files:` — `Cargo.
 payload, not the sources it was built from, so this is almost always a stray declaration.
 
 Static artifacts (`runtime: skill`) are exempt: their files *are* their content.
+
+### W-BLD-004 — the artifact takes a key and does not declare it { #w-bld-004 }
+
+```text
+warning[W-BLD-004]: the artifact takes a key through 'upstream_auth:' and declares no 'auth:' block, so a registry shows nothing about the credential it needs
+```
+
+The artifact's `murmur.yaml` has an [`upstream_auth:` block](manifest.md#upstream-auth), so it
+takes a key through the credential gateway, and no [`auth:` block](manifest.md#artifact-auth)
+naming that key. The build completes; a registry and anyone reading the packed manifest see
+nothing about which credential to supply.
+
+Add an `auth:` block naming the requirement, the method's kind and the credential's variable
+name. For an upstream that takes no key, write `auth: { requirement: none }`.
+
+| `murmur.yaml` | `mur build` |
+|---|---|
+| `upstream_auth:` and no `auth:` | Warns |
+| `upstream_auth:` beside `auth: { requirement: none }` | Silent |
+| `upstream_auth:` beside a well-formed `auth:` | Silent |
+| `upstream_auth:` beside a malformed `auth:` | Refused with [`E-BLD-010`](#e-bld-010) alone |
+| Neither block | Silent |
+
+The warning reads only whether each top-level key is present: an `upstream_auth:` that is present
+and malformed still counts, and is refused at launch with [`E-RUN-025`](#e-run-025).
 
 ---
 

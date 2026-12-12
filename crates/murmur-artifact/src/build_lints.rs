@@ -1,18 +1,23 @@
 //! Non-fatal authoring lints for `mur build`.
 //!
-//! These are the mistakes `mur build` can see in the file set it is about to pack but which
-//! still produce a working artifact: a redundant declaration, a payload the runtime will
-//! silently shadow, a build input that has no business shipping. Each one carries a `W-BLD-NNN`
+//! These are the mistakes `mur build` can see in the file set it is about to pack, or in the
+//! manifest it packs, but which still produce a working artifact: a redundant declaration, a
+//! payload the runtime will silently shadow, a build input that has no business shipping, a key
+//! the artifact takes without declaring it. Each one carries a `W-BLD-NNN`
 //! code and a link back to its section on the diagnostics reference page, mirroring the
 //! `W-SEC-NNN` convention in [`crate::security_warnings`].
 //!
 //! Anything that makes the artifact *unlaunchable* is a [`BuildError`] instead — see
 //! [`crate::build`].
 
+use std::fs;
 use std::path::Path;
 
 use crate::build::{plan_packed_entries, BuildError, PackedPlan, PACKED_MANIFEST_ENTRY};
-use crate::manifest::{load_manifest, Manifest};
+use crate::manifest::{
+    declares_top_level_key, load_manifest, parse_manifest_value, Manifest, AUTH_KEY,
+    UPSTREAM_AUTH_BLOCK,
+};
 use crate::manifest_path::resolve_manifest_path;
 use crate::payload_shape::{is_root_wasm_candidate, CAPSULE_WASM_ENTRY};
 use crate::registry::RuntimeType;
@@ -29,6 +34,11 @@ pub const W_BLD_002: &str = "W-BLD-002";
 /// `*.rs` source file, or something under `target/`) — almost always a stray `requires_files:`
 /// entry rather than a payload.
 pub const W_BLD_003: &str = "W-BLD-003";
+
+/// The manifest has an `upstream_auth:` block and no `auth:` block: the artifact takes a key
+/// through the credential gateway and does not declare which, so nothing reading the packed
+/// manifest can tell a user what to supply.
+pub const W_BLD_004: &str = "W-BLD-004";
 
 /// Root archive entries a `.mur.zip` reserves for a fixed meaning: `murmur.yaml` is seeded by
 /// the packer itself, and `capsule.wasm` is the payload the runtime prefers over every other
@@ -62,10 +72,18 @@ pub fn lint_build_warnings(
     source_dir: &Path,
     output_path: &Path,
 ) -> Result<Vec<BuildWarning>, BuildError> {
-    let manifest = load_manifest(&resolve_manifest_path(source_dir))?;
+    let manifest_path = resolve_manifest_path(source_dir);
+    let manifest = load_manifest(&manifest_path)?;
+    let manifest_yaml =
+        fs::read_to_string(&manifest_path).map_err(|source| BuildError::ReadSource {
+            path: manifest_path.display().to_string(),
+            source,
+        })?;
     let plan = plan_packed_entries(source_dir, &manifest, output_path)?;
 
-    Ok(lint_plan(&manifest, &plan))
+    let mut warnings = lint_plan(&manifest, &plan);
+    warnings.extend(undeclared_upstream_key(&manifest_yaml));
+    Ok(warnings)
 }
 
 fn lint_plan(manifest: &Manifest, plan: &PackedPlan) -> Vec<BuildWarning> {
@@ -74,6 +92,29 @@ fn lint_plan(manifest: &Manifest, plan: &PackedPlan) -> Vec<BuildWarning> {
     warnings.extend(capsule_wasm_ambiguity(plan));
     warnings.extend(packaged_build_inputs(manifest, plan));
     warnings
+}
+
+/// W-BLD-004 — `upstream_auth:` without `auth:`. Key presence only: whether either block is
+/// usable is for `mur build` (`auth:`) and the launch (`upstream_auth:`) to refuse, so a
+/// malformed block never adds a warning beside that refusal.
+fn undeclared_upstream_key(manifest_yaml: &str) -> Option<BuildWarning> {
+    let value = parse_manifest_value(manifest_yaml).ok()?;
+    if !declares_top_level_key(&value, UPSTREAM_AUTH_BLOCK)
+        || declares_top_level_key(&value, AUTH_KEY)
+    {
+        return None;
+    }
+    Some(BuildWarning {
+        code: W_BLD_004,
+        message: format!(
+            "the artifact takes a key through '{UPSTREAM_AUTH_BLOCK}:' and declares no '{AUTH_KEY}:' \
+             block, so a registry shows nothing about the credential it needs"
+        ),
+        hint: format!(
+            "add an '{AUTH_KEY}:' block naming the requirement, the method's kind and the \
+             credential's variable name, or '{AUTH_KEY}: {{ requirement: none }}' for a keyless upstream"
+        ),
+    })
 }
 
 /// W-BLD-001 — a declaration that lands on a reserved root slot the packer already filled.

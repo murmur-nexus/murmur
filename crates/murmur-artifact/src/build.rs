@@ -14,8 +14,8 @@ use zip::{
 use crate::build_info::{BuildInfo, BUILD_INFO_FILE};
 use crate::fit::newest_fitting_level;
 use crate::manifest::{
-    load_manifest, parse_auth, parse_model_limits, parse_provider_tool, refuse_retired_auth_block,
-    Manifest, ManifestError,
+    declares_upstream_auth, load_manifest, parse_auth, parse_model_limits, parse_provider_tool,
+    refuse_key_method_without_upstream_auth, refuse_retired_auth_block, Manifest, ManifestError,
 };
 use crate::manifest_path::{resolve_manifest_path, MANIFEST_FILENAME};
 use crate::payload_shape::{select_root_wasm_from_entries, PayloadShapeError};
@@ -142,6 +142,12 @@ pub enum BuildError {
     /// so this is the only place a malformed one is refused.
     #[error(transparent)]
     Auth(ManifestError),
+    /// The manifest's `auth:` block needs an `api_key` or `oauth2` credential and the manifest
+    /// has no `upstream_auth:` block. The credential gateway is what presents such a key, and it
+    /// refuses to launch an artifact whose manifest does not say how (`E-RUN-025`), so the
+    /// artifact could only ever run without the key it says it needs.
+    #[error(transparent)]
+    AuthWithoutUpstreamAuth(ManifestError),
 }
 
 /// One file the packer will write into the archive.
@@ -211,7 +217,10 @@ pub fn build_artifact(
     parse_model_limits(&manifest_yaml).map_err(BuildError::ModelLimits)?;
     parse_provider_tool(&manifest_yaml).map_err(BuildError::ProviderTool)?;
     crate::parse_program_needs(&manifest_yaml).map_err(BuildError::ProgramNeeds)?;
-    parse_auth(&manifest_yaml).map_err(BuildError::Auth)?;
+    if let Some(auth) = parse_auth(&manifest_yaml).map_err(BuildError::Auth)? {
+        refuse_key_method_without_upstream_auth(&auth, declares_upstream_auth(&manifest_yaml)?)
+            .map_err(BuildError::AuthWithoutUpstreamAuth)?;
+    }
 
     // Everything that decides *what* ships — name validation, per-entry path safety, curation
     // and archive-name collisions — happens here, and is the same computation the build lints

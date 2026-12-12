@@ -269,6 +269,7 @@ pub const E_BLD_007: &str = "E-BLD-007"; // artifact manifest declares implement
 pub const E_BLD_008: &str = "E-BLD-008"; // artifact manifest's programs: block names a need by host path, is malformed, or is on a driver, hook or skill
 pub const E_BLD_009: &str = "E-BLD-009"; // skill folder does not follow the Agent Skills standard
 pub const E_BLD_010: &str = "E-BLD-010"; // artifact manifest's auth: block is malformed
+pub const E_BLD_011: &str = "E-BLD-011"; // artifact manifest's auth: needs an api_key or oauth2 key and has no upstream_auth: block
 
 // Host I/O
 pub const E_IO_001: &str = "E-IO-001"; // file or directory not found
@@ -1561,6 +1562,14 @@ impl From<BuildError> for CliError {
                  an optional https endpoint, scopes, expires and supplied_by on oauth2 only, \
                  and a note of at most 200 characters; the runtime never reads the block — see \
                  https://docs.murmur.nexus/reference/manifest/#artifact-auth",
+            ),
+            error @ BuildError::AuthWithoutUpstreamAuth(_) => CliError::with_hint(
+                E_BLD_011,
+                error.to_string(),
+                "add an upstream_auth: block naming the header and a value template holding \
+                 {key}, or, if the artifact reads the token from its own environment, declare \
+                 the method as kind: env_token — see \
+                 https://docs.murmur.nexus/reference/manifest/#upstream-auth",
             ),
         }
     }

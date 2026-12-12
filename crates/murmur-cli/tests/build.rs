@@ -434,7 +434,8 @@ fn provider_tool_and_auth_good_blocks_build_and_are_packed_byte_for_byte() {
          auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
          credential: GOOGLE_CALENDAR_TOKEN\n      \
          scopes: [https://www.googleapis.com/auth/calendar.readonly]\n      expires: true\n      \
-         supplied_by: controller    # controller | gateway\n",
+         supplied_by: controller    # controller | gateway\n\
+         upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n",
     );
     fs::write(dir.path().join("murmur.yaml"), &manifest).unwrap();
     fs::write(dir.path().join("tool.wasm"), b"\0asm").unwrap();
@@ -492,6 +493,73 @@ fn auth_malformed_blocks_fail_the_build_naming_the_field() {
                 .and(predicate::str::contains("sk-live-abc123").not()),
         );
         assert!(!dir.path().join("out.mur.zip").exists(), "{block}");
+    }
+}
+
+/// `auth:` and `upstream_auth:` are read together: a key taken without an `auth:` block warns
+/// with `W-BLD-004`, a gateway key declared without `upstream_auth:` is refused with `E-BLD-011`,
+/// the keyless pair is silent, and a malformed `auth:` gets `E-BLD-010` alone.
+#[test]
+fn auth_and_upstream_auth_are_checked_together() {
+    const UPSTREAM_AUTH: &str =
+        "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n";
+    const API_KEY: &str = "auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      \
+                           credential: TAVILY_API_KEY\n";
+    // (blocks, builds, stderr holds, stderr lacks)
+    let cases: [(String, bool, &[&str], &[&str]); 4] = [
+        (
+            UPSTREAM_AUTH.to_string(),
+            true,
+            &["warning[W-BLD-004]:", "upstream_auth", "#w-bld-004"],
+            &[],
+        ),
+        (
+            API_KEY.to_string(),
+            false,
+            &["error[E-BLD-011]:", "auth.methods[0].kind", "hint:"],
+            &[],
+        ),
+        (
+            format!("auth:\n  requirement: none\n{UPSTREAM_AUTH}"),
+            true,
+            &[],
+            &[],
+        ),
+        (
+            format!("auth:\n  requirement: maybe\n{UPSTREAM_AUTH}"),
+            false,
+            &["error[E-BLD-010]:"],
+            &["W-BLD-004"],
+        ),
+    ];
+    for (blocks, builds, holds, lacks) in cases {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("murmur.yaml"),
+            format!(
+                "name: search-tool\nversion: 0.1.0\nruntime: wasm\nrequires_files:\n  - tool.wasm\n\
+                 {blocks}"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.path().join("tool.wasm"), b"\0asm").unwrap();
+        let output = build_in(dir.path()).get_output().clone();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), builds, "{blocks}\n{stderr}");
+        assert_eq!(
+            dir.path().join("out.mur.zip").exists(),
+            builds,
+            "{blocks}\n{stderr}"
+        );
+        if holds.is_empty() {
+            assert!(stderr.is_empty(), "{blocks}\n{stderr}");
+        }
+        for text in holds {
+            assert!(stderr.contains(text), "{blocks}\nholds {text}: {stderr}");
+        }
+        for text in lacks {
+            assert!(!stderr.contains(text), "{blocks}\nlacks {text}: {stderr}");
+        }
     }
 }
 

@@ -133,6 +133,8 @@ No other key is accepted, in the block or in a method.
 | Block malformed | `mur build` refuses with [`E-BLD-010`](diagnostics.md#e-bld-010), naming the field |
 | `mur run`, `mur install`, `mur index` | The block is never read; an artifact carrying it, malformed or not, installs, runs and indexes as it would without it |
 
+`mur build` reads the block beside [`upstream_auth:`](#upstream-auth): an `api_key` or `oauth2` method under `required` or `optional` with no `upstream_auth:` block fails the build with [`E-BLD-011`](diagnostics.md#e-bld-011), and an `upstream_auth:` block with no `auth:` block builds with [`W-BLD-004`](diagnostics.md#w-bld-004).
+
 ### `models:` block { #driver-models }
 
 The limits of each model a driver serves, declared in the driver's own `murmur.yaml` beside

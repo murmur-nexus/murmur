@@ -1459,6 +1459,60 @@ fn auth_expires(
         })
 }
 
+/// The top-level key of an artifact's [`UpstreamAuth`] block.
+pub(crate) const UPSTREAM_AUTH_BLOCK: &str = "upstream_auth";
+
+/// Whether the manifest's top level has an `upstream_auth` key, whatever it holds: a mapping, a
+/// scalar or null. Whether the block is usable is [`parse_upstream_auth`]'s question, asked only
+/// at launch.
+pub fn declares_upstream_auth(manifest_yaml: &str) -> Result<bool, ManifestError> {
+    Ok(declares_top_level_key(
+        &parse_manifest_value(manifest_yaml)?,
+        UPSTREAM_AUTH_BLOCK,
+    ))
+}
+
+/// Whether `value` is a mapping with `key` among its keys.
+pub(crate) fn declares_top_level_key(value: &Value, key: &str) -> bool {
+    value
+        .as_mapping()
+        .is_some_and(|root| root.contains_key(Value::String(key.to_string())))
+}
+
+/// Refuses an `auth:` block that needs a credential the credential gateway presents when the
+/// manifest has no `upstream_auth:` block saying how.
+///
+/// `Err` names `auth.methods[i].kind` for the first `api_key` or `oauth2` method when
+/// `requirement` is `required` or `optional` and `declares_upstream_auth` is `false`. An
+/// `env_token` method is the artifact's own to read, and `requirement: none` takes no key, so
+/// neither needs `upstream_auth:`.
+pub fn refuse_key_method_without_upstream_auth(
+    auth: &ArtifactAuth,
+    declares_upstream_auth: bool,
+) -> Result<(), ManifestError> {
+    if declares_upstream_auth || auth.requirement == AuthRequirement::NoneNeeded {
+        return Ok(());
+    }
+    let gateway_presented = auth.methods.iter().position(|method| {
+        matches!(
+            method,
+            AuthMethod::ApiKey { .. } | AuthMethod::OAuth2 { .. }
+        )
+    });
+    let Some(index) = gateway_presented else {
+        return Ok(());
+    };
+    Err(ManifestError::InvalidValue {
+        field: format!("{AUTH_KEY}.methods[{index}].kind"),
+        message: format!(
+            "is '{}', a key the credential gateway presents, and the manifest has no \
+             '{UPSTREAM_AUTH_BLOCK}' block saying how; a capsule entry that gives this artifact a \
+             'gateway:' is refused at launch with E-RUN-025",
+            auth.methods[index].kind_str()
+        ),
+    })
+}
+
 fn auth_supplied_by(
     field: &str,
     method: &serde_norway::Mapping,
@@ -1914,6 +1968,70 @@ mod artifact_auth_tests {
                 !message.contains("sk-live"),
                 "{manifest:?} echoes a value: {message}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod auth_upstream_auth_tests {
+    use super::*;
+
+    const UPSTREAM_AUTH: &str =
+        "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n";
+
+    fn manifest(blocks: &str) -> String {
+        format!("name: search\nversion: 0.1.0\nruntime: tool\n{blocks}")
+    }
+
+    #[test]
+    fn a_key_method_without_upstream_auth_is_refused_at_its_kind() {
+        let api_key = "auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      \
+                       credential: TAVILY_API_KEY\n";
+        let oauth2 = "auth:\n  requirement: optional\n  methods:\n    - kind: oauth2\n      \
+                      credential: CALENDAR_TOKEN\n      supplied_by: controller\n";
+        let env_then_key =
+            "auth:\n  requirement: required\n  methods:\n    - kind: env_token\n    \
+                            - kind: api_key\n      credential: TAVILY_API_KEY\n";
+        let env_token = "auth:\n  requirement: required\n  methods:\n    - kind: env_token\n";
+        let none = "auth:\n  requirement: none\n";
+        // (auth block, upstream_auth block, the field a refusal names)
+        let cases = [
+            (api_key, "", Some("auth.methods[0].kind")),
+            (oauth2, "", Some("auth.methods[0].kind")),
+            (env_then_key, "", Some("auth.methods[1].kind")),
+            (env_token, "", None),
+            (none, "", None),
+            (none, UPSTREAM_AUTH, None),
+            (api_key, UPSTREAM_AUTH, None),
+        ];
+        for (auth_block, upstream_block, refused_at) in cases {
+            let yaml = manifest(&format!("{auth_block}{upstream_block}"));
+            let auth = parse_auth(&yaml)
+                .expect("the auth block parses")
+                .expect("the auth block is present");
+            let declared = declares_upstream_auth(&yaml).expect("the manifest parses");
+            let outcome = refuse_key_method_without_upstream_auth(&auth, declared);
+            match refused_at {
+                Some(field) => {
+                    let err = outcome.expect_err(&format!("refused: {yaml}"));
+                    assert!(
+                        err.to_string().contains(&format!("'{field}'")),
+                        "{yaml}\nnames {field}: {err}"
+                    );
+                }
+                None => outcome.unwrap_or_else(|err| panic!("{yaml}\naccepted, got: {err}")),
+            }
+        }
+
+        let presence = [
+            (UPSTREAM_AUTH, true),
+            ("upstream_auth: x\n", true),
+            ("upstream_auth:\n", true),
+            ("", false),
+        ];
+        for (block, present) in presence {
+            let yaml = manifest(block);
+            assert_eq!(declares_upstream_auth(&yaml).unwrap(), present, "{yaml}");
         }
     }
 }
