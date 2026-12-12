@@ -7,6 +7,7 @@ pub(crate) mod cgroup;
 pub(crate) mod config_cmd;
 pub(crate) mod control;
 pub(crate) mod conversation;
+pub(crate) mod credential_needs;
 pub(crate) mod declared_needs;
 pub(crate) mod deploy;
 pub(crate) mod deploy_ls;

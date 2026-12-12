@@ -317,9 +317,10 @@ fn print_results(entries: &[&SearchEntry], policy: Option<&ScopePolicy>) {
     }
 }
 
-/// `text` with every control character a space: an index's text is written by its publishers,
-/// and an escape sequence or line break in it would act on the terminal or break the table.
-fn terminal_text(text: &str) -> String {
+/// `text` with every control character a space: an index's text and a packed manifest's are
+/// written by their publishers, and an escape sequence or line break in either would act on the
+/// terminal or break the layout it is printed in.
+pub(crate) fn terminal_text(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

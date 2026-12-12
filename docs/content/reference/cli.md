@@ -861,6 +861,25 @@ Behavior:
     | `  <program> (<artifact>): no pinned download for <platform>; a host program of that name is used if the capsule grants it` | The tool pins downloads for other platforms only |
 
     A download that cannot be fetched ([`E-REG-013`](diagnostics.md#e-reg-013)), does not match its sha256 ([`E-REG-014`](diagnostics.md#e-reg-014)) or cannot be unpacked ([`E-REG-015`](diagnostics.md#e-reg-015)) is reported under its artifact and makes `mur install` exit 1; nothing of it is stored, and the artifact stays installed and pinned, so the next `mur install` retries it
+8. For each artifact it installed whose own packed `murmur.yaml` declares an [`auth:` block](manifest.md#artifact-auth) that needs a credential, print a block naming the credential and how to provide it. The blocks are the last lines on standard output, after every line above and after a failure report, one per artifact in install order: argument order for references, release order within a `github:` release, manifest order with no arguments (artifacts already in the store included). Each block follows one empty line:
+
+    ```text
+    murmur/tool-tavily@1.0.0 needs a credential (required)
+      API key  TAVILY_API_KEY  for https://api.tavily.com
+      Set it:  mur config set -g credentials.TAVILY_API_KEY <key>
+    ```
+
+    | Block declares | Printed |
+    |---|---|
+    | `requirement: required` or `optional` | The header names it: `(required)` or `(optional)` |
+    | Two or more methods | The header ends `; any one of these works:`, and each method follows in the block's order |
+    | `api_key`, or `oauth2` without `supplied_by: controller` | The credential's name, its endpoint when the method gives one, and the `mur config set -g credentials.<NAME> <key>` command |
+    | `oauth2` with `supplied_by: controller` | The credential's name, and that a controller such as Nexus supplies it as the control secret of that name; no command |
+    | `env_token` | The credential's name when the method gives one, and that the artifact reads its own token; no command |
+    | A `note` | A third line, `Note:` and the note |
+    | No `auth:` block, `requirement: none`, or a malformed block | Nothing |
+
+    `<key>` is printed as written: install never reads, prints or checks a credential, and the block never changes the exit status. An artifact that failed to install prints no block
 
 A `local/` artifact missing from the global store is refused without asking a source:
 
@@ -892,6 +911,8 @@ With more than one reference, `mur install`:
       ./missing.mur.zip
         error[E-IO-003]: failed to read ./missing.mur.zip: No such file or directory (os error 2)
     ```
+
+6. Prints the credential block of each installed artifact that declares one, as in Behavior step 8, after the report
 
 ---
 

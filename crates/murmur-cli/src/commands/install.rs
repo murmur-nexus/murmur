@@ -646,6 +646,17 @@ impl Stored {
     }
 }
 
+/// Prints the credential block of each payload in `stored` that declares one
+/// ([`super::credential_needs::print_credential_needs`]), in install order. Called last on every
+/// exit of the commands that store [`Stored`] payloads, so the blocks are the last lines on stdout.
+fn print_stored_credential_needs(stored: &[Stored]) {
+    super::credential_needs::print_credential_needs(
+        stored
+            .iter()
+            .map(|item| (item.name.as_str(), item.version.as_str(), &item.payload[..])),
+    );
+}
+
 /// Stores the compiled forms of every payload in `stored` as one batch, with the precompiler
 /// [`build_precompiler`] gives for `no_precompile` and `project_root`. The outcomes are
 /// deliberately dropped: a form that is not stored only means the first launch compiles, so it
@@ -815,16 +826,20 @@ pub(crate) fn run_install(
                 project_root_path,
             );
             let mut pinned_failures = fetch_pinned_for(&stored);
-            installed?;
+            if let Err(error) = installed {
+                print_stored_credential_needs(&stored);
+                return Err(error);
+            }
             keep_host_facts(no_precompile, project_root_path);
             keep_token_table(no_precompile);
+            if pinned_failures.len() > 1 {
+                report_pinned_failures(&pinned_failures);
+            }
+            print_stored_credential_needs(&stored);
             match pinned_failures.len() {
                 0 => Ok(()),
                 1 => Err(pinned_failures.remove(0).1),
-                _ => {
-                    report_pinned_failures(&pinned_failures);
-                    std::process::exit(1);
-                }
+                _ => std::process::exit(1),
             }
         }
         _ => install_several(
@@ -862,6 +877,7 @@ fn install_several(
         keep_token_table(no_precompile);
     }
     if failures.is_empty() && pinned_failures.is_empty() {
+        print_stored_credential_needs(&stored);
         return Ok(());
     }
 
@@ -883,6 +899,7 @@ fn install_several(
     if !pinned_failures.is_empty() {
         report_pinned_failures(&pinned_failures);
     }
+    print_stored_credential_needs(&stored);
     // One `CliError` cannot name every failed reference, so the report above does and the process
     // ends here, as the manifest install's does. All I/O is done.
     std::process::exit(1);
@@ -1479,6 +1496,7 @@ fn install_manifest_deps(
         print_lock_changes(&lock_changes);
         print_lines(&pinned_lines);
         keep_host_facts(no_precompile, Some(&root));
+        print_manifest_credential_needs(&successes, &full_names, &artifacts);
         return Ok(());
     }
 
@@ -1519,11 +1537,29 @@ fn install_manifest_deps(
         capsule_runtime::report_println!();
         capsule_runtime::report_println!("installed {summary_tail}");
     }
+    print_manifest_credential_needs(&successes, &full_names, &artifacts);
 
     // A CliError carries a single code/message/hint and cannot represent "K of N artifacts
     // failed", so the report is printed above and the process terminates here — same pattern
     // as `mur doctor`. No destructors run, which is fine: all I/O is done.
     std::process::exit(1);
+}
+
+/// Prints the credential block of each artifact in `successes` that declares one
+/// ([`super::credential_needs::print_credential_needs`]), in manifest order: `successes` holds
+/// indexes into `full_names` and `artifacts`, ascending.
+fn print_manifest_credential_needs(
+    successes: &[(usize, FetchOutcome)],
+    full_names: &[ArtifactName],
+    artifacts: &[&murmur_artifact::RuntimeArtifact],
+) {
+    super::credential_needs::print_credential_needs(successes.iter().map(|(i, outcome)| {
+        (
+            full_names[*i].as_str(),
+            artifacts[*i].version.as_str(),
+            &outcome.payload[..],
+        )
+    }));
 }
 
 fn print_lines(lines: &[String]) {

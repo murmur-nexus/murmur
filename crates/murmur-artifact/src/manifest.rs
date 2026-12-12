@@ -917,10 +917,11 @@ pub const AUTH_KEY: &str = "auth";
 ///       endpoint: https://api.tavily.com
 /// ```
 ///
-/// A declaration for people and tools that read the packed manifest. `mur build` checks it; the
-/// runtime, `mur install` and `mur index` never read it. The credential gateway's endpoint and
-/// header come from the capsule entry's `gateway:` and the artifact's `upstream_auth:` alone.
-/// No field holds a secret: `credential` names the variable that holds one.
+/// A declaration for people and tools that read the packed manifest. `mur build` checks it and
+/// `mur install` prints the credential it names; the runtime and `mur index` never read it. The
+/// credential gateway's endpoint and header come from the capsule entry's `gateway:` and the
+/// artifact's `upstream_auth:` alone. No field holds a secret: `credential` names the variable
+/// that holds one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactAuth {
     pub requirement: AuthRequirement,
