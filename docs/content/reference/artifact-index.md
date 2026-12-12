@@ -92,6 +92,10 @@ reads its index: `mur install` resolves every artifact through the source of its
 MAP's index adds fields only its crawl knows, such as each artifact's owner id, the payload's
 download URL and whether its release is attested. `mur` reads none of them.
 
+The index `mur index` writes does not carry an artifact's [`auth:` block](manifest.md#artifact-auth).
+MAP's `facts.json` format has an `auth` field for it, holding the block as the publisher declares
+it. MAP's crawler does not read the block, so no entry holds the field.
+
 ## How `mur index` derives each field { #derivation }
 
 Every field comes from the `.mur.zip` files, except `scope` and `release`, which say where the

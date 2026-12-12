@@ -86,6 +86,10 @@ written. The runtime never reads it: the credential gateway's endpoint and heade
 capsule entry's [`gateway:`](#artifact-gateway) and the artifact's
 [`upstream_auth:`](#upstream-auth) block alone.
 
+The `api_key` and `oauth2` examples go beside an [`upstream_auth:`](#upstream-auth) block, as in
+the example there; without one, `mur build` refuses them with
+[`E-BLD-011`](diagnostics.md#e-bld-011).
+
 A tool that needs an API key:
 
 ```yaml
@@ -111,6 +115,18 @@ auth:
       supplied_by: controller    # controller | gateway
 ```
 
+A tool that reads a token from its own environment, and works without one:
+
+```yaml
+auth:
+  requirement: optional
+  methods:
+    - kind: env_token
+      credential: GITHUB_TOKEN
+      endpoint: https://api.github.com
+      note: Without a token, GitHub allows 60 requests an hour.
+```
+
 A tool that needs no credential:
 
 ```yaml
@@ -124,11 +140,11 @@ auth:
 | `auth.methods` | list<map> | no | The ways to present the credential; any one satisfies the requirement. Required, with at least one method, under `required` and `optional`; absent under `none`, an empty list included |
 | `auth.methods[].kind` | string | yes | `api_key`: a static key. `oauth2`: an OAuth 2.0 access token. `env_token`: a token the artifact reads from its environment |
 | `auth.methods[].credential` | string | no | The name of the variable that holds the credential, never the credential itself. An upper-case letter, then upper-case letters, digits or underscores (`^[A-Z][A-Z0-9_]*$`). Required on `api_key` and `oauth2`; optional on `env_token` |
-| `auth.methods[].endpoint` | string | no | The upstream the credential is for. An `https://` URL, or an `http://` URL to `127.0.0.1`, `[::1]` or `localhost`, written out in full with a host and no whitespace, backslash, user information, query or fragment |
-| `auth.methods[].scopes` | list<string> | no | `oauth2` only. The scopes the token must grant, each a non-empty string |
+| `auth.methods[].endpoint` | string | no | The upstream the credential is for. An `https://` URL, or an `http://` URL to `127.0.0.1`, `[::1]` or `localhost`, written out in full with a host and no whitespace, control character, backslash, user information, query or fragment |
+| `auth.methods[].scopes` | list<string> | no | `oauth2` only. The scopes the token must grant, each a non-empty string. An empty list is accepted |
 | `auth.methods[].expires` | boolean | no | `oauth2` only. Whether the token expires and has to be refreshed |
 | `auth.methods[].supplied_by` | string | no | `oauth2` only. `controller`: whoever launches the capsule supplies the token. `gateway` is reserved for a built-in OAuth credential type of the credential gateway, which does not exist |
-| `auth.methods[].note` | string | no | Anything else a person needs to know. At most 200 characters, no control character |
+| `auth.methods[].note` | string | no | Anything else a person needs to know. At most 200 characters, counted as Unicode characters, no control character |
 
 No other key is accepted, in the block or in a method.
 
@@ -139,6 +155,17 @@ No other key is accepted, in the block or in a method.
 | An `api_key` or `oauth2` method under `required` or `optional`, and no [`upstream_auth:`](#upstream-auth) block | `mur build` refuses with [`E-BLD-011`](diagnostics.md#e-bld-011) |
 | An [`upstream_auth:`](#upstream-auth) block, and no `auth:` block | `mur build` warns [`W-BLD-004`](diagnostics.md#w-bld-004) and builds |
 | `mur run`, `mur install`, `mur index` | The block is never read; an artifact carrying it, malformed or not, installs, runs and indexes as it would without it |
+
+Credentials appear in three places, written by two people:
+
+| Block | Written in | Says | Read by |
+|---|---|---|---|
+| [`auth:`](#artifact-auth) | The artifact's own `murmur.yaml`, by its publisher | Which credential the artifact needs, for people and tools | `mur build`, which checks it, and anyone who opens the packed `murmur.yaml`. Never the runtime. MAP's index has a [field for it](artifact-index.md#map) |
+| [`upstream_auth:`](#upstream-auth) | The artifact's own `murmur.yaml`, by its publisher | How the key is attached: the header and its value template | The runtime, when the capsule entry declares `gateway:` |
+| [`gateway:`](#artifact-gateway) | The capsule's artifact entry, by its operator | The upstream, and the key bound to it | `mur run` |
+
+How to write the block for each kind of artifact, and what its operator then writes, is in
+[How to declare how an artifact authenticates](../how-to/declare-artifact-auth.md).
 
 ### `models:` block { #driver-models }
 

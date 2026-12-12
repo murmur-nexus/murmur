@@ -22,13 +22,29 @@ The relevant artifact manifest options are:
 | [name](../reference/manifest.md#artifact-manifest) | The bare name the index lists the artifact under |
 | [version](../reference/manifest.md#artifact-manifest) | The version the index lists; a semantic version |
 | [description](../reference/manifest.md#artifact-manifest) | The description `mur search` shows, cut to its first sentence |
+| [auth](../reference/manifest.md#artifact-auth) | The credential the artifact needs, for the people and tools that install it |
 
 The examples use the repository `ana/murmur-artifacts` and the release tag `v1.1.0`. Artifacts from
 it install under the scope `ana`.
 
 ---
 
-## Step 1 — build every artifact into one directory
+## Step 1 — declare how each artifact authenticates
+
+Add an `auth:` block to each artifact's `murmur.yaml`. `tool-editor` reads and writes files in the
+workdir and calls no upstream, so its block says it needs no credential:
+
+```yaml
+auth:
+  requirement: none
+```
+
+An artifact that calls an upstream with a key names the key's variable instead, beside its
+`upstream_auth:` block. The block for an API key, for an OAuth token and for no credential, and
+what each asks of the operator, are in
+[How to declare how an artifact authenticates](declare-artifact-auth.md).
+
+## Step 2 — build every artifact into one directory
 
 Create an empty directory for the release, then run `mur build` once per artifact with `--output`
 pointing at it:
@@ -41,7 +57,7 @@ mur build ./hook-audit --output release/
 
 Each artifact becomes `<name>-<version>.mur.zip`, one file every host installs.
 
-## Step 2 — write the index
+## Step 3 — write the index
 
 Download the index from your previous release, then run `mur index` with `--merge` pointing at it:
 
@@ -64,7 +80,7 @@ On the first release there is no previous index: leave out `--merge`.
 `mur index` refuses the whole directory, and writes nothing, if one file's name does not match the
 `name:` and `version:` packed inside it. See [`E-IDX-001`](../reference/diagnostics.md#e-idx-001).
 
-## Step 3 — upload the release
+## Step 4 — upload the release
 
 Create the release and upload every file in the directory as one of its assets:
 
@@ -75,7 +91,7 @@ gh release create v1.1.0 --repo ana/murmur-artifacts release/*
 Upload the `.mur.zip` files and `artifacts-index.json` together. The index records `v1.1.0` as
 the release holding every file in the directory, so each of those files must be an asset of it.
 
-## Step 4 — search your source
+## Step 5 — search your source
 
 Point `mur search` at the index of your latest release:
 
@@ -90,12 +106,12 @@ ana/tool-editor  0.7.0    tool     Read, write and patch files in the workdir.
 ana: not in registry.scopes.allow, so `mur install` refuses its artifacts
 ```
 
-The last line names a scope this machine does not fetch from yet; Step 5 allows it.
+The last line names a scope this machine does not fetch from yet; Step 6 allows it.
 
 To search it without `--index`, set `registry.index_url` to that URL — see
 [Artifact index and custom registry URL](../reference/config.md#artifact-index-and-custom-registry-url).
 
-## Step 5 — install from your source
+## Step 6 — install from your source
 
 A machine fetches only from the scopes its
 [`registry.scopes.allow`](../reference/config.md#allowed-scopes) lists, which is `murmur` alone
@@ -136,6 +152,7 @@ See [Sources and scopes](../reference/installing-artifacts.md#sources-and-scopes
 
 | Step | Command |
 |---|---|
+| Declare | An `auth:` block in each artifact's `murmur.yaml`; `requirement: none` when it needs no credential |
 | Build | `mur build <artifact> --output release/`, once per artifact |
 | Index | `mur index release --repo <owner>/<repo> --release <tag> --merge <previous index> -o release/artifacts-index.json` |
 | Publish | Upload every file in `release/` as an asset of `<tag>` |

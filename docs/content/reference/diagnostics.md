@@ -2938,7 +2938,7 @@ error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the 
 | A method that is not a mapping | `auth.methods[<i>]` |
 | No `kind`, or one other than `api_key`, `oauth2` and `env_token` (the message lists the known kinds) | `auth.methods[<i>].kind` |
 | No `credential` on `api_key` or `oauth2`, or one that is not an upper-case variable name | `auth.methods[<i>].credential` |
-| An `endpoint` that is not written as `https://`, or `http://` to `127.0.0.1`, `[::1]` or `localhost`; or has no host, or holds whitespace or a backslash, or carries user information, a query or a fragment | `auth.methods[<i>].endpoint` |
+| An `endpoint` that is not written as `https://`, or `http://` to `127.0.0.1`, `[::1]` or `localhost`; or has no host, or holds whitespace, a control character or a backslash, or carries user information, a query or a fragment | `auth.methods[<i>].endpoint` |
 | `scopes`, `expires` or `supplied_by` on a method that is not `oauth2` | `auth.methods[<i>].<key>` |
 | `scopes` not a list of non-empty strings | `auth.methods[<i>].scopes` or `auth.methods[<i>].scopes[<j>]` |
 | `expires` not a boolean | `auth.methods[<i>].expires` |
@@ -2946,7 +2946,8 @@ error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the 
 | A `note` over 200 characters or holding a control character | `auth.methods[<i>].note` |
 | Any other key | `auth.<key>` or `auth.methods[<i>].<key>` |
 
-The block's shape is in [`auth:` block](manifest.md#artifact-auth).
+The block's shape is in [`auth:` block](manifest.md#artifact-auth). A correct block for each kind
+of artifact is in [How to declare how an artifact authenticates](../how-to/declare-artifact-auth.md).
 
 ### E-BLD-011 — `auth:` names a key the manifest never says how to send { #e-bld-011 }
 
@@ -2973,6 +2974,9 @@ Fix it in one of two ways:
   holding `{key}`.
 - If the artifact reads the token from its own environment, declare the method as
   `kind: env_token`.
+
+Both blocks together, for an API key and for an OAuth token, are in
+[How to declare how an artifact authenticates](../how-to/declare-artifact-auth.md).
 
 ### W-BLD-001 — declaration names a reserved archive entry { #w-bld-001 }
 
@@ -3035,6 +3039,9 @@ name. For an upstream that takes no key, write `auth: { requirement: none }`.
 
 The warning reads only whether each top-level key is present: an `upstream_auth:` that is present
 and malformed still counts, and is refused at launch with [`E-RUN-025`](#e-run-025).
+
+Which `auth:` block to add for each kind of artifact is in
+[How to declare how an artifact authenticates](../how-to/declare-artifact-auth.md).
 
 ---
 
