@@ -2652,8 +2652,8 @@ Pick a `--keep` that starts the kept messages at a user message.
 
 ## Build lints
 
-`mur build` checks the manifest and file set it is about to pack before it writes a byte of zip. What it
-finds is reported two ways:
+`mur build` checks the manifest and file set it is about to pack before it writes a byte of zip.
+What it finds is reported two ways:
 
 - **`E-BLD-NNN` errors** stop the build. No `.mur.zip` is written — not a partial one, not an
   empty one.
@@ -2958,8 +2958,8 @@ error[E-BLD-011]: murmur.yaml: field 'auth.methods[0].kind' is 'api_key', a key 
 The artifact's [`auth:` block](manifest.md#artifact-auth) says it needs a key the credential
 gateway presents, and its `murmur.yaml` has no [`upstream_auth:` block](manifest.md#upstream-auth)
 naming the header the key goes in. A capsule entry that gives the artifact a `gateway:` is refused
-at launch with [`E-RUN-025`](#e-run-025), so the artifact could only run without the key it
-declares. `mur build` refuses before writing the `.mur.zip`.
+at launch with [`E-RUN-025`](#e-run-025), so that method could never be satisfied. `mur build`
+refuses before writing the `.mur.zip`.
 
 | `auth:` | Without `upstream_auth:` |
 |---|---|

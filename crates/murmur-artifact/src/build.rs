@@ -144,8 +144,8 @@ pub enum BuildError {
     Auth(ManifestError),
     /// The manifest's `auth:` block needs an `api_key` or `oauth2` credential and the manifest
     /// has no `upstream_auth:` block. The credential gateway is what presents such a key, and it
-    /// refuses to launch an artifact whose manifest does not say how (`E-RUN-025`), so the
-    /// artifact could only ever run without the key it says it needs.
+    /// refuses to launch an artifact whose manifest does not say how (`E-RUN-025`), so that
+    /// method could never be satisfied through it.
     #[error(transparent)]
     AuthWithoutUpstreamAuth(ManifestError),
 }

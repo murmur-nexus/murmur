@@ -383,10 +383,7 @@ pub fn refuse_retired_auth_block(manifest_yaml: &str) -> Result<(), ManifestErro
 }
 
 fn refuse_retired_key(value: &Value) -> Result<(), ManifestError> {
-    let declared = value
-        .as_mapping()
-        .is_some_and(|root| root.contains_key(Value::String(RETIRED_AUTH_BLOCK.to_string())));
-    if declared {
+    if declares_top_level_key(value, RETIRED_AUTH_BLOCK) {
         return Err(ManifestError::InvalidValue {
             field: RETIRED_AUTH_BLOCK.to_string(),
             message: "was renamed to 'upstream_auth'; this murmur reads only the new name"
