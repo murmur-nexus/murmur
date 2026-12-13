@@ -215,7 +215,7 @@ chmod 600 ~/.murmur/config.yaml
 | `records/deployments/<deployment_id>/` and everything below | `0700` for directories, `0600` for files | The session records of a destroyed deployment, copied from its host, with the host's `record-seal.pub`. Kept until you delete it | [`mur destroy`](cli.md#mur-destroy), `mur deploy run --replace`, and a failed deploy whose capsule had started |
 | `keys/`, `keys/record-seal.key`, `keys/record-seal.pub` | `0700`, `0600`, `0644` | The host's record-seal key, which signs every session's [sealed records](observability-schemas.md#sealed-records), and its public half. A key file that is a link, another user's, or readable by group or others is refused and records go unsealed. No capsule reaches it at `scoped` or `sealed`, and no [`host_paths`](#host-paths) entry may contain it | `mur run`, on the first launch that seals a record; `mur run` writes `record-seal.pub` again when it is missing |
 | `build-cache/`, `build-cache/<sha256>/` and everything below | `0700` for directories and executable files, `0600` for the rest | Imported Cargo target folders, one per `Cargo.lock` SHA-256, each with its `entry.json`. A capsule whose work folder holds a matching `Cargo.lock` starts with a private copy of one; no capsule command reaches the store on a Linux host with Landlock. Kept until you delete an entry | [`mur build-cache add`](cli.md#mur-build-cache) |
-| `oauth/`, `oauth/<NAME>.json`, `oauth/<NAME>.lock` | `0700`, `0600`, `0600` | OAuth refresh and access tokens, one [state file](#oauth-state-file) per `oauth:` entry, and the lock that serialises its refreshes. A state file that is not owner-only, or a symlink, is not used. The lock file is never removed. Deleting a state file signs the credential out | `mur run`, when a gateway's credential has an `oauth:` entry: the directory at staging, the files on a refresh |
+| `oauth/`, `oauth/<NAME>.json`, `oauth/<NAME>.lock` | `0700`, `0600`, `0600` | OAuth refresh and access tokens, one [state file](#oauth-state-file) per `oauth:` entry, and the lock that serialises its refreshes. A state file that is not owner-only, or a symlink, is not used. The lock file is never removed. Deleting a state file signs the credential out | `mur run`, when a gateway's credential has an `oauth:` entry: the directory at staging, the files on a refresh. `mur auth login` and `mur auth import`, which write the state file, and `mur auth logout`, which deletes it |
 | `formations/<frm_id>/formation.json` | `0600` | The formation's [ownership marker](roster.md#member-directories): its project directory and its launcher. A formation directory without one is never removed | `mur run --roster`, once, before the first peer starts |
 
 `mur run` uses a file in `compiled/` only when all of these hold, and otherwise compiles the
@@ -297,7 +297,7 @@ OAuth credentials, by credential name. Each key is the `NAME` a manifest's
 endpoint, the client and the scopes. A gateway whose `api_key` is `${NAME}` sends an access token
 the runtime refreshes from the grant in `~/.murmur/oauth/NAME.json` — see
 [How the gateway uses an entry](#oauth-gateway). Neither the capsule nor the agent sees either
-token.
+token. [`mur auth`](cli.md#mur-auth) signs a credential in and writes that file.
 
 ```yaml
 oauth:
@@ -306,15 +306,21 @@ oauth:
     client_id: 1234.apps.googleusercontent.com
     client_secret: ${GOOGLE_CLIENT_SECRET}
     scopes: [https://www.googleapis.com/auth/calendar.readonly]
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    authorize_params:
+      access_type: offline
+      prompt: consent
 ```
 
 | Key | Type | Required | Rule |
 |---|---|---|---|
-| `<NAME>` | map | — | The credential name: an uppercase letter, then uppercase letters, digits and underscores. The map holds the four keys below and no other |
+| `<NAME>` | map | — | The credential name: an uppercase letter, then uppercase letters, digits and underscores. The map holds the six keys below and no other |
 | `token_url` | string | yes | The token endpoint: an `https` URL, or an `http` URL whose host is `localhost`, an address in `127.0.0.0/8` or `::1`. It has a host, and no user name or password, query (`?`), fragment (`#`), whitespace or control character |
 | `client_id` | string | yes | Not empty or blank, with no control character. Quote an ID that YAML would read as a number |
 | `client_secret` | string | no | Exactly `${NAME}`, a reference to a credential: `NAME` is uppercase letters, digits and underscores, starting with a letter or underscore |
 | `scopes` | list of strings | no | One scope per item, each non-empty with no whitespace. Absent, `null` and `[]` are no scopes |
+| `authorize_url` | string | no | The page [`mur auth login`](cli.md#mur-auth-login) sends the browser to, under the same rules as `token_url`. Required by `mur auth login` only |
+| `authorize_params` | map of strings | no | Extra query parameters of `mur auth login`'s authorize request, added after its own. Each key is one or more lowercase letters and underscores, and none of `client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `code_challenge`, `code_challenge_method`. Each value is a string with no control character: quote a value YAML would read as a number or a boolean. Google needs `access_type: offline`, and `prompt: consent` to send a refresh token on a second sign in |
 
 `client_secret` never holds the secret. The secret itself is `credentials.NAME` in this file
 ([`credentials:` section](#credentials)) or the environment variable `NAME`, so every value
@@ -328,7 +334,28 @@ a warning naming that file.
 | `mur run`, `mur doctor`, `mur search` without `--index`, `mur beta list` | Refused with [`E-CFG-007`](diagnostics.md#e-cfg-007), naming the file, the entry and the field, never a value |
 | `mur config set`, `mur config get`, `mur beta enable`, `mur beta disable` | Run as usual. A command that rewrites the file keeps every entry |
 
-`mur config set` and `mur config get` refuse a key under `oauth` with `E-CFG-002` and a hint to
+`mur config set -g` writes one field of an entry at a time, and `mur config get -g` reads it back:
+
+| Key | Value given to `mur config set -g` |
+|---|---|
+| `oauth.NAME.token_url`, `oauth.NAME.authorize_url` | The URL |
+| `oauth.NAME.client_id` | The ID |
+| `oauth.NAME.client_secret` | `'${NAME}'`, single-quoted so the shell passes it as written |
+| `oauth.NAME.scopes` | The scopes, separated by commas |
+| `oauth.NAME.authorize_params.<key>` | The parameter's value |
+
+```bash
+mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.token_url https://oauth2.googleapis.com/token
+mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.client_id 1234.apps.googleusercontent.com
+mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.client_secret '${GOOGLE_CLIENT_SECRET}'
+```
+
+Each value is checked with the rule in the table above and refused with
+[`E-CFG-006`](diagnostics.md#e-cfg-006), naming the key and never the value, and the file is left
+as it was. An entry written one field at a time can be incomplete: `mur config set` names the
+fields it still needs, and every command that reads the merged config refuses it with `E-CFG-007`
+until it has `token_url` and `client_id`. Without `-g`, these keys are refused with `E-CFG-002`.
+`oauth`, `oauth.NAME` and any other key under `oauth` are refused with `E-CFG-002` and a hint to
 edit `~/.murmur/config.yaml`.
 
 An older `mur` reads a file holding `oauth:` without complaint and ignores the section, and its
@@ -389,9 +416,12 @@ refusals are recorded as [`gateway_credential`](observability-schemas.md#gateway
 
 #### State file { #oauth-state-file }
 
-`~/.murmur/oauth/<NAME>.json`, mode `0600`, in `~/.murmur/oauth/` at `0700`. No `mur` command
-writes it: create it by hand with the refresh token from your provider's sign-in, then `chmod 600`.
-A wider `oauth/` directory is set to `0700` by the next `mur run` that uses it.
+`~/.murmur/oauth/<NAME>.json`, mode `0600`, in `~/.murmur/oauth/` at `0700`.
+[`mur auth login`](cli.md#mur-auth-login) and [`mur auth import`](cli.md#mur-auth-import) write
+it, [`mur auth status`](cli.md#mur-auth-status) reads it and [`mur auth logout`](cli.md#mur-auth-logout)
+deletes it, each holding `~/.murmur/oauth/<NAME>.lock` as the runtime's refresh does. A wider
+`oauth/` directory is set to `0700` by the next `mur run` or `mur auth` that writes in it, and its
+files are kept.
 
 ```json
 {
@@ -409,6 +439,7 @@ A wider `oauth/` directory is set to `0700` by the next `mur run` that uses it.
 | `expires_at` | integer | no | When `access_token` expires, in Unix seconds. Absent: the token is used until an upstream answers `401` |
 | `refreshed_at` | integer | no | When the runtime last refreshed, in Unix seconds |
 | `needs_sign_in` | boolean | no | `true` after `invalid_grant`. The file then counts as not signed in until it is replaced |
+| `scopes` | list of strings | no | The scopes granted at sign in, written by `mur auth login` and shown by `mur auth status` |
 
 Every other key is kept when the runtime rewrites the file. Each rewrite is written beside the
 file and renamed over it. Every token read from or written to the file is replaced by `[redacted]`

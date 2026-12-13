@@ -472,7 +472,7 @@ impl HomeEntryKind {
             Self::Keys => crate::record_seal::KEYS_DIR,
             Self::BuildCache => crate::build_cache::BUILD_CACHE_DIR,
             Self::TokenTables => crate::token_table::TOKEN_TABLES_DIR,
-            Self::OAuth => crate::oauth_token::OAUTH_DIR,
+            Self::OAuth => crate::oauth_state::OAUTH_DIR,
             Self::Unrecognised(name) => name,
         })
     }

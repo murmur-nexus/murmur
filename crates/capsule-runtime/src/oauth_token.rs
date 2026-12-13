@@ -4,7 +4,8 @@
 //! token the runtime mints from a refresh token held in `~/.murmur/oauth/NAME.json`. Every keyed
 //! request reads that state file; nothing held in memory overrides it, except the tokens of a
 //! refresh whose rewrite of the file failed. A token that is missing, or expires within
-//! [`REFRESH_AHEAD`], is refreshed before the request is sent, and a `401` forces one refresh.
+//! [`oauth_state::REFRESH_AHEAD`], is refreshed before the request is sent, and a `401` forces
+//! one refresh. The file's format and lock belong to [`crate::oauth_state`].
 //!
 //! One [`OAuthToken`] exists per state file per process ([`OAuthToken::shared`]), so every
 //! capsule of the process naming the same credential awaits the same refresh. Separate processes
@@ -22,11 +23,9 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::Read,
-    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Bytes;
@@ -35,26 +34,20 @@ use http_body_util::{BodyExt, Full};
 use serde_json::{Map, Value};
 use wasmtime_wasi_http::{Error as WasiHttpError, RequestOptions};
 
-use crate::{gateway_credential::CredentialChange, oauth_config::OAuthCredential};
+use crate::{
+    gateway_credential::CredentialChange,
+    oauth_config::OAuthCredential,
+    oauth_state::{self, now_unix, unix_seconds, LOCK_POLL, LOCK_WAIT},
+};
 
 /// The diagnostic code a keyed request fails with when an OAuth credential has no usable access
 /// token.
 pub(crate) const E_RUN_069: &str = "E-RUN-069";
 
-/// The directory under the murmur home that holds every state and lock file.
-pub(crate) const OAUTH_DIR: &str = "oauth";
-
-/// An access token expiring this close to now is refreshed before it is sent.
-pub(crate) const REFRESH_AHEAD: Duration = Duration::from_secs(60);
-
 /// The wait after a first failed refresh; each further failure with the same refresh token
 /// doubles it, up to [`BACKOFF_MAX`].
 pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(5);
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(300);
-
-/// How often, and for how long, a refresh tries to take the lock file another holder has.
-pub(crate) const LOCK_POLL: Duration = Duration::from_millis(50);
-pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(45);
 
 /// The token request's deadlines: to connect, to the first response byte, between body bytes,
 /// and for the whole request.
@@ -65,9 +58,6 @@ pub(crate) const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most response body the token request reads; more is the failure `too_large`.
 pub(crate) const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
-
-/// The most of a state file that is read; a longer one is `unparseable`.
-const MAX_STATE_FILE: u64 = 1024 * 1024;
 
 /// RFC 6749 §5.2 error codes recorded as the failure reason when a token endpoint names one.
 /// `invalid_grant` is not among them: it means the refresh token is dead, which is
@@ -102,7 +92,7 @@ impl OAuthUnavailable {
         match self {
             Self::NeedsSignIn { reason } => format!(
                 "OAuth credential {name} of artifact '{artifact}' is not signed in ({reason}): run \
-                 `mur auth login {name}`, or, until that command exists, `mur auth import {name}`; \
+                 `mur auth login {name}`, or pipe a refresh token into `mur auth import {name}`; \
                  nothing was sent upstream"
             ),
             Self::TokenEndpointFailed { reason, retry_at } => {
@@ -123,9 +113,8 @@ impl OAuthUnavailable {
     pub(crate) fn hint(&self, name: &str, token_host: &str) -> String {
         match self {
             Self::NeedsSignIn { .. } => format!(
-                "sign in again with `mur auth login {name}`, or, until that command exists, \
-                 `mur auth import {name}`; or write ~/.murmur/oauth/{name}.json by hand with the \
-                 new refresh token, at mode 0600"
+                "sign in again with `mur auth login {name}`, or pipe a refresh token into \
+                 `mur auth import {name}`; `mur auth status {name}` shows the state"
             ),
             Self::TokenEndpointFailed { .. } => format!(
                 "check that {token_host} answers and that oauth.{name} in ~/.murmur/config.yaml \
@@ -218,9 +207,8 @@ impl StateFile {
         if rejected == Some(token) {
             return Some("rejection");
         }
-        let ahead = REFRESH_AHEAD.as_secs() as i64;
         match self.expires_at {
-            Some(expires_at) if expires_at.saturating_sub(now) <= ahead => Some("expiring"),
+            Some(expires_at) if oauth_state::expiring(expires_at, now) => Some("expiring"),
             _ => None,
         }
     }
@@ -294,12 +282,6 @@ impl std::fmt::Debug for OAuthToken {
 fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<OAuthToken>>> {
     static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<OAuthToken>>>> = OnceLock::new();
     REGISTRY.get_or_init(Default::default)
-}
-
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() as i64)
 }
 
 impl OAuthToken {
@@ -376,7 +358,7 @@ impl OAuthToken {
     }
 
     /// The access token a request carries now, refreshing first when the state file holds none,
-    /// or one that expires within [`REFRESH_AHEAD`], or the one `rejected` names.
+    /// or one that expires within [`oauth_state::REFRESH_AHEAD`], or the one `rejected` names.
     ///
     /// A refresh runs as a task of its own and finishes even when the caller is dropped: a token
     /// endpoint that rotates has already spent the old refresh token, so the new one must reach
@@ -500,31 +482,12 @@ impl OAuthToken {
         Ok(state)
     }
 
-    /// The state file's object, or why there is none: `missing`, `unreadable` or `unparseable`.
     fn read_keys(&self) -> Result<Map<String, Value>, &'static str> {
-        let file = match crate::owner_only_file::open(&self.state_path) {
-            Ok(Some(file)) => file,
-            Ok(None) => return Err("missing"),
-            Err(_) => return Err("unreadable"),
-        };
-        let mut text = Vec::new();
-        file.take(MAX_STATE_FILE + 1)
-            .read_to_end(&mut text)
-            .map_err(|_| "unreadable")?;
-        if text.len() as u64 > MAX_STATE_FILE {
-            return Err("unparseable");
-        }
-        match serde_json::from_slice(&text) {
-            Ok(Value::Object(keys)) => Ok(keys),
-            _ => Err("unparseable"),
-        }
+        oauth_state::read_keys(&self.state_path)
     }
 
-    /// Replaces the state file with `keys`, owner-only, by a rename.
     fn write_keys(&self, keys: Map<String, Value>) -> Result<(), String> {
-        let bytes =
-            serde_json::to_vec_pretty(&Value::Object(keys)).map_err(|error| error.to_string())?;
-        crate::murmur_home::write_private_file(&self.state_path, &bytes)
+        oauth_state::write_keys(&self.state_path, keys)
     }
 
     fn lock_backoff(&self) -> std::sync::MutexGuard<'_, Backoff> {
@@ -534,18 +497,15 @@ impl OAuthToken {
     /// Opens, creating it owner-only when absent, and exclusively locks `<NAME>.lock`, polling
     /// every [`LOCK_POLL`] for up to [`LOCK_WAIT`]. The lock is held until the file is dropped.
     async fn take_lock(&self) -> Result<File, &'static str> {
-        let file = open_lock(&self.lock_path).map_err(|_| "lock_unavailable")?;
+        let file = oauth_state::open_lock(&self.lock_path).map_err(|_| "lock_unavailable")?;
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
-            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(file),
-                Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
-                    #[cfg(test)]
-                    self.lock_contended
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                Err(_) => return Err("lock_unavailable"),
+            if oauth_state::try_lock(&file)? {
+                return Ok(file);
             }
+            #[cfg(test)]
+            self.lock_contended
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if Instant::now() >= deadline {
                 return Err("lock_timeout");
             }
@@ -605,18 +565,6 @@ impl OAuthToken {
         }
     }
 
-    /// The client secret `client_secret: ${NAME}` names, read now: `credentials.NAME` in the
-    /// global config, then the environment.
-    fn client_secret(&self, name: &str) -> Option<String> {
-        let secret = self
-            .config_path
-            .as_deref()
-            .and_then(|path| crate::gateway_credential::read_config_credential(path, name))
-            .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
-        crate::secret_mask::register(&secret);
-        Some(secret)
-    }
-
     async fn refresh(
         &self,
         state: &StateFile,
@@ -624,7 +572,7 @@ impl OAuthToken {
         events: &mut Vec<CredentialChange>,
     ) -> Result<Obtained, OAuthUnavailable> {
         let secret = match &self.credential.client_secret {
-            Some(name) => match self.client_secret(name) {
+            Some(name) => match oauth_state::client_secret(self.config_path.as_deref(), name) {
                 Some(secret) => Some(secret),
                 None => return self.failed(state, "client_secret_missing", events),
             },
@@ -810,25 +758,6 @@ impl OAuthToken {
     }
 }
 
-/// Opens `path` for locking, creating it owner-only when absent. Follows no symlink.
-fn open_lock(path: &Path) -> std::io::Result<File> {
-    for _ in 0..2 {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => return Ok(file),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Of two racing creators one links the file and the other opens it.
-                crate::owner_only_file::create(path, b"")?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::ErrorKind::NotFound.into())
-}
-
 fn connection_reason(error: &WasiHttpError) -> &'static str {
     match error {
         WasiHttpError::ConnectionTimeout
@@ -883,23 +812,11 @@ fn classify(status: StatusCode, body: &[u8]) -> TokenReply {
     )
 }
 
-/// A count of seconds written as a JSON integer, a float or a decimal string; never negative.
-fn unix_seconds(value: &Value) -> Option<i64> {
-    let seconds = match value {
-        Value::Number(number) => number
-            .as_i64()
-            .or_else(|| number.as_f64().map(|seconds| seconds as i64)),
-        Value::String(text) => text.trim().parse::<i64>().ok(),
-        _ => None,
-    }?;
-    Some(seconds.max(0))
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         collections::BTreeMap,
-        io::Write as _,
+        io::{Read as _, Write as _},
         net::{TcpListener, TcpStream},
         os::unix::fs::PermissionsExt as _,
         sync::{atomic::Ordering, Condvar},
@@ -1112,7 +1029,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path().join(".murmur");
             crate::murmur_home::hold_private_dir(&home).unwrap();
-            let state_dir = home.join(OAUTH_DIR);
+            let state_dir = home.join(oauth_state::OAUTH_DIR);
             crate::murmur_home::hold_private_dir(&state_dir).unwrap();
             let config = home.join("config.yaml");
             std::fs::write(
@@ -1175,6 +1092,8 @@ mod tests {
                 client_id: CLIENT_ID.to_string(),
                 client_secret: secret.then(|| SECRET_NAME.to_string()),
                 scopes: Vec::new(),
+                authorize_url: None,
+                authorize_params: Default::default(),
             }
         }
 

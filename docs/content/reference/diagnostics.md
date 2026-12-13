@@ -8,6 +8,11 @@ section that explains it.
 
 | Code | Meaning | Details |
 |---|---|---|
+| `E-AUTH-001` | A `mur auth` `NAME` cannot be used for the command: not a credential name, no `oauth.NAME` entry, `login` without `authorize_url`, or a `client_secret` reference set nowhere | [E-AUTH-001](#e-auth-001) |
+| `E-AUTH-002` | The sign-in redirect failed the check: wrong, missing or repeated `state`, wrong path or method | [E-AUTH-002](#e-auth-002) |
+| `E-AUTH-003` | No sign-in redirect arrived within `mur auth login --timeout` | [E-AUTH-003](#e-auth-003) |
+| `E-AUTH-004` | The provider refused or did not complete the sign in | [E-AUTH-004](#e-auth-004) |
+| `E-AUTH-005` | `mur auth import` input is not one refresh token | [E-AUTH-005](#e-auth-005) |
 | `E-BLD-001` | Manifest `name:` is not a valid artifact identifier, or carries a scope | [E-BLD-001](#e-bld-001) |
 | `E-BLD-002` | `requires_files:` entry is unsafe (absolute, `..`, symlink) or collides inside the archive, or a skill folder holds a symlink or a root `murmur-build.json` | [E-BLD-002](#e-bld-002) |
 | `E-BLD-003` | Packed entry set is not a launchable wasm payload | [E-BLD-003](#e-bld-003) |
@@ -745,8 +750,8 @@ request is refused before anything is sent upstream. The code has two reasons:
 | Token endpoint failed | A refresh failed and no access token that has not expired is held | The credential, the artifact, the token endpoint's host, the reason, and how many seconds until the next attempt |
 
 ```text
-error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/calendar' is not signed in (invalid_grant): run `mur auth login GOOGLE_CALENDAR_TOKEN`, or, until that command exists, `mur auth import GOOGLE_CALENDAR_TOKEN`; nothing was sent upstream
-  hint: sign in again with `mur auth login GOOGLE_CALENDAR_TOKEN`, or, until that command exists, `mur auth import GOOGLE_CALENDAR_TOKEN`; or write ~/.murmur/oauth/GOOGLE_CALENDAR_TOKEN.json by hand with the new refresh token, at mode 0600 — see https://docs.murmur.nexus/reference/diagnostics/#e-run-069
+error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/calendar' is not signed in (invalid_grant): run `mur auth login GOOGLE_CALENDAR_TOKEN`, or pipe a refresh token into `mur auth import GOOGLE_CALENDAR_TOKEN`; nothing was sent upstream
+  hint: sign in again with `mur auth login GOOGLE_CALENDAR_TOKEN`, or pipe a refresh token into `mur auth import GOOGLE_CALENDAR_TOKEN`; `mur auth status GOOGLE_CALENDAR_TOKEN` shows the state — see https://docs.murmur.nexus/reference/diagnostics/#e-run-069
 ```
 
 ```text
@@ -3243,9 +3248,9 @@ error[E-CFG-005]: /home/ana/project/.murmur/config.yaml says containment: unconf
 
 ### E-CFG-006 — a `mur config set` value its key cannot hold { #e-cfg-006 }
 
-[`mur config set`](cli.md#mur-config-set-key-value) checks the value before it reads or writes
-the config file. A value the key cannot hold is refused, naming the key and quoting the value, and
-the file is left as it was.
+[`mur config set`](cli.md#mur-config-set-key-value) checks the value before it writes the config
+file. A value the key cannot hold is refused, naming the key, and the file is left as it was.
+`spend.machine_tokens_per_day` quotes the value; an `oauth.<NAME>.<field>` key never does.
 
 ```text
 error[E-CFG-006]: spend.machine_tokens_per_day must be a positive whole number of tokens, not '1.5'
@@ -3255,6 +3260,7 @@ error[E-CFG-006]: spend.machine_tokens_per_day must be a positive whole number o
 | Key | Accepted value | Fix |
 |---|---|---|
 | [`spend.machine_tokens_per_day`](config.md#spend) | A whole number from `1` to `18446744073709551615`, digits only | Give the ceiling as digits, such as `20000000`. To remove the ceiling, delete the key from the file |
+| [`oauth.<NAME>.<field>`](config.md#oauth) | What the loader accepts for that field, under an entry name that is a credential name; the message gives the field's rule | Give a value that follows the rule in the [`oauth:` table](config.md#oauth) |
 
 ### E-CFG-007 — an `oauth:` entry cannot be used { #e-cfg-007 }
 
@@ -3276,11 +3282,80 @@ error[E-CFG-007]: /home/ana/.murmur/config.yaml: oauth.GOOGLE_CALENDAR_TOKEN.cli
 | `oauth.<NAME>: an entry name must be a credential name` | An entry name is an uppercase letter, then uppercase letters, digits and underscores | Rename the entry to the `NAME` the manifest's `gateway.api_key: ${NAME}` uses |
 | `oauth.<NAME>: an entry's keys must be strings` | A key inside the entry is a number or another non-string | Remove the key |
 | `oauth.<NAME>: the entry must be a map` | An entry holds `token_url`, `client_id` and the optional keys | Write the entry as a map |
-| `oauth.<NAME>.<key>: unknown key` | An entry holds `token_url`, `client_id`, `client_secret` and `scopes` only | Remove the key |
+| `oauth.<NAME>.<key>: unknown key` | An entry holds `token_url`, `client_id`, `client_secret`, `scopes`, `authorize_url` and `authorize_params` only | Remove the key |
 | `oauth.<NAME>.token_url` | Missing, not an `https` URL (or `http` to `localhost`, `127.0.0.0/8` or `::1`), or holding a user name, password, query, fragment, whitespace or control character | Write the token endpoint as a plain `https` URL |
 | `oauth.<NAME>.client_id` | Missing, empty, blank, holding a control character, or not a string | Write the client ID; quote one YAML reads as a number |
 | `oauth.<NAME>.client_secret` | Not exactly `${NAME}`: the secret itself, a bare name, `$NAME` or a lowercase name | Write `client_secret: ${NAME}` and keep the secret under [`credentials:`](config.md#credentials) or in the environment variable `NAME` |
 | `oauth.<NAME>.scopes`, `oauth.<NAME>.scopes[<i>]` | Not a list, or an item that is not a string, is empty or holds whitespace or a control character | Write one scope per list item |
+| `oauth.<NAME>.authorize_url` | Not an `https` URL (or `http` to `localhost`, `127.0.0.0/8` or `::1`), or holding a user name, password, query, fragment, whitespace or control character | Write the authorize page as a plain `https` URL; its parameters go under `authorize_params` |
+| `oauth.<NAME>.authorize_params`, `oauth.<NAME>.authorize_params.<key>` | Not a map; a key that is not lowercase letters and underscores, or is one `mur auth login` sets itself (`client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `code_challenge`, `code_challenge_method`); a value that is not a string or holds a control character | Write one lowercase key per parameter, and quote a value YAML reads as a number or a boolean |
+
+---
+
+## Sign-in errors
+
+[`mur auth`](cli.md#mur-auth) refusals. Each names the credential and the step, never a token,
+code, verifier, `state` or client secret, and none writes or changes a state file.
+
+### E-AUTH-001 — the credential cannot be used for this command { #e-auth-001 }
+
+```text
+error[E-AUTH-001]: oauth.GOOGLE_CALENDAR_TOKEN has no authorize_url, the page mur auth login sends the browser to
+  hint: set it with `mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.authorize_url <url>`, or sign in another way and pipe the refresh token into `mur auth import GOOGLE_CALENDAR_TOKEN` — see https://docs.murmur.nexus/reference/diagnostics/#e-auth-001
+```
+
+| Message names | Fix |
+|---|---|
+| `the name given is not a credential name` | Give the `NAME` of an `oauth.NAME` entry: an uppercase letter, then uppercase letters, digits and underscores |
+| `has no oauth.NAME entry` | Add one with `mur config set -g oauth.NAME.token_url <url>` and `mur config set -g oauth.NAME.client_id <id>` |
+| `has no authorize_url` (`mur auth login`) | `mur config set -g oauth.NAME.authorize_url <url>` |
+| `client_secret names REF, which is set neither` (`mur auth login`) | `mur config set -g credentials.REF <secret>`, or export `REF` |
+
+### E-AUTH-002 — the sign-in redirect failed the check { #e-auth-002 }
+
+The first request to reach `mur auth login`'s listener decides the login. It must be
+`GET /callback` with exactly one `state`, the one this login sent. Anything else ends the login,
+and the browser gets a `400` page.
+
+| Message names | Cause |
+|---|---|
+| `its method is not GET`, `its path is not /callback`, `its request is not HTTP` | Another program, or another page, reached the port first |
+| `it carries no state`, `more than one state`, `its state is not the one this sign in sent` | The redirect belongs to another sign in, or was altered |
+
+Run `mur auth login NAME` again and finish the sign in in the browser it prints the URL for.
+
+### E-AUTH-003 — no sign-in redirect arrived in time { #e-auth-003 }
+
+No request reached the listener within `--timeout` seconds (default `300`). Run
+`mur auth login NAME` again and open the URL before it times out, or give a longer `--timeout`. On
+another machine, forward the port first, for example `ssh -L <port>:127.0.0.1:<port>` with a fixed
+`--port`.
+
+### E-AUTH-004 — the provider refused or did not complete the sign in { #e-auth-004 }
+
+```text
+error[E-AUTH-004]: the token endpoint at oauth2.googleapis.com did not complete the sign in for GOOGLE_CALENDAR_TOKEN: its answer holds no refresh token, so mur could not renew the access token
+  hint: many providers send a refresh token only when the authorize request asks for one: for Google, run `mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.authorize_params.access_type offline` and `mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.authorize_params.prompt consent`, then `mur auth login GOOGLE_CALENDAR_TOKEN` again — see https://docs.murmur.nexus/reference/diagnostics/#e-auth-004
+```
+
+| Message names | Fix |
+|---|---|
+| `the redirect carries the error <code>` | The provider refused the sign in, for example `access_denied` when consent was declined. The code is shown when it is letters, digits, `_`, `.` and `-`, up to 64 characters; the provider's description never is |
+| `the redirect carries no authorization code`, `more than one authorization code` | Sign in again |
+| `it answered HTTP <status>`, with the provider's error code when it sent one | Check the entry's `token_url`, `client_id` and `client_secret` |
+| `it could not be reached` | Check that the token endpoint answers from this machine |
+| `its answer holds no access token` | Check the entry against the provider's documentation |
+| `its answer holds no refresh token` | Set the `authorize_params` the provider needs to send one, such as Google's `access_type: offline` and `prompt: consent` |
+
+### E-AUTH-005 — `mur auth import` input is not one refresh token { #e-auth-005 }
+
+`mur auth import` reads one refresh token from standard input, with at most one trailing `\n` or
+`\r\n`. Input that is empty, not UTF-8, longer than 16 KiB, or holding whitespace or a control
+character is refused, quoting nothing of it. Pipe exactly one token:
+
+```bash
+printf '%s\n' "$TOKEN" | mur auth import NAME
+```
 
 ---
 

@@ -1734,3 +1734,97 @@ fn oauth_driver_invalid_grant_fails_with_e_run_069() {
     let report = String::from_utf8_lossy(&report);
     assert!(!report.contains("E-CAP-014"), "{report}");
 }
+
+const LOGIN_ACCESS: &str = "gwk-510fdd4f-login-access-marker";
+const LOGIN_REFRESH: &str = "gwk-510fdd4f-login-refresh-marker";
+const LOGIN_CODE: &str = "gwk-510fdd4f-login-code-marker";
+
+/// A credential signed in with `mur auth login` keys the next `mur run` with no other step: the
+/// tool's upstream gets the access token the login stored, the token endpoint sees only the
+/// login's exchange, and no token, code or client secret is recorded.
+#[test]
+fn oauth_login_then_run_sends_the_stored_token() {
+    let token_endpoint = RecordingUpstream::with_handler(|_, _| {
+        Reply::json(
+            json!({
+                "access_token": LOGIN_ACCESS,
+                "refresh_token": LOGIN_REFRESH,
+                "expires_in": 3600,
+            })
+            .to_string(),
+        )
+    });
+    let upstream = RecordingUpstream::replying(UPSTREAM_REPLY);
+    let mut project = Project::new();
+    project.publish_tool(TOOL, BEARER_AUTH);
+    project.set_oauth(CREDENTIAL, &token_endpoint.endpoint);
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(project.config_path())
+        .unwrap();
+    writeln!(
+        config,
+        "    authorize_url: {}/authorize",
+        token_endpoint.endpoint
+    )
+    .unwrap();
+    project.script_manifest(&tool_entry(&upstream.endpoint), "");
+
+    let mut login = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"));
+    login
+        .env("HOME", project.home.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove(CREDENTIAL)
+        .current_dir(project.project.path())
+        .args([
+            "auth",
+            "login",
+            CREDENTIAL,
+            "--no-browser",
+            "--timeout",
+            "60",
+        ]);
+    let login = common::oauth_browser::Login::start(
+        login,
+        &format!("{}/authorize", token_endpoint.endpoint),
+    );
+    let state = login.one("state");
+    let answer = login.browse(&format!("/callback?code={LOGIN_CODE}&state={state}"));
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let finished = login.finish();
+    assert!(finished.status.success(), "{}", finished.context());
+
+    let run = project.run(&[], &[]);
+    assert!(run.ok(), "{}", run.context());
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 1, "{}", run.context());
+    assert_eq!(
+        requests[0].header_values("authorization"),
+        vec![format!("Bearer {LOGIN_ACCESS}").as_str()]
+    );
+    let posts = token_endpoint.requests();
+    assert_eq!(posts.len(), 1, "{}", run.context());
+    let form: BTreeMap<String, String> = url::form_urlencoded::parse(&posts[0].body)
+        .into_owned()
+        .collect();
+    assert_eq!(form["grant_type"], "authorization_code");
+
+    let session_start = run
+        .trace()
+        .into_iter()
+        .find(|event| event["event_type"] == "session_start")
+        .expect("a session_start event");
+    let tool = session_start["gateways"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|gateway| gateway["artifact"] == TOOL)
+        .cloned()
+        .expect("the tool's gateway");
+    assert_eq!(tool["credential_source"], "oauth");
+    for key in [LOGIN_ACCESS, LOGIN_REFRESH, LOGIN_CODE, OAUTH_CLIENT_SECRET] {
+        project.assert_key_recorded_nowhere(&run, key);
+        assert!(!finished.stdout.contains(key) && !finished.stderr.contains(key));
+    }
+}

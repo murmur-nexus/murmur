@@ -281,12 +281,12 @@ impl OAuthStaging {
         };
         // Never emptied: the refresh tokens here cannot be minted again.
         let held = self.murmur_home.as_deref().and_then(|home| {
-            crate::murmur_home::narrowed_subdir(home, crate::oauth_token::OAUTH_DIR, true, reaches)
+            crate::murmur_home::narrowed_subdir(home, crate::oauth_state::OAUTH_DIR, true, reaches)
         });
         let state_dir = match (&held, &self.murmur_home) {
             (Some((dir, _)), _) => dir.clone(),
-            (None, Some(home)) => home.join(crate::oauth_token::OAUTH_DIR),
-            (None, None) => PathBuf::from(crate::oauth_token::OAUTH_DIR),
+            (None, Some(home)) => home.join(crate::oauth_state::OAUTH_DIR),
+            (None, None) => PathBuf::from(crate::oauth_state::OAUTH_DIR),
         };
         let refusal = held.is_none().then(|| {
             let reachable = self
@@ -793,7 +793,7 @@ impl GatewayCredential {
                  next request"
             ),
             CredentialSource::OAuth { name, .. } => format!(
-                "sign in again with `mur auth login {name}`, or, until that command exists, `mur \
+                "sign in again with `mur auth login {name}`, or pipe a refresh token into `mur \
                  auth import {name}`; the gateway uses the new grant on its next request"
             ),
             other => {
@@ -1380,6 +1380,8 @@ mod tests {
             client_id: "unit".to_string(),
             client_secret: None,
             scopes: Vec::new(),
+            authorize_url: None,
+            authorize_params: Default::default(),
         };
         let oauth = GatewayCredential::oauth(
             "driver",

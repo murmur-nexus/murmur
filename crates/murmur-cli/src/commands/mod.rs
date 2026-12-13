@@ -1,3 +1,4 @@
+pub(crate) mod auth;
 pub(crate) mod beta;
 pub(crate) mod build;
 pub(crate) mod build_cache;

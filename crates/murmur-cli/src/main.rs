@@ -37,6 +37,7 @@ use commands::new::run_new;
 #[cfg(feature = "beta-mur-topology")]
 use commands::topology::{run_topology, TopologyArgs};
 use commands::{
+    auth::{run_auth, AuthCommand},
     beta::{run_beta, BetaCommand},
     build::run_build,
     build_cache::{run_build_cache, BuildCacheCommand},
@@ -707,6 +708,12 @@ enum Commands {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Sign in to an OAuth credential declared under oauth.NAME in ~/.murmur/config.yaml, show
+    /// whether it is signed in, and sign out. The state lives in ~/.murmur/oauth/NAME.json
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
 }
 
 /// `mur run --parent-workdir-snapshot`'s value: the snapshot JSON a delegating parent's runtime
@@ -1214,6 +1221,7 @@ fn main() {
         ),
         Commands::Beta { command } => run_beta(&command),
         Commands::Config { command } => run_config(&command),
+        Commands::Auth { command } => run_auth(&command),
     };
 
     match result {

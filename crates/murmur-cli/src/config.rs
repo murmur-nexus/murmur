@@ -1671,6 +1671,10 @@ oauth:
     client_id: 1234.apps.googleusercontent.com
     client_secret: ${GOOGLE_CLIENT_SECRET}
     scopes: [https://www.googleapis.com/auth/calendar.readonly]
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    authorize_params:
+      access_type: offline
+      prompt: consent
   LOCAL_FAKE:
     token_url: http://127.0.0.1:8123/token
     client_id: local-client
@@ -1701,9 +1705,22 @@ oauth:
             google.scopes,
             ["https://www.googleapis.com/auth/calendar.readonly"]
         );
+        assert_eq!(
+            google.authorize_url.as_ref().map(url::Url::as_str),
+            Some("https://accounts.google.com/o/oauth2/v2/auth")
+        );
+        assert_eq!(
+            google.authorize_params,
+            BTreeMap::from([
+                ("access_type".to_string(), "offline".to_string()),
+                ("prompt".to_string(), "consent".to_string()),
+            ])
+        );
         let local = find(&config, "LOCAL_FAKE").expect("LOCAL_FAKE");
         assert_eq!(local.client_secret, None);
         assert!(local.scopes.is_empty());
+        assert_eq!(local.authorize_url, None);
+        assert!(local.authorize_params.is_empty());
         let empty = find(&config, "EMPTY_SCOPES").expect("EMPTY_SCOPES");
         assert!(empty.scopes.is_empty());
         assert_eq!(find(&config, "ABSENT"), None);
@@ -1872,9 +1889,90 @@ oauth:
             ("scopes", "[\"\"]", "idp.example.org"),
             ("scopes", "[\"alpha beta\"]", "alpha beta"),
             ("scopes", "[1]", "idp.example.org"),
+            (
+                "authorize_url",
+                "http://idp.example.org/authorize",
+                "idp.example.org",
+            ),
+            (
+                "authorize_url",
+                "https://idp.example.org/authorize?x=1",
+                "idp.example.org",
+            ),
+            (
+                "authorize_url",
+                "https://idp.example.org/authorize#frag",
+                "idp.example.org",
+            ),
+            (
+                "authorize_url",
+                "https://user:pw@idp.example.org/authorize",
+                "user:pw",
+            ),
+            (
+                "authorize_url",
+                "\"https://idp.example.org/auth\\u0007orize\"",
+                "idp.example.org",
+            ),
+            (
+                "authorize_url",
+                "\"https://idp.example.org/auth orize\"",
+                "idp.example.org",
+            ),
+            ("authorize_url", "[a-list-item-value]", "a-list-item-value"),
+            ("authorize_params", "offline-marker", "offline-marker"),
+            ("authorize_params", "[offline-marker]", "offline-marker"),
         ];
         for &(field, value, hidden) in fields {
             rows.push((field_row(field, value), Some("X"), Some(field), hidden));
+        }
+        // (authorize_params as written, the field the refusal names, the value it must not show)
+        let mut params: Vec<(String, String, &str)> = vec![
+            (
+                "{Access_Type: offline-marker}".to_string(),
+                "authorize_params.Access_Type".to_string(),
+                "offline-marker",
+            ),
+            (
+                "{access-type: offline-marker}".to_string(),
+                "authorize_params.access-type".to_string(),
+                "offline-marker",
+            ),
+            (
+                "{\"\": offline-marker}".to_string(),
+                "authorize_params.:".to_string(),
+                "offline-marker",
+            ),
+            (
+                "{access_type: \"off\\nline-marker\"}".to_string(),
+                "authorize_params.access_type".to_string(),
+                "line-marker",
+            ),
+            (
+                "{access_type: true}".to_string(),
+                "authorize_params.access_type".to_string(),
+                "idp.example.org",
+            ),
+            (
+                "{access_type: 1}".to_string(),
+                "authorize_params.access_type".to_string(),
+                "idp.example.org",
+            ),
+        ];
+        for reserved in capsule_runtime::oauth_config::RESERVED_AUTHORIZE_PARAMS {
+            params.push((
+                format!("{{{reserved}: offline-marker}}"),
+                format!("authorize_params.{reserved}"),
+                "offline-marker",
+            ));
+        }
+        for (value, field, hidden) in &params {
+            rows.push((
+                field_row("authorize_params", value),
+                Some("X"),
+                Some(field.as_str()),
+                *hidden,
+            ));
         }
 
         for (text, name, field, hidden) in &rows {
@@ -1896,12 +1994,17 @@ oauth:
             assert!(!hint.contains(hidden), "{text}: {hint}");
         }
 
-        for accepted in [
-            "http://127.0.0.1/token",
-            "http://[::1]:9000/token",
-            "http://localhost/token",
+        for (field, accepted) in [
+            ("token_url", "http://127.0.0.1/token"),
+            ("token_url", "http://[::1]:9000/token"),
+            ("token_url", "http://localhost/token"),
+            ("authorize_url", "http://127.0.0.1:8123/authorize"),
+            (
+                "authorize_params",
+                "{access_type: offline, prompt: consent, login_hint: \"\"}",
+            ),
         ] {
-            let text = field_row("token_url", accepted);
+            let text = field_row(field, accepted);
             let config: MurConfig = serde_norway::from_str(&text).unwrap();
             assert!(oauth_credentials(&config).is_ok(), "{text}");
         }
