@@ -1,0 +1,350 @@
+# runtime-rust-sdlc 0.9.11. Design: DESIGN.md. Settings and adapting to another stack: README.md.
+version: 2
+name: "Rust SDLC: plan, build, review, verify, ship"
+description: "A person approves a card; Plan writes outcome criteria; Route picks the track; Build writes code; Review reads the diff; Guard checks nothing broke; Verify tests the outcome without seeing the diff; Ship merges; Observe checks main."
+mode: transit
+start_command: bash .nexus/transit/scripts/board.sh start
+
+workspace_provider:
+  type: git-clone
+  budget: 14
+  config:
+    depth: 50
+    start_point: "main"
+    fetch: true
+
+max_concurrent_capsules: 3
+
+# Copied into every card's clone before every stage run. Never committed.
+board_files:
+  - { from: scripts/lib.sh,    to: .transit/lib.sh }
+  - { from: scripts/stack.sh,  to: .transit/stack.sh }
+  - { from: scripts/gate.sh,   to: .transit/gate.sh }
+  - { from: scripts/regress.sh, to: .transit/regress.sh }
+  - { from: scripts/variations.sh, to: .transit/variations.sh }
+  - { from: scripts/board.conf, to: .transit/board.conf }
+  - { from: scripts/route.sh,   to: .transit/route.sh }
+  - { from: scripts/guard.sh,  to: .transit/guard.sh }
+  - { from: scripts/ship.sh,   to: .transit/ship.sh }
+capacity:
+  memory_reserve: 1GiB
+  cpu_factor: 1.25
+
+card_fields:
+  - { name: request, type: text, label: "The request, in words: what a person should see the program do" }
+  - name: kind
+    type: select
+    options: [feature, fix, child, proof-gap, contract-change, revert]
+    label: "Kind of card"
+  - { name: parent, type: text, label: "Card number this card came from (a split or an observation)" }
+  - name: commit_type
+    type: select
+    options: [feat, fix, chore, docs, refactor, test, perf]
+    label: "Commit type"
+
+deliverable_kinds:
+  - { name: plan, label: "Plan: request, claims, split or not" }
+  - { name: contract, label: "Contract: outcome criteria and their pass conditions" }
+  - { name: touch-list, label: "Source files this card expects to change" }
+  - { name: split, label: "Child cards this card became" }
+  - { name: seal, label: "Seal of the contract and proofs" }
+  - { name: build-record, label: "Build record" }
+  - { name: gate-result, label: "What gate.sh printed for this run" }
+  - { name: verdict, label: "Verdict with evidence per claim" }
+  - { name: handover, label: "Commands for the owner" }
+  - { name: guard, label: "Sealed files intact and nothing broke, for this commit" }
+  - { name: verification, label: "What Verify ran and saw, per criterion" }
+  - { name: change, label: "The pull request waiting to merge" }
+  - { name: observation, label: "Observation of main" }
+
+# Deliverables live in the clone's git-ignored .transit/; each stage commits what must reach git.
+uncommitted_deliverables:
+  - { kind: plan, reason: "written to .transit/plan.md; the contract file is what Plan commits" }
+  - { kind: contract, reason: "the contract file is committed by Plan itself" }
+  - { kind: touch-list, reason: "a board file in .transit/ that only holds locks" }
+  - { kind: seal, reason: "a board file in .transit/ written by the Route script" }
+  - { kind: split, reason: "a board file in .transit/; the child cards are the record" }
+  - { kind: build-record, reason: "Build commits its code; the record stays in .transit/" }
+  - { kind: gate-result, reason: "gate.sh writes .transit/gate.md; it describes one run and is not committed" }
+  - { kind: verdict, reason: "Review's verdict stays in .transit/; the card's journal keeps it" }
+  - { kind: handover, reason: "commands for the owner, kept in .transit/" }
+  - { kind: guard, reason: "written by the Guard script" }
+  - { kind: verification, reason: "Verify's report in its own folder; Ship copies it into the pull request" }
+  - { kind: change, reason: "the pull request is the record; Ship writes only its address" }
+
+effect:
+  measures:
+    e2e-coverage: 'bash "$(cat "$workspace/board-dir")/scripts/measure-effect.sh" e2e-coverage "$effect_expected"'
+    e2e-proofs: 'bash "$(cat "$workspace/board-dir")/scripts/measure-effect.sh" e2e-proofs "$effect_expected"'
+  timeout_secs: 120
+
+# Cards that declare the same files wait for each other from Build until the change is merged.
+touch_lock:
+  from: Build
+  until: Observe
+
+# The operator may move a card backward, never past a gate.
+operator:
+  verbs: [read, retry, rerun, park, resolve, restart, add, dep, log add]
+
+stages:
+  - name: Intake
+    executor: null
+    advance_on: manual
+    new_card_position: bottom
+
+  # Plan owns the contract and the end to end proofs; Build never does.
+  - name: Plan
+    executor:
+      type: roster
+      roster: { manifest: "capsules/set2-http/planner/murmur.yaml" }
+      template: templates/briefing.md
+      model: claude-sonnet-5-5
+      stage_intent: |
+        Turn the request into a contract and the proofs that judge it, red first. Light design only.
+        A claim is not a test: keep it as a one-time check in .transit/checks.sh unless a case in an existing test
+        or, for a regression no existing test catches, a new test is needed.
+        Report blocked, with the exact question, when the request is unclear. Split a request that is too big:
+        write the children under .transit/split/ and say Split: yes in plan.md (Route creates the cards).
+        List the source files you expect to touch in .transit/touch.txt and attach it as touch-list: Nexus holds the card
+        before Build while another card declares the same ones. End plan.md with Track: Review.standard or Review.careful.
+        Otherwise write contracts/<slug>.md with the outcome criteria (what to run or observe, and the pass condition
+        with its threshold), commit, and attach plan and contract.
+        Notes below, if any, are findings from a later stage: answer each.
+      timeout_secs: 1800
+    advance_on: executor_success
+    deps_must_reach_terminal: true
+    requires_fields: [request]
+    produces: [plan, contract, touch-list]
+    touches_from: touch-list
+    require_report: true
+    max_visits: 5
+    expected_memory: 1GiB
+    post_conditions:
+      - { deliverable_kind: plan, non_empty: true }
+      - { deliverable_kind: contract, non_empty: true }
+    on_outcome:
+      blocked: { stall: true }
+
+  # A script: rebases, splits, picks the Review track and hashes. It does not judge the plan.
+  - name: Route
+    executor:
+      type: script
+      apply: |
+        export RSDLC_BOARD="$(cd "$(dirname "$TRANSIT_DELIVERABLES")/../.." && pwd)"
+        exec bash "$workspace/.transit/route.sh"
+      reverse: |
+        P="${workspace%-clones/*}"
+        rm -f "$P/.nexus/transit-run/seals/$card_id.manifest"
+      timeout_secs: 3600
+    advance_on: external_confirmation
+    confirmed_by: contract-sealed-or-split-done
+    confirmation_timeout: 30d
+    confirm_check:
+      command: 'exec bash "${workspace%-clones/*}/.nexus/transit/scripts/route.sh" check'
+      every: 1m
+    requires: [plan]
+    produces: [seal, split]
+    expected_memory: 2GiB
+    reverse_unattended: true
+    on_outcome:
+      rejected: { return_to: Plan, max_rounds: 3 }
+    unblock:
+      commands: ["nexus transit restart {{ card.number }} Plan"]
+      hide: [event, mv]
+
+  # The only stage that writes code, and it cannot touch the proofs.
+  - name: Build
+    executor:
+      type: roster
+      roster: { manifest: "capsules/set2-http/builder/murmur.yaml" }
+      template: templates/briefing.md
+      model: claude-sonnet-5-5
+      stage_intent: |
+        Make the contract true with the smallest change. Never touch the contract or anything under tests/, and
+        write no test plan.md does not ask for. If .transit/ci-failure.log exists, fix that failure. Run .transit/gate.sh capsule until it passes, commit, and write
+        .transit/build.md (Summary, Commands, and after a return Findings answered). Report blocked, with the
+        claim, when a proof is wrong or impossible. Never edit it to fit the code.
+      timeout_secs: 14400
+    advance_on: executor_success
+    concurrency: 2
+    # A proof-gap card only adds proofs for behaviour main already has, so Build is skipped.
+    skip_if: { fields: { kind: [proof-gap] }, track: standard }
+    max_visits: 6
+    rebase_on_start: true
+    requires: [seal]
+    produces: [build-record, plan, gate-result]
+    require_report: true
+    expected_memory: 2GiB
+    post_conditions:
+      - { deliverable_kind: build-record, non_empty: true, sections: [Summary, Commands] }
+      # gate.sh writes the Passed heading only when the gate passes, so a success over a failed gate is refused.
+      - { deliverable_kind: gate-result, sections: [Passed] }
+    on_outcome:
+      success: { to_chosen: { by: plan, allowed: [Review.standard, Review.careful] } }
+      blocked: { stall: true }
+
+  - name: Review
+    mode: branch
+    default_track: standard
+    tracks:
+      - name: standard
+        executor:
+          type: roster
+          roster: { manifest: "capsules/set2-http/reviewer/murmur.yaml" }
+          template: templates/briefing.md
+          model: claude-sonnet-5-5
+          stage_intent: &review_intent |
+            Review the diff. Run .transit/gate.sh review, then read the whole diff against trunk and go through every
+            review point in your instructions. Do not judge whether the contract's criteria hold: a later stage tests
+            the outcome without seeing the diff. A finding is a rejection with the file, line and why.
+            Write .transit/verdict.md with the headings Findings and Verdict, ending in one line Track: Guard, or
+            Track: Host when a criterion of kind host must be run by a person. Report rejected when a finding is open:
+            end the verdict with the line Track: Build when the change is at fault (one note per finding for Build), or
+            Track: Plan when the contract is at fault (one note per finding for Plan). Report blocked only when a person
+            must decide.
+          timeout_secs: 14400
+      - name: careful
+        executor:
+          type: roster
+          roster: { manifest: "capsules/set2-http/reviewer/murmur.yaml" }
+          template: templates/briefing.md
+          model: claude-opus-5-5
+          stage_intent: *review_intent
+          timeout_secs: 14400
+    advance_on: executor_success
+    concurrency: 1
+    requires: [seal]
+    produces: [verdict, handover, gate-result]
+    require_report: true
+    expected_memory: 2GiB
+    post_conditions:
+      - { deliverable_kind: verdict, non_empty: true, sections: [Findings, Verdict] }
+      - { deliverable_kind: gate-result, sections: [Passed] }   # a success only; a rejection may rest on a failed gate
+    on_outcome:
+      success: { to_chosen: { by: verdict, allowed: [Guard, Host] } }
+      rejected: { to_chosen: { by: verdict, allowed: [Build, Plan] } }
+      blocked: { stall: true }
+
+  # A person runs the commands in handover.md and writes the output to .transit/host-result.md.
+  - name: Host
+    executor: null
+    advance_on: manual
+    requires: [verdict]
+    new_card_position: top
+    unblock:
+      commands: ["nexus transit deliverables {{ card.number }} --kind handover --show handover"]
+
+  # A script: the sealed files are intact and nothing that passed on trunk fails.
+  - name: Guard
+    executor:
+      type: script
+      apply: |
+        export RSDLC_BOARD="$(cd "$(dirname "$TRANSIT_DELIVERABLES")/../.." && pwd)"
+        exec bash "$workspace/.transit/guard.sh"
+      reverse: |
+        true
+      timeout_secs: 10800
+    advance_on: executor_success
+    expected_memory: 2GiB
+    requires: [verdict]
+    produces: [guard]
+    reverse_unattended: true
+    on_outcome:
+      rejected: { return_to: Build, max_rounds: 2 }
+
+  # Verify never sees the diff: it works from the bundle Guard prepares.
+  - name: Verify
+    workspace_provider: { type: tmpdir, config: { root: "/var/tmp/rsdlc/verify/work" } }
+    executor:
+      type: roster
+      roster: { manifest: "capsules/set2-http/verifier/murmur.yaml" }
+      template: templates/verify-briefing.md
+      model: claude-sonnet-5-5
+      stage_intent: |
+        Test whether the built result meets each criterion, and prove what you saw. Everything you get is in
+        /var/tmp/rsdlc/verify/bundles/<the last part of your workspace path>/ : main/ and result/ (source of each, no
+        history), bin/main/ and bin/result/ (their programs), criteria/ (the contract). Copy it into your workspace
+        first. For each criterion write your own check, run it on main and on the result, and keep the output. A new
+        criterion must differ between the two; a keep criterion must pass on both. Do not compare the two source trees
+        and do not read the source to decide: run things. Write verification.md in your workspace with the headings
+        Criteria, Evidence and Verdict, attach it as verification, and report success only when every criterion is
+        shown. Report rejected when one is not, with what you observed: end verification.md with Track: Build when the
+        result is at fault, or Track: Plan when the criterion is wrong or cannot be observed. Report blocked when you
+        cannot tell. Never pass a criterion you have no output for. You commit nothing.
+      timeout_secs: 7200
+    advance_on: executor_success
+    concurrency: 1
+    requires: [guard]
+    produces: [verification]
+    require_report: true
+    expected_memory: 2GiB
+    max_visits: 3
+    post_conditions:
+      - { deliverable_kind: verification, non_empty: true, sections: [Criteria, Evidence, Verdict] }
+    on_outcome:
+      rejected: { to_chosen: { by: verification, allowed: [Build, Plan] } }
+      blocked: { stall: true }
+
+  # script (default) pushes and opens the pull request; rescue is a capsule, used when the script fails twice.
+  - name: Ship
+    mode: branch
+    default_track: script
+    tracks:
+      - name: script
+        executor:
+          type: script
+          apply: |
+            export RSDLC_BOARD="$(cd "$(dirname "$TRANSIT_DELIVERABLES")/../.." && pwd)"
+            exec bash "$workspace/.transit/ship.sh"
+          reverse: |
+            exec bash "${workspace%-clones/*}/.nexus/transit/scripts/ship.sh" reverse
+          timeout_secs: 600
+      - name: rescue
+        executor:
+          type: roster
+          roster: { manifest: "capsules/set2-http/shipper/murmur.yaml" }
+          template: templates/briefing.md
+          model: claude-haiku-5-5   # a mechanical step: the smallest model does it
+          stage_intent: |
+            The host could not publish or merge this card's pull request. Through the github tool: make sure the branch
+            holds the commit a log note names (or your HEAD) and that one pull request is open for it (pr_create with
+            .transit/pr-body.md unchanged if none). Never merge: a host script merges once CI has passed. Never touch an
+            existing title or body, never change code. Attach the pull request url as the change deliverable.
+          timeout_secs: 900
+    advance_on: external_confirmation
+    confirmed_by: owner-merged-the-change
+    confirmation_timeout: 7d
+    confirm_check:
+      command: 'exec bash "${workspace%-clones/*}/.nexus/transit/scripts/ship.sh" check'
+      every: 2m
+      timeout_secs: 1500
+    requires: [verification]
+    produces: [change]
+    max_visits: 3
+    reverse_unattended: true
+    unblock:
+      commands: ["nexus transit restart {{ card.number }} Plan"]
+      hide: [event, mv]
+    expected_memory: 1GiB
+
+  - name: Observe
+    workspace_provider: { type: tmpdir }
+    executor:
+      type: script
+      apply: |
+        T="$(cd "$(dirname "$TRANSIT_DELIVERABLES")/../.." && pwd)"
+        exec bash "$T/scripts/observe.sh"
+      reverse: |
+        true
+      timeout_secs: 1800
+    advance_on: executor_success
+    concurrency: 1
+    expected_memory: 2GiB
+    requires: [change]
+    produces: [observation]
+    reverse_unattended: true
+    release_workspace: true
+    measure_effect: true
+
+  - { name: Done, executor: null, advance_on: manual, release_workspace: true }

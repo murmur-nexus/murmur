@@ -1,0 +1,11 @@
+/board/
+/scripts/crd_*/
+murmur.nexus-launch.yaml
+murmur.nexus-chat.yaml
+
+seals/
+evidence/
+NEEDS.md
+NEEDS.md.tmp
+.murmur/
+capsules/*/*/.murmur/

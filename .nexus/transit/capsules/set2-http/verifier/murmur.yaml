@@ -1,0 +1,94 @@
+# rsdlc-verifier: tests the outcome without seeing the diff.
+name: rsdlc-verifier
+version: "0.1.0"
+runtime: capsule
+
+artifacts:
+  - name: murmur/driver-anthropic
+    runtime: driver
+    version: "0.22.0"
+    gateway:
+      endpoint: https://api.anthropic.com
+      api_key: ${ANTHROPIC_API_KEY}        # read from credentials.ANTHROPIC_API_KEY in ~/.murmur/config.yaml; the model never sees it
+  - { name: murmur/tool-read, runtime: tool, version: "0.6.0" }
+  - { name: murmur/tool-find, runtime: tool, version: "0.6.0" }
+  - { name: murmur/tool-write, runtime: tool, version: "0.6.0" }
+  - { name: murmur/tool-edit, runtime: tool, version: "0.6.0" }
+  - name: murmur/tool-report
+    runtime: tool
+    version: "0.10.0"
+    capabilities:
+      state: { store: rsdlcverifier }
+    config:
+      config_version: 1
+      deliverables:
+        kinds: [verification]
+      notes_for:
+        stages: [Build, Plan]
+
+capabilities:
+  network:
+    allow: []
+  filesystem:
+    workdir_exec: true
+  env:
+    allow: [HOME, PATH, RUSTUP_TOOLCHAIN, RUSTUP_HOME]
+  shell:
+    allow: [bash, sh, cargo, rustc, cc, gcc, collect2, ld, as, cc1, ar, ranlib, flock, pgrep, ls, cat, grep, find, head, tail, wc, sed, awk, sort, uniq, xargs, sha256sum, mktemp, cut, tr, date, jq, mkdir, cp, mv, rm, touch, tar, dirname, basename, seq, sleep, true, false, test, tee, env, uname, mkfifo, id, chmod, stat, timeout, python3]
+    baseline_env: [PATH, RUSTUP_TOOLCHAIN, RUSTUP_HOME]
+    interpreter_runtime:
+      - binary: bash
+        dirs:
+          - { path: "/var/tmp/rsdlc/verify/bundles", list_dir: true }
+      - binary: cp
+        dirs:
+          - { path: "/var/tmp/rsdlc/verify/bundles", list_dir: true }
+      - binary: ls
+        dirs:
+          - { path: "/var/tmp/rsdlc/verify/bundles", list_dir: true }
+      - binary: cargo
+        dirs:
+          - { path: "/var/tmp/rsdlc/rustup", list_dir: true }
+          - { path: "/var/tmp/rsdlc/cargo", list_dir: true }
+          - { path: "/var/tmp/rsdlc/vendor", list_dir: true }
+      - binary: rustc
+        dirs:
+          - { path: "/var/tmp/rsdlc/rustup", list_dir: true }
+          - { path: "/var/tmp/rsdlc/cargo", list_dir: true }
+          - { path: "/var/tmp/rsdlc/vendor", list_dir: true }
+          - { path: /usr/lib/gcc, list_dir: true }
+          - { path: /usr/lib/x86_64-linux-gnu, list_dir: true }
+          - { path: /usr/lib, list_dir: true }
+          - { path: /lib, list_dir: true }
+      - binary: cc
+        dirs:
+          - { path: /usr/include, list_dir: true }
+          - { path: /usr/libexec/gcc, list_dir: true }
+          - { path: /usr/lib/gcc, list_dir: true }
+          - { path: /usr/lib/x86_64-linux-gnu, list_dir: true }
+          - { path: /usr/lib, list_dir: true }
+          - { path: /lib, list_dir: true }
+  resources:
+    memory_bytes: 274877906944
+    max_processes: 1024
+    cgroup_pids_max: 1024
+    cpu_seconds: 3600
+    cgroup_memory_bytes: 10737418240
+    cgroup_cpu_percent: 600
+    workdir_max_bytes: 161061273600
+
+lifecycle:
+  shell_grace_secs: 45
+  shell_stall_secs: 600
+  shell_stall_stop_secs: 1800
+
+inference:
+  transport: http
+  model: claude-sonnet-5-5
+  max_turns: 250
+  system_prompt_file: ../../instructions/verifier.md
+  driver:
+    artifact: murmur/driver-anthropic
+
+context:
+  record_store: rsdlcverifier

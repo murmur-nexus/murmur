@@ -1,0 +1,44 @@
+lock_version: 3
+artifacts:
+- name: murmur/driver-claude-code
+  resolved_version: 0.13.0
+  sha256:
+    any: b937b5ceeae3da0cc938221256156c92e8aa29231deb2e4d8f699a7e69e2408f
+  origin: operator
+  owner_id: 190196424
+  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
+- name: murmur/tool-read
+  resolved_version: 0.6.0
+  sha256:
+    any: 10b93f2781c4cb1a5c275ae8ad39d7ab404fe07b2f709d341f3d7b730841b1dc
+  origin: operator
+  owner_id: 190196424
+  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
+- name: murmur/tool-find
+  resolved_version: 0.6.0
+  sha256:
+    any: 4f2bc2ec8104ef3cd8e295342eabd676c5afd02e5e2e419fb6876dd1dfb28db9
+  origin: operator
+  owner_id: 190196424
+  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
+- name: murmur/tool-write
+  resolved_version: 0.6.0
+  sha256:
+    any: cc479fd3345d2cf8846ba1064ce1a103894ebe4e4ecd962ebe570e6cdcbca059
+  origin: operator
+  owner_id: 190196424
+  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
+- name: murmur/tool-edit
+  resolved_version: 0.6.0
+  sha256:
+    any: 7acb925571ea04fcdb3b209d0cb6283f6c34a9f8079924bc58f74173fff5bd0e
+  origin: operator
+  owner_id: 190196424
+  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
+- name: murmur/tool-report
+  resolved_version: 0.10.0
+  sha256:
+    any: 9e66f227feef75e5a86595fe591bf064666bca9e3663664d32258e114a5367aa
+  origin: operator
+  owner_id: 190196424
+  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
