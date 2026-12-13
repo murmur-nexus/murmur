@@ -482,6 +482,14 @@ fn auth_malformed_blocks_fail_the_build_naming_the_field() {
             api_key("      scopes: [read]\n"),
             "'auth.methods[0].scopes'",
         ),
+        (
+            "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+             credential: GOOGLE_CALENDAR_TOKEN\n      supplied_by: gateway\n      \
+             authorize_url: https://accounts.example.com/auth\n      \
+             token_url: https://user:sk-live-abc123@auth.example.com/t\n"
+                .to_string(),
+            "'auth.methods[0].token_url'",
+        ),
     ] {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("murmur.yaml"), auth_manifest(&block)).unwrap();
@@ -505,8 +513,12 @@ fn auth_and_upstream_auth_are_checked_together() {
         "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n";
     const API_KEY: &str = "auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      \
                            credential: TAVILY_API_KEY\n";
+    const GATEWAY: &str = "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+                           credential: GOOGLE_CALENDAR_TOKEN\n      supplied_by: gateway\n      \
+                           authorize_url: https://accounts.example.com/auth\n      \
+                           token_url: https://oauth2.example.com/token\n";
     // (blocks, builds, stderr holds, stderr lacks)
-    let cases: [(String, bool, &[&str], &[&str]); 4] = [
+    let cases: [(String, bool, &[&str], &[&str]); 6] = [
         (
             UPSTREAM_AUTH.to_string(),
             true,
@@ -531,6 +543,13 @@ fn auth_and_upstream_auth_are_checked_together() {
             &["error[E-BLD-010]:"],
             &["W-BLD-004"],
         ),
+        (
+            GATEWAY.to_string(),
+            false,
+            &["error[E-BLD-011]:", "auth.methods[0].kind", "hint:"],
+            &[],
+        ),
+        (format!("{GATEWAY}{UPSTREAM_AUTH}"), true, &[], &[]),
     ];
     for (blocks, builds, holds, lacks) in cases {
         let dir = tempdir().unwrap();

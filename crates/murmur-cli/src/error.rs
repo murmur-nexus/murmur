@@ -309,6 +309,7 @@ pub const E_AUTH_002: &str = "E-AUTH-002"; // the sign-in callback failed the ch
 pub const E_AUTH_003: &str = "E-AUTH-003"; // no sign-in callback arrived before mur auth login --timeout
 pub const E_AUTH_004: &str = "E-AUTH-004"; // the provider refused or did not complete the sign in: error on the callback, no code, the token endpoint refused or could not be reached, or returned no access or refresh token
 pub const E_AUTH_005: &str = "E-AUTH-005"; // mur auth import input is not one refresh token
+pub const E_AUTH_006: &str = "E-AUTH-006"; // mur auth login --artifact finds no sign-in declaration
 
 #[derive(Debug, Clone)]
 pub struct CliError {
@@ -1597,7 +1598,9 @@ impl From<BuildError> for CliError {
                  methods: each with kind (api_key, oauth2 or env_token), credential (the \
                  upper-case name of the variable holding it, required on api_key and oauth2), \
                  an optional https endpoint, scopes, expires and supplied_by on oauth2 only, \
-                 and a note of at most 200 characters; the runtime never reads the block — see \
+                 https authorize_url and token_url (required) and authorize_params on an oauth2 \
+                 method with supplied_by: gateway only, and a note of at most 200 characters; \
+                 the runtime never reads the block — see \
                  https://docs.murmur.nexus/reference/manifest/#artifact-auth",
             ),
             error @ BuildError::AuthWithoutUpstreamAuth(_) => CliError::with_hint(

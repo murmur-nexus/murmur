@@ -390,7 +390,7 @@ fn install_prints_the_credential_an_artifact_declares() {
     };
     // (name, block, for each block line the texts it holds, texts on no block line)
     type Row<'a> = (&'a str, String, &'a [&'a [&'a str]], &'a [&'a str]);
-    let rows: [Row; 6] = [
+    let rows: [Row; 7] = [
         (
             "tavily",
             block(
@@ -424,6 +424,38 @@ fn install_prints_the_credential_an_artifact_declares() {
                 &["GITHUB_TOKEN"],
             ],
             &["mur config set", "repo"],
+        ),
+        (
+            "gateway-oauth",
+            block(
+                "required",
+                &[method(
+                    "oauth2",
+                    "GOOGLE_CALENDAR_TOKEN",
+                    "      endpoint: https://www.googleapis.com\n      \
+                     scopes: [https://www.googleapis.com/auth/calendar.readonly]\n      \
+                     supplied_by: gateway\n      \
+                     authorize_url: https://accounts.google.com/o/oauth2/v2/auth\n      \
+                     token_url: https://oauth2.googleapis.com/token\n      \
+                     authorize_params:\n        access_type: offline\n        prompt: consent\n",
+                )],
+            ),
+            &[
+                &["local/gateway-oauth@0.1.0", "(required)"],
+                &[
+                    "OAuth token",
+                    "GOOGLE_CALENDAR_TOKEN",
+                    "https://www.googleapis.com",
+                ],
+                &[
+                    "Sign in:",
+                    "mur auth login GOOGLE_CALENDAR_TOKEN",
+                    "--artifact local/gateway-oauth",
+                    "--client-id <client id>",
+                ],
+                &["registering an app", "accounts.google.com"],
+            ],
+            &["mur config set", "oauth2.googleapis.com", "offline"],
         ),
         (
             "own-token",

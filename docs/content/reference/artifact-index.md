@@ -94,9 +94,8 @@ MAP's index adds fields only its crawl knows, such as each artifact's owner id, 
 download URL and whether its release is attested. `mur` reads none of them.
 
 The index `mur index` writes does not carry an artifact's [`auth:` block](manifest.md#artifact-auth).
-MAP's `facts.json` format has an `auth` field for it, holding the block as the publisher declares
-it. MAP's crawler does not read the block, so no entry holds the field. `mur` reads one key of it,
-from any index that holds it:
+MAP's `facts.json` has an `auth` field for it, holding the block as the publisher declares
+it. `mur` reads one key of it, from any index that holds it:
 
 | Field | Read by | Value |
 |---|---|---|

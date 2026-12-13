@@ -59,7 +59,7 @@ fn visit_value(
                 let key_name = yaml_key_to_string(key);
                 path.push(key_name.clone());
 
-                if is_secret_shaped_name(&key_name) {
+                if is_secret_shaped_name(&key_name) && !is_auth_token_url(path) {
                     if let Some(str_value) = child.as_str() {
                         if should_warn_secret_value(str_value) {
                             warnings.push(SecretWarning {
@@ -84,6 +84,20 @@ fn visit_value(
         }
         _ => {}
     }
+}
+
+/// Whether `path` is an `auth:` method's `token_url`: the provider's token endpoint, which
+/// `parse_auth` holds to an `https` URL with no user information, query or fragment, so it names
+/// where a token is minted and never holds one.
+fn is_auth_token_url(path: &[String]) -> bool {
+    matches!(
+        path,
+        [auth, methods, index, key]
+            if auth == "auth"
+                && methods == "methods"
+                && index.parse::<usize>().is_ok()
+                && key == "token_url"
+    )
 }
 
 fn yaml_key_to_string(key: &Value) -> String {

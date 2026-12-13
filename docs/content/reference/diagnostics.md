@@ -13,6 +13,7 @@ section that explains it.
 | `E-AUTH-003` | No sign-in redirect arrived within `mur auth login --timeout` | [E-AUTH-003](#e-auth-003) |
 | `E-AUTH-004` | The provider refused or did not complete the sign in | [E-AUTH-004](#e-auth-004) |
 | `E-AUTH-005` | `mur auth import` input is not one refresh token | [E-AUTH-005](#e-auth-005) |
+| `E-AUTH-006` | `mur auth login --artifact` finds no sign-in declaration it can use | [E-AUTH-006](#e-auth-006) |
 | `E-BLD-001` | Manifest `name:` is not a valid artifact identifier, or carries a scope | [E-BLD-001](#e-bld-001) |
 | `E-BLD-002` | `requires_files:` entry is unsafe (absolute, `..`, symlink) or collides inside the archive, or a skill folder holds a symlink or a root `murmur-build.json` | [E-BLD-002](#e-bld-002) |
 | `E-BLD-003` | Packed entry set is not a launchable wasm payload | [E-BLD-003](#e-bld-003) |
@@ -2964,7 +2965,7 @@ metadata:
 
 ```text
 error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the variable that holds the credential, never the credential itself: an upper-case letter, then upper-case letters, digits or underscores
-  hint: auth: holds requirement (required, optional or none) and, unless it is none, methods: each with kind (api_key, oauth2 or env_token), credential (the upper-case name of the variable holding it, required on api_key and oauth2), an optional https endpoint, scopes, expires and supplied_by on oauth2 only, and a note of at most 200 characters; the runtime never reads the block — see https://docs.murmur.nexus/reference/manifest/#artifact-auth
+  hint: auth: holds requirement (required, optional or none) and, unless it is none, methods: each with kind (api_key, oauth2 or env_token), credential (the upper-case name of the variable holding it, required on api_key and oauth2), an optional https endpoint, scopes, expires and supplied_by on oauth2 only, https authorize_url and token_url (required) and authorize_params on an oauth2 method with supplied_by: gateway only, and a note of at most 200 characters; the runtime never reads the block — see https://docs.murmur.nexus/reference/manifest/#artifact-auth
 ```
 
 `mur build` refuses before writing the `.mur.zip`, naming the field.
@@ -2983,6 +2984,11 @@ error[E-BLD-010]: murmur.yaml: field 'auth.methods[0].credential' must name the 
 | `scopes` not a list of non-empty strings | `auth.methods[<i>].scopes` or `auth.methods[<i>].scopes[<j>]` |
 | `expires` not a boolean | `auth.methods[<i>].expires` |
 | `supplied_by` other than `controller` and `gateway` | `auth.methods[<i>].supplied_by` |
+| `authorize_url`, `token_url` or `authorize_params` on a method that is not `oauth2` with `supplied_by: gateway` | `auth.methods[<i>].<key>` |
+| `supplied_by: gateway` without `authorize_url` or `token_url` | `auth.methods[<i>].authorize_url` or `auth.methods[<i>].token_url` |
+| An `authorize_url` or `token_url` that is not written as `https://`, `http://` to a loopback host included, or breaks the other `endpoint` rules | `auth.methods[<i>].authorize_url` or `auth.methods[<i>].token_url` |
+| `authorize_params` not a mapping, or a key that is not lowercase letters and `_` or is one `mur auth login` sets itself (`client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `code_challenge`, `code_challenge_method`) | `auth.methods[<i>].authorize_params` |
+| An `authorize_params` value that is not a string or holds a control character | `auth.methods[<i>].authorize_params.<key>` |
 | A `note` over 200 characters or holding a control character | `auth.methods[<i>].note` |
 | Any other key | `auth.<key>` or `auth.methods[<i>].<key>` |
 
@@ -3310,6 +3316,9 @@ error[E-AUTH-001]: oauth.GOOGLE_CALENDAR_TOKEN has no authorize_url, the page mu
 | `has no oauth.NAME entry` | Add one with `mur config set -g oauth.NAME.token_url <url>` and `mur config set -g oauth.NAME.client_id <id>` |
 | `has no authorize_url` (`mur auth login`) | `mur config set -g oauth.NAME.authorize_url <url>` |
 | `client_secret names REF, which is set neither` (`mur auth login`) | `mur config set -g credentials.REF <secret>`, or export `REF` |
+| `the client id it needs is missing` (`mur auth login --artifact`) | Register an app with the provider, then run the command again with `--client-id <client id>` |
+| `--client-id` and a rule (`mur auth login --artifact`) | Give the client id the provider gave, non-empty and with no control character |
+| `--client-id differs from oauth.NAME.client_id` (`mur auth login --artifact`) | Leave `--client-id` out to sign in with the entry as it is, or change the entry with `mur config set -g oauth.NAME.client_id <client id>` |
 
 ### E-AUTH-002 — the sign-in redirect failed the check { #e-auth-002 }
 
@@ -3356,6 +3365,24 @@ character is refused, quoting nothing of it. Pipe exactly one token:
 ```bash
 printf '%s\n' "$TOKEN" | mur auth import NAME
 ```
+
+### E-AUTH-006 — `--artifact` finds no sign-in declaration it can use { #e-auth-006 }
+
+```text
+error[E-AUTH-006]: local/calendar@0.1.0 cannot supply oauth.NOPE_TOKEN: its auth: block has no oauth2 method with credential: NOPE_TOKEN and supplied_by: gateway; nothing was written
+  hint: --artifact needs an installed artifact whose auth: block has an oauth2 method with credential: NOPE_TOKEN and supplied_by: gateway; or write the entry yourself with `mur config set -g oauth.NOPE_TOKEN.<field> <value>` and run `mur auth login NOPE_TOKEN` — see https://docs.murmur.nexus/reference/diagnostics/#e-auth-006
+```
+
+`mur auth login NAME --artifact <scope>/<name>` writes nothing when the artifact cannot supply an
+`oauth.NAME` entry:
+
+| Message names | Fix |
+|---|---|
+| `it is not installed`, `version <v> is not installed` | Install the artifact, or run from the project whose store holds it |
+| `it could not be read from the store`, `the artifact stores could not be read` | Fix what the message names, such as the file's permissions, or install the artifact again |
+| `its packed murmur.yaml cannot be read`, `its murmur.yaml has no auth: block`, `its auth: block is malformed` | Ask the publisher for a version that declares the sign in |
+| `its auth: block has no oauth2 method with credential: NAME and supplied_by: gateway` | Check `NAME` against the block `mur install` printed; a method with `supplied_by: controller` or none has no sign in to adopt |
+| `it declares auth.methods[<i>].<field>, which an oauth: entry does not accept` | The declared value breaks an [`oauth:`](config.md#oauth) rule, such as a scope holding a space. Write the entry yourself with `mur config set -g oauth.NAME.<field> <value>` and run `mur auth login NAME` |
 
 ---
 

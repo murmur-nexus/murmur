@@ -964,7 +964,7 @@ impl AuthRequirement {
 }
 
 /// One way to present the credential. The variant is the method's `kind`; only `oauth2` carries
-/// `scopes`, `expires` and `supplied_by`.
+/// `scopes`, `expires`, `supplied_by` and, with `supplied_by: gateway`, the sign-in fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthMethod {
     /// `kind: api_key`: a static key the upstream accepts.
@@ -985,6 +985,9 @@ pub enum AuthMethod {
         /// Whether the token expires and has to be refreshed.
         expires: Option<bool>,
         supplied_by: Option<SuppliedBy>,
+        /// `authorize_url`, `token_url` and `authorize_params`: `Some` exactly when `supplied_by`
+        /// is [`SuppliedBy::Gateway`].
+        sign_in: Option<OAuthSignIn>,
         note: Option<String>,
     },
     /// `kind: env_token`: a token the artifact reads from its environment.
@@ -1007,6 +1010,70 @@ impl AuthMethod {
             Self::OAuth2 { .. } => "oauth2",
             Self::EnvToken { .. } => "env_token",
         }
+    }
+}
+
+/// How the operator signs in for an `oauth2` method with `supplied_by: gateway`: the values
+/// `mur auth login NAME --artifact` writes into a new `oauth.NAME` entry of the operator's config.
+/// The runtime never reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthSignIn {
+    /// Where the operator's browser is sent, as written: `https`, with no loopback exception.
+    pub authorize_url: String,
+    /// Where the code is traded for tokens, as written; the same rule as `authorize_url`.
+    pub token_url: String,
+    /// Extra query parameters of the authorize request, such as Google's `access_type: offline`.
+    /// Empty when absent. The rule is [`authorize_param_key`] and [`authorize_param_value`].
+    pub authorize_params: BTreeMap<String, String>,
+}
+
+/// The authorize request's own parameters, which `mur auth login` sets itself and so neither an
+/// artifact's `authorize_params` nor the operator's `oauth.NAME.authorize_params` may set.
+pub const RESERVED_AUTHORIZE_PARAMS: [&str; 7] = [
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+];
+
+/// The rule for a key of `authorize_params`, in a manifest's `auth:` method and in the operator's
+/// `oauth:` entry alike: one or more lowercase letters and underscores, and none of
+/// [`RESERVED_AUTHORIZE_PARAMS`]. The reason never quotes the key.
+pub fn authorize_param_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || !key.chars().all(|ch| ch == '_' || ch.is_ascii_lowercase()) {
+        return Err(
+            "a parameter name must be one or more lowercase letters and underscores".to_string(),
+        );
+    }
+    if RESERVED_AUTHORIZE_PARAMS.contains(&key) {
+        return Err(format!(
+            "is a parameter mur auth login sets itself; authorize_params may not set {}",
+            RESERVED_AUTHORIZE_PARAMS.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// The rule for a value of `authorize_params`, shared as [`authorize_param_key`] is: a string with
+/// no control character. A number or boolean is refused with "quote it", since YAML would not keep
+/// it as written; null, a sequence and a mapping are refused. The reason never quotes the value.
+pub fn authorize_param_value(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(text) if text.chars().any(char::is_control) => {
+            Err("holds a control character".to_string())
+        }
+        Value::String(text) => Ok(text.clone()),
+        Value::Number(_) | Value::Bool(_) => Err(format!(
+            "must be a string, not {}: quote it so YAML keeps it as written",
+            describe_yaml_shape(value)
+        )),
+        other => Err(format!(
+            "must be a string, not {}",
+            describe_yaml_shape(other)
+        )),
     }
 }
 
@@ -1037,12 +1104,22 @@ pub const AUTH_NOTE_MAX_CHARS: usize = 200;
 
 const AUTH_BLOCK_KEYS: [&str; 2] = ["requirement", "methods"];
 const AUTH_METHOD_KEYS: [&str; 4] = ["kind", "credential", "endpoint", "note"];
-const AUTH_OAUTH2_ONLY_KEYS: [&str; 3] = ["scopes", "expires", "supplied_by"];
+const AUTH_OAUTH2_ONLY_KEYS: [&str; 6] = [
+    "scopes",
+    "expires",
+    "supplied_by",
+    "authorize_url",
+    "token_url",
+    "authorize_params",
+];
+/// The keys only an `oauth2` method with `supplied_by: gateway` may hold.
+const AUTH_SIGN_IN_KEYS: [&str; 3] = ["authorize_url", "token_url", "authorize_params"];
 
 impl ArtifactAuth {
     /// The block as a YAML document whose only top-level key is `auth`, keys in the order
     /// `requirement`, `methods`, and per method `kind`, `credential`, `endpoint`, `scopes`,
-    /// `expires`, `supplied_by`, `note`. An absent optional field is omitted; `methods` is
+    /// `expires`, `supplied_by`, `authorize_url`, `token_url`, `authorize_params`, `note`. An
+    /// absent optional field is omitted, and so is an empty `authorize_params`; `methods` is
     /// omitted when it is empty. [`parse_auth`] reads it back to the same value.
     #[must_use]
     pub fn to_manifest_yaml(&self) -> String {
@@ -1087,6 +1164,7 @@ impl ArtifactAuth {
                             scopes,
                             expires,
                             supplied_by,
+                            sign_in,
                             note,
                         } => {
                             put_text(&mut entry, "credential", Some(credential));
@@ -1104,6 +1182,23 @@ impl ArtifactAuth {
                                     "supplied_by",
                                     Value::String(supplied_by.as_str().to_string()),
                                 );
+                            }
+                            if let Some(sign_in) = sign_in {
+                                put_text(&mut entry, "authorize_url", Some(&sign_in.authorize_url));
+                                put_text(&mut entry, "token_url", Some(&sign_in.token_url));
+                                if !sign_in.authorize_params.is_empty() {
+                                    let params = sign_in
+                                        .authorize_params
+                                        .iter()
+                                        .map(|(key, value)| {
+                                            (
+                                                Value::String(key.clone()),
+                                                Value::String(value.clone()),
+                                            )
+                                        })
+                                        .collect();
+                                    put(&mut entry, "authorize_params", Value::Mapping(params));
+                                }
                             }
                             put_text(&mut entry, "note", note.as_ref());
                         }
@@ -1139,9 +1234,15 @@ impl ArtifactAuth {
 /// method's `kind` missing or not one of `api_key`, `oauth2`, `env_token` (the message lists
 /// them); `credential` missing on `api_key` or `oauth2`, or not an upper-case variable name;
 /// `endpoint` not written out as `https://` (or `http://` to a loopback host), without a host, or
-/// holding whitespace, a control character, a backslash, user information, a query or a fragment; `scopes`, `expires` or `supplied_by` on a method that is
-/// not `oauth2`, or of the wrong shape; a `note` over [`AUTH_NOTE_MAX_CHARS`] characters or
-/// holding a control character; any other key in a method. A refusal never echoes a
+/// holding whitespace, a control character, a backslash, user information, a query or a
+/// fragment; `scopes`, `expires` or `supplied_by` on a method that is not `oauth2`, or of the
+/// wrong shape; `authorize_url`, `token_url` or `authorize_params` on any method but an `oauth2`
+/// one with `supplied_by: gateway`; on such a method, `authorize_url` or `token_url` missing, or
+/// not an `https` URL by the `endpoint` rules (no loopback `http`), and `authorize_params` not a
+/// mapping or holding a key or value [`authorize_param_key`] or [`authorize_param_value`] refuses
+/// (a bad key is named in the message, escaped; a bad value is never quoted); a `note` over
+/// [`AUTH_NOTE_MAX_CHARS`] characters or holding a control character; any other key in a method.
+/// A refusal never echoes a
 /// `credential` or `endpoint` value, which may be a secret written in the wrong place.
 pub fn parse_auth(manifest_yaml: &str) -> Result<Option<ArtifactAuth>, ManifestError> {
     let value = parse_manifest_value(manifest_yaml)?;
@@ -1262,7 +1363,8 @@ fn parse_auth_method(field: &str, entry: &Value) -> Result<AuthMethod, ManifestE
             format!("is only valid on an oauth2 method; this one is kind: {kind}")
         } else {
             "is not a key of an auth method; it holds kind, credential, endpoint and note, and \
-             on oauth2 also scopes, expires and supplied_by"
+             on oauth2 also scopes, expires, supplied_by, authorize_url, token_url and \
+             authorize_params"
                 .to_string()
         };
         return Err(ManifestError::InvalidValue {
@@ -1285,14 +1387,21 @@ fn parse_auth_method(field: &str, entry: &Value) -> Result<AuthMethod, ManifestE
             endpoint,
             note,
         },
-        "oauth2" => AuthMethod::OAuth2 {
-            credential: required_credential(credential)?,
-            endpoint,
-            scopes: auth_scopes(field, method)?,
-            expires: auth_expires(field, method)?,
-            supplied_by: auth_supplied_by(field, method)?,
-            note,
-        },
+        "oauth2" => {
+            let credential = required_credential(credential)?;
+            let scopes = auth_scopes(field, method)?;
+            let expires = auth_expires(field, method)?;
+            let supplied_by = auth_supplied_by(field, method)?;
+            AuthMethod::OAuth2 {
+                credential,
+                endpoint,
+                scopes,
+                expires,
+                supplied_by,
+                sign_in: auth_sign_in(field, method, supplied_by)?,
+                note,
+            }
+        }
         _ => AuthMethod::EnvToken {
             credential,
             endpoint,
@@ -1360,7 +1469,28 @@ fn auth_endpoint(
 
 /// Why `text` is not an endpoint an `auth:` method may name. The reason never quotes `text`.
 fn endpoint_refusal(text: &str) -> Option<&'static str> {
-    const WHERE: &str = "must be an https URL, or an http URL to 127.0.0.1, [::1] or localhost";
+    url_refusal(text, UrlUse::Endpoint)
+}
+
+/// Why `text` is not a sign-in URL (`authorize_url`, `token_url`): the `endpoint` rules with no
+/// loopback exception, so `https` only. The reason never quotes `text`.
+fn sign_in_url_refusal(text: &str) -> Option<&'static str> {
+    url_refusal(text, UrlUse::SignIn)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlUse {
+    /// `endpoint`: `https`, or `http` to a loopback host.
+    Endpoint,
+    /// `authorize_url` and `token_url`: `https` only.
+    SignIn,
+}
+
+fn url_refusal(text: &str, usage: UrlUse) -> Option<&'static str> {
+    let place = match usage {
+        UrlUse::Endpoint => "must be an https URL, or an http URL to 127.0.0.1, [::1] or localhost",
+        UrlUse::SignIn => "must be an https URL; a sign-in URL has no http or loopback exception",
+    };
     // The block is packed and read as written, so `text` itself must be the URL: the parser would
     // otherwise accept `https:host`, backslashes and embedded newlines by rewriting them.
     if text
@@ -1373,24 +1503,109 @@ fn endpoint_refusal(text: &str) -> Option<&'static str> {
         .split_once("://")
         .is_some_and(|(_, rest)| !rest.starts_with('/'))
     {
-        return Some(WHERE);
+        return Some(place);
     }
     match parse_remote_url(text) {
+        Ok(url) if usage == UrlUse::SignIn && url.scheme() != "https" => Some(place),
         Ok(url) if url.query().is_some() => {
-            Some("carries a query; an endpoint names no credential and no parameter")
+            Some("carries a query; the URL names no credential and no parameter")
         }
         Ok(url) if url.fragment().is_some() => {
-            Some("carries a fragment; an endpoint names nothing after '#'")
+            Some("carries a fragment; the URL names nothing after '#'")
         }
         Ok(_) => None,
         Err(RemoteUrlFault::NoHost) => Some("is a URL with no host"),
         Err(RemoteUrlFault::UserInfo) => {
-            Some("carries user information before its host; an endpoint names no credential")
+            Some("carries user information before its host; the URL names no credential")
         }
         Err(
             RemoteUrlFault::Unparsed(_) | RemoteUrlFault::Scheme(_) | RemoteUrlFault::PlainHttp,
-        ) => Some(WHERE),
+        ) => Some(place),
     }
+}
+
+/// The sign-in fields of an `oauth2` method: `Some` with `supplied_by: gateway`, where
+/// `authorize_url` and `token_url` are required; refused at their own field on any other
+/// `oauth2` method.
+fn auth_sign_in(
+    field: &str,
+    method: &serde_norway::Mapping,
+    supplied_by: Option<SuppliedBy>,
+) -> Result<Option<OAuthSignIn>, ManifestError> {
+    if supplied_by != Some(SuppliedBy::Gateway) {
+        let present = AUTH_SIGN_IN_KEYS
+            .into_iter()
+            .find(|key| method.contains_key(Value::String((*key).to_string())));
+        let Some(key) = present else {
+            return Ok(None);
+        };
+        let this_one = match supplied_by {
+            Some(supplied_by) => format!("this one is supplied_by: {}", supplied_by.as_str()),
+            None => "this one has no supplied_by".to_string(),
+        };
+        return Err(ManifestError::InvalidValue {
+            field: format!("{field}.{key}"),
+            message: format!("is only valid with supplied_by: gateway; {this_one}"),
+        });
+    }
+    let url = |key: &str| -> Result<String, ManifestError> {
+        let text = auth_string(field, method, key)?.ok_or_else(|| ManifestError::MissingField {
+            field: format!("{field}.{key}"),
+        })?;
+        match sign_in_url_refusal(&text) {
+            Some(problem) => Err(ManifestError::InvalidValue {
+                field: format!("{field}.{key}"),
+                message: problem.to_string(),
+            }),
+            None => Ok(text),
+        }
+    };
+    Ok(Some(OAuthSignIn {
+        authorize_url: url("authorize_url")?,
+        token_url: url("token_url")?,
+        authorize_params: auth_authorize_params(field, method)?,
+    }))
+}
+
+fn auth_authorize_params(
+    field: &str,
+    method: &serde_norway::Mapping,
+) -> Result<BTreeMap<String, String>, ManifestError> {
+    let params_field = format!("{field}.authorize_params");
+    let Some(value) = method.get(Value::String("authorize_params".to_string())) else {
+        return Ok(BTreeMap::new());
+    };
+    let params = value
+        .as_mapping()
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: params_field.clone(),
+            expected: "mapping of parameter names to strings".to_string(),
+            got: yaml_type_name(value),
+        })?;
+    let mut checked = BTreeMap::new();
+    for (key, value) in params {
+        let Some(name) = key.as_str() else {
+            return Err(ManifestError::InvalidValue {
+                field: params_field,
+                message: format!(
+                    "has a key that is {}; a parameter name is a string",
+                    describe_yaml_shape(key)
+                ),
+            });
+        };
+        if let Err(reason) = authorize_param_key(name) {
+            return Err(ManifestError::InvalidValue {
+                field: params_field,
+                message: format!("has the key \"{}\": {reason}", name.escape_debug()),
+            });
+        }
+        let value = authorize_param_value(value).map_err(|reason| ManifestError::InvalidValue {
+            field: format!("{params_field}.{name}"),
+            message: reason,
+        })?;
+        checked.insert(name.to_string(), value);
+    }
+    Ok(checked)
 }
 
 fn auth_note(field: &str, method: &serde_norway::Mapping) -> Result<Option<String>, ManifestError> {
@@ -1695,6 +1910,14 @@ mod artifact_auth_tests {
         scopes: [https://www.googleapis.com/auth/calendar.readonly]\n      expires: true\n      \
         supplied_by: controller    # controller | gateway\n";
     const NONE: &str = "auth:\n  requirement: none\n";
+    /// The `supplied_by: gateway` example: Murmur keeps the token fresh from a sign in.
+    const GATEWAY: &str = "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+        credential: GOOGLE_CALENDAR_TOKEN\n      endpoint: https://www.googleapis.com\n      \
+        scopes: [https://www.googleapis.com/auth/calendar.readonly]\n      \
+        supplied_by: gateway\n      \
+        authorize_url: https://accounts.google.com/o/oauth2/v2/auth\n      \
+        token_url: https://oauth2.googleapis.com/token\n      authorize_params:\n        \
+        access_type: offline\n        prompt: consent\n";
 
     fn tool(block: &str) -> String {
         format!("{TOOL}{block}")
@@ -1740,8 +1963,84 @@ mod artifact_auth_tests {
                         ]),
                         expires: Some(true),
                         supplied_by: Some(SuppliedBy::Controller),
+                        sign_in: None,
                         note: None,
                     }],
+                },
+            ),
+            (
+                GATEWAY,
+                ArtifactAuth {
+                    requirement: AuthRequirement::Required,
+                    methods: vec![AuthMethod::OAuth2 {
+                        credential: "GOOGLE_CALENDAR_TOKEN".to_string(),
+                        endpoint: Some("https://www.googleapis.com".to_string()),
+                        scopes: Some(vec![
+                            "https://www.googleapis.com/auth/calendar.readonly".to_string()
+                        ]),
+                        expires: None,
+                        supplied_by: Some(SuppliedBy::Gateway),
+                        sign_in: Some(OAuthSignIn {
+                            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth"
+                                .to_string(),
+                            token_url: "https://oauth2.googleapis.com/token".to_string(),
+                            authorize_params: BTreeMap::from([
+                                ("access_type".to_string(), "offline".to_string()),
+                                ("prompt".to_string(), "consent".to_string()),
+                            ]),
+                        }),
+                        note: None,
+                    }],
+                },
+            ),
+            (
+                "auth:\n  requirement: optional\n  methods:\n    - kind: oauth2\n      \
+                 credential: A\n      supplied_by: gateway\n      \
+                 authorize_url: https://auth.example.com/authorize\n      \
+                 token_url: https://auth.example.com:8443/oauth/token\n    \
+                 - kind: oauth2\n      credential: B\n      supplied_by: gateway\n      \
+                 authorize_url: https://127.0.0.1:9/authorize\n      \
+                 token_url: https://127.0.0.1:9/token\n      authorize_params: {}\n    \
+                 - kind: oauth2\n      credential: C\n",
+                ArtifactAuth {
+                    requirement: AuthRequirement::Optional,
+                    methods: vec![
+                        AuthMethod::OAuth2 {
+                            credential: "A".to_string(),
+                            endpoint: None,
+                            scopes: None,
+                            expires: None,
+                            supplied_by: Some(SuppliedBy::Gateway),
+                            sign_in: Some(OAuthSignIn {
+                                authorize_url: "https://auth.example.com/authorize".to_string(),
+                                token_url: "https://auth.example.com:8443/oauth/token".to_string(),
+                                authorize_params: BTreeMap::new(),
+                            }),
+                            note: None,
+                        },
+                        AuthMethod::OAuth2 {
+                            credential: "B".to_string(),
+                            endpoint: None,
+                            scopes: None,
+                            expires: None,
+                            supplied_by: Some(SuppliedBy::Gateway),
+                            sign_in: Some(OAuthSignIn {
+                                authorize_url: "https://127.0.0.1:9/authorize".to_string(),
+                                token_url: "https://127.0.0.1:9/token".to_string(),
+                                authorize_params: BTreeMap::new(),
+                            }),
+                            note: None,
+                        },
+                        AuthMethod::OAuth2 {
+                            credential: "C".to_string(),
+                            endpoint: None,
+                            scopes: None,
+                            expires: None,
+                            supplied_by: None,
+                            sign_in: None,
+                            note: None,
+                        },
+                    ],
                 },
             ),
             (
@@ -1754,6 +2053,8 @@ mod artifact_auth_tests {
             (
                 "auth:\n  requirement: optional\n  methods:\n    - kind: env_token\n    \
                  - kind: oauth2\n      credential: T\n      supplied_by: gateway\n      \
+                 authorize_url: https://a.example.com/auth\n      \
+                 token_url: https://a.example.com/token\n      \
                  scopes: []\n      expires: false\n      note: \"refresh: weekly, über 'x'\"\n    \
                  - kind: api_key\n      credential: K_2\n      endpoint: http://[::1]:9/v1\n",
                 ArtifactAuth {
@@ -1770,6 +2071,11 @@ mod artifact_auth_tests {
                             scopes: Some(Vec::new()),
                             expires: Some(false),
                             supplied_by: Some(SuppliedBy::Gateway),
+                            sign_in: Some(OAuthSignIn {
+                                authorize_url: "https://a.example.com/auth".to_string(),
+                                token_url: "https://a.example.com/token".to_string(),
+                                authorize_params: BTreeMap::new(),
+                            }),
                             note: Some("refresh: weekly, über 'x'".to_string()),
                         },
                         AuthMethod::ApiKey {
@@ -1806,10 +2112,115 @@ mod artifact_auth_tests {
         parse_auth(&api_key_with(&format!("      note: {longest}\n"))).unwrap();
     }
 
+    /// A `supplied_by: gateway` method with both URLs, `field` replaced by `value` (or removed
+    /// when `value` is `None`).
+    fn gateway_with(field: &str, value: Option<&str>) -> String {
+        let mut lines = vec![
+            (
+                "authorize_url",
+                "https://accounts.example.com/auth".to_string(),
+            ),
+            ("token_url", "https://oauth2.example.com/token".to_string()),
+        ];
+        lines.retain(|(key, _)| *key != field);
+        if let Some(value) = value {
+            lines.push((field, value.to_string()));
+        }
+        let extra: String = lines
+            .iter()
+            .map(|(key, value)| format!("      {key}: {value}\n"))
+            .collect();
+        method_with(
+            "oauth2",
+            &format!("      credential: T\n      supplied_by: gateway\n{extra}"),
+        )
+    }
+
+    /// The malformed `authorize_url`, `token_url` and `authorize_params` rows, each naming its
+    /// field.
+    fn sign_in_cases() -> Vec<(String, String)> {
+        let mut cases = Vec::new();
+        for field in ["authorize_url", "token_url"] {
+            let at = format!("'auth.methods[0].{field}'");
+            cases.push((gateway_with(field, None), at.clone()));
+            for bad in [
+                "http://127.0.0.1:9/token",
+                "\"http://[::1]/t\"",
+                "http://localhost/t",
+                "http://auth.example.com/t",
+                "https://user:sk-live-pw@auth.example.com",
+                "\"https://auth.example.com/t?client_secret=sk-live-q\"",
+                "\"https://auth.example.com/t#sk-live-f\"",
+                "\" https://auth.example.com/t\"",
+                "\"https://auth.exa\\nmple.com/sk-live-n\"",
+                "\"https://auth.example.com/\\u001b[2J\"",
+                "'https:\\\\auth.example.com'",
+                "\"https:auth.example.com\"",
+                "https:///t",
+                "\"javascript:alert(1)\"",
+                "7",
+                "[https://auth.example.com/t]",
+            ] {
+                cases.push((gateway_with(field, Some(bad)), at.clone()));
+            }
+        }
+        let params = "'auth.methods[0].authorize_params'".to_string();
+        let with_params = |value: &str| gateway_with("authorize_params", Some(value));
+        cases.push((with_params("sk-live-string"), params.clone()));
+        cases.push((with_params("[access_type]"), params.clone()));
+        for key in ["Access_Type", "access-type", "\"\"", "\"a\\u001bb\""]
+            .into_iter()
+            .chain(RESERVED_AUTHORIZE_PARAMS)
+        {
+            cases.push((with_params(&format!("{{{key}: x}}")), params.clone()));
+        }
+        for value in [
+            "\"sk-live-x\\n\"",
+            "\"\\u001b[2J\"",
+            "1",
+            "true",
+            "null",
+            "[a]",
+            "{a: b}",
+        ] {
+            cases.push((
+                with_params(&format!("{{access_type: {value}}}")),
+                "'auth.methods[0].authorize_params.access_type'".to_string(),
+            ));
+        }
+        // On any method but a gateway oauth2 one, each field is refused at its own name.
+        for (field, value) in [
+            ("authorize_url", "https://accounts.example.com/auth"),
+            ("token_url", "https://oauth2.example.com/token"),
+            ("authorize_params", "{access_type: offline}"),
+        ] {
+            let at = format!("'auth.methods[0].{field}'");
+            for manifest in [
+                method_with(
+                    "oauth2",
+                    &format!(
+                        "      credential: T\n      supplied_by: controller\n      \
+                         {field}: {value}\n"
+                    ),
+                ),
+                method_with(
+                    "oauth2",
+                    &format!("      credential: T\n      {field}: {value}\n"),
+                ),
+                api_key_with(&format!("      {field}: {value}\n")),
+                method_with("env_token", &format!("      {field}: {value}\n")),
+            ] {
+                cases.push((manifest, at.clone()));
+            }
+        }
+        cases
+    }
+
     #[test]
     fn artifact_auth_a_malformed_block_is_refused_naming_the_field() {
         let long_note = format!("      note: {}\n", "a".repeat(AUTH_NOTE_MAX_CHARS + 1));
-        let cases: Vec<(String, &str)> = vec![
+        let sign_in_cases = sign_in_cases();
+        let mut cases: Vec<(String, &str)> = vec![
             (tool("auth:\n"), "'auth'"),
             (tool("auth: required\n"), "'auth'"),
             (tool("auth:\n  methods: []\n"), "'auth.requirement'"),
@@ -1958,6 +2369,11 @@ mod artifact_auth_tests {
                 "'auth.methods[1].credential'",
             ),
         ];
+        cases.extend(
+            sign_in_cases
+                .iter()
+                .map(|(manifest, field)| (manifest.clone(), field.as_str())),
+        );
         for (manifest, field) in cases {
             let message = parse_auth(&manifest)
                 .expect_err("the block is refused")
@@ -1970,6 +2386,10 @@ mod artifact_auth_tests {
             assert!(
                 !message.contains("sk-live"),
                 "{manifest:?} echoes a value: {message}"
+            );
+            assert!(
+                !message.contains(['\u{1b}', '\n']),
+                "{manifest:?} carries a control character: {message:?}"
             );
         }
     }
@@ -1996,11 +2416,17 @@ mod auth_upstream_auth_tests {
             "auth:\n  requirement: required\n  methods:\n    - kind: env_token\n    \
                             - kind: api_key\n      credential: TAVILY_API_KEY\n";
         let env_token = "auth:\n  requirement: required\n  methods:\n    - kind: env_token\n";
+        let gateway = "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+                       credential: CALENDAR_TOKEN\n      supplied_by: gateway\n      \
+                       authorize_url: https://accounts.example.com/auth\n      \
+                       token_url: https://oauth2.example.com/token\n";
         let none = "auth:\n  requirement: none\n";
         // (auth block, upstream_auth block, the field a refusal names)
         let cases = [
             (api_key, "", Some("auth.methods[0].kind")),
             (oauth2, "", Some("auth.methods[0].kind")),
+            (gateway, "", Some("auth.methods[0].kind")),
+            (gateway, UPSTREAM_AUTH, None),
             (env_then_key, "", Some("auth.methods[1].kind")),
             (env_token, "", None),
             (none, "", None),

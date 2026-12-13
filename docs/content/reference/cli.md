@@ -875,13 +875,14 @@ Behavior:
     |---|---|
     | `requirement: required` or `optional` | The header names it: `(required)` or `(optional)` |
     | Two or more methods | The header ends `; any one of these works:`, and each method follows in the block's order |
-    | `api_key`, or `oauth2` without `supplied_by: controller` | The credential's name, its endpoint when the method gives one, and the `mur config set -g credentials.<NAME> <key>` command |
+    | `api_key`, or `oauth2` without `supplied_by` | The credential's name, its endpoint when the method gives one, and the `mur config set -g credentials.<NAME> <key>` command |
+    | `oauth2` with `supplied_by: gateway` | The credential's name and endpoint, then `Sign in:  mur auth login <NAME> --artifact <scope>/<name> --client-id <client id>` and a line naming the host of `authorize_url`, where the client id comes from registering an app; see [`mur auth login`](#mur-auth-login) |
     | `oauth2` with `supplied_by: controller` | The credential's name, and that a controller such as Nexus supplies it as the control secret of that name; no command |
     | `env_token` | The credential's name when the method gives one, and that the artifact reads its own token; no command |
     | A `note` | A third line, `Note:` and the note |
     | No `auth:` block, `requirement: none`, or a malformed block | Nothing |
 
-    `<key>` is printed as written. The block holds names only: install does not look up, print or check the credential's value, and the block never changes the exit status. An artifact that failed to install prints no block
+    `<key>` and `<client id>` are printed as written. The block holds names only: install does not look up, print or check the credential's value, and the block never changes the exit status. An artifact that failed to install prints no block
 
 A `local/` artifact missing from the global store is refused without asking a source:
 
@@ -3297,6 +3298,28 @@ redirect on a loopback port of `127.0.0.1`.
 | `--no-browser` | off | Print the URL without opening a browser |
 | `--port` | `0`, any free port | The port on `127.0.0.1` the redirect comes back to. The redirect URI is `http://127.0.0.1:<port>/callback` |
 | `--timeout` | `300` | Seconds to wait for the redirect. Must be at least `1` |
+| `--artifact` | — | `<scope>/<name>[@<version>]`: an installed artifact whose [`auth:` block](manifest.md#artifact-auth) declares this credential on an `oauth2` method with `supplied_by: gateway`. Looked up in the current directory's project store, then the global store; without `@<version>`, the highest version installed |
+| `--client-id` | — | The client id the provider gave when you registered an app with it. Needs `--artifact`; required with it when there is no `oauth.NAME` entry |
+
+With `--artifact`, before step 1:
+
+1. The artifact's packed `murmur.yaml` is read, and its first `oauth2` method with
+   `credential: NAME` and `supplied_by: gateway` is the declaration. None is
+   [`E-AUTH-006`](diagnostics.md#e-auth-006).
+2. When `oauth.NAME` exists, it is used as it is and never changed. A `--client-id` that differs
+   from its `client_id` is `E-AUTH-001`. One line on standard error says the existing entry is
+   used.
+3. When it does not, `--client-id` is required (`E-AUTH-001`), and `oauth.NAME` is written from
+   the declaration: `token_url`, `authorize_url`, `authorize_params` and `scopes` when declared,
+   and `client_id` from the flag. No `client_secret`; add one with
+   `mur config set -g oauth.NAME.client_secret '${REF}'` when the provider needs it. The entry is
+   checked by the [`oauth:`](config.md#oauth) rules before it is written, and standard error lists
+   each key written with its value. A declared value the rules refuse, such as a scope holding a
+   space, is `E-AUTH-006`. The file is rewritten as `mur config set -g` rewrites it: every setting
+   `mur` reads is kept, and comments are not.
+
+The entry stays when the sign in that follows fails. Without `--artifact`, login reads the entry
+as it is.
 
 1. The entry, its `authorize_url`, and the secret its `client_secret: ${REF}` names
    (`credentials.REF` in `~/.murmur/config.yaml`, then the environment variable `REF`) are looked
@@ -3349,10 +3372,11 @@ The state file holds:
 
 | Code | Cause |
 |---|---|
-| [`E-AUTH-001`](diagnostics.md#e-auth-001) | No `oauth.NAME`, no `authorize_url`, or a `client_secret` reference set nowhere |
+| [`E-AUTH-001`](diagnostics.md#e-auth-001) | No `oauth.NAME`, no `authorize_url`, or a `client_secret` reference set nowhere. With `--artifact`: no entry and no `--client-id`, a `--client-id` the `client_id` rule refuses, or one that differs from the existing entry's |
 | [`E-AUTH-002`](diagnostics.md#e-auth-002) | The request was not `GET /callback`, or its `state` was missing, repeated or not the one sent |
 | [`E-AUTH-003`](diagnostics.md#e-auth-003) | No request arrived within `--timeout` |
 | [`E-AUTH-004`](diagnostics.md#e-auth-004) | The provider refused or did not complete the sign in |
+| [`E-AUTH-006`](diagnostics.md#e-auth-006) | `--artifact` cannot supply the entry: not installed, no readable `auth:` block, no `oauth2` method with `credential: NAME` and `supplied_by: gateway`, or a declared value an `oauth:` entry does not accept |
 | `E-IO-003` | The port could not be listened on, or the state file could not be written |
 
 ### `mur auth status` { #mur-auth-status }

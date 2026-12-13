@@ -538,6 +538,18 @@ fn child_map<'m>(map: &'m mut Mapping, key: &str) -> Option<&'m mut Mapping> {
     }
 }
 
+/// The raw `oauth:` section as a map, inserting an empty one when absent or null; `None` when it
+/// holds anything else.
+pub(crate) fn oauth_section(config: &mut MurConfig) -> Option<&mut Mapping> {
+    let section = config
+        .oauth
+        .get_or_insert_with(|| Value::Mapping(Mapping::new()));
+    if section.is_null() {
+        *section = Value::Mapping(Mapping::new());
+    }
+    section.as_mapping_mut()
+}
+
 /// Writes one field of `oauth.<name>` into the raw `oauth:` section, keeping every other entry
 /// and field as written. The entry may stay incomplete: [`oauth_still_needs`] says what it lacks.
 fn set_oauth_field(
@@ -555,13 +567,7 @@ fn set_oauth_field(
         ));
     }
     let new = oauth_field_value(key, field, value)?;
-    let section = config
-        .oauth
-        .get_or_insert_with(|| Value::Mapping(Mapping::new()));
-    if section.is_null() {
-        *section = Value::Mapping(Mapping::new());
-    }
-    let Value::Mapping(entries) = section else {
+    let Some(entries) = oauth_section(config) else {
         return Err(oauth_not_a_map(None, None)?);
     };
     let Some(entry) = child_map(entries, name) else {
