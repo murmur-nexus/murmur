@@ -5907,6 +5907,14 @@ fn credential_change_fields(
             ("rejected", None, Some(status), Some(retried), None)
         }
         CredentialChange::Unreadable { reason } => ("unreadable", None, None, None, Some(reason)),
+        CredentialChange::Refreshed { trigger } => ("refreshed", Some(trigger), None, None, None),
+        CredentialChange::RefreshTokenRotated => ("refresh_token_rotated", None, None, None, None),
+        CredentialChange::RefreshFailed { reason } => {
+            ("refresh_failed", None, None, None, Some(reason))
+        }
+        CredentialChange::NeedsSignIn { reason } => {
+            ("needs_sign_in", None, None, None, Some(reason))
+        }
     }
 }
 

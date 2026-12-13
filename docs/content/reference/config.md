@@ -128,6 +128,7 @@ session records — see [Credential Masking](credential-masking.md).
 
 | Situation | Key used | Re-read while the capsule runs |
 |---|---|---|
+| [`oauth.NAME`](#oauth) is an entry in `~/.murmur/config.yaml`, and the manifest's `control.secrets` does not list `NAME` | An access token refreshed from `~/.murmur/oauth/NAME.json`, even when `credentials.NAME` or the variable `NAME` is also set — see [How the gateway uses an entry](#oauth-gateway) | Yes |
 | `credentials.NAME` is a non-empty entry in `~/.murmur/config.yaml` | That entry, even when the environment variable `NAME` is also set | Yes |
 | No entry, and the environment variable `NAME` is set | The variable, with [`W-SEC-027`](diagnostics.md#w-sec-027) | No |
 | Neither | None: `mur run` refuses before any session directory exists, with `E-MAN-003` naming the artifact and both places | — |
@@ -214,6 +215,7 @@ chmod 600 ~/.murmur/config.yaml
 | `records/deployments/<deployment_id>/` and everything below | `0700` for directories, `0600` for files | The session records of a destroyed deployment, copied from its host, with the host's `record-seal.pub`. Kept until you delete it | [`mur destroy`](cli.md#mur-destroy), `mur deploy run --replace`, and a failed deploy whose capsule had started |
 | `keys/`, `keys/record-seal.key`, `keys/record-seal.pub` | `0700`, `0600`, `0644` | The host's record-seal key, which signs every session's [sealed records](observability-schemas.md#sealed-records), and its public half. A key file that is a link, another user's, or readable by group or others is refused and records go unsealed. No capsule reaches it at `scoped` or `sealed`, and no [`host_paths`](#host-paths) entry may contain it | `mur run`, on the first launch that seals a record; `mur run` writes `record-seal.pub` again when it is missing |
 | `build-cache/`, `build-cache/<sha256>/` and everything below | `0700` for directories and executable files, `0600` for the rest | Imported Cargo target folders, one per `Cargo.lock` SHA-256, each with its `entry.json`. A capsule whose work folder holds a matching `Cargo.lock` starts with a private copy of one; no capsule command reaches the store on a Linux host with Landlock. Kept until you delete an entry | [`mur build-cache add`](cli.md#mur-build-cache) |
+| `oauth/`, `oauth/<NAME>.json`, `oauth/<NAME>.lock` | `0700`, `0600`, `0600` | OAuth refresh and access tokens, one [state file](#oauth-state-file) per `oauth:` entry, and the lock that serialises its refreshes. A state file that is not owner-only, or a symlink, is not used. The lock file is never removed. Deleting a state file signs the credential out | `mur run`, when a gateway's credential has an `oauth:` entry: the directory at staging, the files on a refresh |
 | `formations/<frm_id>/formation.json` | `0600` | The formation's [ownership marker](roster.md#member-directories): its project directory and its launcher. A formation directory without one is never removed | `mur run --roster`, once, before the first peer starts |
 
 `mur run` uses a file in `compiled/` only when all of these hold, and otherwise compiles the
@@ -290,11 +292,12 @@ leaves its owner permissions as they are, so a home closed with `chmod 500` stay
 
 ### `oauth:` section { #oauth }
 
-How each credential would be obtained over OAuth, by credential name. Each key is the `NAME` a
-manifest's [`gateway.api_key: ${NAME}`](manifest.md#gateway-api-key) uses, and each value names
-the token endpoint, the client and the scopes. `mur` checks every entry; it requests no token
-and resolves no `client_secret` reference. The gateway does not read this section:
-`gateway.api_key: ${NAME}` resolves from [`credentials:`](#credentials) or the environment.
+OAuth credentials, by credential name. Each key is the `NAME` a manifest's
+[`gateway.api_key: ${NAME}`](manifest.md#gateway-api-key) uses, and each value names the token
+endpoint, the client and the scopes. A gateway whose `api_key` is `${NAME}` sends an access token
+the runtime refreshes from the grant in `~/.murmur/oauth/NAME.json` — see
+[How the gateway uses an entry](#oauth-gateway). Neither the capsule nor the agent sees either
+token.
 
 ```yaml
 oauth:
@@ -332,6 +335,83 @@ An older `mur` reads a file holding `oauth:` without complaint and ignores the s
 `mur config set`, `mur beta enable` and `mur beta disable` rewrite the file without it.
 `/etc/murmur/config.yaml` holds `registry.scopes.allow` only, so `oauth:` there is refused with
 [`E-CFG-003`](diagnostics.md#e-cfg-003).
+
+#### How the gateway uses an entry { #oauth-gateway }
+
+| Situation | What a keyed request carries |
+|---|---|
+| `control.secrets` lists `NAME` | The controller's injected value. The `oauth:` entry is not read |
+| `oauth.NAME` exists | An access token from the [state file](#oauth-state-file), refreshed first when the rules below call for it |
+| No `oauth.NAME` | `credentials.NAME`, then the environment — see [Where `${NAME}` is read from](#credentials-precedence) |
+
+Every keyed request reads the state file. When to refresh:
+
+| State file holds | Before the request |
+|---|---|
+| An `access_token` whose `expires_at` is more than 60 seconds away, or with no `expires_at` | Nothing: the token is sent as it is |
+| No `access_token`, an empty one, or one that expires within 60 seconds | One refresh; the new token is sent |
+
+An upstream that answers `401` gets one refresh, then one resend of the same request with the new
+token. A `401` to the resend is a rejection, as for a [rotated key](#credentials-rotation).
+
+A refresh is a form `POST` to `token_url`:
+
+| Part | Value |
+|---|---|
+| Headers | `content-type: application/x-www-form-urlencoded`, `accept: application/json` |
+| Body | `grant_type=refresh_token`, `refresh_token`, `client_id`, and `client_secret` when the entry names one. No scope is sent |
+| `client_secret` | Read when the refresh is made: `credentials.NAME` in this file, then the environment variable `NAME` |
+| Deadlines | 10 seconds to connect, 30 seconds for the whole request |
+| Response | At most 64 KiB is read. A redirect is not followed. A `2xx` must carry `access_token`; `expires_in` sets `expires_at`, and a `refresh_token` different from the one sent replaces it |
+
+What a refresh's outcome does:
+
+| Outcome | Effect |
+|---|---|
+| A new access token | The state file is rewritten, with a new refresh token when the endpoint sent one, before the token is used |
+| `400` or `401` with `error: invalid_grant` | The state file is marked `needs_sign_in` and loses its `access_token`. Every keyed request fails with [`E-RUN-069`](diagnostics.md#e-run-069) until the file is replaced, and nothing is sent upstream |
+| Any other failure | An access token that has not expired keeps being sent. Without one, keyed requests fail with `E-RUN-069`. The next refresh waits 5 seconds, doubling after each further failure up to 300 seconds, unless the state file's `refresh_token` changes |
+
+Capsules of one `mur` process share each refresh. Separate `mur` processes take turns through
+`~/.murmur/oauth/NAME.lock`, and a process that waited uses the token the other wrote.
+
+A keyed request fails with `E-RUN-069`, sending nothing, when the state file is any of these:
+
+- missing, a symlink, or readable or writable by group or others;
+- not a JSON object, or without a non-empty `refresh_token`;
+- marked `needs_sign_in: true`;
+- in an `oauth/` directory that a capsule's working or records directory contains.
+
+A missing state file never refuses the launch. Refreshes, refresh-token rotations, failures and
+refusals are recorded as [`gateway_credential`](observability-schemas.md#gateway-credential) and
+[`inference_credential`](observability-schemas.md#inference-credential) events with
+`source: "oauth"`, never with a token.
+
+#### State file { #oauth-state-file }
+
+`~/.murmur/oauth/<NAME>.json`, mode `0600`, in `~/.murmur/oauth/` at `0700`. No `mur` command
+writes it: create it by hand with the refresh token from your provider's sign-in, then `chmod 600`.
+
+```json
+{
+  "refresh_token": "<refresh token>",
+  "access_token": "<access token>",
+  "expires_at": 1765560000,
+  "refreshed_at": 1765556400
+}
+```
+
+| Key | Type | Required | Meaning |
+|---|---|---:|---|
+| `refresh_token` | string | yes | The grant the runtime refreshes with. Must not be empty |
+| `access_token` | string | no | The last token minted. Absent or empty: refreshed before the first request |
+| `expires_at` | integer | no | When `access_token` expires, in Unix seconds. Absent: the token is used until an upstream answers `401` |
+| `refreshed_at` | integer | no | When the runtime last refreshed, in Unix seconds |
+| `needs_sign_in` | boolean | no | `true` after `invalid_grant`. The file then counts as not signed in until it is replaced |
+
+Every other key is kept when the runtime rewrites the file. Each rewrite is written beside the
+file and renamed over it. Every token read from or written to the file is replaced by `[redacted]`
+in what `mur` prints and what a session records — see [Credential Masking](credential-masking.md#known-values).
 
 ### `registry:` section
 

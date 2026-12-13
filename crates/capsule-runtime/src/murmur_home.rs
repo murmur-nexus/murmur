@@ -406,13 +406,14 @@ pub enum HomeEntryKind {
     Keys,
     BuildCache,
     TokenTables,
+    OAuth,
     /// A top-level name this build writes nothing under.
     Unrecognised(String),
 }
 
 impl HomeEntryKind {
     /// Every kind with a fixed name, in the order the audit reports them after the home itself.
-    const KNOWN: [HomeEntryKind; 19] = [
+    const KNOWN: [HomeEntryKind; 20] = [
         Self::Config,
         Self::DeployKeys,
         Self::DeployStaging,
@@ -432,6 +433,7 @@ impl HomeEntryKind {
         Self::Keys,
         Self::BuildCache,
         Self::TokenTables,
+        Self::OAuth,
     ];
 
     /// The entry's name under `~/.murmur`, or `None` for the home itself.
@@ -457,6 +459,7 @@ impl HomeEntryKind {
             Self::Keys => crate::record_seal::KEYS_DIR,
             Self::BuildCache => crate::build_cache::BUILD_CACHE_DIR,
             Self::TokenTables => crate::token_table::TOKEN_TABLES_DIR,
+            Self::OAuth => crate::oauth_token::OAUTH_DIR,
             Self::Unrecognised(name) => name,
         })
     }
@@ -484,6 +487,7 @@ impl HomeEntryKind {
             Self::Keys => "the record-seal key",
             Self::BuildCache => "imported Cargo build caches",
             Self::TokenTables => "the shared cl100k token table",
+            Self::OAuth => "OAuth refresh and access tokens",
             Self::Unrecognised(_) => "something not recognised by this build",
         }
     }
@@ -1094,7 +1098,7 @@ mod tests {
 
         let reports = audit_murmur_home(&home);
 
-        assert_eq!(reports.len(), 20);
+        assert_eq!(reports.len(), 21);
         assert_eq!(reports[0].kind, HomeEntryKind::Home);
         assert_eq!(reports[1].kind, HomeEntryKind::Config);
         assert_eq!(reports[10].kind, HomeEntryKind::CompiledForms);
@@ -1112,6 +1116,8 @@ mod tests {
         assert_eq!(reports[18].path, home.join("build-cache"));
         assert_eq!(reports[19].kind, HomeEntryKind::TokenTables);
         assert_eq!(reports[19].path, home.join("token_tables"));
+        assert_eq!(reports[20].kind, HomeEntryKind::OAuth);
+        assert_eq!(reports[20].path, home.join("oauth"));
         assert!(reports
             .iter()
             .all(|report| report.state == HomeEntryState::Absent));

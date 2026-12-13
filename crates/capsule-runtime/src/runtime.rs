@@ -67,7 +67,9 @@ use crate::{
     errors::RuntimeError,
     formation::{FormationId, FormationPeers},
     formation_credentials::{is_formation_host, virtual_member, FormationMember, FormationToken},
-    gateway_credential::{config_holds_credential, CredentialEvent, GatewayCredential},
+    gateway_credential::{
+        config_holds_credential, config_holds_oauth, CredentialEvent, GatewayCredential,
+    },
     hooks::{
         dispatch_stage, HookEnvVars, HookEvent, HookRuntime, HookSeed, ResolvedCall,
         SessionContextData, ShellDispatchInfo, TaskReopen,
@@ -3687,6 +3689,9 @@ pub fn stage_session(
         &installed_artifacts,
         &spend,
         injected_secrets.as_ref(),
+        crate::interpreter_runtime::capsule_writable_roots(&runtime_dir_placement)
+            .map(Path::to_path_buf)
+            .to_vec(),
     )?;
     let mut driver_choices = request.inference.as_ref().map(|inference| {
         stage_driver_choices(inference, &full_names, &gateways, &unresolved_credentials)
@@ -8113,7 +8118,8 @@ pub fn warn_on_gateway_endpoint_in_network_allow(
 /// [`warn_on_gateway_endpoint_in_network_allow`].
 ///
 /// A name `control` lists in `control.secrets` is never warned about: a controller supplies it at
-/// run time, and it is read on every request.
+/// run time, and it is read on every request. Nor is a name with an `oauth.NAME` entry in
+/// `credentials_file`, whose token is refreshed from its state file.
 pub fn warn_on_launch_only_gateway_credential(
     artifacts: &[RuntimeArtifact],
     credentials_file: Option<&Path>,
@@ -8138,6 +8144,7 @@ pub fn warn_on_launch_only_gateway_credential(
             ApiKeyReference::Environment(name) => {
                 if control.is_some_and(|control| control.declares_secret(name))
                     || credentials_file.is_some_and(|path| config_holds_credential(path, name))
+                    || credentials_file.is_some_and(|path| config_holds_oauth(path, name))
                     || std::env::var_os(name).is_none_or(|value| value.is_empty())
                 {
                     continue;
@@ -10193,7 +10200,10 @@ fn gateway_for_store(
 /// [`UnresolvedCredential`] so its choices are staged unavailable.
 ///
 /// A `${NAME}` that `injected` declares resolves to an injected credential reading that store,
-/// and neither `request.credentials_file` nor the environment is consulted for it.
+/// and neither `request.credentials_file` nor the environment is consulted for it. Otherwise a
+/// `${NAME}` with an `oauth.NAME` entry in `request.credentials_file` resolves to an OAuth
+/// credential whose state lives in `~/.murmur/oauth/`, which none of `writable_roots` may reach;
+/// see [`GatewayCredential::stage`].
 ///
 /// `request` names artifacts by tool name; `full_names` is the session's tool name → full name
 /// map, the name every refusal and credential uses.
@@ -10204,8 +10214,26 @@ fn stage_gateways(
     installed_artifacts: &[InstalledArtifactSummary],
     spend: &Arc<SpendMeter>,
     injected: Option<&Arc<crate::control_plane::InjectedSecrets>>,
+    writable_roots: Vec<PathBuf>,
 ) -> Result<(GatewayTable, Vec<UnresolvedCredential>), RuntimeError> {
     let credentials_file = request.credentials_file.as_deref();
+    // Read once, and only when some gateway names a credential: `mur` has already refused a
+    // malformed section with `E-CFG-007`, so the refusal here is for in-process callers.
+    let keyed = request.artifacts.iter().any(|artifact| {
+        artifact
+            .gateway
+            .as_ref()
+            .is_some_and(|gateway| gateway.api_key.is_some())
+    });
+    let oauth = if keyed {
+        crate::gateway_credential::OAuthStaging::read(
+            credentials_file,
+            crate::murmur_home::ensure_murmur_home().ok(),
+            writable_roots,
+        )?
+    } else {
+        crate::gateway_credential::OAuthStaging::none()
+    };
     let http_inference = request
         .inference
         .as_ref()
@@ -10244,17 +10272,9 @@ fn stage_gateways(
         let resolved = declared
             .api_key
             .as_ref()
-            .map(|reference| match (reference, injected) {
-                (ApiKeyReference::Environment(name), Some(secrets)) if secrets.declares(name) => {
-                    Ok(Arc::new(GatewayCredential::injected(
-                        full_name,
-                        name,
-                        Arc::clone(secrets),
-                    )))
-                }
-                _ => {
-                    GatewayCredential::resolve(full_name, reference, credentials_file).map(Arc::new)
-                }
+            .map(|reference| {
+                GatewayCredential::stage(full_name, reference, injected, &oauth, credentials_file)
+                    .map(Arc::new)
             })
             .transpose();
         let (credential, unresolved_credential) = match resolved {

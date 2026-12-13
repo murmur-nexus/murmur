@@ -29,7 +29,11 @@ use murmur_artifact::ApiKeyReference;
 use serde::Deserialize;
 
 use crate::{
-    control_plane::InjectedSecrets, errors::RuntimeError, murmur_home::FileStamp,
+    control_plane::InjectedSecrets,
+    errors::RuntimeError,
+    murmur_home::FileStamp,
+    oauth_config::OAuthCredential,
+    oauth_token::{OAuthReach, OAuthToken, OAuthUnavailable, E_RUN_069},
     trace::ResourceTraceAppender,
 };
 
@@ -51,6 +55,13 @@ pub enum CredentialSource {
     /// A `control.secrets` name, supplied by a controller over the control surface and held in
     /// memory only. Read before every keyed request.
     Injected { name: String },
+    /// `oauth.<name>` in the global config: an access token minted at `token_host` from the
+    /// refresh token in the state file at `state_path`, which is read before every keyed request.
+    OAuth {
+        name: String,
+        state_path: PathBuf,
+        token_host: String,
+    },
 }
 
 impl CredentialSource {
@@ -70,6 +81,14 @@ impl CredentialSource {
             Self::Injected { name } => format!(
                 "{name}, injected by a controller over the control surface and held in memory only"
             ),
+            Self::OAuth {
+                name,
+                state_path,
+                token_host,
+            } => format!(
+                "oauth.{name}, refreshed at {token_host}, state in {}",
+                state_path.display()
+            ),
         }
     }
 
@@ -81,15 +100,17 @@ impl CredentialSource {
             Self::Environment { .. } => "environment",
             Self::ManifestLiteral => "manifest",
             Self::Injected { .. } => "injected",
+            Self::OAuth { .. } => "oauth",
         }
     }
 
     /// The credential name `${NAME}` referenced, or `None` for a manifest literal.
     pub fn credential_name(&self) -> Option<&str> {
         match self {
-            Self::Config { name, .. } | Self::Environment { name } | Self::Injected { name } => {
-                Some(name)
-            }
+            Self::Config { name, .. }
+            | Self::Environment { name }
+            | Self::Injected { name }
+            | Self::OAuth { name, .. } => Some(name),
             Self::ManifestLiteral => None,
         }
     }
@@ -114,6 +135,15 @@ pub(crate) enum CredentialChange {
     /// injected credential, no controller has injected one (`not_injected`) and keyed requests are
     /// refused.
     Unreadable { reason: &'static str },
+    /// An OAuth credential minted a new access token. `trigger` is `"missing"`, `"expiring"` or
+    /// `"rejection"`.
+    Refreshed { trigger: &'static str },
+    /// The token endpoint handed out a new refresh token, saved in the state file.
+    RefreshTokenRotated,
+    /// An OAuth refresh failed with `reason`.
+    RefreshFailed { reason: &'static str },
+    /// An OAuth credential is not signed in, for `reason`; its keyed requests are refused.
+    NeedsSignIn { reason: &'static str },
 }
 
 /// The only part of the config file this module reads.
@@ -159,6 +189,27 @@ fn read_entry(path: &Path, name: &str) -> (Option<FileStamp>, EntryRead) {
     (stamp, read)
 }
 
+/// Whether the config file at `path` holds a well-formed `oauth.<name>` entry. Reads nothing of
+/// any value.
+pub(crate) fn config_holds_oauth(path: &Path, name: &str) -> bool {
+    read_config_text(path)
+        .and_then(|text| serde_norway::from_str::<serde_norway::Value>(&text).ok())
+        .is_some_and(|file| {
+            matches!(
+                crate::oauth_config::oauth_credential(file.get("oauth"), name),
+                Ok(Some(_))
+            )
+        })
+}
+
+/// A non-empty `credentials.<name>` from the config file at `path`, read now.
+pub(crate) fn read_config_credential(path: &Path, name: &str) -> Option<String> {
+    match read_entry(path, name).1 {
+        EntryRead::Value(value) => Some(value),
+        EntryRead::Unreadable(_) => None,
+    }
+}
+
 /// The whole text of the config file at `path`, or `None` when it cannot be opened or read as
 /// UTF-8. For [`crate::secret_mask::register_config_credentials`], which registers every value
 /// beneath `credentials:` whatever its shape.
@@ -174,6 +225,84 @@ pub(crate) fn config_holds_credential(path: &Path, name: &str) -> bool {
     matches!(read_entry(path, name).1, EntryRead::Value(_))
 }
 
+/// The global config's `oauth:` entries for one staging, and where their state files live.
+pub(crate) struct OAuthStaging {
+    entries: BTreeMap<String, OAuthCredential>,
+    config_path: Option<PathBuf>,
+    /// The murmur home, `None` when it cannot be held: every entry is then not signed in.
+    murmur_home: Option<PathBuf>,
+    /// The capsule's writable roots: a state directory one of them reaches is never used.
+    writable_roots: Vec<PathBuf>,
+}
+
+impl OAuthStaging {
+    /// No `oauth:` entry: every credential resolves as it did before OAuth sources existed.
+    pub(crate) fn none() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            config_path: None,
+            murmur_home: None,
+            writable_roots: Vec::new(),
+        }
+    }
+
+    /// The `oauth:` section of the global config at `config_path`, read once. A file that is
+    /// missing or not YAML has no entries; the credential lookup reports it on its own terms. A
+    /// malformed section refuses, naming the entry and field, never a value.
+    pub(crate) fn read(
+        config_path: Option<&Path>,
+        murmur_home: Option<PathBuf>,
+        writable_roots: Vec<PathBuf>,
+    ) -> Result<Self, RuntimeError> {
+        let Some(path) = config_path else {
+            return Ok(Self::none());
+        };
+        let section = read_config_text(path)
+            .and_then(|text| serde_norway::from_str::<serde_norway::Value>(&text).ok())
+            .and_then(|file| file.get("oauth").cloned());
+        let entries = crate::oauth_config::parse_oauth_section(section.as_ref())
+            .map_err(|refusal| RuntimeError::Runtime(format!("{}: {refusal}", path.display())))?;
+        Ok(Self {
+            entries,
+            config_path: Some(path.to_path_buf()),
+            murmur_home,
+            writable_roots,
+        })
+    }
+
+    /// The shared token source for `entry`, with its state directory created owner-only in the
+    /// murmur home. A directory that cannot be held, or that the capsule reaches, leaves the
+    /// credential not signed in (`reachable` or `unreadable`) rather than refusing the launch.
+    fn token(&self, entry: &OAuthCredential) -> (Arc<OAuthToken>, OAuthReach) {
+        let reaches = |path: &Path| {
+            self.writable_roots
+                .iter()
+                .any(|root| crate::murmur_home::reachable_from(path, root))
+        };
+        let held = self.murmur_home.as_deref().and_then(|home| {
+            crate::murmur_home::private_subdir(home, crate::oauth_token::OAUTH_DIR, true, reaches)
+        });
+        let state_dir = match (&held, &self.murmur_home) {
+            (Some((dir, _)), _) => dir.clone(),
+            (None, Some(home)) => home.join(crate::oauth_token::OAUTH_DIR),
+            (None, None) => PathBuf::from(crate::oauth_token::OAUTH_DIR),
+        };
+        let refusal = held.is_none().then(|| {
+            let reachable = self
+                .murmur_home
+                .as_deref()
+                .is_some_and(|home| reaches(home) || reaches(&state_dir));
+            if reachable {
+                "reachable"
+            } else {
+                "unreadable"
+            }
+        });
+        let token = OAuthToken::shared(entry.clone(), self.config_path.clone(), &state_dir);
+        (token, OAuthReach::new(self.writable_roots.clone(), refusal))
+    }
+}
+
 /// [`CredentialChange::Unreadable`]'s reason for an injected credential with no value held.
 pub(crate) const NOT_INJECTED: &str = "not_injected";
 
@@ -186,6 +315,11 @@ struct CredentialState {
     /// identifies a state of the file for this and never decides whether to read.
     unreadable_reported_for: Option<(Option<FileStamp>, &'static str)>,
     pending_rejection: Option<CredentialRejection>,
+    /// Why the last keyed request of an OAuth credential was refused locally, until a request
+    /// carries a token again or the failure report takes it.
+    pending_refusal: Option<OAuthUnavailable>,
+    /// Whether `needs_sign_in` was written for the current period with no usable token.
+    sign_in_reported: bool,
 }
 
 /// Which trace event a credential's changes are written as.
@@ -205,12 +339,18 @@ pub(crate) struct GatewayCredential {
     source: CredentialSource,
     /// The store an [`CredentialSource::Injected`] credential reads; `None` for every other source.
     injected: Option<Arc<InjectedSecrets>>,
+    /// The token source an [`CredentialSource::OAuth`] credential reads, and where its capsule
+    /// writes; `None` for every other source.
+    oauth: Option<(Arc<OAuthToken>, OAuthReach)>,
     state: Mutex<CredentialState>,
     /// The session trace's `O_APPEND` handle and the event changes are written as, set once the
     /// trace is open. Events are written only when it is set.
     trace: OnceLock<(Arc<ResourceTraceAppender>, CredentialEvent)>,
     #[cfg(test)]
     reads: std::sync::atomic::AtomicUsize,
+    /// Every change [`Self::write_event`] was asked to write, trace or no trace.
+    #[cfg(test)]
+    pub(crate) events: Mutex<Vec<CredentialChange>>,
 }
 
 impl std::fmt::Debug for GatewayCredential {
@@ -294,20 +434,64 @@ impl GatewayCredential {
         credential
     }
 
+    /// `artifact`'s credential `oauth.<NAME>`, whose access token `token` keeps fresh from its
+    /// state file. `reach` is where the artifact's capsule can write, so a state directory it
+    /// reaches is refused. Nothing is read until the first keyed request.
+    pub(crate) fn oauth(artifact: &str, token: Arc<OAuthToken>, reach: OAuthReach) -> Self {
+        let mut credential = Self::new(
+            artifact,
+            CredentialSource::OAuth {
+                name: token.name().to_string(),
+                state_path: token.state_path().to_path_buf(),
+                token_host: token.token_host().to_string(),
+            },
+            String::new(),
+        );
+        credential.oauth = Some((token, reach));
+        credential
+    }
+
+    /// `artifact`'s credential for `reference`, from the first source that has it: a controller's
+    /// injected value when `injected` declares `NAME`; else `oauth.NAME` when `oauth` holds that
+    /// entry; else [`Self::resolve`] (`credentials.NAME`, then the environment).
+    pub(crate) fn stage(
+        artifact: &str,
+        reference: &ApiKeyReference,
+        injected: Option<&Arc<InjectedSecrets>>,
+        oauth: &OAuthStaging,
+        credentials_file: Option<&Path>,
+    ) -> Result<Self, RuntimeError> {
+        if let ApiKeyReference::Environment(name) = reference {
+            if let Some(secrets) = injected.filter(|secrets| secrets.declares(name)) {
+                return Ok(Self::injected(artifact, name, Arc::clone(secrets)));
+            }
+            if let Some(entry) = oauth.entries.get(name) {
+                let (token, reach) = oauth.token(entry);
+                return Ok(Self::oauth(artifact, token, reach));
+            }
+        }
+        Self::resolve(artifact, reference, credentials_file)
+    }
+
     fn new(artifact: &str, source: CredentialSource, value: String) -> Self {
         crate::secret_mask::register(&value);
         Self {
             artifact: artifact.to_string(),
             source,
             injected: None,
+            oauth: None,
             state: Mutex::new(CredentialState {
                 value,
                 unreadable_reported_for: None,
                 pending_rejection: None,
+                pending_refusal: None,
+                sign_in_reported: false,
             }),
             trace: OnceLock::new(),
             #[cfg(test)]
             reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            events: Mutex::new(Vec::new()),
         }
     }
 
@@ -335,14 +519,76 @@ impl GatewayCredential {
         self.refresh(false).await
     }
 
-    /// Reads a config or injected source again after the provider rejected the value, since it
-    /// may have changed after the rejected request read it. A different config value is recorded
-    /// with the trigger `"rejection"`.
-    pub(crate) async fn reread_after_rejection(&self) -> Option<String> {
+    /// Reads a config or injected source again after the provider rejected `sent`, since it may
+    /// have changed after the rejected request read it. A different config value is recorded
+    /// with the trigger `"rejection"`. An OAuth credential refreshes, unless its state file
+    /// already holds a token other than `sent`.
+    pub(crate) async fn reread_after_rejection(&self, sent: &str) -> Option<String> {
+        if self.oauth.is_some() {
+            return self.refresh_oauth(Some(sent)).await;
+        }
         self.refresh(true).await
     }
 
+    /// The OAuth access token a request carries now, refreshing it first when it is missing,
+    /// expiring or `rejected`. `None` refuses the request locally, and the reason stays pending
+    /// for [`Self::local_refusal_message`] and [`Self::report_rejection`].
+    async fn refresh_oauth(&self, rejected: Option<&str>) -> Option<String> {
+        let (token, reach) = self.oauth.as_ref()?;
+        let outcome = token.obtain(reach, rejected).await;
+        let mut events = outcome.events;
+        let value = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match outcome.result {
+                Ok(obtained) => {
+                    let changed = !state.value.is_empty() && state.value != obtained.token;
+                    if obtained.refreshed.is_none() && (obtained.picked_up || changed) {
+                        events.push(CredentialChange::Rotated {
+                            trigger: "file_changed",
+                        });
+                    }
+                    state.value = obtained.token.clone();
+                    state.pending_refusal = None;
+                    state.sign_in_reported = false;
+                    Some(obtained.token)
+                }
+                Err(unavailable) => {
+                    if let OAuthUnavailable::NeedsSignIn { reason } = unavailable {
+                        if !state.sign_in_reported {
+                            state.sign_in_reported = true;
+                            events.push(CredentialChange::NeedsSignIn { reason });
+                        }
+                    }
+                    state.pending_refusal = Some(unavailable);
+                    None
+                }
+            }
+        };
+        for change in events {
+            match change {
+                CredentialChange::NeedsSignIn { reason } => crate::runtime_err!(
+                    "[capsule-runtime] warning: the gateway credential of artifact '{}' is {} and \
+                     is not signed in ({reason}); its keyed requests are refused until it is",
+                    self.artifact,
+                    self.label()
+                ),
+                CredentialChange::RefreshFailed { reason } => crate::runtime_err!(
+                    "[capsule-runtime] warning: the gateway credential of artifact '{}' is {} and \
+                     its refresh failed ({reason})",
+                    self.artifact,
+                    self.label()
+                ),
+                _ => {}
+            }
+            self.write_event(change).await;
+        }
+        value
+    }
+
     async fn refresh(&self, after_rejection: bool) -> Option<String> {
+        if self.oauth.is_some() {
+            return self.refresh_oauth(None).await;
+        }
         let (value, change) = self.refresh_locked(after_rejection);
         if let Some(change) = change {
             if let CredentialChange::Unreadable { reason } = change {
@@ -442,19 +688,16 @@ impl GatewayCredential {
     /// Forgets a pending rejection once a later request carrying the credential was accepted, so
     /// an unrelated driver error is not reported as a credential failure.
     pub(crate) fn clear_rejection(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_rejection = None;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_rejection = None;
+        state.pending_refusal = None;
     }
 
-    /// Whether a rejection is waiting to be reported, without taking it.
+    /// Whether a rejection, or an OAuth credential's local refusal, is waiting to be reported,
+    /// without taking it.
     pub(crate) fn rejection_pending(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_rejection
-            .is_some()
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_rejection.is_some() || state.pending_refusal.is_some()
     }
 
     pub(crate) fn take_rejection(&self) -> Option<CredentialRejection> {
@@ -502,15 +745,39 @@ impl GatewayCredential {
         }
     }
 
-    /// The message a keyed request refused for want of an injected value carries back to the
-    /// guest. Names the credential and never a value.
-    pub(crate) fn not_injected_message(&self) -> String {
+    /// The message a keyed request refused locally carries back to the guest: for want of an
+    /// injected value, or, for an OAuth credential, of a usable access token (`E-RUN-069`, with
+    /// what to run). Names the credential and never a value.
+    pub(crate) fn local_refusal_message(&self) -> String {
         let name = self.source.credential_name().unwrap_or("<NAME>");
+        if let Some(unavailable) = self.pending_refusal() {
+            return format!(
+                "{E_RUN_069}: {} — see {}",
+                self.describe_refusal(unavailable),
+                murmur_artifact::diagnostic_link("E-RUN-069")
+            );
+        }
         format!(
             "gateway credential {name} of artifact '{}' has not been injected: no controller has \
              supplied it over the control surface, so nothing was sent upstream",
             self.artifact
         )
+    }
+
+    fn pending_refusal(&self) -> Option<OAuthUnavailable> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_refusal
+    }
+
+    fn describe_refusal(&self, unavailable: OAuthUnavailable) -> String {
+        let name = self.source.credential_name().unwrap_or("<NAME>");
+        let host = self
+            .oauth
+            .as_ref()
+            .map_or("", |(token, _)| token.token_host());
+        unavailable.describe(name, &self.artifact, host)
     }
 
     /// What the operator does about a rejection from this source.
@@ -524,6 +791,10 @@ impl GatewayCredential {
                 "inject a valid value with `mur control secret {name}`; the gateway uses it on its \
                  next request"
             ),
+            CredentialSource::OAuth { name, .. } => format!(
+                "sign in again with `mur auth login {name}`, or, until that command exists, `mur \
+                 auth import {name}`; the gateway uses the new grant on its next request"
+            ),
             other => {
                 let name = other.credential_name().unwrap_or("<NAME>");
                 format!(
@@ -536,7 +807,31 @@ impl GatewayCredential {
 
     /// Takes a pending rejection and, when there was one, prints `E-RUN-027` and its hint to
     /// stderr and returns the message for `out/result.txt`.
+    ///
+    /// An OAuth credential's pending local refusal is reported in its place, as `E-RUN-069`.
     pub(crate) fn report_rejection(&self) -> Option<String> {
+        let refusal = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_refusal
+            .take();
+        if let Some(unavailable) = refusal {
+            self.take_rejection();
+            let message = self.describe_refusal(unavailable);
+            let name = self.source.credential_name().unwrap_or("<NAME>");
+            let host = self
+                .oauth
+                .as_ref()
+                .map_or("", |(token, _)| token.token_host());
+            crate::runtime_err!("error[{E_RUN_069}]: {message}");
+            crate::runtime_err!(
+                "  hint: {} — see {}",
+                unavailable.hint(name, host),
+                murmur_artifact::diagnostic_link("E-RUN-069")
+            );
+            return Some(message);
+        }
         let rejection = self.take_rejection()?;
         let message = self.rejection_message(rejection);
         crate::runtime_err!("error[{E_RUN_027}]: {message}");
@@ -545,6 +840,11 @@ impl GatewayCredential {
     }
 
     async fn write_event(&self, change: CredentialChange) {
+        #[cfg(test)]
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(change);
         let Some((trace, event)) = self.trace.get() else {
             return;
         };
@@ -894,7 +1194,10 @@ mod tests {
         fs::remove_file(&path).unwrap();
         for (credential, value) in [(&environment, NEW), (&literal, OLD)] {
             assert_eq!(credential.current().await.unwrap(), value);
-            assert_eq!(credential.reread_after_rejection().await.unwrap(), value);
+            assert_eq!(
+                credential.reread_after_rejection(value).await.unwrap(),
+                value
+            );
             assert_eq!(reads(credential), 0);
         }
     }
@@ -934,6 +1237,91 @@ mod tests {
         );
         assert!(message.contains(&path.display().to_string()), "{message}");
         assert!(message.contains("environment variable"), "{message}");
+
+        // Staged with the config's `oauth:` section read: none, or an entry for another name,
+        // leaves `NAME` on `credentials.NAME`, and no state directory is created.
+        let home = dir.path().join(".murmur");
+        std::fs::create_dir(&home).unwrap();
+        for oauth in [
+            String::new(),
+            "oauth:\n  OTHER:\n    token_url: http://127.0.0.1:9/token\n    client_id: unit\n"
+                .to_string(),
+        ] {
+            fs::write(&path, format!("credentials:\n  {NAME}: {OLD}\n{oauth}")).unwrap();
+            let staging = OAuthStaging::read(Some(&path), Some(home.clone()), Vec::new()).unwrap();
+            let credential = GatewayCredential::stage(
+                "driver",
+                &ApiKeyReference::Environment(NAME.to_string()),
+                None,
+                &staging,
+                Some(&path),
+            )
+            .unwrap();
+            assert_eq!(
+                credential.source(),
+                &CredentialSource::Config {
+                    path: path.clone(),
+                    name: NAME.to_string()
+                },
+                "{oauth}"
+            );
+            assert!(!home.join("oauth").exists(), "{oauth}");
+        }
+    }
+
+    /// `control.secrets` wins over `oauth.NAME`, which wins over `credentials.NAME` and the
+    /// environment; an OAuth source stages without a state file.
+    #[test]
+    fn oauth_source_precedence() {
+        const PRECEDENCE: &str = "UNIT_OAUTH_PRECEDENCE_KEY";
+        // Set by this test alone, for the row that holds every source.
+        std::env::set_var(PRECEDENCE, NEW);
+        for (row, oauth, credentials, injected, expected) in [
+            ("everything", true, true, false, "oauth"),
+            ("injected", true, true, true, "injected"),
+            ("oauth alone", true, false, false, "oauth"),
+            ("credentials alone", false, true, false, "config"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join(".murmur");
+            std::fs::create_dir(&home).unwrap();
+            let path = home.join("config.yaml");
+            let mut text = String::new();
+            if credentials {
+                text.push_str(&format!("credentials:\n  {PRECEDENCE}: {OLD}\n"));
+            }
+            if oauth {
+                text.push_str(&format!(
+                    "oauth:\n  {PRECEDENCE}:\n    token_url: http://127.0.0.1:9/token\n    \
+                     client_id: unit\n"
+                ));
+            }
+            fs::write(&path, text).unwrap();
+            let secrets =
+                injected.then(|| Arc::new(InjectedSecrets::new(&[PRECEDENCE.to_string()])));
+            let staging = OAuthStaging::read(Some(&path), Some(home.clone()), Vec::new()).unwrap();
+            let credential = GatewayCredential::stage(
+                "driver",
+                &ApiKeyReference::Environment(PRECEDENCE.to_string()),
+                secrets.as_ref(),
+                &staging,
+                Some(&path),
+            )
+            .unwrap();
+            assert_eq!(credential.source().trace_name(), expected, "{row}");
+            assert_eq!(
+                credential.source().credential_name(),
+                Some(PRECEDENCE),
+                "{row}"
+            );
+            // Only an OAuth source holds the state directory; nothing reads a state file yet.
+            assert_eq!(home.join("oauth").is_dir(), expected == "oauth", "{row}");
+            assert!(!home
+                .join("oauth")
+                .join(format!("{PRECEDENCE}.json"))
+                .exists());
+        }
+        std::env::remove_var(PRECEDENCE);
     }
 
     #[tokio::test]
@@ -973,7 +1361,50 @@ mod tests {
         let literal =
             GatewayCredential::resolve("driver", &ApiKeyReference::Literal(OLD.to_string()), None)
                 .unwrap();
-        for credential in [&credential, &literal] {
+        // An OAuth credential that attached a token from its state file, then was refused once
+        // the file was flagged.
+        let state_dir = dir.path().join("oauth");
+        crate::murmur_home::hold_private_dir(&state_dir).unwrap();
+        let state_path = state_dir.join(format!("{NAME}.json"));
+        // Values of their own: `OLD` and `NEW` are already masked as config values above.
+        let state = |extra: &str| {
+            format!(
+                "{{\"refresh_token\":\"{NEW}-refresh\",\"access_token\":\"{OLD}-access\"{extra}}}"
+            )
+        };
+        crate::murmur_home::write_private_file(&state_path, state("").as_bytes()).unwrap();
+        let entry = OAuthCredential {
+            name: NAME.to_string(),
+            token_url: url::Url::parse("http://127.0.0.1:9/token").unwrap(),
+            client_id: "unit".to_string(),
+            client_secret: None,
+            scopes: Vec::new(),
+        };
+        let oauth = GatewayCredential::oauth(
+            "driver",
+            Arc::new(OAuthToken::new(entry, None, &state_dir)),
+            OAuthReach::default(),
+        );
+        assert_eq!(oauth.current().await, Some(format!("{OLD}-access")));
+        crate::murmur_home::write_private_file(
+            &state_path,
+            state(",\"needs_sign_in\":true").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(oauth.current().await, None);
+        assert_eq!(oauth.source().trace_name(), "oauth");
+        assert!(oauth
+            .label()
+            .starts_with(&format!("oauth.{NAME}, refreshed at 127.0.0.1:9")));
+        for token in [format!("{OLD}-access"), format!("{NEW}-refresh")] {
+            assert_eq!(crate::secret_mask::mask_text(&token), REDACTED);
+        }
+        let refusal = oauth.local_refusal_message();
+        assert!(
+            refusal.contains(&format!("mur auth login {NAME}")),
+            "{refusal}"
+        );
+        for credential in [&credential, &literal, &oauth] {
             let rejection = CredentialRejection {
                 status: 401,
                 retried: true,
@@ -983,10 +1414,14 @@ mod tests {
                 credential.label(),
                 credential.rejection_message(rejection),
                 credential.rejection_hint(),
+                credential.local_refusal_message(),
             ] {
                 assert!(!text.contains(OLD) && !text.contains(NEW), "{text}");
             }
         }
+        assert!(oauth
+            .report_rejection()
+            .is_some_and(|message| !message.contains(OLD)));
     }
 
     #[test]
@@ -1036,7 +1471,7 @@ mod tests {
         assert!(credential
             .rejection_hint()
             .contains(&format!("mur control secret {NAME}")));
-        assert!(credential.not_injected_message().contains(NAME));
+        assert!(credential.local_refusal_message().contains(NAME));
     }
 
     /// `not_injected` is reported once per period with no value: once before the first
