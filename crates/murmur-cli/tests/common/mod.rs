@@ -15,6 +15,7 @@ pub mod hook_wat;
 pub mod idle_capsule;
 pub mod leaks;
 pub mod loopback_target;
+pub mod oauth_browser;
 /// Ports claimed across every test process, compiled from the runtime's own copy so every crate's
 /// tests share one range and one lock directory.
 #[path = "../../../capsule-runtime/src/pinned_port.rs"]

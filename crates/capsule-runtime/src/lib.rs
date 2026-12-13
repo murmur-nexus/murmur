@@ -108,6 +108,7 @@ pub mod network_namespace;
 pub(crate) mod network_policy;
 pub(crate) mod network_request;
 pub mod oauth_config;
+pub mod oauth_state;
 pub(crate) mod oauth_token;
 pub mod origin;
 pub(crate) mod otel;

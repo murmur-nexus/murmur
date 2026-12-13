@@ -18,9 +18,11 @@ command echoed, an upstream reflected or a model repeated out of records, logs a
 | Every string under `credentials:` in `~/.murmur/config.yaml` | The [`credentials:` section](config.md#credentials), whatever its shape: map values, a lone scalar, list items | The start of every `mur` command, and again at staging |
 | A resolved `gateway.api_key` | `credentials.NAME`, the environment variable `NAME`, or a literal in `murmur.yaml` — see [Where `${NAME}` is read from](config.md#credentials-precedence) | Staging, and `mur doctor` once it has read the manifest |
 | A rotated key | A new value of `credentials.NAME` read during the session — see [Rotating a key](config.md#credentials-rotation) | The request that reads it. The previous value stays known |
-| An OAuth refresh token | `refresh_token` in an [OAuth state file](config.md#oauth-state-file), or a new one a token endpoint returned | Each read of the state file, and the refresh that returned it. A replaced one stays known |
-| An OAuth access token | `access_token` in an OAuth state file, or one a refresh minted — see [How the gateway uses an entry](config.md#oauth-gateway) | Each read of the state file, and the refresh that minted it, before it is sent or written |
-| An OAuth client secret | The `credentials.NAME` or environment variable `NAME` an `oauth:` entry's `client_secret: ${NAME}` names | The refresh that reads it |
+| An OAuth refresh token | `refresh_token` in an [OAuth state file](config.md#oauth-state-file), a new one a token endpoint returned, or the token [`mur auth import`](cli.md#mur-auth-import) reads | Each read of the state file, the refresh or sign in that returned it, and the read of `mur auth import`'s input. A replaced one stays known |
+| An OAuth access token | `access_token` in an OAuth state file, or one a refresh or a sign in minted — see [How the gateway uses an entry](config.md#oauth-gateway) | Each read of the state file, and the refresh or sign in that minted it, before it is sent or written |
+| An OAuth client secret | The `credentials.NAME` or environment variable `NAME` an `oauth:` entry's `client_secret: ${NAME}` names | The refresh or [`mur auth login`](cli.md#mur-auth-login) that reads it |
+| An OAuth authorization code | The `code` a sign-in redirect to `mur auth login` carries | The moment the redirect is read |
+| A PKCE verifier | The `code_verifier` `mur auth login` draws for one sign in | The moment it is drawn, before the authorize URL is printed |
 | An injected secret | A value a controller sets for a [`control.secrets`](control-surface.md#secrets) name | The moment it is set. It stays known after the controller forgets it |
 | A secret-shaped `capabilities.env.allow` value | The host value of an allowed name that looks like a credential and that the credential backstop does not drop, the same names [`W-SEC-024`](diagnostics.md#w-sec-024) warns about | Staging, and `mur doctor` |
 
@@ -82,6 +84,7 @@ its environment, and a gateway still sends the real key upstream.
 | Files a capsule's code writes | The work folder, `home/`, `tmp/`, and a script capsule's own `out/result.txt`. The copy `mur run --output` writes from it is masked |
 | A value shorter than `12` bytes | Below the minimum length |
 | A value the runtime does not know | Only the values in [Known values](#known-values) are masked |
+| The `state` in the URL `mur auth login` prints | The browser must carry it, so it is printed once; it is single use and ends with the login |
 | A transformed value | Base64, hex, reversed, split by anything but line breaks, or split across separate calls, lines or records |
 | An all-digit value a JSON record holds as a number | Numbers are never touched |
 | Image blobs | Stored as received |

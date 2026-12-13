@@ -2,7 +2,6 @@ use std::{
     collections::HashMap,
     fs,
     path::PathBuf,
-    process::Command as SysCommand,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -10,7 +9,10 @@ use clap::Args;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CliError, E_IO_003};
+use crate::{
+    commands::auth::open_browser,
+    error::{CliError, E_IO_003},
+};
 
 const E_TOP_001: &str = "E-TOP-001"; // endpoint unreachable or invalid window
 const E_TOP_002: &str = "E-TOP-002"; // Tempo query failed
@@ -527,14 +529,6 @@ window.TOPOLOGY_DATA = {json_data};
 }
 
 // ── Output helpers ────────────────────────────────────────────────────────────
-
-fn open_browser(target: &str) {
-    if cfg!(target_os = "macos") {
-        SysCommand::new("open").arg(target).spawn().ok();
-    } else {
-        SysCommand::new("xdg-open").arg(target).spawn().ok();
-    }
-}
 
 fn write_html_file(path: &PathBuf, html: &str) -> Result<(), CliError> {
     fs::write(path, html).map_err(|e| {

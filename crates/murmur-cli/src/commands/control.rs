@@ -100,7 +100,7 @@ pub(crate) fn run_control(command: ControlCommand) -> Result<(), CliError> {
         }
         ControlCommand::Secret { name, session } => {
             let surface = Surface::resolve(session.as_deref())?;
-            let mut value = read_secret(&name)?;
+            let mut value = read_secret(&format!("value for {name}"), u64::MAX)?;
             let answer = surface.request(
                 "PUT",
                 &format!("/control/secrets/{name}"),
@@ -332,22 +332,23 @@ impl Surface {
     }
 }
 
-/// The secret's bytes from stdin, with exactly one trailing `\n` or `\r\n` removed.
+/// The secret's bytes from stdin, with exactly one trailing `\n` or `\r\n` removed. At most
+/// `limit` bytes are read, so a caller that refuses more reads `limit + 1`.
 ///
-/// On a terminal, prompts on stderr and turns echo off for the read, restoring it on return and
-/// on `SIGINT`, `SIGTERM` or `SIGHUP`; from a pipe or file, reads to end of input.
-fn read_secret(name: &str) -> Result<Vec<u8>, CliError> {
+/// On a terminal, prompts `<prompt>: ` on stderr and turns echo off for the read, restoring it on
+/// return and on `SIGINT`, `SIGTERM` or `SIGHUP`; from a pipe or file, reads to end of input.
+pub(crate) fn read_secret(prompt: &str, limit: u64) -> Result<Vec<u8>, CliError> {
     let stdin = std::io::stdin();
     let mut value = Vec::new();
     let read = if stdin.is_terminal() {
-        capsule_runtime::report_eprint!("value for {name}: ");
+        capsule_runtime::report_eprint!("{prompt}: ");
         let echo = EchoOff::new();
-        let read = stdin.lock().read_until(b'\n', &mut value);
+        let read = stdin.lock().take(limit).read_until(b'\n', &mut value);
         drop(echo);
         capsule_runtime::report_eprintln!();
         read
     } else {
-        stdin.lock().read_to_end(&mut value)
+        stdin.lock().take(limit).read_to_end(&mut value)
     };
     read.map_err(|e| {
         CliError::new(

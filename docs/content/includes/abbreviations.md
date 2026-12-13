@@ -111,3 +111,9 @@
 *[capabilities.resources]: per-command and cgroup limits · memory · cpu · pids · workdir size
 *[auth.requirement]: required: needs credential | optional: works without · does more with one | none: needs none · no methods | absent: undeclared
 *[auth.methods]: ways to present credential · any one satisfies · each: kind · credential name · endpoint | absent under requirement none
+*[oauth.NAME.token_url]: provider endpoint minting access tokens · required
+*[oauth.NAME.authorize_url]: provider sign-in page · needed by mur auth login
+*[oauth.NAME.client_id]: OAuth client registered with provider · required
+*[oauth.NAME.client_secret]: ${NAME} reference to client secret · never secret itself
+*[oauth.NAME.scopes]: scopes requested at sign in · default: none
+*[oauth.NAME.authorize_params]: extra sign-in page parameters · e.g. access_type: offline

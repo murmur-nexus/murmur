@@ -19,6 +19,8 @@ mod common;
 
 #[path = "../artifact_config.rs"]
 mod artifact_config;
+#[path = "../auth_cmd.rs"]
+mod auth_cmd;
 #[path = "../beta_cmd.rs"]
 mod beta_cmd;
 #[path = "../browser_in_capsule.rs"]

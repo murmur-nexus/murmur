@@ -303,6 +303,13 @@ pub const E_CFG_005: &str = "E-CFG-005"; // a project config says containment: u
 pub const E_CFG_006: &str = "E-CFG-006"; // mur config set given a value its key cannot hold
 pub const E_CFG_007: &str = "E-CFG-007"; // an oauth: entry in ~/.murmur/config.yaml cannot be used: a name that is no credential name, an unknown key, a token_url that is not https (or http to loopback) or holds user info, a query or a fragment, a missing or non-string client_id, a client_secret that is not a ${NAME} reference, or a scope that is not one non-empty word
 
+// Sign in (`mur auth`)
+pub const E_AUTH_001: &str = "E-AUTH-001"; // a mur auth NAME cannot be used for the command: not a credential name, no oauth.NAME entry, login without authorize_url, or a client_secret reference set nowhere
+pub const E_AUTH_002: &str = "E-AUTH-002"; // the sign-in callback failed the check: wrong, missing or repeated state, wrong path or method
+pub const E_AUTH_003: &str = "E-AUTH-003"; // no sign-in callback arrived before mur auth login --timeout
+pub const E_AUTH_004: &str = "E-AUTH-004"; // the provider refused or did not complete the sign in: error on the callback, no code, the token endpoint refused or could not be reached, or returned no access or refresh token
+pub const E_AUTH_005: &str = "E-AUTH-005"; // mur auth import input is not one refresh token
+
 #[derive(Debug, Clone)]
 pub struct CliError {
     pub code: &'static str,

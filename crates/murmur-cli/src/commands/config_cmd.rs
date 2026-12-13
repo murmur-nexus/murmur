@@ -1,12 +1,14 @@
+use capsule_runtime::oauth_config;
 use clap::Subcommand;
+use serde_norway::{Mapping, Value};
 
 use crate::{
     config::{
         is_literal_inference_api_key, is_valid_credential_name, load_mur_config,
-        load_mur_config_if_exists, load_project_mur_config_if_exists, project_mur_config_path,
-        save_mur_config, save_project_mur_config, MurConfig, ScopesConfig,
+        load_mur_config_if_exists, load_project_mur_config_if_exists, mur_config_path,
+        project_mur_config_path, save_mur_config, save_project_mur_config, MurConfig, ScopesConfig,
     },
-    error::{CliError, E_CFG_002, E_CFG_003, E_CFG_006},
+    error::{oauth_refusal_to_cli, CliError, E_CFG_002, E_CFG_003, E_CFG_006},
     source::scope_policy::{parse_allow, ScopePolicy},
     stance::GLOBAL_CONFIG,
 };
@@ -28,6 +30,28 @@ const SUPPORTED_KEYS: &[&str] = &[
 const SECRET_KEYS: &[&str] = &["inference.api_key", "credentials.<NAME>"];
 
 const CREDENTIALS_PREFIX: &str = "credentials.";
+
+const OAUTH_PREFIX: &str = "oauth.";
+
+/// The fields of an `oauth.<NAME>` entry `mur config set -g` writes and `mur config get -g` reads,
+/// besides `authorize_params.<key>`. `scopes` is set from a comma-separated value.
+const OAUTH_FIELDS: &[&str] = &[
+    "token_url",
+    "authorize_url",
+    "client_id",
+    "client_secret",
+    "scopes",
+];
+
+const AUTHORIZE_PARAMS_PREFIX: &str = "authorize_params.";
+
+/// The fields an `oauth.<NAME>` entry cannot be read without.
+const OAUTH_REQUIRED: &[&str] = &["token_url", "client_id"];
+
+/// How the `oauth.<NAME>.<field>` keys are named in the unsupported-key hint.
+const OAUTH_KEYS_LABEL: &str = "oauth.<NAME>.<field> with -g, where <field> is token_url, \
+                                authorize_url, client_id, client_secret, scopes or \
+                                authorize_params.<key>";
 
 /// Set from a comma-separated value: `murmur,acme`, `*` for every scope, or an empty value for
 /// none.
@@ -92,7 +116,10 @@ const HAND_EDIT_KEYS: &[HandEditKey] = &[
         key: "oauth",
         section: None,
         global_only: true,
-        reason: "oauth is a map of OAuth credential entries that only the global config may hold",
+        reason: "oauth and each oauth.<NAME> are maps of OAuth credential entries that only the \
+                 global config may hold; `mur config set -g oauth.<NAME>.<field> <value>` writes \
+                 one field at a time (token_url, authorize_url, client_id, client_secret, scopes, \
+                 authorize_params.<key>)",
     },
 ];
 
@@ -121,9 +148,11 @@ pub enum ConfigCommand {
     Set {
         /// Dotted config key (registry.index_url, registry.scopes.allow, inference.provider,
         /// inference.model, inference.api_key, inference.endpoint, spend.machine_tokens_per_day,
-        /// or credentials.<NAME> with -g). registry.scopes.allow takes a comma-separated list of
-        /// scopes, or '*' for every scope; spend.machine_tokens_per_day takes a positive whole
-        /// number of tokens
+        /// or, with -g, credentials.<NAME> and oauth.<NAME>.<field>, where <field> is token_url,
+        /// authorize_url, client_id, client_secret, scopes or authorize_params.<key>).
+        /// registry.scopes.allow and oauth.<NAME>.scopes take a comma-separated list, and
+        /// registry.scopes.allow '*' for every scope; spend.machine_tokens_per_day takes a positive
+        /// whole number of tokens
         key: String,
 
         /// Value to write
@@ -141,7 +170,7 @@ pub enum ConfigCommand {
     /// nothing on stdout and a note on stderr
     Get {
         /// Dotted config key: any key `mur config set` takes except inference.api_key and
-        /// credentials.<NAME>, which hold secrets
+        /// credentials.<NAME>, which hold secrets. oauth.<NAME>.<field> is read with -g only
         key: String,
 
         /// Read the global config (~/.murmur/config.yaml) instead of the project-level file
@@ -165,13 +194,65 @@ pub fn run_config(command: &ConfigCommand) -> Result<(), CliError> {
     }
 }
 
-/// A settable key: one of [`SUPPORTED_KEYS`]' scalars, or one entry of the `credentials:` map.
+/// A settable key: one of [`SUPPORTED_KEYS`]' scalars, one entry of the `credentials:` map, or one
+/// field of an `oauth:` entry.
 enum ConfigKey<'a> {
     Scalar(&'a str),
     Credential(&'a str),
+    OAuth {
+        key: &'a str,
+        name: &'a str,
+        field: OAuthField<'a>,
+    },
+}
+
+/// A field of an `oauth.<NAME>` entry `mur config set -g` writes.
+#[derive(Clone, Copy)]
+enum OAuthField<'a> {
+    /// One of [`OAUTH_FIELDS`].
+    Field(&'a str),
+    /// `authorize_params.<key>`, as written after the prefix.
+    Param(&'a str),
+}
+
+/// `key` as `oauth.<NAME>.<field>` with a field `mur config set -g` writes; `None` for any other
+/// key, the [`HAND_EDIT_KEYS`] `oauth`, `oauth.<NAME>` and unknown fields included. The name and
+/// a parameter key are not checked here.
+fn oauth_key(key: &str) -> Option<(&str, OAuthField<'_>)> {
+    let (name, field) = key.strip_prefix(OAUTH_PREFIX)?.split_once('.')?;
+    if OAUTH_FIELDS.contains(&field) {
+        return Some((name, OAuthField::Field(field)));
+    }
+    let param = field.strip_prefix(AUTHORIZE_PARAMS_PREFIX)?;
+    Some((name, OAuthField::Param(param)))
+}
+
+/// `E-CFG-002` for an `oauth.<NAME>.<field>` key given without `-g`.
+fn oauth_key_needs_global(key: &str, verb: Verb) -> CliError {
+    let (message, run) = match verb {
+        Verb::Set => (
+            format!("'{key}' can only be set in the global config"),
+            format!("mur config set -g {key} <value>"),
+        ),
+        Verb::Get => (
+            format!("'{key}' can only be read from the global config"),
+            format!("mur config get -g {key}"),
+        ),
+    };
+    CliError::with_hint(
+        E_CFG_002,
+        message,
+        format!("oauth: is read from the global config ({GLOBAL_CONFIG}) only; run `{run}`"),
+    )
 }
 
 fn parse_key(key: &str, global: bool) -> Result<ConfigKey<'_>, CliError> {
+    if let Some((name, field)) = oauth_key(key) {
+        if !global {
+            return Err(oauth_key_needs_global(key, Verb::Set));
+        }
+        return Ok(ConfigKey::OAuth { key, name, field });
+    }
     if let Some(name) = key.strip_prefix(CREDENTIALS_PREFIX) {
         if !is_valid_credential_name(name) {
             return Err(CliError::with_hint(
@@ -200,12 +281,15 @@ fn parse_key(key: &str, global: bool) -> Result<ConfigKey<'_>, CliError> {
     Ok(ConfigKey::Scalar(key))
 }
 
-/// `E-CFG-002` for a key outside `keys`, listing them.
+/// `E-CFG-002` for a key outside `keys`, listing them and the `oauth.<NAME>.<field>` keys.
 fn unsupported_key(key: &str, keys: &[&str]) -> CliError {
     CliError::with_hint(
         E_CFG_002,
         format!("unsupported config key '{key}'"),
-        format!("supported keys: {}", keys.join(", ")),
+        format!(
+            "supported keys: {}, and {OAUTH_KEYS_LABEL}",
+            keys.join(", ")
+        ),
     )
 }
 
@@ -319,6 +403,17 @@ fn run_config_set(key: &str, value: &str, global: bool) -> Result<(), CliError> 
         save_project_mur_config(&config)?;
     }
     capsule_runtime::report_println!("{}", set_message(key, global)?);
+    if let ConfigKey::OAuth { name, .. } = target {
+        let missing = oauth_still_needs(&config, name);
+        if !missing.is_empty() {
+            capsule_runtime::report_eprintln!(
+                "note: oauth.{name} still needs {} before mur reads the config; set {} with \
+                 `mur config set -g oauth.{name}.<field> <value>`",
+                missing.join(" and "),
+                if missing.len() == 1 { "it" } else { "them" }
+            );
+        }
+    }
 
     Ok(())
 }
@@ -335,6 +430,9 @@ fn apply_key(config: &mut MurConfig, key: &ConfigKey<'_>, value: &str) -> Result
                 .credentials
                 .insert((*name).to_string(), value.to_string());
             return Ok(());
+        }
+        ConfigKey::OAuth { key, name, field } => {
+            return set_oauth_field(config, key, name, *field, value)
         }
         ConfigKey::Scalar(key) => *key,
     };
@@ -366,6 +464,180 @@ fn apply_key(config: &mut MurConfig, key: &ConfigKey<'_>, value: &str) -> Result
     Ok(())
 }
 
+/// `E-CFG-006` for a value `key` cannot hold, with the loader's `reason`. Never quotes the value.
+fn oauth_value_error(key: &str, reason: &str) -> CliError {
+    CliError::with_hint(
+        E_CFG_006,
+        format!("{key}: {reason}"),
+        format!(
+            "give a value the oauth: section accepts for this field; the file was not changed \
+             — see {}",
+            murmur_artifact::diagnostic_link("E-CFG-006")
+        ),
+    )
+}
+
+/// The YAML value `field` is written as, checked with the rule the loader applies to it
+/// ([`capsule_runtime::oauth_config`]).
+fn oauth_field_value(key: &str, field: OAuthField<'_>, value: &str) -> Result<Value, CliError> {
+    let refuse = |reason: String| oauth_value_error(key, &reason);
+    let text = || Value::String(value.to_string());
+    Ok(match field {
+        OAuthField::Field("token_url" | "authorize_url") => {
+            oauth_config::url_field(value).map_err(refuse)?;
+            text()
+        }
+        OAuthField::Field("client_id") => {
+            oauth_config::client_id_field(value).map_err(refuse)?;
+            text()
+        }
+        OAuthField::Field("client_secret") => {
+            oauth_config::client_secret_field(value).map_err(refuse)?;
+            text()
+        }
+        OAuthField::Field("scopes") => {
+            let mut scopes = Vec::new();
+            for scope in scope_entries(value) {
+                scopes.push(Value::String(
+                    oauth_config::scope_item(&scope).map_err(refuse)?,
+                ));
+            }
+            Value::Sequence(scopes)
+        }
+        OAuthField::Param(param) => {
+            oauth_config::authorize_param_key(param).map_err(refuse)?;
+            Value::String(oauth_config::authorize_param_value(value).map_err(refuse)?)
+        }
+        OAuthField::Field(other) => unreachable!("OAUTH_FIELDS holds no {other}"),
+    })
+}
+
+/// `E-CFG-007` for a part of the `oauth:` section a field cannot be written into, because the
+/// file holds something other than a map there.
+fn oauth_not_a_map(name: Option<&str>, field: Option<&str>) -> Result<CliError, CliError> {
+    Ok(oauth_refusal_to_cli(
+        &mur_config_path()?,
+        &oauth_config::OAuthRefusal {
+            name: name.map(str::to_string),
+            field: field.map(str::to_string),
+            reason: "is not a map, so mur config set cannot write a field into it".to_string(),
+        },
+    ))
+}
+
+/// `map[key]` as a map, inserting an empty one when absent or null; `None` when it holds
+/// anything else.
+fn child_map<'m>(map: &'m mut Mapping, key: &str) -> Option<&'m mut Mapping> {
+    let key = Value::String(key.to_string());
+    if map.get(&key).is_none_or(Value::is_null) {
+        map.insert(key.clone(), Value::Mapping(Mapping::new()));
+    }
+    match map.get_mut(&key) {
+        Some(Value::Mapping(child)) => Some(child),
+        _ => None,
+    }
+}
+
+/// Writes one field of `oauth.<name>` into the raw `oauth:` section, keeping every other entry
+/// and field as written. The entry may stay incomplete: [`oauth_still_needs`] says what it lacks.
+fn set_oauth_field(
+    config: &mut MurConfig,
+    key: &str,
+    name: &str,
+    field: OAuthField<'_>,
+    value: &str,
+) -> Result<(), CliError> {
+    if !oauth_config::is_valid_oauth_name(name) {
+        return Err(oauth_value_error(
+            key,
+            "the entry name must be a credential name: an upper-case letter, then upper-case \
+             letters, digits and _",
+        ));
+    }
+    let new = oauth_field_value(key, field, value)?;
+    let section = config
+        .oauth
+        .get_or_insert_with(|| Value::Mapping(Mapping::new()));
+    if section.is_null() {
+        *section = Value::Mapping(Mapping::new());
+    }
+    let Value::Mapping(entries) = section else {
+        return Err(oauth_not_a_map(None, None)?);
+    };
+    let Some(entry) = child_map(entries, name) else {
+        return Err(oauth_not_a_map(Some(name), None)?);
+    };
+    match field {
+        OAuthField::Field(field) => {
+            entry.insert(Value::String(field.to_string()), new);
+        }
+        OAuthField::Param(param) => {
+            let Some(params) = child_map(entry, "authorize_params") else {
+                return Err(oauth_not_a_map(Some(name), Some("authorize_params"))?);
+            };
+            params.insert(Value::String(param.to_string()), new);
+        }
+    }
+    Ok(())
+}
+
+/// The [`OAUTH_REQUIRED`] fields `oauth.<name>` does not hold yet.
+fn oauth_still_needs(config: &MurConfig, name: &str) -> Vec<&'static str> {
+    let entry = config.oauth.as_ref().and_then(|section| section.get(name));
+    OAUTH_REQUIRED
+        .iter()
+        .copied()
+        .filter(|field| {
+            entry
+                .and_then(|entry| entry.get(field))
+                .is_none_or(Value::is_null)
+        })
+        .collect()
+}
+
+/// `oauth.<name>.<field>`'s value in the global config, in the form `mur config set -g` takes.
+fn oauth_value(name: &str, field: OAuthField<'_>) -> Result<Option<String>, CliError> {
+    let config = load_mur_config_if_exists()?.unwrap_or_default();
+    let entry = config.oauth.as_ref().and_then(|section| section.get(name));
+    let value = match field {
+        OAuthField::Field(field) => entry.and_then(|entry| entry.get(field)),
+        OAuthField::Param(param) => entry
+            .and_then(|entry| entry.get("authorize_params"))
+            .and_then(|params| params.get(param)),
+    };
+    // A hand-edited entry may hold the secret itself: only a `${NAME}` reference is printed.
+    if let (OAuthField::Field("client_secret"), Some(written)) = (field, value) {
+        let is_reference = written
+            .as_str()
+            .is_some_and(|text| oauth_config::client_secret_field(text).is_ok());
+        if !written.is_null() && !is_reference {
+            return Err(oauth_refusal_to_cli(
+                &mur_config_path()?,
+                &oauth_config::OAuthRefusal {
+                    name: Some(name.to_string()),
+                    field: Some("client_secret".to_string()),
+                    reason: "is not a ${NAME} reference, so mur config get does not print it"
+                        .to_string(),
+                },
+            ));
+        }
+    }
+    Ok(match value {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Sequence(items)) if items.iter().all(Value::is_string) => Some(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        Some(other) => serde_norway::to_string(other)
+            .ok()
+            .map(|text| text.trim_end().to_string()),
+    })
+}
+
 /// The [`SUPPORTED_KEYS`] `mur config get` prints.
 fn readable_keys() -> Vec<&'static str> {
     SUPPORTED_KEYS
@@ -390,6 +662,15 @@ fn config_value(key: &str, global: bool) -> Result<Option<String>, CliError> {
                 config_file_label(global || credential)?
             ),
         ));
+    }
+    if let Some((name, field)) = oauth_key(key) {
+        if !global {
+            return Err(oauth_key_needs_global(key, Verb::Get));
+        }
+        if !oauth_config::is_valid_oauth_name(name) {
+            return Err(unsupported_key(key, &readable_keys()));
+        }
+        return oauth_value(name, field);
     }
     refuse_hand_edit_key(key, global, Verb::Get)?;
     if !readable_keys().contains(&key) {
@@ -842,7 +1123,9 @@ mod tests {
             ("cgroup.user_scope", true),
             ("cgroup", true),
             ("oauth", true),
-            ("oauth.GOOGLE_CALENDAR_TOKEN.client_id", true),
+            ("oauth.GOOGLE_CALENDAR_TOKEN", true),
+            ("oauth.GOOGLE_CALENDAR_TOKEN.redirect_uri", true),
+            ("oauth.GOOGLE_CALENDAR_TOKEN.authorize_params", true),
         ];
 
         for &(key, global_only) in cases {
@@ -883,6 +1166,138 @@ mod tests {
         }
         assert!(!home.path().join(".murmur").exists());
         assert!(!cwd.path().join(".murmur").exists());
+    }
+
+    /// `mur config set -g oauth.<NAME>.<field>` builds an entry one field at a time, keeping every
+    /// other key; each value is checked with the loader's own rule and a refused one changes
+    /// nothing and is not echoed; `mur config get -g` reads each field back in the form `set`
+    /// takes; without `-g` both refuse.
+    #[test]
+    fn oauth_entry_fields_are_set_one_at_a_time_and_checked() {
+        let home = tempfile::tempdir().expect("home");
+        let cwd = tempfile::tempdir().expect("cwd");
+        let _guard = EnvGuard::set_up(home.path(), cwd.path());
+        let name = "GOOGLE_CALENDAR_TOKEN";
+        let key = |field: &str| format!("oauth.{name}.{field}");
+
+        run_config_set("registry.index_url", INDEX_URL, true).unwrap();
+        run_config_set("credentials.OTHER_KEY", "other-key-value", true).unwrap();
+        run_config_set(&key("client_id"), "1234.apps.example.com", true).unwrap();
+        let config = load_mur_config().unwrap();
+        assert_eq!(oauth_still_needs(&config, name), ["token_url"]);
+        assert_eq!(
+            crate::config::oauth_credentials(&config).unwrap_err().code,
+            crate::error::E_CFG_007
+        );
+
+        let fields = [
+            ("client_id", "1234.apps.example.com"),
+            ("token_url", "https://oauth2.example.com/token"),
+            (
+                "authorize_url",
+                "https://accounts.example.com/o/oauth2/v2/auth",
+            ),
+            ("client_secret", "${GOOGLE_CLIENT_SECRET}"),
+            ("scopes", "scope-a,scope-b"),
+            ("authorize_params.access_type", "offline"),
+            ("authorize_params.prompt", "consent"),
+        ];
+        for (field, value) in &fields[1..] {
+            run_config_set(&key(field), value, true).unwrap();
+        }
+        let config = load_mur_config().unwrap();
+        assert!(oauth_still_needs(&config, name).is_empty());
+        let entries = crate::config::oauth_credentials(&config).unwrap();
+        let entry = &entries[name];
+        assert_eq!(entry.token_url.as_str(), "https://oauth2.example.com/token");
+        assert_eq!(entry.client_id, "1234.apps.example.com");
+        assert_eq!(entry.client_secret.as_deref(), Some("GOOGLE_CLIENT_SECRET"));
+        assert_eq!(entry.scopes, ["scope-a", "scope-b"]);
+        assert_eq!(
+            entry.authorize_url.as_ref().map(url::Url::as_str),
+            Some("https://accounts.example.com/o/oauth2/v2/auth")
+        );
+        assert_eq!(entry.authorize_params["access_type"], "offline");
+        assert_eq!(entry.authorize_params["prompt"], "consent");
+        assert_eq!(config.registry.index_url.as_deref(), Some(INDEX_URL));
+        assert_eq!(config.credentials["OTHER_KEY"], "other-key-value");
+        for (field, value) in fields {
+            assert_eq!(
+                config_value(&key(field), true).unwrap().as_deref(),
+                Some(value),
+                "{field}"
+            );
+        }
+
+        let path = home.path().join(".murmur").join("config.yaml");
+        let before = std::fs::read(&path).unwrap();
+        for (field, _) in fields {
+            let set = run_config_set(&key(field), "x", false).unwrap_err();
+            assert_eq!(set.code, E_CFG_002, "{field}");
+            assert!(set.hint.unwrap_or_default().contains(GLOBAL_CONFIG));
+            assert_eq!(
+                config_value(&key(field), false).unwrap_err().code,
+                E_CFG_002
+            );
+        }
+        // (key, value, the part of the value no refusal may show)
+        let refused = [
+            (
+                key("token_url"),
+                "http://idp.example.net/token",
+                "idp.example.net",
+            ),
+            (
+                key("authorize_url"),
+                "https://idp.example.net/a?b=c",
+                "idp.example.net",
+            ),
+            (
+                key("client_secret"),
+                "s3cr3t-literal-value",
+                "s3cr3t-literal-value",
+            ),
+            (key("client_id"), "ctl\u{7}client-value", "client-value"),
+            (key("scopes"), "scope-a,scope b-value", "b-value"),
+            (
+                key("authorize_params.scope"),
+                "scope-param-value",
+                "scope-param-value",
+            ),
+            (
+                key("authorize_params.Bad"),
+                "bad-param-value",
+                "bad-param-value",
+            ),
+            (
+                key("authorize_params.prompt"),
+                "line\nbreak-value",
+                "break-value",
+            ),
+            (
+                "oauth.lower.client_id".to_string(),
+                "lower-client-value",
+                "lower-client-value",
+            ),
+        ];
+        for (key, value, hidden) in &refused {
+            let error = run_config_set(key, value, true).unwrap_err();
+            assert_eq!(error.code, E_CFG_006, "{key}");
+            assert!(error.message.contains(key.as_str()), "{}", error.message);
+            assert!(!error.message.contains(hidden), "{}", error.message);
+            assert!(!error.hint.unwrap_or_default().contains(hidden), "{key}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // A secret written into the entry by hand is not printed.
+        let literal = String::from_utf8(before)
+            .unwrap()
+            .replace("${GOOGLE_CLIENT_SECRET}", "s3cr3t-literal-value");
+        std::fs::write(&path, literal).unwrap();
+        let error = config_value(&key("client_secret"), true).unwrap_err();
+        assert_eq!(error.code, crate::error::E_CFG_007);
+        assert!(!error.message.contains("s3cr3t"), "{}", error.message);
+        assert!(!error.hint.unwrap_or_default().contains("s3cr3t"));
     }
 
     #[test]

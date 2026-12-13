@@ -2,9 +2,14 @@
 //! over OAuth.
 //!
 //! Each key is a credential name, the `NAME` a manifest's `gateway.api_key: ${NAME}` uses, and
-//! each value an entry with `token_url`, `client_id`, an optional `client_secret` and optional
-//! `scopes`. `client_secret` is a `${NAME}` reference only; the secret itself lives under
-//! `credentials:` or in the environment.
+//! each value an entry with `token_url`, `client_id`, an optional `client_secret`, optional
+//! `scopes`, and, for `mur auth login`, an optional `authorize_url` and `authorize_params`.
+//! `client_secret` is a `${NAME}` reference only; the secret itself lives under `credentials:` or
+//! in the environment.
+//!
+//! The rule for each field is public ([`url_field`], [`client_id_field`], [`client_secret_field`],
+//! [`scope_item`], [`authorize_param_key`], [`authorize_param_value`]), so `mur config set` checks a
+//! value with the rule the loader applies to it.
 //!
 //! Pure: no file, network, environment or credential read. A caller hands over the section as a
 //! parsed YAML value and needs no model of the rest of the file:
@@ -25,7 +30,25 @@ use serde_norway::Value;
 use url::Url;
 
 /// The keys an entry may hold.
-const ENTRY_KEYS: [&str; 4] = ["token_url", "client_id", "client_secret", "scopes"];
+const ENTRY_KEYS: [&str; 6] = [
+    "token_url",
+    "client_id",
+    "client_secret",
+    "scopes",
+    "authorize_url",
+    "authorize_params",
+];
+
+/// The authorize request's own parameters, which `authorize_params` may not set.
+pub const RESERVED_AUTHORIZE_PARAMS: [&str; 7] = [
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+];
 
 /// One checked `oauth.<NAME>` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +63,11 @@ pub struct OAuthCredential {
     pub client_secret: Option<String>,
     /// Empty when `scopes` is absent, null or `[]`.
     pub scopes: Vec<String>,
+    /// Where `mur auth login` sends the browser; the same rules as `token_url`. `None` when absent.
+    pub authorize_url: Option<Url>,
+    /// Extra query parameters of the authorize request, such as Google's `access_type: offline`.
+    /// Empty when absent.
+    pub authorize_params: BTreeMap<String, String>,
 }
 
 /// Why the `oauth:` section, or one entry of it, cannot be used. Displays as
@@ -171,7 +199,7 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
     let field = |key: &str| fields.get(key).filter(|value| !value.is_null());
 
     let token_url =
-        token_url(field("token_url")).map_err(|reason| refuse(Some("token_url"), reason))?;
+        url_value(field("token_url")).map_err(|reason| refuse(Some("token_url"), reason))?;
     let client_id =
         client_id(field("client_id")).map_err(|reason| refuse(Some("client_id"), reason))?;
     let client_secret = match field("client_secret") {
@@ -179,15 +207,9 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
         Some(value) => Some(
             value
                 .as_str()
-                .and_then(parse_env_reference)
-                .ok_or_else(|| {
-                    refuse(
-                        Some("client_secret"),
-                        "must be a ${NAME} reference to a credential, never the secret itself"
-                            .to_string(),
-                    )
-                })?
-                .to_string(),
+                .ok_or_else(|| CLIENT_SECRET_RULE.to_string())
+                .and_then(client_secret_field)
+                .map_err(|reason| refuse(Some("client_secret"), reason))?,
         ),
     };
     let scopes = match field("scopes") {
@@ -211,16 +233,121 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
             ))
         }
     };
+    let authorize_url = match field("authorize_url") {
+        None => None,
+        Some(value) => {
+            Some(url_value(Some(value)).map_err(|reason| refuse(Some("authorize_url"), reason))?)
+        }
+    };
+    let authorize_params = match field("authorize_params") {
+        None => BTreeMap::new(),
+        Some(Value::Mapping(params)) => {
+            let mut checked = BTreeMap::new();
+            for (key, value) in params {
+                let Value::String(key) = key else {
+                    return Err(refuse(
+                        Some("authorize_params"),
+                        format!(
+                            "a parameter name must be a string, not {}",
+                            describe_yaml_shape(key)
+                        ),
+                    ));
+                };
+                let at = |reason| refuse(Some(&format!("authorize_params.{key}")), reason);
+                authorize_param_key(key).map_err(at)?;
+                let value = match value {
+                    Value::String(value) => authorize_param_value(value).map_err(at)?,
+                    Value::Number(_) | Value::Bool(_) => {
+                        return Err(at(format!(
+                            "must be a string, not {}: quote it so YAML keeps it as written",
+                            describe_yaml_shape(value)
+                        )))
+                    }
+                    other => {
+                        return Err(at(format!(
+                            "must be a string, not {}",
+                            describe_yaml_shape(other)
+                        )))
+                    }
+                };
+                checked.insert(key.clone(), value);
+            }
+            checked
+        }
+        Some(other) => {
+            return Err(refuse(
+                Some("authorize_params"),
+                format!(
+                    "must be a map of parameter names to strings, not {}",
+                    describe_yaml_shape(other)
+                ),
+            ))
+        }
+    };
     Ok(OAuthCredential {
         name: name.to_string(),
         token_url,
         client_id,
         client_secret,
         scopes,
+        authorize_url,
+        authorize_params,
     })
 }
 
-fn token_url(value: Option<&Value>) -> Result<Url, String> {
+const CLIENT_SECRET_RULE: &str =
+    "must be a ${NAME} reference to a credential, never the secret itself";
+
+/// The rule for `token_url` and `authorize_url`: `https`, or `http` to `localhost`,
+/// `127.0.0.0/8` or `::1`; a host; no user name, password, query, fragment, whitespace or control
+/// character. The reason never holds the value.
+pub fn url_field(raw: &str) -> Result<Url, String> {
+    url_value(Some(&Value::String(raw.to_string())))
+}
+
+/// The rule for `client_id`: a non-blank string with no control character.
+pub fn client_id_field(raw: &str) -> Result<String, String> {
+    client_id(Some(&Value::String(raw.to_string())))
+}
+
+/// The rule for `client_secret`: a `${NAME}` reference. Returns the referenced `NAME`.
+pub fn client_secret_field(raw: &str) -> Result<String, String> {
+    parse_env_reference(raw)
+        .map(str::to_string)
+        .ok_or_else(|| CLIENT_SECRET_RULE.to_string())
+}
+
+/// The rule for one item of `scopes`: a non-empty string with no whitespace or control character.
+pub fn scope_item(raw: &str) -> Result<String, String> {
+    scope(&Value::String(raw.to_string()))
+}
+
+/// The rule for a key of `authorize_params`: one or more lowercase letters and underscores, and
+/// none of [`RESERVED_AUTHORIZE_PARAMS`].
+pub fn authorize_param_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || !key.chars().all(|ch| ch == '_' || ch.is_ascii_lowercase()) {
+        return Err(
+            "a parameter name must be one or more lowercase letters and underscores".to_string(),
+        );
+    }
+    if RESERVED_AUTHORIZE_PARAMS.contains(&key) {
+        return Err(format!(
+            "is a parameter mur auth login sets itself; authorize_params may not set {}",
+            RESERVED_AUTHORIZE_PARAMS.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// The rule for a value of `authorize_params`: a string with no control character.
+pub fn authorize_param_value(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("holds a control character".to_string());
+    }
+    Ok(raw.to_string())
+}
+
+fn url_value(value: Option<&Value>) -> Result<Url, String> {
     let raw = match value {
         None => return Err("is required".to_string()),
         Some(Value::String(raw)) => raw,

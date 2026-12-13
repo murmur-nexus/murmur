@@ -21,6 +21,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur run` | Run a capsule with lockfile-aware artifact resolution |
 | `mur ps` | List the capsules running on this machine |
 | `mur token` | Print a door token of a running capsule |
+| `mur auth` | Sign in to an OAuth credential, show whether it is signed in, and sign out |
 | `mur watch` | Stream live events from a running capsule's output to stdout |
 | `mur cancel` | Stop one running task on a capsule, leaving the session running |
 | `mur stop` | End one running capsule, or every member of a formation, and report what was left behind |
@@ -94,6 +95,7 @@ loses its key.
 
 | Key | Number | Output |
 |---|---:|---|
+| `auth import` | 1 | [`mur auth import`](#mur-auth-import): reads one refresh token on standard input; exit 0 when it is stored, 1 with `E-AUTH-001` or `E-AUTH-005` when it is refused |
 | `control show --json` | 1 | [`mur control`](#mur-control) |
 | `conversation ls --json` | 1 | [`mur conversation ls`](#mur-conversation-ls) |
 | `conversation show --json` | 1 | [`mur conversation show`](#mur-conversation-show) |
@@ -3237,6 +3239,161 @@ MURMUR_DOOR_TOKEN=$(mur token) mur watch --url localhost:41873
 
 ---
 
+## `mur auth` { #mur-auth }
+
+Sign in to an OAuth credential declared under [`oauth.NAME`](config.md#oauth) in
+`~/.murmur/config.yaml`, show whether it is signed in, and sign out. A sign in is the
+[state file](config.md#oauth-state-file) `~/.murmur/oauth/NAME.json`, from which a gateway keyed
+`${NAME}` mints access tokens with no further step.
+
+```bash
+mur auth import <NAME>
+mur auth login <NAME> [--no-browser] [--port <n>] [--timeout <seconds>]
+mur auth status [<NAME>]
+mur auth logout <NAME>
+```
+
+Every subcommand refuses a `NAME` that is not a credential name (`[A-Z][A-Z0-9_]*`) with
+[`E-AUTH-001`](diagnostics.md#e-auth-001), and refuses a malformed `oauth:` section with
+[`E-CFG-007`](diagnostics.md#e-cfg-007), as `mur run` does. `import` and `login` replace the whole
+state file, and `logout` deletes it, while holding `~/.murmur/oauth/NAME.lock`, waiting up to 45
+seconds for a refresh a running `mur` has in progress. A refused `import` or `login` leaves the
+state file as it was.
+
+No token, authorization code, PKCE verifier or `state` value is printed, put in an error or written
+to any file but the state file. The one exception is the authorize URL `mur auth login` prints:
+the browser must carry its `state`, which is single use and ends with the login. `mur auth` writes
+no trace. The values it reads or receives are added to the [masked values](credential-masking.md#known-values).
+
+### `mur auth import` { #mur-auth-import }
+
+Stores one refresh token read from standard input. The state file then holds `refresh_token`
+only, so the runtime mints an access token on first use. `oauth.NAME` must exist, since the
+runtime refreshes with its `token_url` and `client_id`.
+
+```bash
+printf '%s\n' "$REFRESH_TOKEN" | mur auth import GOOGLE_CALENDAR_TOKEN
+# Stored a refresh token for GOOGLE_CALENDAR_TOKEN in ~/.murmur/oauth/GOOGLE_CALENDAR_TOKEN.json; mur mints an access token from it on first use
+```
+
+| Input | Result |
+|---|---|
+| A pipe or file | Read to its end |
+| A terminal | A prompt on standard error, and the token read with echo off |
+| One trailing `\n` or `\r\n` | Removed |
+| Empty, not UTF-8, longer than 16 KiB, or holding whitespace or a control character | Refused with [`E-AUTH-005`](diagnostics.md#e-auth-005), quoting nothing of the input |
+
+Exit status `0` when the token is stored; `1` otherwise. `auth import` is a
+[machine command](#machine-interface): a program pipes the token in and reads the exit status.
+
+### `mur auth login` { #mur-auth-login }
+
+Signs in through a browser with the authorization code grant and PKCE (`S256`), receiving the
+redirect on a loopback port of `127.0.0.1`.
+
+| Argument | Default | Description |
+|---|---|---|
+| `NAME` | — | An `oauth.NAME` entry with an `authorize_url` |
+| `--no-browser` | off | Print the URL without opening a browser |
+| `--port` | `0`, any free port | The port on `127.0.0.1` the redirect comes back to. The redirect URI is `http://127.0.0.1:<port>/callback` |
+| `--timeout` | `300` | Seconds to wait for the redirect. Must be at least `1` |
+
+1. The entry, its `authorize_url`, and the secret its `client_secret: ${REF}` names
+   (`credentials.REF` in `~/.murmur/config.yaml`, then the environment variable `REF`) are looked
+   up. A missing one is `E-AUTH-001`, and the hint gives the `mur config set -g` line that adds it.
+2. `mur` listens on `127.0.0.1:<port>` and prints the authorize URL on standard error:
+   `authorize_url` with `response_type=code`, `client_id`, `redirect_uri`, `scope` (the configured
+   scopes joined by spaces; absent when there are none), `state`, `code_challenge`,
+   `code_challenge_method=S256`, then every [`authorize_params`](config.md#oauth) pair.
+3. Without `--no-browser`, on macOS, or on Linux with `DISPLAY` or `WAYLAND_DISPLAY` set, `open` or
+   `xdg-open` is started with the URL. The URL is printed either way, so it can be opened on
+   another machine that reaches the port, for example through `ssh -L <port>:127.0.0.1:<port>`.
+4. The first connection to send a whole request decides the login, and the listener closes at
+   once. A connection that sends no whole request head within 10 seconds, or a head over 8 KiB, is
+   dropped and does not count.
+5. The request must be `GET /callback` carrying exactly one `state`, the one sent. Then an `error`
+   parameter, or no `code` or more than one, ends the login.
+6. The code is exchanged at `token_url` by a form `POST` of `grant_type=authorization_code`,
+   `code`, `redirect_uri`, `client_id`, `code_verifier` and, when the entry names one,
+   `client_secret`. Deadlines are 10 seconds to connect and 30 seconds for the whole request; no
+   redirect is followed and at most 64 KiB of the answer is read. An `http` `token_url` is reached
+   directly, whatever `HTTP_PROXY` and `HTTPS_PROXY` say. A `2xx` answer must carry
+   `access_token` and `refresh_token`.
+7. The state file is written, then the browser gets its answer.
+
+| Browser answer | When |
+|---|---|
+| `200`, a page saying the sign in for `NAME` finished | The state file was written |
+| `400`, a page saying the sign in for `NAME` failed, and why | Any refusal after the request was read |
+
+Both carry `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`,
+`Referrer-Policy: no-referrer` and `Connection: close`, and no `Access-Control-*` header.
+
+Standard output is one line:
+
+```text
+Signed in to GOOGLE_CALENDAR_TOKEN. Scopes granted: https://www.googleapis.com/auth/calendar.readonly
+```
+
+The scopes are the answer's `scope`. A provider that sends none granted the scopes requested, and
+the line lists those followed by `(as requested)`.
+
+The state file holds:
+
+| Key | Value |
+|---|---|
+| `refresh_token`, `access_token` | The tokens the provider sent |
+| `expires_at` | Now plus the answer's `expires_in`. Absent when the answer has none |
+| `refreshed_at` | Now |
+| `scopes` | The scopes granted, as printed |
+
+| Code | Cause |
+|---|---|
+| [`E-AUTH-001`](diagnostics.md#e-auth-001) | No `oauth.NAME`, no `authorize_url`, or a `client_secret` reference set nowhere |
+| [`E-AUTH-002`](diagnostics.md#e-auth-002) | The request was not `GET /callback`, or its `state` was missing, repeated or not the one sent |
+| [`E-AUTH-003`](diagnostics.md#e-auth-003) | No request arrived within `--timeout` |
+| [`E-AUTH-004`](diagnostics.md#e-auth-004) | The provider refused or did not complete the sign in |
+| `E-IO-003` | The port could not be listened on, or the state file could not be written |
+
+### `mur auth status` { #mur-auth-status }
+
+Prints one block per credential: every `oauth:` entry in the order the file lists them, or the one
+`NAME` names. Exit status `0` whenever it could report; a `NAME` with no entry is `E-AUTH-001`.
+
+```text
+GOOGLE_CALENDAR_TOKEN  signed in
+  scopes        https://www.googleapis.com/auth/calendar.readonly
+  access token  fresh, expires 2026-12-12 10:04 UTC (in 58 min)
+  refreshed     2026-12-12 09:04 UTC
+```
+
+| State file | First line | `access token` line |
+|---|---|---|
+| None | `not signed in`, then the commands that sign in | — |
+| One the runtime does not use: not owner-only, a symlink, not a JSON object, or without `refresh_token` | `not usable:` and the reason | — |
+| Marked `needs_sign_in` | `needs sign in: the provider refused the refresh token` | — |
+| No `access_token` | `signed in` | `none yet; minted on first use` |
+| An `access_token` expiring more than 60 seconds from now | `signed in` | `fresh, expires …` |
+| An `access_token` expiring within 60 seconds, or expired | `signed in` | `expired or expiring; refreshed on next use` |
+| An `access_token` with no `expires_at` | `signed in` | `expiry unknown; used until the provider refuses it` |
+
+`scopes` shows the state file's `scopes`, else the configured scopes followed by `(configured)`.
+`refreshed` is shown when the file holds `refreshed_at`. With no `oauth:` entry, one line says so.
+
+### `mur auth logout` { #mur-auth-logout }
+
+Deletes `~/.murmur/oauth/NAME.json`, also for a `NAME` no longer under `oauth:`. The config and the
+lock file are left as they are, and the grant is not revoked at the provider: revoke it in your
+account there to end it.
+
+| State file | Standard output | Exit status |
+|---|---|---|
+| Present | `Signed out of NAME: removed ~/.murmur/oauth/NAME.json`, and that the provider's grant is not revoked | `0` |
+| Absent | `NAME was not signed in: no ~/.murmur/oauth/NAME.json` | `0` |
+| Cannot be examined, locked or removed | `E-IO-003` on standard error | `1` |
+
+---
+
 ## `mur watch`
 
 Stream live SSE events from a running capsule's output to stdout. The command opens a
@@ -6294,6 +6451,7 @@ These dotted keys are settable:
 | `inference.endpoint` | `inference.endpoint` |
 | `spend.machine_tokens_per_day` | [`spend.machine_tokens_per_day`](config.md#spend), from a positive whole number of tokens such as `20000000`. Any other value, `0` included, is refused with [`E-CFG-006`](diagnostics.md#e-cfg-006) and nothing is written. A project file's value only lowers the global one |
 | `credentials.<NAME>` | One entry of [`credentials:`](config.md#credentials). `-g` only; `NAME` matches `[A-Z_][A-Z0-9_]*`. Running capsules use a replaced entry on their next inference request |
+| `oauth.<NAME>.<field>` | One field of an [`oauth:`](config.md#oauth) entry: `token_url`, `authorize_url`, `client_id`, `client_secret`, `scopes` (comma-separated) or `authorize_params.<key>`. `-g` only; `NAME` matches `[A-Z][A-Z0-9_]*`. A value the field cannot hold, or a `NAME` outside the grammar, is refused with [`E-CFG-006`](diagnostics.md#e-cfg-006), naming the key and not the value, and nothing is written. When the entry still lacks `token_url` or `client_id`, a note on stderr names them |
 
 The config file holds these keys too. `mur config set` and `mur config get` refuse each one, and
 any path inside it such as `host_paths[0].path`, with `E-CFG-002` and a hint naming the file to
@@ -6306,6 +6464,7 @@ edit; nothing is written:
 | [`containment`](containment.md#field-containment) | A containment class, checked when the config is loaded | The file the command targets |
 | [`host_paths`](config.md#host-paths) | A list of host folders that only the global config may hold | `~/.murmur/config.yaml`, with or without `-g` |
 | [`cgroup.user_scope`](config.md#cgroup) | A systemd unit name that only the global config may set | `~/.murmur/config.yaml`, with or without `-g` |
+| [`oauth`](config.md#oauth), `oauth.<NAME>`, and any key under an entry other than the fields above | Maps of OAuth credential entries that only the global config may hold | `~/.murmur/config.yaml`, with or without `-g` |
 
 ```bash
 mur config set -g host_paths ~/src
@@ -6329,11 +6488,11 @@ nothing:
 ```bash
 mur config set nonsense.field value
 # error[E-CFG-002]: unsupported config key 'nonsense.field'
-#   hint: supported keys: registry.index_url, registry.scopes.allow, inference.provider, inference.model, inference.api_key, inference.endpoint, spend.machine_tokens_per_day, credentials.<NAME>
+#   hint: supported keys: registry.index_url, registry.scopes.allow, inference.provider, inference.model, inference.api_key, inference.endpoint, spend.machine_tokens_per_day, credentials.<NAME>, and oauth.<NAME>.<field> with -g, where <field> is token_url, authorize_url, client_id, client_secret, scopes or authorize_params.<key>
 ```
 
-`credentials.<NAME>` without `-g`, or with a `NAME` outside the grammar, is refused with the same
-code:
+`credentials.<NAME>` without `-g`, or with a `NAME` outside the grammar, and
+`oauth.<NAME>.<field>` without `-g`, are refused with the same code:
 
 ```bash
 mur config set credentials.ANTHROPIC_API_KEY sk-ant-...
@@ -6371,6 +6530,7 @@ mur config get -g spend.machine_tokens_per_day
 | `registry.index_url`, `inference.provider`, `inference.model`, `inference.endpoint` | The value. An empty `inference` value is unset |
 | `registry.scopes.allow` | The entries joined with `,`, the form `mur config set` takes back: `murmur,acme`, `*`, or an empty line for `[]` |
 | `spend.machine_tokens_per_day` | The number |
+| `oauth.<NAME>.<field>`, with `-g` | The value as written. `scopes` is joined with `,`; `client_secret` prints the `${NAME}` reference |
 
 An unset key, or a missing file, prints nothing on stdout, one line on stderr, and exits `0`:
 
@@ -6379,11 +6539,13 @@ mur config get -g spend.machine_tokens_per_day
 # spend.machine_tokens_per_day is not set in ~/.murmur/config.yaml
 ```
 
-Every refusal is `E-CFG-002` and exits `1`:
+Every refusal exits `1`, with `E-CFG-002` unless the table names another code:
 
 | Key | Refusal |
 |---|---|
 | `inference.api_key`, `credentials.<NAME>` | `mur config get does not print <key>`: the value is a secret, and the hint names the file to open |
+| `oauth.<NAME>.<field>` without `-g` | `'<key>' can only be read from the global config`, with a hint giving the `-g` command |
+| `oauth.<NAME>.client_secret` holding anything but a `${NAME}` reference | [`E-CFG-007`](diagnostics.md#e-cfg-007): the value may be the secret itself, and is not printed |
 | A key the config file holds that is edited by hand (the table above) | `mur config get does not read <key>`, with a hint naming the file |
 | Any other key | `unsupported config key '<key>'`, with a hint listing the keys `get` reads |
 
