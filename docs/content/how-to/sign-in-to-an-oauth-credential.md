@@ -92,8 +92,12 @@ mur auth login GOOGLE_CALENDAR_TOKEN --artifact ana/tool-calendar --client-id '<
 ```
 
 It writes `token_url`, `authorize_url`, `scopes`, `authorize_params` and `client_id`, and lists
-each on standard error. An entry you already have is used as it is. Add the client secret, when
-the provider wants one, with the two lines above.
+each on standard error. An entry you already have is used as it is.
+
+The declaration holds no client secret. With a provider that requires one, as Google's desktop
+clients do, the first run writes the entry and its sign in ends in
+[`E-AUTH-004`](../reference/diagnostics.md#e-auth-004). Add the secret with the two lines above,
+then run `mur auth login GOOGLE_CALENDAR_TOKEN`.
 
 ## Step 3 — sign in
 

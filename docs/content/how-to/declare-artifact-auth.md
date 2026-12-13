@@ -161,6 +161,8 @@ auth:
         prompt: consent
 ```
 
+The manifest needs an `upstream_auth:` block, as in Step 4.
+
 | Field | Holds |
 |---|---|
 | `authorize_url` | The provider's sign-in page. Required with `supplied_by: gateway` |
@@ -235,10 +237,10 @@ ana/tool-calendar@0.1.0 needs a credential (required)
 The operator registers an app with the provider and runs the command with the client id it gives.
 `mur auth login` writes `oauth.GOOGLE_CALENDAR_TOKEN` into their `~/.murmur/config.yaml` from your
 block, unless they already have one, and signs in; the runtime reads the credential from their
-config alone. A provider that also wants the client secret, as Google's desktop clients do, gets
-it from the operator with
-`mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.client_secret '${GOOGLE_CLIENT_SECRET}'`. See
-[How to sign in to an OAuth credential](sign-in-to-an-oauth-credential.md).
+config alone. Your block holds no client secret: an operator whose provider requires one adds it
+to the entry and signs in again, as
+[How to sign in to an OAuth credential](sign-in-to-an-oauth-credential.md#step-2-describe-the-credential-in-the-config)
+shows.
 [`mur install`](../reference/cli.md#mur-install) lists what is printed for each case.
 
 For the API key, the operator's entry for `murmur/tool-tavily`:
@@ -313,10 +315,9 @@ sent. When the token expires, the controller runs the same command with a new on
 ## Step 8 — know what MAP's facts.json holds
 
 MAP, the Murmur Artifact Proxy, publishes one index of the public artifact sources at
-`https://map.murmur.nexus/facts.json`. The format of an artifact's entry has an `auth` field for the
-block you declare, copied as written. MAP's crawler does not read the block, so no published entry
-holds one, and a reader of MAP learns nothing about your credential. The field's value for each
-block:
+`https://map.murmur.nexus/facts.json`. An artifact's entry has an `auth` field holding the block
+you declare, copied as written; MAP leaves out a block that fails its check. The field's value for
+each block:
 
 | Your `murmur.yaml` | `auth` in `facts.json` |
 |---|---|

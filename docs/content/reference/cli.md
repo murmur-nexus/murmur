@@ -3313,9 +3313,10 @@ With `--artifact`, before step 1:
    the declaration: `token_url`, `authorize_url`, `authorize_params` and `scopes` when declared,
    and `client_id` from the flag. No `client_secret`; add one with
    `mur config set -g oauth.NAME.client_secret '${REF}'` when the provider needs it. The entry is
-   checked by the [`oauth:`](config.md#oauth) rules before it is written, every other key of the
-   file is kept, and standard error lists each key written with its value. A declared value the
-   rules refuse, such as a scope holding a space, is `E-AUTH-006`.
+   checked by the [`oauth:`](config.md#oauth) rules before it is written, and standard error lists
+   each key written with its value. A declared value the rules refuse, such as a scope holding a
+   space, is `E-AUTH-006`. The file is rewritten as `mur config set -g` rewrites it: every setting
+   `mur` reads is kept, and comments are not.
 
 The entry stays when the sign in that follows fails. Without `--artifact`, login reads the entry
 as it is.

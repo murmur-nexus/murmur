@@ -14,6 +14,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use common::github_release::write_zip;
 use common::leaks::files_containing;
 use common::oauth_browser::Login;
 use common::recording_upstream::{RecordingUpstream, Reply};
@@ -774,16 +775,22 @@ fn gateway_block(credential: &str, base: &str, scope: &str) -> String {
 impl Home {
     /// `mur build` of a tool named `name` declaring `block`, then `mur install -g --no-precompile`
     /// of it into this home.
-    fn install_tool(&self, name: &str, block: &str) {
-        let source = self.path().join("src").join(name);
+    fn install_tool(&self, name: &str, version: &str, block: &str) {
+        let source = self.path().join("src").join(format!("{name}-{version}"));
         fs::create_dir_all(&source).unwrap();
         fs::write(
             source.join("murmur.yaml"),
-            format!("name: {name}\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - tool.wasm\n{block}"),
+            format!(
+                "name: {name}\nversion: {version}\nruntime: tool\nrequires_files:\n  - \
+                 tool.wasm\n{block}"
+            ),
         )
         .unwrap();
         fs::write(source.join("tool.wasm"), b"\0asm").unwrap();
-        let zip = self.path().join("src").join(format!("{name}.mur.zip"));
+        let zip = self
+            .path()
+            .join("src")
+            .join(format!("{name}-{version}.mur.zip"));
         let built = self.run(&[
             "build",
             source.to_str().unwrap(),
@@ -791,6 +798,10 @@ impl Home {
             zip.to_str().unwrap(),
         ]);
         assert!(built.status.success(), "{}", text(&built.stderr));
+        self.install_zip(&zip);
+    }
+
+    fn install_zip(&self, zip: &std::path::Path) {
         let installed = self.run(&["install", "-g", "--no-precompile", zip.to_str().unwrap()]);
         assert!(installed.status.success(), "{}", text(&installed.stderr));
     }
@@ -833,33 +844,44 @@ impl Home {
 type ArtifactRefusalRow<'a> = (&'a str, Vec<&'a str>, i32, Option<&'a str>, &'a [&'a str]);
 
 /// Every refusal of `--artifact` and `--client-id`: each exits with its code, leaves the config
-/// byte for byte, writes no state file and never prints the client id given on the flag.
+/// byte for byte, writes no state file, never prints the client id given on the flag and lets no
+/// control character out of an artifact's manifest.
 #[test]
 fn login_with_artifact_refuses_without_writing() {
     const ON_FLAG: &str = "id-on-flag-146d";
     let home = Home::new(OPERATOR_CONFIG);
-    home.install_tool(
-        "gateway-oauth",
-        &gateway_block(GATEWAY_NAME, "https://127.0.0.1:9", CALENDAR_SCOPE),
+    let gateway = gateway_block(GATEWAY_NAME, "https://127.0.0.1:9", CALENDAR_SCOPE);
+    let controller = format!(
+        "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+         credential: {GATEWAY_NAME}\n      supplied_by: controller\n\
+         upstream_auth:\n  header: Authorization\n  value: \"Bearer {{key}}\"\n"
     );
-    home.install_tool(
-        "controller-oauth",
-        &format!(
-            "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
-             credential: {GATEWAY_NAME}\n      supplied_by: controller\n\
-             upstream_auth:\n  header: Authorization\n  value: \"Bearer {{key}}\"\n"
-        ),
-    );
+    home.install_tool("gateway-oauth", "0.1.0", &gateway);
+    home.install_tool("controller-oauth", "0.1.0", &controller);
     home.install_tool(
         "spaced-scope",
+        "0.1.0",
         &gateway_block(GATEWAY_NAME, "https://127.0.0.1:9", "read write"),
     );
+    // The highest version by semver declares no sign in; the highest by text does.
+    home.install_tool("two-versions", "0.9.0", &gateway);
+    home.install_tool("two-versions", "0.10.0", &controller);
+    // A method key that sets the terminal title and forges a diagnostic line.
+    let hostile = home.path().join("hostile-key.mur.zip");
+    write_zip(
+        &hostile,
+        "name: hostile-key\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - tool.wasm\n\
+         auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+         credential: GOOGLE_CALENDAR_TOKEN\n      \"\\e]0;title\\a\\nerror[E-FORGED]\": 1\n",
+        &[("tool.wasm", b"\0asm")],
+    );
+    home.install_zip(&hostile);
     let existing = format!(
         "{OPERATOR_CONFIG}oauth:\n  {GATEWAY_NAME}:\n    token_url: https://127.0.0.1:9/token\n    \
          authorize_url: https://127.0.0.1:9/authorize\n    client_id: id-in-config-146d\n"
     );
 
-    let rows: [ArtifactRefusalRow; 8] = [
+    let rows: [ArtifactRefusalRow; 10] = [
         (
             OPERATOR_CONFIG,
             vec![GATEWAY_NAME, "--artifact", "local/gateway-oauth"],
@@ -947,6 +969,32 @@ fn login_with_artifact_refuses_without_writing() {
         ),
         (
             OPERATOR_CONFIG,
+            vec![
+                GATEWAY_NAME,
+                "--artifact",
+                "local/two-versions",
+                "--client-id",
+                ON_FLAG,
+            ],
+            1,
+            Some("E-AUTH-006"),
+            &["local/two-versions@0.10.0"],
+        ),
+        (
+            OPERATOR_CONFIG,
+            vec![
+                GATEWAY_NAME,
+                "--artifact",
+                "local/hostile-key",
+                "--client-id",
+                ON_FLAG,
+            ],
+            1,
+            Some("E-AUTH-006"),
+            &["auth.methods[0]."],
+        ),
+        (
+            OPERATOR_CONFIG,
             vec![GATEWAY_NAME, "--client-id", ON_FLAG],
             2,
             None,
@@ -975,6 +1023,13 @@ fn login_with_artifact_refuses_without_writing() {
                 "{args:?}: {text:?} not in {printed}"
             );
         }
+        assert!(
+            !printed.contains(['\u{1b}', '\u{7}'])
+                && !printed
+                    .lines()
+                    .any(|line| line.starts_with("error[E-FORGED]")),
+            "{args:?}: {printed:?}"
+        );
         assert!(
             !printed.contains(ON_FLAG),
             "{args:?} echoes --client-id: {printed}"
@@ -1018,6 +1073,7 @@ fn login_with_artifact_writes_the_declared_entry_and_signs_in() {
     let home = Home::new(OPERATOR_CONFIG);
     home.install_tool(
         "gateway-oauth",
+        "0.1.0",
         &gateway_block(GATEWAY_NAME, &declared, CALENDAR_SCOPE),
     );
 

@@ -3379,6 +3379,7 @@ error[E-AUTH-006]: local/calendar@0.1.0 cannot supply oauth.NOPE_TOKEN: its auth
 | Message names | Fix |
 |---|---|
 | `it is not installed`, `version <v> is not installed` | Install the artifact, or run from the project whose store holds it |
+| `it could not be read from the store`, `the artifact stores could not be read` | Fix what the message names, such as the file's permissions, or install the artifact again |
 | `its packed murmur.yaml cannot be read`, `its murmur.yaml has no auth: block`, `its auth: block is malformed` | Ask the publisher for a version that declares the sign in |
 | `its auth: block has no oauth2 method with credential: NAME and supplied_by: gateway` | Check `NAME` against the block `mur install` printed; a method with `supplied_by: controller` or none has no sign in to adopt |
 | `it declares auth.methods[<i>].<field>, which an oauth: entry does not accept` | The declared value breaks an [`oauth:`](config.md#oauth) rule, such as a scope holding a space. Write the entry yourself with `mur config set -g oauth.NAME.<field> <value>` and run `mur auth login NAME` |

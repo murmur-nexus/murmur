@@ -34,8 +34,8 @@ use capsule_runtime::{
 };
 use clap::Subcommand;
 use murmur_artifact::{
-    load_manifest_yaml_from_artifact_bytes, parse_auth, AuthMethod, LocalRegistry, OAuthSignIn,
-    Registry as _,
+    compare_versions, load_manifest_yaml_from_artifact_bytes, parse_auth, AuthMethod,
+    LocalRegistry, OAuthSignIn, Registry as _, RegistryError,
 };
 use ring::rand::SecureRandom as _;
 use serde_json::Value;
@@ -52,7 +52,7 @@ use crate::{
     stores::FallbackRegistry,
 };
 
-use super::search::terminal_text;
+use super::{config_cmd::oauth_section, search::terminal_text};
 
 /// The longest refresh token `import` takes, after one trailing line end is removed.
 const MAX_IMPORT: u64 = 16 * 1024;
@@ -276,13 +276,15 @@ struct Declaration {
     scopes: Vec<String>,
 }
 
-/// `E-AUTH-006`: `artifact` cannot supply a declaration for `name`, because of `lacks`.
+/// `E-AUTH-006`: `artifact` cannot supply a declaration for `name`, because of `lacks`. `lacks` may
+/// quote text out of the artifact's manifest, so it goes through [`terminal_text`] whole.
 fn no_declaration(name: &str, artifact: &str, lacks: &str) -> CliError {
     CliError::with_hint(
         E_AUTH_006,
         format!(
-            "{} cannot supply oauth.{name}: {lacks}; nothing was written",
-            terminal_text(artifact)
+            "{} cannot supply oauth.{name}: {}; nothing was written",
+            terminal_text(artifact),
+            terminal_text(lacks)
         ),
         format!(
             "--artifact needs an installed artifact whose auth: block has an oauth2 method with \
@@ -318,21 +320,18 @@ fn find_declaration(name: &str, artifact: &str) -> Result<Declaration, CliError>
             .map_err(|error| missing(&format!("the artifact stores could not be read: {error}")))?
             .into_iter()
             .filter(|meta| meta.name == artifact_name)
-            .filter_map(|meta| {
-                semver::Version::parse(&meta.version)
-                    .ok()
-                    .map(|parsed| (parsed, meta.version))
-            })
-            .max_by(|left, right| left.0.cmp(&right.0))
-            .map(|(_, version)| version)
+            .map(|meta| meta.version)
+            .max_by(|left, right| compare_versions(left, right))
             .ok_or_else(|| missing("it is not installed in the project or the global store"))?,
     };
-    let resolved = registry.resolve(&artifact_name, &version).map_err(|_| {
-        missing(&format!(
-            "version {} is not installed in the project or the global store",
-            terminal_text(&version)
-        ))
-    })?;
+    let resolved = registry
+        .resolve(&artifact_name, &version)
+        .map_err(|error| match error {
+            RegistryError::NotFound { .. } => missing(&format!(
+                "version {version} is not installed in the project or the global store"
+            )),
+            other => missing(&format!("it could not be read from the store: {other}")),
+        })?;
     let shown = format!("{artifact_name}@{}", resolved.meta.version);
     let missing = |lacks: &str| no_declaration(name, &shown, lacks);
     let manifest_yaml = load_manifest_yaml_from_artifact_bytes(&resolved.bytes)
@@ -369,7 +368,8 @@ fn find_declaration(name: &str, artifact: &str) -> Result<Declaration, CliError>
 /// `oauth.name` is used as it is and never changed; `client_id`, when given, must equal its
 /// `client_id` (`E-AUTH-001`). Without an entry, writes one from the declaration and `client_id`
 /// (`E-AUTH-001` when it is absent or refused), checked by the loader's own rule first
-/// (`E-AUTH-006` naming the declared field it refuses), in one write that keeps every other key.
+/// (`E-AUTH-006` naming the declared field it refuses), in one [`save_mur_config`] write, which
+/// keeps every setting [`MurConfig`] models and drops comments.
 fn adopt_declaration(name: &str, artifact: &str, client_id: Option<&str>) -> Result<(), CliError> {
     let (mut config, entries) = load_oauth()?;
     let declaration = find_declaration(name, artifact)?;
@@ -427,14 +427,8 @@ fn adopt_declaration(name: &str, artifact: &str, client_id: Option<&str>) -> Res
             value.clone(),
         )
     }));
-    let section = config
-        .oauth
-        .get_or_insert_with(|| serde_norway::Value::Mapping(serde_norway::Mapping::new()));
-    if section.is_null() {
-        *section = serde_norway::Value::Mapping(serde_norway::Mapping::new());
-    }
-    let serde_norway::Value::Mapping(section) = section else {
-        unreachable!("oauth_credentials accepted the section, so it is a map or absent");
+    let Some(section) = oauth_section(&mut config) else {
+        unreachable!("oauth_credentials accepted the section, so it is a map, null or absent");
     };
     section.insert(
         serde_norway::Value::String(name.to_string()),

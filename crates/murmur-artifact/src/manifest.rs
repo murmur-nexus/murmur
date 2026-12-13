@@ -1241,7 +1241,8 @@ impl ArtifactAuth {
 /// not an `https` URL by the `endpoint` rules (no loopback `http`), and `authorize_params` not a
 /// mapping or holding a key or value [`authorize_param_key`] or [`authorize_param_value`] refuses
 /// (a bad key is named in the message, escaped; a bad value is never quoted); a `note` over
-/// [`AUTH_NOTE_MAX_CHARS`] characters or holding a control character; any other key in a method. A refusal never echoes a
+/// [`AUTH_NOTE_MAX_CHARS`] characters or holding a control character; any other key in a method.
+/// A refusal never echoes a
 /// `credential` or `endpoint` value, which may be a secret written in the wrong place.
 pub fn parse_auth(manifest_yaml: &str) -> Result<Option<ArtifactAuth>, ManifestError> {
     let value = parse_manifest_value(manifest_yaml)?;
