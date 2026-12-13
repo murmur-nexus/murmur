@@ -112,7 +112,25 @@ auth:
       endpoint: https://www.googleapis.com
       scopes: [https://www.googleapis.com/auth/calendar.readonly]
       expires: true
-      supplied_by: controller    # controller | gateway
+      supplied_by: controller    # controller | gateway (gateway also needs the sign-in URLs)
+```
+
+A tool whose OAuth 2.0 token Murmur keeps fresh from the operator's sign in:
+
+```yaml
+auth:
+  requirement: required
+  methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      supplied_by: gateway
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      authorize_params:
+        access_type: offline
+        prompt: consent
 ```
 
 A tool that reads a token from its own environment, and works without one:
@@ -143,7 +161,10 @@ auth:
 | `auth.methods[].endpoint` | string | no | The upstream the credential is for. An `https://` URL, or an `http://` URL to `127.0.0.1`, `[::1]` or `localhost`, written out in full with a host and no whitespace, control character, backslash, user information, query or fragment |
 | `auth.methods[].scopes` | list<string> | no | `oauth2` only. The scopes the token must grant, each a non-empty string. An empty list is accepted |
 | `auth.methods[].expires` | boolean | no | `oauth2` only. Whether the token expires and has to be refreshed |
-| `auth.methods[].supplied_by` | string | no | `oauth2` only. `controller`: whoever launches the capsule supplies the token. `gateway`: the credential gateway keeps the token fresh, from the operator's [`oauth:`](config.md#oauth-gateway) entry for this name |
+| `auth.methods[].supplied_by` | string | no | `oauth2` only. `controller`: whoever launches the capsule supplies the token. `gateway`: the credential gateway keeps the token fresh, from the operator's [`oauth:`](config.md#oauth-gateway) entry for this name; requires `authorize_url` and `token_url` |
+| `auth.methods[].authorize_url` | string | no | `oauth2` with `supplied_by: gateway` only, and required there. The provider's sign-in page. An `https://` URL written out in full with a host and no whitespace, control character, backslash, user information, query or fragment; `http://`, loopback included, is refused. [`mur auth login --artifact`](cli.md#mur-auth-login) writes it into a new `oauth.NAME` entry |
+| `auth.methods[].token_url` | string | no | As `authorize_url`: the provider's token endpoint |
+| `auth.methods[].authorize_params` | map | no | `oauth2` with `supplied_by: gateway` only. Extra query parameters of the sign-in request, such as `access_type: offline`. Keys: lowercase letters and `_`, and none of `client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `code_challenge`, `code_challenge_method`. Values: strings with no control character; quote a number or boolean. Default: none. The same rule as the operator's [`oauth.NAME.authorize_params`](config.md#oauth-gateway) |
 | `auth.methods[].note` | string | no | Anything else a person needs to know. At most 200 characters, counted as Unicode characters, no control character |
 
 No other key is accepted, in the block or in a method.

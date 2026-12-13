@@ -9,7 +9,8 @@
 //!
 //! The rule for each field is public ([`url_field`], [`client_id_field`], [`client_secret_field`],
 //! [`scope_item`], [`authorize_param_key`], [`authorize_param_value`]), so `mur config set` checks a
-//! value with the rule the loader applies to it.
+//! value with the rule the loader applies to it. The `authorize_params` rule is
+//! `murmur_artifact`'s, shared with an artifact's `auth:` block.
 //!
 //! Pure: no file, network, environment or credential read. A caller hands over the section as a
 //! parsed YAML value and needs no model of the rest of the file:
@@ -25,6 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use murmur_artifact::manifest::describe_yaml_shape;
+pub use murmur_artifact::{authorize_param_key, RESERVED_AUTHORIZE_PARAMS};
 use murmur_artifact::{is_loopback_url_host, parse_env_reference};
 use serde_norway::Value;
 use url::Url;
@@ -37,17 +39,6 @@ const ENTRY_KEYS: [&str; 6] = [
     "scopes",
     "authorize_url",
     "authorize_params",
-];
-
-/// The authorize request's own parameters, which `authorize_params` may not set.
-pub const RESERVED_AUTHORIZE_PARAMS: [&str; 7] = [
-    "client_id",
-    "redirect_uri",
-    "response_type",
-    "scope",
-    "state",
-    "code_challenge",
-    "code_challenge_method",
 ];
 
 /// One checked `oauth.<NAME>` entry.
@@ -255,21 +246,7 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
                 };
                 let at = |reason| refuse(Some(&format!("authorize_params.{key}")), reason);
                 authorize_param_key(key).map_err(at)?;
-                let value = match value {
-                    Value::String(value) => authorize_param_value(value).map_err(at)?,
-                    Value::Number(_) | Value::Bool(_) => {
-                        return Err(at(format!(
-                            "must be a string, not {}: quote it so YAML keeps it as written",
-                            describe_yaml_shape(value)
-                        )))
-                    }
-                    other => {
-                        return Err(at(format!(
-                            "must be a string, not {}",
-                            describe_yaml_shape(other)
-                        )))
-                    }
-                };
+                let value = murmur_artifact::authorize_param_value(value).map_err(at)?;
                 checked.insert(key.clone(), value);
             }
             checked
@@ -322,29 +299,10 @@ pub fn scope_item(raw: &str) -> Result<String, String> {
     scope(&Value::String(raw.to_string()))
 }
 
-/// The rule for a key of `authorize_params`: one or more lowercase letters and underscores, and
-/// none of [`RESERVED_AUTHORIZE_PARAMS`].
-pub fn authorize_param_key(key: &str) -> Result<(), String> {
-    if key.is_empty() || !key.chars().all(|ch| ch == '_' || ch.is_ascii_lowercase()) {
-        return Err(
-            "a parameter name must be one or more lowercase letters and underscores".to_string(),
-        );
-    }
-    if RESERVED_AUTHORIZE_PARAMS.contains(&key) {
-        return Err(format!(
-            "is a parameter mur auth login sets itself; authorize_params may not set {}",
-            RESERVED_AUTHORIZE_PARAMS.join(", ")
-        ));
-    }
-    Ok(())
-}
-
-/// The rule for a value of `authorize_params`: a string with no control character.
+/// The rule for a value of `authorize_params` given as text, as `mur config set` takes it:
+/// [`murmur_artifact::authorize_param_value`], the rule an artifact's `auth:` block shares.
 pub fn authorize_param_value(raw: &str) -> Result<String, String> {
-    if raw.chars().any(char::is_control) {
-        return Err("holds a control character".to_string());
-    }
-    Ok(raw.to_string())
+    murmur_artifact::authorize_param_value(&Value::String(raw.to_string()))
 }
 
 fn url_value(value: Option<&Value>) -> Result<Url, String> {

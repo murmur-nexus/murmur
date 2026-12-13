@@ -750,3 +750,421 @@ fn status_and_logout_report_each_credential_without_a_value() {
         text(&none.stdout)
     );
 }
+
+// ── login --artifact ─────────────────────────────────────────────────────────
+
+const GATEWAY_NAME: &str = "GOOGLE_CALENDAR_TOKEN";
+const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
+/// The operator's config before any `--artifact` run: a key the write must keep, and a comment.
+const OPERATOR_CONFIG: &str =
+    "# the operator's own config\ncredentials:\n  OTHER_KEY: other-key-146d\n";
+
+/// An `oauth2` method with `supplied_by: gateway` for `credential`, signing in at `base`.
+fn gateway_block(credential: &str, base: &str, scope: &str) -> String {
+    format!(
+        "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+         credential: {credential}\n      endpoint: https://www.googleapis.com\n      \
+         scopes: [\"{scope}\"]\n      supplied_by: gateway\n      \
+         authorize_url: {base}/authorize\n      token_url: {base}/token\n      \
+         authorize_params:\n        access_type: offline\n        prompt: consent\n\
+         upstream_auth:\n  header: Authorization\n  value: \"Bearer {{key}}\"\n"
+    )
+}
+
+impl Home {
+    /// `mur build` of a tool named `name` declaring `block`, then `mur install -g --no-precompile`
+    /// of it into this home.
+    fn install_tool(&self, name: &str, block: &str) {
+        let source = self.path().join("src").join(name);
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("murmur.yaml"),
+            format!("name: {name}\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - tool.wasm\n{block}"),
+        )
+        .unwrap();
+        fs::write(source.join("tool.wasm"), b"\0asm").unwrap();
+        let zip = self.path().join("src").join(format!("{name}.mur.zip"));
+        let built = self.run(&[
+            "build",
+            source.to_str().unwrap(),
+            "--output",
+            zip.to_str().unwrap(),
+        ]);
+        assert!(built.status.success(), "{}", text(&built.stderr));
+        let installed = self.run(&["install", "-g", "--no-precompile", zip.to_str().unwrap()]);
+        assert!(installed.status.success(), "{}", text(&installed.stderr));
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.path().join(".murmur").join("config.yaml")
+    }
+
+    /// The files under `~/.murmur/oauth/` that are state files.
+    fn state_files(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(self.path().join(".murmur").join("oauth")) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect()
+    }
+
+    /// `mur auth login` with `args` after `login`, no proxy in the environment.
+    fn artifact_login(&self, args: &[&str], authorize_prefix: &str) -> Login {
+        let mut command = self.mur();
+        command.args(["auth", "login"]).args(args);
+        for proxy in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command.env_remove(proxy);
+        }
+        Login::start(command, authorize_prefix)
+    }
+}
+
+/// One `--artifact` refusal row: config, args after `login`, exit code, error code, texts the
+/// output holds.
+type ArtifactRefusalRow<'a> = (&'a str, Vec<&'a str>, i32, Option<&'a str>, &'a [&'a str]);
+
+/// Every refusal of `--artifact` and `--client-id`: each exits with its code, leaves the config
+/// byte for byte, writes no state file and never prints the client id given on the flag.
+#[test]
+fn login_with_artifact_refuses_without_writing() {
+    const ON_FLAG: &str = "id-on-flag-146d";
+    let home = Home::new(OPERATOR_CONFIG);
+    home.install_tool(
+        "gateway-oauth",
+        &gateway_block(GATEWAY_NAME, "https://127.0.0.1:9", CALENDAR_SCOPE),
+    );
+    home.install_tool(
+        "controller-oauth",
+        &format!(
+            "auth:\n  requirement: required\n  methods:\n    - kind: oauth2\n      \
+             credential: {GATEWAY_NAME}\n      supplied_by: controller\n\
+             upstream_auth:\n  header: Authorization\n  value: \"Bearer {{key}}\"\n"
+        ),
+    );
+    home.install_tool(
+        "spaced-scope",
+        &gateway_block(GATEWAY_NAME, "https://127.0.0.1:9", "read write"),
+    );
+    let existing = format!(
+        "{OPERATOR_CONFIG}oauth:\n  {GATEWAY_NAME}:\n    token_url: https://127.0.0.1:9/token\n    \
+         authorize_url: https://127.0.0.1:9/authorize\n    client_id: id-in-config-146d\n"
+    );
+
+    let rows: [ArtifactRefusalRow; 8] = [
+        (
+            OPERATOR_CONFIG,
+            vec![GATEWAY_NAME, "--artifact", "local/gateway-oauth"],
+            1,
+            Some("E-AUTH-001"),
+            &["--client-id <client id>", "registering an app"],
+        ),
+        (
+            OPERATOR_CONFIG,
+            vec![
+                GATEWAY_NAME,
+                "--artifact",
+                "local/not-installed",
+                "--client-id",
+                ON_FLAG,
+            ],
+            1,
+            Some("E-AUTH-006"),
+            &[],
+        ),
+        (
+            OPERATOR_CONFIG,
+            vec![
+                GATEWAY_NAME,
+                "--artifact",
+                "local/controller-oauth",
+                "--client-id",
+                ON_FLAG,
+            ],
+            1,
+            Some("E-AUTH-006"),
+            &["supplied_by: gateway"],
+        ),
+        (
+            OPERATOR_CONFIG,
+            vec![
+                "OTHER_TOKEN",
+                "--artifact",
+                "local/gateway-oauth",
+                "--client-id",
+                ON_FLAG,
+            ],
+            1,
+            Some("E-AUTH-006"),
+            &[],
+        ),
+        (
+            OPERATOR_CONFIG,
+            vec![
+                GATEWAY_NAME,
+                "--artifact",
+                "local/spaced-scope",
+                "--client-id",
+                ON_FLAG,
+            ],
+            1,
+            Some("E-AUTH-006"),
+            &["auth.methods[0].scopes[0]"],
+        ),
+        (
+            OPERATOR_CONFIG,
+            vec![
+                GATEWAY_NAME,
+                "--artifact",
+                "local/gateway-oauth",
+                "--client-id",
+                "",
+            ],
+            1,
+            Some("E-AUTH-001"),
+            &[],
+        ),
+        (
+            &existing,
+            vec![
+                GATEWAY_NAME,
+                "--artifact",
+                "local/gateway-oauth",
+                "--client-id",
+                ON_FLAG,
+            ],
+            1,
+            Some("E-AUTH-001"),
+            &["oauth.GOOGLE_CALENDAR_TOKEN.client_id"],
+        ),
+        (
+            OPERATOR_CONFIG,
+            vec![GATEWAY_NAME, "--client-id", ON_FLAG],
+            2,
+            None,
+            &[],
+        ),
+    ];
+    for (config, args, exit, code, holds) in rows {
+        fs::write(home.config_path(), config).unwrap();
+        let before = fs::read(home.config_path()).unwrap();
+        let mut full = vec!["auth", "login"];
+        full.extend(&args);
+        full.extend(["--no-browser", "--timeout", "5"]);
+        let output = home.run(&full);
+        let printed = format!("{}{}", text(&output.stdout), text(&output.stderr));
+        assert_eq!(output.status.code(), Some(exit), "{args:?}: {printed}");
+        if let Some(code) = code {
+            assert_eq!(
+                error_code(&output).as_deref(),
+                Some(code),
+                "{args:?}: {printed}"
+            );
+        }
+        for text in holds {
+            assert!(
+                printed.contains(text),
+                "{args:?}: {text:?} not in {printed}"
+            );
+        }
+        assert!(
+            !printed.contains(ON_FLAG),
+            "{args:?} echoes --client-id: {printed}"
+        );
+        assert_eq!(
+            fs::read(home.config_path()).unwrap(),
+            before,
+            "{args:?}: {printed}"
+        );
+        assert!(home.state_files().is_empty(), "{args:?}");
+    }
+}
+
+/// `--artifact` with no entry writes `oauth.NAME` from the declaration and signs in at the
+/// declared URLs; with an entry it uses that entry unchanged and signs in.
+///
+/// A manifest's sign-in URLs are `https` only and `mur` trusts only the public roots built into
+/// it, so no test can finish a sign in at a declared URL. The first half proves each leg uses the
+/// declared values: the entry written holds them, the authorize URL starts with the declared one,
+/// and the token request arrives as a TLS handshake on the declared `token_url`'s port. The
+/// second half points the entry at the loopback `http` fake provider and signs in for real.
+#[test]
+fn login_with_artifact_writes_the_declared_entry_and_signs_in() {
+    const CLIENT: &str = "client-id-marker-146d";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let first_bytes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let recorded = Arc::clone(&first_bytes);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut buffer = [0u8; 512];
+            let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
+            recorded.lock().unwrap().push(buffer[..read].to_vec());
+        }
+    });
+    let declared = format!("https://127.0.0.1:{port}");
+    let home = Home::new(OPERATOR_CONFIG);
+    home.install_tool(
+        "gateway-oauth",
+        &gateway_block(GATEWAY_NAME, &declared, CALENDAR_SCOPE),
+    );
+
+    // First half: no entry. The declaration is written, and each leg uses it.
+    let login = home.artifact_login(
+        &[
+            GATEWAY_NAME,
+            "--artifact",
+            "local/gateway-oauth",
+            "--client-id",
+            CLIENT,
+            "--no-browser",
+            "--timeout",
+            "30",
+        ],
+        &format!("{declared}/authorize"),
+    );
+    assert!(
+        login.url.is_some(),
+        "no authorize URL at {declared}/authorize"
+    );
+    assert_eq!(login.one("client_id"), CLIENT);
+    assert_eq!(login.one("scope"), CALENDAR_SCOPE);
+    assert_eq!(login.one("access_type"), "offline");
+    assert_eq!(login.one("prompt"), "consent");
+    let state = login.one("state");
+    login.browse(&format!("/callback?code={CODE}&state={state}"));
+    let finished = login.finish();
+    assert!(!finished.status.success(), "{}", finished.context());
+    assert_eq!(
+        finished.error_code(),
+        Some("E-AUTH-004"),
+        "{}",
+        finished.context()
+    );
+    assert!(
+        finished.stderr.contains("127.0.0.1"),
+        "{}",
+        finished.context()
+    );
+    let connections = first_bytes.lock().unwrap().clone();
+    assert_eq!(connections.len(), 1, "{connections:?}");
+    assert_eq!(
+        connections[0].first(),
+        Some(&0x16),
+        "not a TLS handshake: {connections:?}"
+    );
+    assert!(home.state_files().is_empty());
+
+    let written: serde_norway::Value =
+        serde_norway::from_slice(&fs::read(home.config_path()).unwrap()).unwrap();
+    assert_eq!(written["credentials"]["OTHER_KEY"], "other-key-146d");
+    let entry = &written["oauth"][GATEWAY_NAME];
+    assert_eq!(entry["token_url"], format!("{declared}/token").as_str());
+    assert_eq!(
+        entry["authorize_url"],
+        format!("{declared}/authorize").as_str()
+    );
+    assert_eq!(entry["client_id"], CLIENT);
+    assert_eq!(entry["scopes"][0], CALENDAR_SCOPE);
+    assert_eq!(entry["authorize_params"]["access_type"], "offline");
+    assert_eq!(entry["authorize_params"]["prompt"], "consent");
+    assert!(entry.get("client_secret").is_none(), "{entry:?}");
+    for key in [
+        "token_url",
+        "authorize_url",
+        "authorize_params.access_type",
+        "authorize_params.prompt",
+        "scopes",
+        "client_id",
+    ] {
+        let named = format!("oauth.{GATEWAY_NAME}.{key}");
+        assert!(
+            finished.stderr.contains(&named),
+            "{named}: {}",
+            finished.context()
+        );
+    }
+    let status = home.run(&["auth", "status", GATEWAY_NAME]);
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    assert!(text(&status.stdout).contains(GATEWAY_NAME));
+
+    // Second half: the entry exists, pointing at the fake provider. It is used as it is.
+    let provider = RecordingUpstream::with_handler(|_, _| {
+        Reply::json(
+            json!({"access_token": ACCESS, "refresh_token": REFRESH, "expires_in": 3600})
+                .to_string(),
+        )
+    });
+    for field in ["token_url", "authorize_url"] {
+        let path = field.trim_end_matches("_url");
+        let set = home.run(&[
+            "config",
+            "set",
+            "-g",
+            &format!("oauth.{GATEWAY_NAME}.{field}"),
+            &format!("{}/{path}", provider.endpoint),
+        ]);
+        assert!(set.status.success(), "{}", text(&set.stderr));
+    }
+    let before = fs::read(home.config_path()).unwrap();
+    let login = home.artifact_login(
+        &[
+            GATEWAY_NAME,
+            "--artifact",
+            "local/gateway-oauth",
+            "--no-browser",
+            "--timeout",
+            "30",
+        ],
+        &format!("{}/authorize", provider.endpoint),
+    );
+    assert!(login.url.is_some(), "no authorize URL at the fake provider");
+    let state = login.one("state");
+    let answer = login.browse(&format!("/callback?code={CODE}&state={state}"));
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let finished = login.finish();
+    assert!(finished.status.success(), "{}", finished.context());
+    assert_eq!(fs::read(home.config_path()).unwrap(), before);
+    assert!(
+        finished
+            .stderr
+            .contains("existing oauth.GOOGLE_CALENDAR_TOKEN entry"),
+        "{}",
+        finished.context()
+    );
+    let lines: Vec<&str> = finished.stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", finished.context());
+    assert!(
+        lines[0].starts_with("Signed in to GOOGLE_CALENDAR_TOKEN"),
+        "{}",
+        lines[0]
+    );
+
+    let path = home.state_path(GATEWAY_NAME);
+    assert_eq!(mode(&path), 0o600);
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["access_token"], ACCESS);
+    assert_eq!(saved["refresh_token"], REFRESH);
+    let posts = provider.requests();
+    assert_eq!(posts.len(), 1);
+    let form: std::collections::BTreeMap<String, String> =
+        url::form_urlencoded::parse(&posts[0].body)
+            .into_owned()
+            .collect();
+    let printed = format!("{}{}", finished.stdout, finished.stderr);
+    for secret in [ACCESS, REFRESH, CODE, form["code_verifier"].as_str()] {
+        assert!(!printed.contains(secret), "printed a secret: {printed}");
+    }
+}

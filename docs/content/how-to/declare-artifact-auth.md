@@ -138,7 +138,40 @@ auth:
 `scopes` lists what the token must grant. `expires: true` tells the operator the token has to be
 replaced while the capsule runs.
 
-## Step 5 — build and check
+## Step 5 — declare an OAuth token Murmur keeps fresh
+
+With `supplied_by: gateway`, the operator signs in once with `mur auth login` and the credential
+gateway refreshes the token itself, so nobody hands it over while the capsule runs. Declare where
+the provider's sign in happens, so `mur auth login` can write the operator's `oauth:` entry from
+your block:
+
+```yaml
+auth:
+  requirement: required
+  methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      supplied_by: gateway
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      authorize_params:
+        access_type: offline
+        prompt: consent
+```
+
+| Field | Holds |
+|---|---|
+| `authorize_url` | The provider's sign-in page. Required with `supplied_by: gateway` |
+| `token_url` | The provider's token endpoint. Required with `supplied_by: gateway` |
+| `authorize_params` | Extra parameters of the sign-in request. Optional. Google sends a refresh token only with `access_type: offline`, and again on a second sign in only with `prompt: consent` |
+
+Both URLs are `https://`, with no loopback exception. The three fields are refused on any other
+method, `supplied_by: controller` included. `scopes` must hold no space for `mur auth login` to
+adopt the declaration, since an `oauth:` entry's scopes hold none.
+
+## Step 6 — build and check
 
 Build the artifact into a `release/` directory. `--output` takes a directory only when it exists:
 
@@ -156,6 +189,7 @@ writes `release/tool-calendar-0.1.0.mur.zip`. It checks the block, and the block
 | [W-BLD-004](../reference/diagnostics.md#w-bld-004) | `upstream_auth:` and no `auth:` block. The build completes | Add the `auth:` block, or `auth: { requirement: none }` for an upstream that takes no key |
 | [E-BLD-011](../reference/diagnostics.md#e-bld-011) | An `api_key` or `oauth2` method under `required` or `optional`, and no `upstream_auth:` block. Nothing is written | Add the `upstream_auth:` block, or declare a token the artifact reads itself as `kind: env_token` |
 | [E-BLD-010](../reference/diagnostics.md#e-bld-010) | The block is malformed. The message names the field. Nothing is written | Correct the named field |
+| [E-BLD-010](../reference/diagnostics.md#e-bld-010) | `supplied_by: gateway` without `authorize_url` or `token_url`, or one that is not `https://`. Nothing is written | Write both URLs in full as `https://` |
 
 `tool-tavily` built without its `auth:` block writes the `.mur.zip` and warns on standard error:
 
@@ -165,7 +199,7 @@ warning[W-BLD-004]: the artifact takes a key through 'upstream_auth:' and declar
   → https://docs.murmur.nexus/reference/diagnostics/#w-bld-004
 ```
 
-## Step 6 — tell the operator what to write
+## Step 7 — tell the operator what to write
 
 The operator of a capsule that uses your artifact binds the credential in the capsule's
 `murmur.yaml`, not in yours. What they write for each case:
@@ -176,6 +210,7 @@ The operator of a capsule that uses your artifact binds the credential in the ca
 | `requirement: none`, no `upstream_auth:` | No `gateway:` | Nothing |
 | `requirement: none`, with `upstream_auth:` | `gateway:` with the upstream and `keyless: true` | Nothing |
 | `oauth2`, `supplied_by: controller` | `gateway:` with the upstream and `api_key: ${GOOGLE_CALENDAR_TOKEN}`, and the name in `control.secrets` | Supplies the token with `mur control secret` while the capsule runs |
+| `oauth2`, `supplied_by: gateway` | `gateway:` with the upstream and `api_key: ${GOOGLE_CALENDAR_TOKEN}` | Registers an app with the provider and signs in once with `mur auth login GOOGLE_CALENDAR_TOKEN --artifact <scope>/<name> --client-id <client id>` |
 
 When the operator installs your artifact, `mur install` reads your `auth:` block from the packed
 `murmur.yaml` and prints, after everything else, the credential it names and how to provide it:
@@ -187,7 +222,23 @@ murmur/tool-tavily@{{ v.murmur_tool_tavily }} needs a credential (required)
 ```
 
 An `oauth2` method with `supplied_by: controller`, or an `env_token` method, names the credential
-and gives no command; `requirement: none` prints nothing.
+and gives no command; `requirement: none` prints nothing. An `oauth2` method with
+`supplied_by: gateway` prints the sign-in command:
+
+```text
+ana/tool-calendar@0.1.0 needs a credential (required)
+  OAuth token  GOOGLE_CALENDAR_TOKEN  for https://www.googleapis.com
+  Sign in:  mur auth login GOOGLE_CALENDAR_TOKEN --artifact ana/tool-calendar --client-id <client id>
+  The client id comes from registering an app with the provider at accounts.google.com
+```
+
+The operator registers an app with the provider and runs the command with the client id it gives.
+`mur auth login` writes `oauth.GOOGLE_CALENDAR_TOKEN` into their `~/.murmur/config.yaml` from your
+block, unless they already have one, and signs in; the runtime reads the credential from their
+config alone. A provider that also wants the client secret, as Google's desktop clients do, gets
+it from the operator with
+`mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.client_secret '${GOOGLE_CLIENT_SECRET}'`. See
+[How to sign in to an OAuth credential](sign-in-to-an-oauth-credential.md).
 [`mur install`](../reference/cli.md#mur-install) lists what is printed for each case.
 
 For the API key, the operator's entry for `murmur/tool-tavily`:
@@ -259,7 +310,7 @@ sent. When the token expires, the controller runs the same command with a new on
 [Controllable secrets](../reference/control-surface.md#secrets) and
 [`mur control`](../reference/cli.md#mur-control).
 
-## Step 7 — know what MAP's facts.json holds
+## Step 8 — know what MAP's facts.json holds
 
 MAP, the Murmur Artifact Proxy, publishes one index of the public artifact sources at
 `https://map.murmur.nexus/facts.json`. The format of an artifact's entry has an `auth` field for the
@@ -272,6 +323,7 @@ block:
 | The `api_key` block | `{"requirement": "required", "methods": [{"kind": "api_key", "credential": "TAVILY_API_KEY", "endpoint": "https://api.tavily.com"}]}` |
 | `requirement: none` | `{"requirement": "none"}`, with no `methods` |
 | The `oauth2` block | The `oauth2` method with its `credential`, `endpoint`, `scopes`, `expires` and `supplied_by: "controller"` |
+| The `supplied_by: gateway` block | The `oauth2` method with `supplied_by: "gateway"`, `authorize_url`, `token_url` and `authorize_params` |
 | No `auth:` block | No `auth` field. A reader learns nothing about the credential |
 
 `mur search` shows the requirement in its `AUTH` column: `required`, `optional`, `none`, or `—`
@@ -286,6 +338,7 @@ and [`mur search`](../reference/cli.md#mur-search).
 | API key | `requirement: required`, `kind: api_key`, `credential: <NAME>` | `upstream_auth:` | Binds `gateway:` with `api_key: ${<NAME>}` and runs `mur config set -g credentials.<NAME> <key>` |
 | No credential | `requirement: none` | Nothing, or `upstream_auth:` for a keyless upstream | Binds no `gateway:`, or one with `keyless: true` |
 | OAuth token from a controller | `requirement: required`, `kind: oauth2`, `supplied_by: controller` | `upstream_auth:` | Binds `gateway:` with `api_key: ${<NAME>}`, lists the name in `control.secrets`, and supplies it with `mur control secret <NAME>` |
+| OAuth token Murmur keeps fresh | `requirement: required`, `kind: oauth2`, `supplied_by: gateway`, `authorize_url`, `token_url` | `upstream_auth:` | Binds `gateway:` with `api_key: ${<NAME>}` and runs `mur auth login <NAME> --artifact <scope>/<name> --client-id <client id>` |
 
 Before you release, check that `mur build` prints no `W-BLD-004` and that each `auth:` block names
 every credential the artifact takes, as Step 1 of

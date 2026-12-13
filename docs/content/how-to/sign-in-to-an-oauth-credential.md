@@ -82,6 +82,19 @@ oauth:
 Each value is checked as it is set, and a value a field cannot hold is refused with `E-CFG-006`
 before anything is written.
 
+When an installed artifact declares the sign in, with `supplied_by: gateway` in its
+[`auth:` block](../reference/manifest.md#artifact-auth), `mur install` prints one command that
+writes the entry from the artifact's declaration and signs in, in place of the lines above and
+Step 3:
+
+```bash
+mur auth login GOOGLE_CALENDAR_TOKEN --artifact ana/tool-calendar --client-id '<client id>'
+```
+
+It writes `token_url`, `authorize_url`, `scopes`, `authorize_params` and `client_id`, and lists
+each on standard error. An entry you already have is used as it is. Add the client secret, when
+the provider wants one, with the two lines above.
+
 ## Step 3 — sign in
 
 ```bash
@@ -180,6 +193,7 @@ the provider stays valid until you revoke it there, for Google at
 |---|---|
 | `mur config set -g oauth.NAME.<field>` | Writes one field of the credential's entry, checked as it is set |
 | `mur auth login NAME` | Signs in through a browser and stores the refresh and access tokens |
+| `mur auth login NAME --artifact <scope>/<name> --client-id <id>` | Writes the entry from an installed artifact's `auth:` block when there is none, then signs in |
 | `mur auth status [NAME]` | Shows whether each credential is signed in and when its access token expires |
 | `mur auth import NAME` | Stores a refresh token read from standard input |
 | `mur auth logout NAME` | Deletes the stored tokens; the provider's grant is not revoked |

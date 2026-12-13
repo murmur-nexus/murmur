@@ -6,6 +6,11 @@
 //! picks it up on its next keyed request. `login` runs the authorization code grant with PKCE
 //! (S256) on a loopback port of `127.0.0.1`; `import` stores a refresh token read from stdin.
 //!
+//! `login --artifact <scope>/<name>` first adopts the sign-in an installed artifact's packed
+//! `auth:` block declares on an `oauth2` method with `supplied_by: gateway`: it writes `oauth.NAME`
+//! from it when the config has no such entry, and never changes an entry that exists. The runtime
+//! still reads the credential from the config alone.
+//!
 //! No token, authorization code, PKCE verifier or `state` is printed, put in an error or written
 //! anywhere but the state file. The one exception is the authorize URL `login` prints, which
 //! carries `state` because the browser must: it is single use and dies with the listener. The
@@ -28,15 +33,26 @@ use capsule_runtime::{
     oauth_state::{self, AccessToken, SignIn, SignInState},
 };
 use clap::Subcommand;
+use murmur_artifact::{
+    load_manifest_yaml_from_artifact_bytes, parse_auth, AuthMethod, LocalRegistry, OAuthSignIn,
+    Registry as _,
+};
 use ring::rand::SecureRandom as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use crate::{
-    config::{load_mur_config_if_exists, mur_config_path, oauth_credentials, MurConfig},
-    error::{CliError, E_AUTH_001, E_AUTH_002, E_AUTH_003, E_AUTH_004, E_AUTH_005, E_IO_003},
+    config::{
+        load_mur_config_if_exists, mur_config_path, oauth_credentials, save_mur_config, MurConfig,
+    },
+    error::{
+        CliError, E_AUTH_001, E_AUTH_002, E_AUTH_003, E_AUTH_004, E_AUTH_005, E_AUTH_006, E_IO_003,
+    },
+    stores::FallbackRegistry,
 };
+
+use super::search::terminal_text;
 
 /// The longest refresh token `import` takes, after one trailing line end is removed.
 const MAX_IMPORT: u64 = 16 * 1024;
@@ -83,6 +99,16 @@ pub enum AuthCommand {
         #[arg(long, value_name = "SECONDS", default_value_t = 300,
               value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
+        /// Installed artifact whose auth: block declares this credential with supplied_by:
+        /// gateway. With no oauth.NAME entry, writes one from that declaration and --client-id;
+        /// an existing entry is used as it is. Looked up in the project store, then the global
+        /// store; without @VERSION, the highest version installed
+        #[arg(long, value_name = "SCOPE/NAME[@VERSION]")]
+        artifact: Option<String>,
+        /// The client id the provider gave when you registered an app with it. Needed with
+        /// --artifact when there is no oauth.NAME entry yet
+        #[arg(long, value_name = "ID", requires = "artifact")]
+        client_id: Option<String>,
     },
     /// Show whether each oauth: credential is signed in, its scopes and whether its access token
     /// is fresh. Never prints a token
@@ -106,7 +132,15 @@ pub fn run_auth(command: &AuthCommand) -> Result<(), CliError> {
             no_browser,
             port,
             timeout,
-        } => run_login(name, *no_browser, *port, *timeout),
+            artifact,
+            client_id,
+        } => {
+            let name = checked_name(name)?;
+            if let Some(artifact) = artifact {
+                adopt_declaration(name, artifact, client_id.as_deref())?;
+            }
+            run_login(name, *no_browser, *port, *timeout)
+        }
         AuthCommand::Status { name } => run_status(name.as_deref()),
         AuthCommand::Logout { name } => run_logout(name),
     }
@@ -231,6 +265,266 @@ fn import_token(raw: Vec<u8>) -> Result<String, CliError> {
     Ok(token)
 }
 
+// ── login --artifact ─────────────────────────────────────────────────────────
+
+/// What `--artifact` found: the artifact's full name, the index of the method in its `auth:`
+/// block, the method's sign-in fields and its scopes.
+struct Declaration {
+    artifact: String,
+    index: usize,
+    sign_in: OAuthSignIn,
+    scopes: Vec<String>,
+}
+
+/// `E-AUTH-006`: `artifact` cannot supply a declaration for `name`, because of `lacks`.
+fn no_declaration(name: &str, artifact: &str, lacks: &str) -> CliError {
+    CliError::with_hint(
+        E_AUTH_006,
+        format!(
+            "{} cannot supply oauth.{name}: {lacks}; nothing was written",
+            terminal_text(artifact)
+        ),
+        format!(
+            "--artifact needs an installed artifact whose auth: block has an oauth2 method with \
+             credential: {name} and supplied_by: gateway; or write the entry yourself with `mur \
+             config set -g oauth.{name}.<field> <value>` and run `mur auth login {name}` — see {}",
+            link("E-AUTH-006")
+        ),
+    )
+}
+
+/// The installed artifact `artifact` (`<scope>/<name>[@<version>]`) resolves to, from the
+/// current directory's project store, then the global store, as `mur run` resolves one: at the
+/// given version or, without one, the highest version either store holds by semver. Then its
+/// packed `auth:` block's first `oauth2` method with `credential: name` and `supplied_by:
+/// gateway`. `E-AUTH-006` when there is none; `E-REG-007` when `artifact` is not a full name.
+fn find_declaration(name: &str, artifact: &str) -> Result<Declaration, CliError> {
+    let (full_name, version) = match artifact.split_once('@') {
+        Some((full_name, version)) => (full_name, Some(version)),
+        None => (artifact, None),
+    };
+    let artifact_name = crate::error::artifact_name_arg(full_name)?;
+    let shown = artifact_name.to_string();
+    let missing = |lacks: &str| no_declaration(name, &shown, lacks);
+    let project_dir = std::env::current_dir().map_err(CliError::from)?;
+    let registry = FallbackRegistry {
+        primary: LocalRegistry::new(project_dir.join(".murmur").join("artifacts")),
+        secondary: LocalRegistry::from_default_home().map_err(CliError::from)?,
+    };
+    let version = match version {
+        Some(version) => version.to_string(),
+        None => registry
+            .list_stored()
+            .map_err(|error| missing(&format!("the artifact stores could not be read: {error}")))?
+            .into_iter()
+            .filter(|meta| meta.name == artifact_name)
+            .filter_map(|meta| {
+                semver::Version::parse(&meta.version)
+                    .ok()
+                    .map(|parsed| (parsed, meta.version))
+            })
+            .max_by(|left, right| left.0.cmp(&right.0))
+            .map(|(_, version)| version)
+            .ok_or_else(|| missing("it is not installed in the project or the global store"))?,
+    };
+    let resolved = registry.resolve(&artifact_name, &version).map_err(|_| {
+        missing(&format!(
+            "version {} is not installed in the project or the global store",
+            terminal_text(&version)
+        ))
+    })?;
+    let shown = format!("{artifact_name}@{}", resolved.meta.version);
+    let missing = |lacks: &str| no_declaration(name, &shown, lacks);
+    let manifest_yaml = load_manifest_yaml_from_artifact_bytes(&resolved.bytes)
+        .map_err(|_| missing("its packed murmur.yaml cannot be read"))?;
+    let auth = parse_auth(&manifest_yaml)
+        .map_err(|error| missing(&format!("its auth: block is malformed: {error}")))?
+        .ok_or_else(|| missing("its murmur.yaml has no auth: block"))?;
+    auth.methods
+        .iter()
+        .enumerate()
+        .find_map(|(index, method)| match method {
+            AuthMethod::OAuth2 {
+                credential,
+                scopes,
+                sign_in: Some(sign_in),
+                ..
+            } if credential == name => Some(Declaration {
+                artifact: artifact_name.to_string(),
+                index,
+                sign_in: sign_in.clone(),
+                scopes: scopes.clone().unwrap_or_default(),
+            }),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            missing(&format!(
+                "its auth: block has no oauth2 method with credential: {name} and supplied_by: \
+                 gateway"
+            ))
+        })
+}
+
+/// `--artifact`: adopts the artifact's declaration for `name` before the sign in. An existing
+/// `oauth.name` is used as it is and never changed; `client_id`, when given, must equal its
+/// `client_id` (`E-AUTH-001`). Without an entry, writes one from the declaration and `client_id`
+/// (`E-AUTH-001` when it is absent or refused), checked by the loader's own rule first
+/// (`E-AUTH-006` naming the declared field it refuses), in one write that keeps every other key.
+fn adopt_declaration(name: &str, artifact: &str, client_id: Option<&str>) -> Result<(), CliError> {
+    let (mut config, entries) = load_oauth()?;
+    let declaration = find_declaration(name, artifact)?;
+    let artifact = terminal_text(&declaration.artifact);
+    if let Some(entry) = entries.get(name) {
+        if client_id.is_some_and(|client_id| client_id != entry.client_id) {
+            return Err(CliError::with_hint(
+                E_AUTH_001,
+                format!(
+                    "--client-id differs from oauth.{name}.client_id in ~/.murmur/config.yaml, \
+                     which --artifact never changes; nothing was written"
+                ),
+                format!(
+                    "leave --client-id out to sign in with the entry as it is, or change it with \
+                     `mur config set -g oauth.{name}.client_id <client id>` — see {}",
+                    link("E-AUTH-001")
+                ),
+            ));
+        }
+        capsule_runtime::report_eprintln!(
+            "Using the existing oauth.{name} entry in ~/.murmur/config.yaml; {artifact}'s \
+             declaration was not written"
+        );
+        return Ok(());
+    }
+    let Some(client_id) = client_id else {
+        return Err(CliError::with_hint(
+            E_AUTH_001,
+            format!(
+                "~/.murmur/config.yaml has no oauth.{name} entry, and the client id it needs is \
+                 missing; it comes from registering an app with the provider"
+            ),
+            format!(
+                "register an app with the provider, then run `mur auth login {name} --artifact \
+                 {artifact} --client-id <client id>` — see {}",
+                link("E-AUTH-001")
+            ),
+        ));
+    };
+    let client_id = oauth_config::client_id_field(client_id).map_err(|reason| {
+        CliError::with_hint(
+            E_AUTH_001,
+            format!("--client-id {reason}; nothing was written"),
+            format!(
+                "give the client id the provider gave when you registered the app — see {}",
+                link("E-AUTH-001")
+            ),
+        )
+    })?;
+
+    let fields = declared_entry(&declaration, &client_id);
+    let entry = serde_norway::Mapping::from_iter(fields.iter().map(|(key, value)| {
+        (
+            serde_norway::Value::String((*key).to_string()),
+            value.clone(),
+        )
+    }));
+    let section = config
+        .oauth
+        .get_or_insert_with(|| serde_norway::Value::Mapping(serde_norway::Mapping::new()));
+    if section.is_null() {
+        *section = serde_norway::Value::Mapping(serde_norway::Mapping::new());
+    }
+    let serde_norway::Value::Mapping(section) = section else {
+        unreachable!("oauth_credentials accepted the section, so it is a map or absent");
+    };
+    section.insert(
+        serde_norway::Value::String(name.to_string()),
+        serde_norway::Value::Mapping(entry),
+    );
+    oauth_config::oauth_credential(config.oauth.as_ref(), name).map_err(|refusal| {
+        let field = refusal.field.as_deref().unwrap_or_default();
+        no_declaration(
+            name,
+            &declaration.artifact,
+            &format!(
+                "it declares auth.methods[{}].{field}, which an oauth: entry does not accept: {}",
+                declaration.index, refusal.reason
+            ),
+        )
+    })?;
+    save_mur_config(&config)?;
+
+    capsule_runtime::report_eprintln!(
+        "Wrote oauth.{name} to ~/.murmur/config.yaml from {artifact}'s auth: block:"
+    );
+    for (key, value) in &fields {
+        match value {
+            serde_norway::Value::Mapping(params) => {
+                for (param, value) in params {
+                    capsule_runtime::report_eprintln!(
+                        "  oauth.{name}.{key}.{}: {}",
+                        terminal_text(param.as_str().unwrap_or_default()),
+                        terminal_text(value.as_str().unwrap_or_default())
+                    );
+                }
+            }
+            serde_norway::Value::Sequence(items) => {
+                let items: Vec<&str> = items.iter().filter_map(|item| item.as_str()).collect();
+                capsule_runtime::report_eprintln!(
+                    "  oauth.{name}.{key}: {}",
+                    terminal_text(&items.join(","))
+                );
+            }
+            other => capsule_runtime::report_eprintln!(
+                "  oauth.{name}.{key}: {}",
+                terminal_text(other.as_str().unwrap_or_default())
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// The `oauth.NAME` entry `--artifact` writes, keys in the order written: `token_url`,
+/// `authorize_url`, `authorize_params` (omitted when empty), `scopes` (omitted when none),
+/// `client_id`. No `client_secret`: a provider that wants one gets it from the operator.
+fn declared_entry(
+    declaration: &Declaration,
+    client_id: &str,
+) -> Vec<(&'static str, serde_norway::Value)> {
+    use serde_norway::Value as Yaml;
+    let sign_in = &declaration.sign_in;
+    let mut fields = vec![
+        ("token_url", Yaml::String(sign_in.token_url.clone())),
+        ("authorize_url", Yaml::String(sign_in.authorize_url.clone())),
+    ];
+    if !sign_in.authorize_params.is_empty() {
+        fields.push((
+            "authorize_params",
+            Yaml::Mapping(
+                sign_in
+                    .authorize_params
+                    .iter()
+                    .map(|(key, value)| (Yaml::String(key.clone()), Yaml::String(value.clone())))
+                    .collect(),
+            ),
+        ));
+    }
+    if !declaration.scopes.is_empty() {
+        fields.push((
+            "scopes",
+            Yaml::Sequence(
+                declaration
+                    .scopes
+                    .iter()
+                    .cloned()
+                    .map(Yaml::String)
+                    .collect(),
+            ),
+        ));
+    }
+    fields.push(("client_id", Yaml::String(client_id.to_string())));
+    fields
+}
+
 // ── login ────────────────────────────────────────────────────────────────────
 
 /// One login's `state` and PKCE pair. `state` is not registered with the mask: the authorize URL
@@ -278,7 +572,6 @@ struct Granted {
 }
 
 fn run_login(name: &str, no_browser: bool, port: u16, timeout: u64) -> Result<(), CliError> {
-    let name = checked_name(name)?;
     let (_, entries) = load_oauth()?;
     let entry = configured(&entries, name)?;
     let Some(authorize_url) = &entry.authorize_url else {
