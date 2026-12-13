@@ -244,7 +244,7 @@ passes only when all of these hold:
 
 | Command | Check |
 |---|---|
-| `mur version --json` | `commands` lists `run --explain-scope --json` at schema 2 and `doctor --json` at schema 1 |
+| `mur version --json` | `commands` lists `run --explain-scope --json` at schema 3 and `doctor --json` at schema 1 |
 | `mur run --manifest murmur.yaml --explain-scope --json` | `achieved_containment` is the class, `floor_met` is `true`, `landlock_abi` is not null, `cgroup_scope.status` is `delegated` |
 | `mur doctor --json`, in the probe's directory | no finding has severity `error` |
 
