@@ -1542,7 +1542,7 @@ mod tests {
     /// any other `model: none` call the primary's, and any other call naming a model neither.
     #[test]
     fn run_inference_records_each_calls_cap_and_driver_config() {
-        use crate::inference_settings::{CallSettings, ChoiceSettings};
+        use crate::inference_settings::CallSettings;
         const COMPACTION_CAP: u32 = 2000;
         let config_env = |config: &str| {
             vec![(
@@ -1574,10 +1574,7 @@ mod tests {
             ctx.compaction_inference_env = config_env(r#"{"reasoning_effort":"low"}"#);
             // `inference.compaction.model` names the declared model, not the primary's.
             ctx.call_settings = ResolvedInferenceSettings {
-                choices: vec![ChoiceSettings {
-                    choice: murmur_artifact::PRIMARY_DRIVER_CHOICE.to_string(),
-                    settings: primary.clone(),
-                }],
+                primary: primary.clone(),
                 model: "manifest-model".to_string(),
                 compaction_model: DECLARED_MODEL.to_string(),
                 compaction: compaction.clone(),

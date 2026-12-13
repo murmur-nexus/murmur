@@ -368,14 +368,22 @@ inference:
 | `effort` | This effort, in place of `inference.effort`. Here the call runs at `low`; every agent turn keeps `max`. `thinking` is set the same way |
 | `driver_config` | `inference.driver.config` with these top-level keys replacing or added to its own, for any other key the driver takes |
 
-They apply to every `run-inference` call a hook makes while it serves `on-compaction`: the
+They apply to the `run-inference` calls a hook makes while it serves `on-compaction`: the
 threshold trigger, `mur run --resume … --resume-mode compact`, and a seed's overflow summary. Agent
-turns, alternates and calls a hook makes for any other event keep `inference.max_tokens`,
-`inference.effort` and `inference.driver.config`. With `compaction.model` set, the compaction call
-inherits no `effort` or `thinking` from `inference`; without it, a key `compaction` leaves out
-takes the primary's — see [Effort and thinking](../reference/manifest.md#inference-effort-thinking).
-Which `effort` values a model takes is declared in the driver's `murmur.yaml`, and which keys
-`driver_config` takes is the driver's own: see the driver's README.
+turns and calls a hook makes for any other event keep `inference.max_tokens` and
+`inference.driver.config`.
+
+`effort` and `thinking` have two further rules, set out in
+[Effort and thinking](../reference/manifest.md#inference-effort-thinking):
+
+- With `compaction.model` set, the compaction call takes neither key from `inference`. Without it, a
+  key `compaction` leaves out takes the primary's.
+- A call that names a model other than the compaction model sends neither key.
+
+The driver's `murmur.yaml` declares which `effort` values a model takes. A driver that declares none
+refuses `effort` with [`E-RUN-070`](../reference/diagnostics.md#e-run-070): set that driver's own
+key under `driver_config` instead. Which keys `driver_config` takes is the driver's own: see the
+driver's README.
 
 A `max_tokens` above the driver's ceiling for the compaction model refuses the launch with
 [`E-RUN-054`](../reference/diagnostics.md#e-run-054), and an `effort` the driver does not take for

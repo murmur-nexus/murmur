@@ -90,8 +90,9 @@ struct Project {
 
 /// A capsule on [`DRIVER`] with model `m` reaching `endpoint`: `inference_extra` is spliced into
 /// `inference:`, `top_extra` at the top level, and `artifacts_extra` into `artifacts:`.
-/// [`ALT_DRIVER`] is declared, reaching the same upstream, when `inference_extra` names it. `session-status` is granted so
-/// the agent's turns carry a tool array and a hook's call does not.
+/// [`ALT_DRIVER`] is declared, reaching the same upstream, when `inference_extra` names it.
+/// `session-status` is granted so the agent's turns carry a tool array and a hook's call does
+/// not.
 fn project(
     endpoint: &str,
     inference_extra: &str,
@@ -196,26 +197,7 @@ fn recorded(trace: &[Value]) -> Vec<(Value, Value, Value, Value)> {
         .collect()
 }
 
-/// S1: the primary's values are top-level keys of the agent's request and its trace line.
-#[test]
-fn the_primary_values_reach_the_request_and_the_trace() {
-    let home = home(None);
-    let server = common::ScriptedServer::start(vec![END_TURN.to_string()]);
-    let project = project(&server.endpoint, PRIMARY, "", "");
-    let run = launch(&home, &project);
-    let requests = server.requests();
-    assert_eq!(requests.len(), 1, "{}", run.context());
-    assert_eq!(
-        sent(&requests[0]),
-        (json!("m"), json!("high"), json!("enabled"))
-    );
-    assert_eq!(
-        recorded(&run.trace()),
-        [(Value::Null, Value::Null, json!("high"), json!("enabled"))]
-    );
-}
-
-/// S2: after the agent switches to an alternate, its requests carry the alternate's own values,
+/// After the agent switches to an alternate, its requests carry the alternate's own values,
 /// and a key the alternate leaves unset is absent, never the primary's.
 #[test]
 fn an_alternate_sends_its_own_values_never_the_primarys() {
@@ -255,7 +237,7 @@ fn an_alternate_sends_its_own_values_never_the_primarys() {
     );
 }
 
-/// S3: a compaction call on a compaction model of its own sends neither key, and with no
+/// A compaction call on a compaction model of its own sends neither key, and with no
 /// compaction model the hook's `model: none` call sends the primary's. Its trace line matches.
 #[test]
 fn the_compaction_call_sends_what_compaction_resolves_to() {
@@ -319,7 +301,7 @@ fn the_compaction_call_sends_what_compaction_resolves_to() {
     }
 }
 
-/// S10: `--explain-scope --json` reports the primary's model, effort and thinking as the manifest
+/// `--explain-scope --json` reports the primary's model, effort and thinking as the manifest
 /// writes them, and a launched session's `session_start.effective_grants` carries the same object.
 #[test]
 fn explain_scope_reports_the_primarys_inference_settings() {

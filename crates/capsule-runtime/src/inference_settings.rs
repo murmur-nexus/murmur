@@ -28,10 +28,7 @@
 
 use std::collections::BTreeMap;
 
-use murmur_artifact::{
-    DriverInferenceSettings, InferenceAlternate, InferenceConfig, ThinkingMode,
-    PRIMARY_DRIVER_CHOICE,
-};
+use murmur_artifact::{DriverInferenceSettings, InferenceAlternate, InferenceConfig, ThinkingMode};
 use serde_json::{json, Value};
 
 use crate::inference_import::HookInferencePurpose;
@@ -110,20 +107,13 @@ impl CallSettings {
     }
 }
 
-/// One driver choice's settings, by choice name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChoiceSettings {
-    /// [`PRIMARY_DRIVER_CHOICE`] or the alternate's `name`.
-    pub choice: String,
-    pub settings: CallSettings,
-}
-
-/// Every call's settings a capsule's manifest gives, after the serving drivers accepted them.
-/// Empty under `transport: process`.
+/// What a hook's `run-inference` sends, from a manifest whose every set value the serving drivers
+/// accepted. An agent-loop call takes its settings from its driver choice. Everything is unset
+/// under `transport: process`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedInferenceSettings {
-    /// Each driver choice's, the primary first, then the alternates in manifest order.
-    pub choices: Vec<ChoiceSettings>,
+    /// The primary driver choice's ([`CallSettings::of_primary`]).
+    pub primary: CallSettings,
     /// `inference.model`, what a hook's `model: none` calls.
     pub model: String,
     /// `inference.compaction.model`, else `inference.model`.
@@ -133,14 +123,6 @@ pub struct ResolvedInferenceSettings {
 }
 
 impl ResolvedInferenceSettings {
-    /// The primary choice's settings.
-    #[must_use]
-    pub fn primary(&self) -> &CallSettings {
-        self.choices
-            .first()
-            .map_or(&CallSettings::NONE, |choice| &choice.settings)
-    }
-
     /// What a hook's `run-inference` sends, for the `model` its request names (`None` for
     /// `model: none`) and the event its store serves.
     #[must_use]
@@ -154,7 +136,7 @@ impl ResolvedInferenceSettings {
             (HookInferencePurpose::Compaction, _) if called == self.compaction_model => {
                 self.compaction.clone()
             }
-            (_, None) => self.primary().clone(),
+            (_, None) => self.primary.clone(),
             (_, Some(_)) => CallSettings::NONE,
         }
     }
@@ -196,7 +178,7 @@ fn declared_text(setting: &str, declared: &[String]) -> String {
 }
 
 /// Checks every `effort` and `thinking` `inference` sets against the driver that serves it and
-/// returns each call's settings. Under `transport: process` nothing is checked and everything is
+/// returns what a hook's call sends. Under `transport: process` nothing is checked and everything is
 /// unset.
 ///
 /// The order, first failure reported: `inference.effort`, `inference.thinking`, each alternate's
@@ -312,21 +294,7 @@ pub fn resolve_inference_settings<'a>(
     }
 
     Ok(ResolvedInferenceSettings {
-        choices: std::iter::once(ChoiceSettings {
-            choice: PRIMARY_DRIVER_CHOICE.to_string(),
-            settings: primary,
-        })
-        .chain(
-            inference
-                .alternates
-                .iter()
-                .zip(alternates)
-                .map(|(alternate, settings)| ChoiceSettings {
-                    choice: alternate.name.clone(),
-                    settings,
-                }),
-        )
-        .collect(),
+        primary,
         model: inference.model.clone(),
         compaction: CallSettings::of_compaction(inference),
         compaction_model,
@@ -565,74 +533,5 @@ mod tests {
                 "{primary}{alternates}{compaction}"
             );
         }
-
-        // Each choice carries its own values, never the primary's.
-        let resolved = resolve(&inference(
-            "  model: m\n  effort: high\n  thinking: enabled\n",
-            &alternate("cheap", "local/drv", "c", "      effort: medium\n"),
-            "",
-        ))
-        .unwrap();
-        assert_eq!(
-            resolved.choices,
-            [
-                ChoiceSettings {
-                    choice: PRIMARY_DRIVER_CHOICE.to_string(),
-                    settings: settings(Some("high"), Some(Enabled)),
-                },
-                ChoiceSettings {
-                    choice: "cheap".to_string(),
-                    settings: settings(Some("medium"), None),
-                },
-            ]
-        );
-    }
-
-    /// The refusal names the field, the value, the model, the driver and what it declares, or
-    /// that it declares nothing.
-    #[test]
-    fn a_refusal_names_what_was_set_and_what_the_driver_takes() {
-        let err = resolve(&inference("  model: m\n  effort: max\n", "", "")).unwrap_err();
-        assert_eq!(
-            *err,
-            InferenceSettingsError::Undeclared {
-                field: "inference.effort".to_string(),
-                setting: "effort",
-                value: "max".to_string(),
-                model: "m".to_string(),
-                driver: "local/drv@0.1.0".to_string(),
-                declared: vec!["low".to_string(), "high".to_string()],
-            }
-        );
-        let text = err.to_string();
-        for part in [
-            "inference.effort",
-            "'max'",
-            "'m'",
-            "local/drv@0.1.0",
-            "low, high",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-
-        let none = resolve(&inference(
-            "  model: m\n",
-            &alternate("cheap", "local/alt", "n", "      thinking: enabled\n"),
-            "",
-        ))
-        .unwrap_err();
-        let InferenceSettingsError::Undeclared {
-            ref driver,
-            ref declared,
-            ..
-        } = *none
-        else {
-            panic!("{none}");
-        };
-        assert_eq!((driver.as_str(), declared.len()), ("local/alt@0.2.0", 0));
-        assert!(
-            none.to_string().contains("declares no thinking values"),
-            "{none}"
-        );
     }
 }

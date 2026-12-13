@@ -1265,12 +1265,6 @@ impl ThinkingMode {
     }
 }
 
-impl std::fmt::Display for ThinkingMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.wire_name())
-    }
-}
-
 /// Why `value` is not an `effort` value, or `None` when it is one: a non-empty string of at most
 /// [`EFFORT_MAX_BYTES`] bytes with no whitespace or control character. The manifest's keys and a
 /// driver's declared lists are held to the same rule.
@@ -6602,7 +6596,7 @@ fn parse_inference(
                     message: "is not valid with transport: process".to_string(),
                 });
             }
-            // The process driver's launch request carries neither key yet, so either would be
+            // The process driver's launch request carries neither key, so either would be
             // silently inert here.
             for (present, key) in [
                 (raw.effort.is_some(), "effort"),

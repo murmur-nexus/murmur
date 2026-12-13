@@ -105,7 +105,7 @@ loses its key.
 | `eval show --json` | 1 | [`mur eval show`](#mur-eval-show) |
 | `precompile --json` | 1 | [`mur precompile`](#mur-precompile) |
 | `ps --json` | 1 | [`mur ps --json`](#mur-ps-json) |
-| `run --explain-scope --json` | 3 | The `--explain-scope` row of [`mur run`](#mur-run). 3 adds `inference`; it moved because an older `mur` warns about the [`effort` and `thinking`](manifest.md#inference-effort-thinking) keys with `W-SEC-019` and runs without them, so the number tells a client which `mur` honours them |
+| `run --explain-scope --json` | 3 | The `--explain-scope` row of [`mur run`](#mur-run). Schema 3 carries `inference`. A `mur` reporting 3 or higher honours the [`effort` and `thinking`](manifest.md#inference-effort-thinking) keys; one reporting a lower number warns [`W-SEC-019`](diagnostics.md#w-sec-019) and runs without them |
 | `run --json` | 1 | [Readiness line](#mur-run-json) |
 | `run --output` | 1 | The `--output` row of [`mur run`](#mur-run) |
 | `run --roster --json` | 1 | [Launching a formation](#mur-run-roster) |
