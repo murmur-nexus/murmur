@@ -37,6 +37,7 @@ use crate::{
         self, AttemptFailure, InferenceRetryRecord, RetryDecision, RetryNote, RetryPolicy,
         RetryReason,
     },
+    inference_settings::CallSettings,
     origin::{TaskProvenance, TrustClass},
     otel::OtelEmitter,
     protected_paths::ProtectedPathRefusal,
@@ -1151,6 +1152,7 @@ pub(crate) async fn run_agent_loop(
         primary_driver: driver_name,
         primary_model: &inference.model,
     });
+    let primary_settings = CallSettings::of_primary(inference);
     let occupancy = ContextOccupancy {
         model: &inference.model,
         max_output_tokens: run_config.max_output_tokens,
@@ -1158,6 +1160,7 @@ pub(crate) async fn run_agent_loop(
         system: &augmented_system,
         prompt_cache_key: Some(prompt_cache_key.as_str()),
         view: primary_view,
+        settings: &primary_settings,
     };
 
     // Whether a compaction replaced the context since the previous inference call. Read and
@@ -1428,6 +1431,7 @@ pub(crate) async fn run_agent_loop(
             driver_config: recorded_driver_config(&store_state.inference_env, |text| {
                 store_state.gateways.redact(text)
             }),
+            requested: choice.settings.clone(),
         };
         if let Some(change_id) = applies_change {
             trace
@@ -1497,6 +1501,7 @@ pub(crate) async fn run_agent_loop(
             system: &augmented_system,
             prompt_cache_key: Some(prompt_cache_key.as_str()),
             view,
+            settings: &call_settings.requested,
         };
 
         // How many logical messages the driver will know once this transmit lands. A held,
@@ -1521,6 +1526,7 @@ pub(crate) async fn run_agent_loop(
             &augmented_system,
             active_continuation,
             Some(prompt_cache_key.as_str()),
+            &call_settings.requested,
             view.as_ref(),
         );
 
@@ -1547,6 +1553,7 @@ pub(crate) async fn run_agent_loop(
                     &augmented_system,
                     active_continuation,
                     Some(prompt_cache_key.as_str()),
+                    &call_settings.requested,
                     view.as_ref(),
                 )
             },
@@ -5310,6 +5317,11 @@ pub(crate) fn extract_resource_id(metadata: &[(String, String)]) -> Option<Strin
 /// never inside `params`, which drivers copy verbatim into the provider body and where an
 /// unknown member is a hard 400 from the Anthropic Messages API. `None` or an empty string
 /// adds no member at all.
+///
+/// `settings` adds [`crate::inference_settings::EFFORT_KEY`] and
+/// [`crate::inference_settings::THINKING_KEY`] the same way, each only when set, so a call that
+/// sets neither sends exactly the request it would without them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_driver_payload(
     model: &str,
     max_output_tokens: u32,
@@ -5318,6 +5330,7 @@ pub(crate) fn build_driver_payload(
     augmented_system: &str,
     continuation: Option<(&str, usize)>,
     prompt_cache_key: Option<&str>,
+    settings: &CallSettings,
 ) -> Value {
     build_call_payload(
         model,
@@ -5327,6 +5340,7 @@ pub(crate) fn build_driver_payload(
         augmented_system,
         continuation,
         prompt_cache_key,
+        settings,
         None,
     )
 }
@@ -5343,6 +5357,7 @@ pub(crate) fn build_call_payload(
     augmented_system: &str,
     continuation: Option<(&str, usize)>,
     prompt_cache_key: Option<&str>,
+    settings: &CallSettings,
     view: Option<&WireView<'_>>,
 ) -> Value {
     let continuation_id = continuation
@@ -5364,6 +5379,7 @@ pub(crate) fn build_call_payload(
     if let Some(key) = prompt_cache_key.filter(|k| !k.is_empty()) {
         payload[PROMPT_CACHE_KEY_KEY] = json!(key);
     }
+    settings.write_into(&mut payload);
     payload
 }
 
@@ -5458,6 +5474,8 @@ pub(crate) struct ContextOccupancy<'a> {
     /// The wire view of the driver choice the count is for, so the estimate counts what that
     /// choice is sent. `None` on a capsule with no alternates.
     pub(crate) view: Option<WireView<'a>>,
+    /// The `effort` and `thinking` of the driver choice the count is for.
+    pub(crate) settings: &'a CallSettings,
 }
 
 impl ContextOccupancy<'_> {
@@ -5477,6 +5495,7 @@ impl ContextOccupancy<'_> {
             self.system,
             None,
             self.prompt_cache_key,
+            self.settings,
             self.view.as_ref(),
         );
         serde_json::to_string(&payload).unwrap_or_default()
@@ -7530,6 +7549,7 @@ mod tests {
             "sys",
             None,
             Some("my-capsule:1.0.0:ctx-7"),
+            &CallSettings::NONE,
         );
 
         assert_eq!(payload["prompt_cache_key"], json!("my-capsule:1.0.0:ctx-7"));
@@ -7543,8 +7563,26 @@ mod tests {
     fn prompt_cache_key_absent_or_empty_leaves_payload_untouched() {
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
-        let without = build_driver_payload("m", 8192, &msgs, &tools, "sys", None, None);
-        let empty = build_driver_payload("m", 8192, &msgs, &tools, "sys", None, Some(""));
+        let without = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
+        let empty = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            Some(""),
+            &CallSettings::NONE,
+        );
 
         assert!(without.get("prompt_cache_key").is_none());
         assert_eq!(empty, without);
@@ -7562,6 +7600,7 @@ mod tests {
             "sys",
             Some(("cont-abc123", 1)),
             Some("my-capsule:1.0.0"),
+            &CallSettings::NONE,
         );
 
         assert_eq!(payload["continuation_id"], json!("cont-abc123"));
@@ -7579,9 +7618,26 @@ mod tests {
         let key = build_prompt_cache_key("my-capsule", "1.0.0", Some("ctx-7"));
         let msgs = sample_messages();
 
-        let with_continuation =
-            build_driver_payload("m", 8192, &msgs, &[], "sys", Some(("c", 1)), Some(&key));
-        let after_drop = build_driver_payload("m", 8192, &msgs, &[], "sys", None, Some(&key));
+        let with_continuation = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &[],
+            "sys",
+            Some(("c", 1)),
+            Some(&key),
+            &CallSettings::NONE,
+        );
+        let after_drop = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &[],
+            "sys",
+            None,
+            Some(&key),
+            &CallSettings::NONE,
+        );
 
         assert_eq!(
             with_continuation["prompt_cache_key"],
@@ -7632,9 +7688,26 @@ mod tests {
         );
 
         let msgs = sample_messages();
-        let with_continuation =
-            build_driver_payload("m", 8192, &msgs, &[], "sys", Some(("c", 1)), Some(&key));
-        let after_drop = build_driver_payload("m", 8192, &msgs, &[], "sys", None, Some(&key));
+        let with_continuation = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &[],
+            "sys",
+            Some(("c", 1)),
+            Some(&key),
+            &CallSettings::NONE,
+        );
+        let after_drop = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &[],
+            "sys",
+            None,
+            Some(&key),
+            &CallSettings::NONE,
+        );
 
         assert_eq!(
             with_continuation["prompt_cache_key"],
@@ -7883,6 +7956,7 @@ mod tests {
                 max_output_tokens: 2000,
                 input_budget: Some(198_000),
                 driver_config: Some(json!({"reasoning_effort": "low"})),
+                requested: CallSettings::NONE,
             },
             retry: Default::default(),
             gateway: Some(GatewayOffsets {
@@ -7930,6 +8004,7 @@ mod tests {
 
     fn occupancy_fixture<'a>(tools: &'a [Value], system: &'a str) -> ContextOccupancy<'a> {
         ContextOccupancy {
+            settings: &CallSettings::NONE,
             model: "test-model",
             max_output_tokens: OUTPUT_CAP,
             tools,
@@ -7963,6 +8038,7 @@ mod tests {
             system,
             None,
             Some("cap:1.0.0:ctx-1"),
+            &CallSettings::NONE,
         );
         let expected = count_tokens(&serde_json::to_string(&payload).unwrap());
 
@@ -8012,6 +8088,7 @@ mod tests {
             system,
             Some(("cont-1", 1)),
             Some("cap:1.0.0:ctx-1"),
+            &CallSettings::NONE,
         );
         let wire_tokens = count_tokens(&serde_json::to_string(&wire_with_continuation).unwrap());
 
@@ -8164,7 +8241,16 @@ mod tests {
         // byte-for-byte the pre-continuation payload shape.
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
-        let payload = build_driver_payload("m", OUTPUT_CAP, &msgs, &tools, "sys", None, None);
+        let payload = build_driver_payload(
+            "m",
+            OUTPUT_CAP,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
 
         assert_eq!(payload["messages"].as_array().unwrap().len(), 3);
         assert_eq!(payload["messages"], json!(msgs));
@@ -8183,6 +8269,18 @@ mod tests {
         });
         expected["system"] = json!("sys");
         assert_eq!(payload, expected);
+
+        // Effort and thinking, when set, are top-level keys beside `model` and nothing else
+        // changes; unset, neither key exists (the equality above).
+        let settings = CallSettings {
+            effort: Some("high".to_string()),
+            thinking: Some(murmur_artifact::ThinkingMode::Disabled),
+        };
+        let with_settings =
+            build_driver_payload("m", OUTPUT_CAP, &msgs, &tools, "sys", None, None, &settings);
+        expected["effort"] = json!("high");
+        expected["thinking"] = json!("disabled");
+        assert_eq!(with_settings, expected);
     }
 
     #[test]
@@ -8191,12 +8289,29 @@ mod tests {
         // changes versus one built with another cap.
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
-        let payload = build_driver_payload("m", 4096, &msgs, &tools, "sys", None, None);
+        let payload = build_driver_payload(
+            "m",
+            4096,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
 
         assert_eq!(payload["max_tokens"], json!(4096));
 
-        let mut other_payload =
-            build_driver_payload("m", OUTPUT_CAP, &msgs, &tools, "sys", None, None);
+        let mut other_payload = build_driver_payload(
+            "m",
+            OUTPUT_CAP,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
         assert_eq!(other_payload["max_tokens"], json!(8192));
         other_payload["max_tokens"] = json!(4096);
         assert_eq!(payload, other_payload, "only max_tokens differs");
@@ -8215,6 +8330,7 @@ mod tests {
             "sys",
             Some(("cont-abc123", 1)),
             None,
+            &CallSettings::NONE,
         );
 
         let wire = payload["messages"].as_array().unwrap();
@@ -8231,7 +8347,16 @@ mod tests {
     fn build_driver_payload_acked_len_zero_sends_full_with_continuation() {
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
-        let payload = build_driver_payload("m", 8192, &msgs, &tools, "sys", Some(("c", 0)), None);
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            Some(("c", 0)),
+            None,
+            &CallSettings::NONE,
+        );
         assert_eq!(payload["messages"], json!(msgs));
         assert_eq!(payload["continuation_id"], json!("c"));
     }
@@ -8240,7 +8365,16 @@ mod tests {
     fn build_driver_payload_acked_len_equals_len_sends_empty_tail() {
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
-        let payload = build_driver_payload("m", 8192, &msgs, &tools, "sys", Some(("c", 3)), None);
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            Some(("c", 3)),
+            None,
+            &CallSettings::NONE,
+        );
         assert_eq!(payload["messages"], json!([]));
         assert_eq!(payload["continuation_id"], json!("c"));
     }
@@ -8250,7 +8384,16 @@ mod tests {
         // Defensive: an out-of-range acked_len must not panic; resend in full, no key.
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
-        let payload = build_driver_payload("m", 8192, &msgs, &tools, "sys", Some(("c", 99)), None);
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            Some(("c", 99)),
+            None,
+            &CallSettings::NONE,
+        );
         assert_eq!(payload["messages"], json!(msgs));
         assert!(payload.get("continuation_id").is_none());
     }
@@ -8262,13 +8405,40 @@ mod tests {
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
 
-        let full_when_inactive = build_driver_payload("m", 8192, &msgs, &tools, "sys", None, None);
+        let full_when_inactive = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
         // The caller recomputes the full payload with `None` even when continuation is active.
-        let full_when_active = build_driver_payload("m", 8192, &msgs, &tools, "sys", None, None);
+        let full_when_active = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
         assert_eq!(full_when_inactive, full_when_active);
 
         // And that full payload is strictly larger than the incremental wire it would send.
-        let wire = build_driver_payload("m", 8192, &msgs, &tools, "sys", Some(("c", 2)), None);
+        let wire = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            Some(("c", 2)),
+            None,
+            &CallSettings::NONE,
+        );
         assert!(
             serde_json::to_string(&full_when_active).unwrap().len()
                 > serde_json::to_string(&wire).unwrap().len()
@@ -8322,7 +8492,16 @@ mod tests {
         assert_eq!(content[0]["text"], summary);
 
         // And the payload the very next turn would send carries no bare-string content.
-        let payload = build_driver_payload("m", 8192, &msgs, &[], "sys", None, None);
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &[],
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
         for m in payload["messages"].as_array().unwrap() {
             assert!(
                 m["content"].is_array(),
@@ -8505,7 +8684,16 @@ mod tests {
         );
         assert_eq!(msgs[0]["source_id"], "corpus:abc");
 
-        let payload = build_driver_payload("m", 8192, &msgs, &[], "sys", None, None);
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &[],
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
         let serialized = serde_json::to_string(&payload).unwrap();
         assert!(!serialized.contains("msg_0198f1c2d3e44a5b8c9d0e1f2a3b4c5d"));
         assert!(!serialized.contains("corpus:abc"));
@@ -8726,6 +8914,7 @@ mod tests {
             dir.path().join("murmur.lock"),
         );
         let occupancy = ContextOccupancy {
+            settings: &CallSettings::NONE,
             model: "test-model",
             max_output_tokens: OUTPUT_CAP,
             tools: &[],
@@ -8997,7 +9186,16 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), 4, "each site mints its own identity");
 
-        let payload = build_driver_payload("m", 8192, &minted, &[], "sys", None, None);
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &minted,
+            &[],
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+        );
         for message in payload["messages"].as_array().unwrap() {
             assert!(message.get(MESSAGE_ID_KEY).is_none(), "{message}");
             assert!(message.get(MESSAGE_SOURCE_ID_KEY).is_none(), "{message}");
@@ -9046,6 +9244,7 @@ mod tests {
             "[Capsule] sys",
             None,
             Some("cap:1.0.0:ctx-1"),
+            &CallSettings::NONE,
         );
         let payload_json = serde_json::to_string(&payload).unwrap();
         let raw = r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}"#;
@@ -9119,7 +9318,16 @@ mod tests {
     async fn message_shas_are_taken_after_message_identity_is_stripped() {
         async fn shas(dir: &std::path::Path, messages: &[Value]) -> Vec<String> {
             let mut trace = content_capture_writer(dir).await;
-            let payload = build_driver_payload("m", 8192, messages, &[], "sys", None, None);
+            let payload = build_driver_payload(
+                "m",
+                8192,
+                messages,
+                &[],
+                "sys",
+                None,
+                None,
+                &CallSettings::NONE,
+            );
             let wire = WireCapture::from_driver_payload(&payload, "{}");
             trace
                 .write_inference(
@@ -9164,7 +9372,16 @@ mod tests {
     fn prompt_prefix_is_byte_identical_without_identity_keys() {
         let msgs = sample_messages();
         let tools = vec![json!({"name": "bash"})];
-        let payload = build_driver_payload("m", 8192, &msgs, &tools, "sys", None, Some("k"));
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &msgs,
+            &tools,
+            "sys",
+            None,
+            Some("k"),
+            &CallSettings::NONE,
+        );
 
         let mut expected = json!({
             "model": "m",
@@ -9474,6 +9691,7 @@ mod tests {
         );
         let cache_key = build_prompt_cache_key(&name, &version, var("CONTEXT_ID").as_deref());
         let occupancy = ContextOccupancy {
+            settings: &CallSettings::NONE,
             model: &model,
             max_output_tokens,
             tools: &tools,
@@ -9958,6 +10176,7 @@ mod tests {
             occupancy.system,
             None,
             occupancy.prompt_cache_key,
+            &CallSettings::NONE,
             occupancy.view.as_ref(),
         );
         let payload_json = serde_json::to_string(&payload).unwrap();
@@ -10265,7 +10484,18 @@ mod driver_choice_tests {
     }
 
     fn payload_text(messages: &[Value], view: Option<&WireView<'_>>) -> String {
-        build_call_payload("m", 8192, messages, &[], "sys", None, None, view).to_string()
+        build_call_payload(
+            "m",
+            8192,
+            messages,
+            &[],
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+            view,
+        )
+        .to_string()
     }
 
     /// Thinking reaches the driver and model that produced it and no other, and every other block
@@ -10314,7 +10544,17 @@ mod driver_choice_tests {
                 message_id(&messages[2]).unwrap()
             ]
         );
-        let payload = build_call_payload("m", 8192, &messages, &[], "sys", None, None, Some(&gpt));
+        let payload = build_call_payload(
+            "m",
+            8192,
+            &messages,
+            &[],
+            "sys",
+            None,
+            None,
+            &CallSettings::NONE,
+            Some(&gpt),
+        );
         assert_eq!(payload["messages"].as_array().unwrap().len(), 2);
 
         let own = in_view(&messages, Some(&view(ANTHROPIC, SONNET)));
@@ -10362,8 +10602,27 @@ mod driver_choice_tests {
             assert!(!text.contains("produced_by"), "{text}");
         }
         assert_eq!(
-            build_call_payload("m", 8192, &messages, &[], "sys", None, None, None),
-            build_driver_payload("m", 8192, &messages, &[], "sys", None, None)
+            build_call_payload(
+                "m",
+                8192,
+                &messages,
+                &[],
+                "sys",
+                None,
+                None,
+                &CallSettings::NONE,
+                None
+            ),
+            build_driver_payload(
+                "m",
+                8192,
+                &messages,
+                &[],
+                "sys",
+                None,
+                None,
+                &CallSettings::NONE
+            )
         );
     }
 
@@ -10382,6 +10641,7 @@ mod driver_choice_tests {
         ];
         let count = |view: Option<WireView<'static>>| {
             ContextOccupancy {
+                settings: &CallSettings::NONE,
                 model: "m",
                 max_output_tokens: 8192,
                 tools: &[],

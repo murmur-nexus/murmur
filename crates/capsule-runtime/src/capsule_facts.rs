@@ -184,6 +184,8 @@ fn render_bytes(bytes: u64) -> String {
 #[cfg(test)]
 pub(crate) fn test_http_inference() -> InferenceConfig {
     InferenceConfig {
+        effort: None,
+        thinking: None,
         transport: "http".into(),
         model: "test-model".into(),
         driver: Some(murmur_artifact::InferenceDriver {

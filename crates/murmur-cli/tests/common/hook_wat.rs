@@ -529,6 +529,9 @@ pub fn conversation_reading_task_end_hook_wasm() -> Vec<u8> {
 /// Interface a hook imports `run-inference` from.
 const INFERENCE_IFACE: &str = "murmur:runtime/inference@0.4.0";
 
+/// Where [`run_inference_hook_wat_naming`] keeps the model string it passes.
+const MODEL_STRING: u32 = 2048;
+
 /// A hook component whose handler calls `run-inference` once — no messages, no system prompt,
 /// `model: none` — then runs `store_output` and returns [`RETURN_AREA`].
 ///
@@ -536,6 +539,29 @@ const INFERENCE_IFACE: &str = "murmur:runtime/inference@0.4.0";
 /// either string's ptr/len at 264/268, since both payloads start at the record's 8-byte alignment.
 /// `store_output` lays the lifted `result<hook-output, string>` at [`RETURN_AREA`] from there.
 fn run_inference_hook_wat(handler_params: &str, store_output: &str, exports: &str) -> String {
+    run_inference_hook_wat_naming(handler_params, store_output, exports, None)
+}
+
+/// [`run_inference_hook_wat`] whose call passes `model: some(<model>)` when `model` is `Some`.
+fn run_inference_hook_wat_naming(
+    handler_params: &str,
+    store_output: &str,
+    exports: &str,
+    model: Option<&str>,
+) -> String {
+    let (model_args, model_data) = match model {
+        None => (
+            "(i32.const 0) (i32.const 0) (i32.const 0)".to_string(),
+            String::new(),
+        ),
+        Some(model) => (
+            format!(
+                "(i32.const 1) (i32.const {MODEL_STRING}) (i32.const {})",
+                model.len()
+            ),
+            format!("(data (i32.const {MODEL_STRING}) \"{model}\")"),
+        ),
+    };
     format!(
         r#"(component
   (import "{INFERENCE_IFACE}" (instance $inf
@@ -587,11 +613,12 @@ fn run_inference_hook_wat(handler_params: &str, store_output: &str, exports: &st
   (core module $m
     (import "libc" "memory" (memory 4))
     (import "inf" "run" (func $run (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+    {model_data}
     (func (export "handler") {handler_params} (result i32)
       (call $run
         (i32.const 0) (i32.const 0)
         (i32.const 0) (i32.const 0) (i32.const 0)
-        (i32.const 0) (i32.const 0) (i32.const 0)
+        {model_args}
         (i32.const 256))
       {store_output}
       (i32.const {RETURN_AREA}))
@@ -639,6 +666,15 @@ const SUMMARY_RECORD: u32 = 512;
 /// 44-byte `message` record [`message_list`] describes sits at [`SUMMARY_RECORD`]: `role` is the
 /// four bytes `user` at [`STRING_POOL`], `content` the completion's ptr/len, every option `none`.
 pub fn run_inference_then_replace_compaction_hook_wasm() -> Vec<u8> {
+    replace_compaction_hook_wasm(None)
+}
+
+/// [`run_inference_then_replace_compaction_hook_wasm`] whose call names `model`.
+pub fn run_inference_on_model_then_replace_compaction_hook_wasm(model: &str) -> Vec<u8> {
+    replace_compaction_hook_wasm(Some(model))
+}
+
+fn replace_compaction_hook_wasm(model: Option<&str>) -> Vec<u8> {
     let store_output = format!(
         "(if (i32.load8_u (i32.const 256))
         (then
@@ -665,10 +701,11 @@ pub fn run_inference_then_replace_compaction_hook_wasm() -> Vec<u8> {
         list_ptr = RETURN_AREA + 8,
         list_len = RETURN_AREA + 12,
     );
-    let wat = run_inference_hook_wat(
+    let wat = run_inference_hook_wat_naming(
         "(param i32 i32 i64 f64 i32 i32 i32 i32 i32 i32)",
         &store_output,
         &lifecycle_exports("on-compaction", COMPACTION_EVENT, "compaction-event"),
+        model,
     );
     wat::parse_str(&wat).expect("run-inference replacing compaction hook WAT parses")
 }

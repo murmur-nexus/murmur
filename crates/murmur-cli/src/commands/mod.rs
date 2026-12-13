@@ -314,6 +314,29 @@ pub(crate) fn resolve_installed_model_limits<'a>(
     }))
 }
 
+/// [`resolve_inference_settings`](capsule_runtime::inference_settings::resolve_inference_settings),
+/// the check `mur run` makes at staging after the model limits, on the driver manifests in
+/// `installed` as [`resolve_installed_model_limits`] reads them. A driver `installed` lacks
+/// declares nothing.
+pub(crate) fn resolve_installed_inference_settings(
+    inference: &InferenceConfig,
+    installed: &[(String, String, String)],
+) -> Result<
+    capsule_runtime::inference_settings::ResolvedInferenceSettings,
+    Box<capsule_runtime::inference_settings::InferenceSettingsError>,
+> {
+    capsule_runtime::inference_settings::resolve_inference_settings(inference, |driver| {
+        let (label, manifest_yaml) = installed
+            .iter()
+            .find(|(name, _, _)| tool_name_of(name) == tool_name_of(driver))
+            .map_or(("", ""), |(_, label, yaml)| (label.as_str(), yaml.as_str()));
+        DriverManifest {
+            label,
+            manifest_yaml,
+        }
+    })
+}
+
 /// `<project_dir>/murmur.lock`, or `None` when the project has none. A lockfile that exists but
 /// cannot be read is an error, never treated as absent.
 pub(crate) fn read_optional_lockfile(project_dir: &Path) -> Result<Option<MurmurLock>, CliError> {

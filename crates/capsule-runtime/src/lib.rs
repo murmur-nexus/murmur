@@ -88,6 +88,7 @@ pub(crate) mod identity;
 pub(crate) mod images;
 pub(crate) mod inference_import;
 pub(crate) mod inference_retry;
+pub mod inference_settings;
 pub(crate) mod install_grant;
 pub(crate) mod instruction_files;
 pub(crate) mod interpreter_runtime;

@@ -740,6 +740,11 @@ pub enum RuntimeError {
     #[error(transparent)]
     ModelLimits(#[from] crate::model_limits::ModelLimitsError),
 
+    /// A manifest `effort` or `thinking` that the serving driver does not declare for the model.
+    /// Refused at staging, after the model limits resolved and before any request leaves.
+    #[error(transparent)]
+    InferenceSettings(Box<crate::inference_settings::InferenceSettingsError>),
+
     /// A staged or pulled artifact's own packed `murmur.yaml` declares `implementation: native`
     /// or `execution: native`. Murmur runs tools only as WASM components, so the launch stops
     /// before any session starts and a pull stages nothing. `artifact` is the full

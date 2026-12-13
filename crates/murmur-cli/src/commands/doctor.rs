@@ -39,7 +39,8 @@ use crate::commands::install::find_project_root;
 use crate::commands::mur_on_path::{assess_this_host, MurOnPath};
 use crate::commands::run::{artifact_presence, ArtifactPresence};
 use crate::commands::{
-    read_optional_lockfile, resolve_installed_model_limits, runtime_manifest_error_to_cli,
+    read_optional_lockfile, resolve_installed_inference_settings, resolve_installed_model_limits,
+    runtime_manifest_error_to_cli,
 };
 use crate::config::load_effective_mur_config_if_any_exists;
 use crate::env_requirements::{
@@ -1946,24 +1947,30 @@ fn report_model_limits(
                     ),
                 );
             }
+            // Checked only once the limits resolve, in the order staging checks them.
+            if let Err(error) = resolve_installed_inference_settings(inference, installed) {
+                report_refusal(findings, crate::error::inference_settings_error(&error));
+            }
         }
-        Err(error) => {
-            let refusal = crate::error::model_limits_error(&error);
-            capsule_runtime::report_println!(
-                "  \u{2717}  error[{}]: {}",
-                refusal.code,
-                refusal.message
-            );
-            findings.coded(
-                refusal.code,
-                DoctorBlock::ModelLimits,
-                None,
-                &refusal.message,
-                refusal.hint.unwrap_or_default(),
-            );
-        }
+        Err(error) => report_refusal(findings, crate::error::model_limits_error(&error)),
     }
     capsule_runtime::report_println!();
+
+    /// One `✗` line under `Model limits:` and its coded finding.
+    fn report_refusal(findings: &mut Findings, refusal: CliError) {
+        capsule_runtime::report_println!(
+            "  \u{2717}  error[{}]: {}",
+            refusal.code,
+            refusal.message
+        );
+        findings.coded(
+            refusal.code,
+            DoctorBlock::ModelLimits,
+            None,
+            &refusal.message,
+            refusal.hint.unwrap_or_default(),
+        );
+    }
 }
 
 /// A `transport: process` driver the artifact checklist passed: installed, locked as declared,

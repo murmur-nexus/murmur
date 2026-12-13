@@ -45,6 +45,10 @@
 //! `MURMUR_INFERENCE_DRIVER` in that driver's store to the choice's own values.
 //! `inference.driver.config` applies to every declared driver.
 //!
+//! `effort` and `thinking` follow the switch: an agent-loop call sends the selected choice's own
+//! values, an alternate's never the primary's, and an alternate that sets neither sends neither.
+//! Compaction and hook calls send what [`crate::inference_settings`] gives them whatever the choice.
+//!
 //! **Each choice's limits.** Every choice carries the output cap and context window
 //! [`crate::model_limits`] resolved for its model at launch, and an agent-loop call uses the
 //! selected choice's: its `max_tokens`, and the window its compaction trigger measures against.
@@ -75,6 +79,7 @@ use std::collections::HashMap;
 use murmur_artifact::{InferenceConfig, PRIMARY_DRIVER_CHOICE};
 use serde_json::{json, Value};
 
+use crate::inference_settings::CallSettings;
 use crate::model_limits::{ChoiceModelLimits, ResolvedModelLimits};
 
 /// One named pair of a driver artifact and a model, and whether its credential could be staged.
@@ -101,6 +106,10 @@ pub(crate) struct DriverChoice {
     /// The output cap and context window in force for this choice. `None` under
     /// `transport: process`, which resolves none.
     pub(crate) limits: Option<ResolvedModelLimits>,
+    /// The `effort` and `thinking` every agent-loop call under this choice sends, as the manifest
+    /// writes them: the primary's for the primary, an alternate's own for an alternate. Staging
+    /// refuses a value the choice's driver does not declare before any call is made.
+    pub(crate) settings: CallSettings,
 }
 
 impl DriverChoice {
@@ -145,6 +154,7 @@ impl DriverChoices {
             injected_secret: None,
             unresolved_credential: None,
             limits: None,
+            settings: CallSettings::of_primary(inference),
         };
         let alternates = inference.alternates.iter().map(|alternate| DriverChoice {
             name: alternate.name.clone(),
@@ -155,6 +165,7 @@ impl DriverChoices {
             injected_secret: None,
             unresolved_credential: None,
             limits: None,
+            settings: CallSettings::of_alternate(alternate),
         });
         Self {
             choices: std::iter::once(primary).chain(alternates).collect(),
@@ -251,6 +262,8 @@ mod tests {
 
     fn inference() -> InferenceConfig {
         InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".to_string(),
             model: "claude-sonnet-4-5".to_string(),
             driver: Some(InferenceDriver {
@@ -269,11 +282,15 @@ mod tests {
             tool_refresh: ToolRefresh::Compaction,
             alternates: vec![
                 InferenceAlternate {
+                    effort: None,
+                    thinking: None,
                     name: "haiku".to_string(),
                     model: "claude-haiku-4-5".to_string(),
                     driver: "driver-anthropic".to_string(),
                 },
                 InferenceAlternate {
+                    effort: None,
+                    thinking: None,
                     name: "gpt".to_string(),
                     model: "gpt-5".to_string(),
                     driver: "driver-openai".to_string(),

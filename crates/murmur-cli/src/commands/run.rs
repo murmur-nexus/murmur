@@ -749,6 +749,9 @@ pub(crate) fn run_run(
         // What `session_start.effective_grants.parent_workdir` would record, so a child's report
         // is the object its launch writes.
         .with_parent_workdir(parent_workdir_snapshot.clone())
+        // The primary's model, effort and thinking `session_start.effective_grants.inference`
+        // records, read from the manifest alone.
+        .with_inference(runtime_manifest.inference.as_ref())
         .with_images(
             runtime_manifest
                 .context

@@ -3040,6 +3040,7 @@ pub fn stage_session(
         host_probe.namespaces(),
     ))
     .with_parent_workdir(request.parent_workdir_snapshot.clone())
+    .with_inference(request.inference.as_ref())
     .with_images(
         request
             .context
@@ -3698,7 +3699,7 @@ pub fn stage_session(
     });
     // Resolved before the session directory exists, so a choice with no output cap leaves nothing
     // behind and no request leaves. The warnings wait for the bootstrap log.
-    let (model_limit_warnings, hook_output_caps, no_vision) =
+    let (model_limit_warnings, hook_output_caps, no_vision, hook_call_settings) =
         match (request.inference.as_ref(), driver_choices.as_mut()) {
             (Some(inference), Some(choices)) => stage_model_limits(
                 inference,
@@ -4333,6 +4334,7 @@ pub fn stage_session(
         control,
         driver_choices,
         hook_output_caps,
+        hook_call_settings,
         compaction_driver_config,
         door_authentication: request.door_authentication,
         door_auth,
@@ -5194,6 +5196,7 @@ fn launch(
         let capsule_version = staged.capsule_version.clone();
         let inference_model = inference.model.clone();
         let hook_output_caps = staged.hook_output_caps.clone();
+        let hook_call_settings = staged.hook_call_settings.clone();
         let compaction_driver_config = staged.compaction_driver_config.clone();
         // The driver artifact the manifest names, under either transport. Only a
         // `transport: http` driver can back a hook's `run-inference`: a process
@@ -5694,6 +5697,7 @@ fn launch(
                                     driver_component,
                                     model: inference_model.clone(),
                                     output_caps: hook_output_caps.clone(),
+                                    call_settings: hook_call_settings.clone(),
                                     engine: state.engine.clone(),
                                     accessible_workdir: state.accessible_workdir.clone(),
                                     records_root: state.records_root.clone(),
@@ -10391,10 +10395,11 @@ fn stage_driver_choices(
 /// `run-inference` sends.
 ///
 /// Refused with [`RuntimeError::ModelLimits`] for a choice with no output cap or no input budget,
-/// or a driver whose table is malformed, and with [`RuntimeError::ProviderToolNeedsVision`] when
-/// `provider_tools` holds a computer tool and a choice's model is `vision: false`. Also returns
-/// every such choice, which a runtime pull of a computer tool is checked against. Under
-/// `transport: process` nothing is resolved.
+/// or a driver whose table is malformed, with [`RuntimeError::InferenceSettings`] for an `effort`
+/// or `thinking` its driver does not declare, and with [`RuntimeError::ProviderToolNeedsVision`]
+/// when `provider_tools` holds a computer tool and a choice's model is `vision: false`. Also
+/// returns every such choice, which a runtime pull of a computer tool is checked against, and the
+/// settings a hook's `run-inference` sends. Under `transport: process` nothing is resolved.
 #[allow(clippy::too_many_arguments)]
 fn stage_model_limits(
     inference: &InferenceConfig,
@@ -10410,6 +10415,7 @@ fn stage_model_limits(
         Vec<String>,
         crate::model_limits::HookOutputCaps,
         Vec<crate::provider_tool::NoVisionChoice>,
+        crate::inference_settings::ResolvedInferenceSettings,
     ),
     RuntimeError,
 > {
@@ -10454,6 +10460,8 @@ fn stage_model_limits(
         )
     };
     let resolved = crate::model_limits::resolve_model_limits(inference, context, lookup)?;
+    let call_settings = crate::inference_settings::resolve_inference_settings(inference, lookup)
+        .map_err(RuntimeError::InferenceSettings)?;
     let no_vision: Vec<crate::provider_tool::NoVisionChoice> = resolved
         .iter()
         .filter(|choice| choice.vision == Some(false))
@@ -10486,7 +10494,7 @@ fn stage_model_limits(
         .filter_map(|choice| choice.warning.clone())
         .collect();
     choices.record_limits(&resolved);
-    Ok((warnings, hook_output_caps, no_vision))
+    Ok((warnings, hook_output_caps, no_vision, call_settings))
 }
 
 /// `W-RUN-009` once per driver choice whose driver declares no limits for its model, to stderr
@@ -16847,6 +16855,8 @@ mod tests {
     /// alternate holds: named by tool name, each carrying its full name.
     fn switchable_choices() -> crate::driver_choice::DriverChoices {
         let mut inference = murmur_artifact::InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".to_string(),
             model: "claude-sonnet-4-5".to_string(),
             driver: Some(murmur_artifact::InferenceDriver {
@@ -16869,6 +16879,8 @@ mod tests {
         inference
             .alternates
             .push(murmur_artifact::InferenceAlternate {
+                effort: None,
+                thinking: None,
                 name: "gpt".to_string(),
                 model: "gpt-5: \"preview\"".to_string(),
                 driver: "driver-openai".to_string(),
@@ -18720,6 +18732,8 @@ inference:
     /// tests below to fill in one at a time.
     fn inference_without_prompt() -> murmur_artifact::InferenceConfig {
         murmur_artifact::InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".to_string(),
             model: "test-model".to_string(),
             driver: None,
@@ -18905,6 +18919,8 @@ inference:
         system_prompt_file: Option<&str>,
     ) -> murmur_artifact::CompactionConfig {
         murmur_artifact::CompactionConfig {
+            effort: None,
+            thinking: None,
             threshold: None,
             model: Some("compaction-model".to_string()),
             system_prompt: system_prompt.map(str::to_string),
@@ -19913,6 +19929,8 @@ inference:
         .unwrap();
 
         let inference = InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".into(),
             model: "claude-3-haiku".into(),
             driver: Some(InferenceDriver {
@@ -22036,6 +22054,7 @@ inference:
             "sys",
             None,
             Some("cap:1.0.0"),
+            &crate::inference_settings::CallSettings::NONE,
         )
     }
 
@@ -22495,6 +22514,7 @@ inference:
                 "0.1.0".to_string(),
             );
             let occupancy = ContextOccupancy {
+                settings: &crate::inference_settings::CallSettings::NONE,
                 model: "test-model",
                 max_output_tokens: 1024,
                 tools: &[],
@@ -22585,6 +22605,7 @@ inference:
         let mut trace = tool_refresh_trace(&workdir).await;
         let otel = OtelEmitter::new(None, &root, "cap".to_string(), "0.1.0".to_string());
         let occupancy = ContextOccupancy {
+            settings: &crate::inference_settings::CallSettings::NONE,
             model: "test-model",
             max_output_tokens: 1024,
             tools: &[],
@@ -26127,6 +26148,8 @@ inference:
 
     fn http_inference() -> InferenceConfig {
         InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".to_string(),
             model: "test-model".to_string(),
             driver: Some(murmur_artifact::InferenceDriver {
@@ -26867,6 +26890,8 @@ inference:
                     config: driver_config.map(str::to_string),
                 }),
                 compaction: Some(murmur_artifact::CompactionConfig {
+                    effort: None,
+                    thinking: None,
                     threshold: None,
                     model: None,
                     system_prompt: None,
@@ -27470,6 +27495,8 @@ inference:
         };
 
         let inference = InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "process".into(),
             model: "test-model".into(),
             driver: Some(murmur_artifact::InferenceDriver {
@@ -27875,6 +27902,8 @@ inference:
     /// The fields both transports share in [`run_task_io_scenario`].
     fn task_io_inference_config() -> InferenceConfig {
         InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: String::new(),
             model: "test-model".into(),
             driver: None,
@@ -28490,6 +28519,7 @@ inference:
                 None,
                 None,
             ),
+            call_settings: Default::default(),
             engine: state.engine.clone(),
             accessible_workdir: workdir.clone(),
             records_root: crate::workdir_fs::WorkdirRoot::open(&workdir.clone()).unwrap(),

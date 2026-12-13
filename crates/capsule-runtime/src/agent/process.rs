@@ -2543,6 +2543,8 @@ mod tests {
 
     fn process_inference(model: &str, config: Option<&str>) -> InferenceConfig {
         InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "process".into(),
             model: model.into(),
             driver: Some(murmur_artifact::InferenceDriver {

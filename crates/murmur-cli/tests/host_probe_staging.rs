@@ -20,6 +20,8 @@ use tempfile::{tempdir, TempDir};
 /// permits empty WASM component bytes). The endpoint is never contacted during staging.
 fn stub_inference() -> Option<InferenceConfig> {
     Some(InferenceConfig {
+        effort: None,
+        thinking: None,
         transport: "http".to_string(),
         model: "test-model".to_string(),
         driver: Some(InferenceDriver {

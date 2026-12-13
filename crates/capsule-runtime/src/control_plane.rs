@@ -1207,6 +1207,8 @@ mod tests {
 
     fn inference(max_tokens: Option<u32>) -> InferenceConfig {
         InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".to_string(),
             model: "m".to_string(),
             driver: None,
@@ -1616,6 +1618,8 @@ mod tests {
             inference
                 .alternates
                 .push(murmur_artifact::InferenceAlternate {
+                    effort: None,
+                    thinking: None,
                     name: name.to_string(),
                     model: model.to_string(),
                     driver: "d".to_string(),
@@ -2035,6 +2039,8 @@ mod tests {
             inference
                 .alternates
                 .push(murmur_artifact::InferenceAlternate {
+                    effort: None,
+                    thinking: None,
                     name: name.to_string(),
                     model: model.to_string(),
                     driver: driver.to_string(),

@@ -215,6 +215,8 @@ pub(crate) struct InferenceCallSettings {
     /// The `MURMUR_INFERENCE_DRIVER_CONFIG` the call's driver ran with, from
     /// [`recorded_driver_config`]. `None` when the driver saw none.
     pub(crate) driver_config: Option<Value>,
+    /// The `effort` and `thinking` the request carried: the one value the payload was built from.
+    pub(crate) requested: crate::inference_settings::CallSettings,
 }
 
 /// The `MURMUR_INFERENCE_DRIVER_CONFIG` in `env`, as an `inference` line records it: `None` when
@@ -655,6 +657,15 @@ struct InferenceEvent {
     /// its value.
     #[serde(skip_serializing_if = "Option::is_none")]
     driver_config: Option<Option<Value>>,
+    /// The `effort` the request carried. Present exactly when `max_output_tokens` is; `null`
+    /// there means the request carried none. The outer `Option` is the key, the inner one its
+    /// value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<Option<String>>,
+    /// The `thinking` the request carried, `"enabled"` or `"disabled"`, on the same terms as
+    /// `effort`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Option<&'static str>>,
     /// Identities of the messages this request embedded, in the order they sat in it. Under an
     /// active driver continuation only the tail past the acked length is sent, and this names
     /// exactly that tail. Empty — and therefore absent — for a hook's own `run-inference` and for
@@ -3766,6 +3777,13 @@ impl TraceWriter {
             max_output_tokens: settings.map(|settings| settings.max_output_tokens),
             input_budget: settings.map(|settings| settings.input_budget),
             driver_config: settings.map(|settings| settings.driver_config.clone()),
+            effort: settings.map(|settings| settings.requested.effort.clone()),
+            thinking: settings.map(|settings| {
+                settings
+                    .requested
+                    .thinking
+                    .map(murmur_artifact::ThinkingMode::wire_name)
+            }),
             message_ids,
             system_sha,
             tools_sha,
@@ -9291,16 +9309,25 @@ mod tests {
             max_output_tokens: 4096,
             input_budget: Some(195_904),
             driver_config: Some(serde_json::json!({"reasoning_effort": "high"})),
+            requested: crate::inference_settings::CallSettings {
+                effort: Some("xhigh".to_string()),
+                thinking: Some(murmur_artifact::ThinkingMode::Enabled),
+            },
         };
         let unconfigured = InferenceCallSettings {
             max_output_tokens: 1024,
             input_budget: None,
             driver_config: None,
+            requested: crate::inference_settings::CallSettings::NONE,
         };
         let hook = InferenceCallSettings {
             max_output_tokens: 2000,
             input_budget: Some(198_000),
             driver_config: Some(serde_json::json!({"reasoning_effort": "low"})),
+            requested: crate::inference_settings::CallSettings {
+                effort: Some("low".to_string()),
+                thinking: Some(murmur_artifact::ThinkingMode::Disabled),
+            },
         };
         let origin = InferenceOrigin {
             source: "hook:compactor".to_string(),
@@ -9393,6 +9420,29 @@ mod tests {
                 )
             })
             .collect();
+        let requested: Vec<(Value, Value)> = events
+            .iter()
+            .filter(|e| e["event_type"] == "inference")
+            .map(|e| {
+                (
+                    e.get("effort")
+                        .cloned()
+                        .expect("effort is written, null or not"),
+                    e.get("thinking")
+                        .cloned()
+                        .expect("thinking is written, null or not"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            [
+                (serde_json::json!("xhigh"), serde_json::json!("enabled")),
+                (Value::Null, Value::Null),
+                (serde_json::json!("low"), serde_json::json!("disabled")),
+                (serde_json::json!("xhigh"), serde_json::json!("enabled")),
+            ]
+        );
         assert_eq!(
             settings,
             [
@@ -9473,6 +9523,8 @@ mod tests {
             assert!(line.get("max_output_tokens").is_none(), "{line}");
             assert!(line.get("input_budget").is_none(), "{line}");
             assert!(line.get("driver_config").is_none(), "{line}");
+            assert!(line.get("effort").is_none(), "{line}");
+            assert!(line.get("thinking").is_none(), "{line}");
         }
     }
 

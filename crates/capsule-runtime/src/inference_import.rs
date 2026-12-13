@@ -29,6 +29,7 @@ use crate::{
         millis, AttemptFailure, InferenceRetryRecord, RetryDecision, RetryNote, RetryPolicy,
         RetryReason,
     },
+    inference_settings::ResolvedInferenceSettings,
     limits::{CallDeadlines, ComponentRole},
     network_policy::{NetworkAllowRule, ToolCapabilityGrant},
     runtime::{invoke_tool_component, ToolA2aWiring, ToolInvokeEnv},
@@ -161,6 +162,9 @@ pub(crate) struct HookInferenceCtx {
     /// The output cap each completion sends and admits spend against, by the model it calls and
     /// what it is called for.
     pub(crate) output_caps: crate::model_limits::HookOutputCaps,
+    /// The `effort` and `thinking` each completion sends, by the model it calls and what it is
+    /// called for ([`ResolvedInferenceSettings::for_hook_call`]).
+    pub(crate) call_settings: ResolvedInferenceSettings,
     pub(crate) engine: Engine,
     pub(crate) accessible_workdir: PathBuf,
     /// The session's records directory, where a credential failure writes `out/result.txt`.
@@ -226,12 +230,22 @@ impl HookInferenceCtx {
         // verbatim and, if the driver rejects it, surfaces as `Err` with no
         // retry — a caller wanting fallback calls again with `none` itself.
         let messages = wire_messages(&request);
+        let requested = self
+            .call_settings
+            .for_hook_call(request.model.as_deref(), purpose);
         let model = request.model.unwrap_or_else(|| self.model.clone());
         // `inference.compaction.max_tokens` for a compaction call when set; otherwise the primary
         // driver's declared ceiling for the model called, ahead of the manifest's
         // `inference.max_tokens`: that is the *agent turn* output cap, and a small value chosen
         // for the agent loop would silently truncate a compaction summary.
         let max_output_tokens = self.output_caps.for_call(&model, purpose);
+        let inference_env = self.env_for(purpose);
+        let settings = InferenceCallSettings {
+            max_output_tokens,
+            input_budget: self.output_caps.input_budget(&model, max_output_tokens),
+            driver_config: recorded_driver_config(inference_env, |text| self.redact(text)),
+            requested,
+        };
         let payload = build_driver_payload(
             &model,
             max_output_tokens,
@@ -243,17 +257,11 @@ impl HookInferenceCtx {
             // system prompt, no tools — so there is no prefix for a routing hint to point at,
             // and `HookInferenceCtx` carries no capsule name or version to build one from.
             None,
+            &settings.requested,
         );
         let payload_json = serde_json::to_string(&payload)
             .map_err(|e| format!("failed to encode driver payload: {e}"))?;
         let input_tokens = u64::from(count_tokens(&payload_json));
-
-        let inference_env = self.env_for(purpose);
-        let settings = InferenceCallSettings {
-            max_output_tokens,
-            input_budget: self.output_caps.input_budget(&model, max_output_tokens),
-            driver_config: recorded_driver_config(inference_env, |text| self.redact(text)),
-        };
 
         // One attempt per pass; a transient failure the policy allows is waited out and sent
         // again with the same payload. Only the call's last attempt is recorded as an
@@ -1166,6 +1174,7 @@ mod tests {
             driver_component: driver,
             model: "manifest-model".to_string(),
             output_caps: output_caps(None),
+            call_settings: Default::default(),
             engine: engine.clone(),
             accessible_workdir: workdir.to_path_buf(),
             records_root: crate::workdir_fs::WorkdirRoot::open(workdir).unwrap(),
@@ -1214,10 +1223,19 @@ mod tests {
 
     /// [`expected_input_tokens`] for a payload carrying `max_tokens: cap`.
     fn expected_input_tokens_at(model: &str, cap: u32) -> u64 {
+        expected_input_tokens_with(model, cap, &crate::inference_settings::CallSettings::NONE)
+    }
+
+    /// [`expected_input_tokens_at`] for a payload carrying `settings`.
+    fn expected_input_tokens_with(
+        model: &str,
+        cap: u32,
+        settings: &crate::inference_settings::CallSettings,
+    ) -> u64 {
         let messages = vec![
             serde_json::json!({"role":"user","content":[{"type":"text","text":"summarize this"}]}),
         ];
-        let payload = build_driver_payload(model, cap, &messages, &[], "", None, None);
+        let payload = build_driver_payload(model, cap, &messages, &[], "", None, None, settings);
         u64::from(count_tokens(&serde_json::to_string(&payload).unwrap()))
     }
 
@@ -1383,7 +1401,16 @@ mod tests {
             .collect();
         assert_eq!(keys, vec!["content", "role"]);
 
-        let payload = build_driver_payload("m", 8192, &messages, &[], "sys", None, None);
+        let payload = build_driver_payload(
+            "m",
+            8192,
+            &messages,
+            &[],
+            "sys",
+            None,
+            None,
+            &crate::inference_settings::CallSettings::NONE,
+        );
         let serialized = serde_json::to_string(&payload).unwrap();
         assert!(!serialized.contains("msg_0198f1c2d3e44a5b8c9d0e1f2a3b4c5d"));
         assert!(!serialized.contains("corpus:abc"));
@@ -1508,11 +1535,14 @@ mod tests {
         assert_eq!(ctx.env_for(COMPACTION), compaction.as_slice());
     }
 
-    /// Each buffered record carries the cap its payload sent and the driver config its driver ran
-    /// under: the compaction cap and environment for a compaction call, the lifecycle cap and the
-    /// session's environment otherwise, and a failed call's own.
+    /// Each buffered record carries the cap its payload sent, the driver config its driver ran
+    /// under, and the effort and thinking its payload carried: the compaction cap and environment
+    /// for a compaction call, the lifecycle cap and the session's environment otherwise, and a
+    /// failed call's own. A compaction call on the compaction model sends the compaction values;
+    /// any other `model: none` call the primary's, and any other call naming a model neither.
     #[test]
     fn run_inference_records_each_calls_cap_and_driver_config() {
+        use crate::inference_settings::{CallSettings, ChoiceSettings};
         const COMPACTION_CAP: u32 = 2000;
         let config_env = |config: &str| {
             vec![(
@@ -1520,10 +1550,21 @@ mod tests {
                 config.to_string(),
             )]
         };
-        let settings = |cap: u32, budget: Option<u32>, effort: &str| InferenceCallSettings {
-            max_output_tokens: cap,
-            input_budget: budget,
-            driver_config: Some(serde_json::json!({ "reasoning_effort": effort })),
+        let primary = CallSettings {
+            effort: Some("high".to_string()),
+            thinking: Some(murmur_artifact::ThinkingMode::Enabled),
+        };
+        let compaction = CallSettings {
+            effort: Some("low".to_string()),
+            thinking: None,
+        };
+        let settings = |cap: u32, budget: Option<u32>, effort: &str, requested: &CallSettings| {
+            InferenceCallSettings {
+                max_output_tokens: cap,
+                input_budget: budget,
+                driver_config: Some(serde_json::json!({ "reasoning_effort": effort })),
+                requested: requested.clone(),
+            }
         };
         let dir = TempDir::new().unwrap();
         let engine = engine();
@@ -1531,6 +1572,16 @@ mod tests {
             ctx.output_caps = output_caps(Some(COMPACTION_CAP));
             ctx.inference_env = config_env(r#"{"reasoning_effort":"high"}"#);
             ctx.compaction_inference_env = config_env(r#"{"reasoning_effort":"low"}"#);
+            // `inference.compaction.model` names the declared model, not the primary's.
+            ctx.call_settings = ResolvedInferenceSettings {
+                choices: vec![ChoiceSettings {
+                    choice: murmur_artifact::PRIMARY_DRIVER_CHOICE.to_string(),
+                    settings: primary.clone(),
+                }],
+                model: "manifest-model".to_string(),
+                compaction_model: DECLARED_MODEL.to_string(),
+                compaction: compaction.clone(),
+            };
             ctx
         };
 
@@ -1543,8 +1594,22 @@ mod tests {
         block_on(ctx.run("hook:summary", LIFECYCLE, request(None))).unwrap();
         block_on(ctx.run("hook:compactor", COMPACTION, request(Some(DECLARED_MODEL)))).unwrap();
         block_on(ctx.run("hook:summary", LIFECYCLE, request(Some(DECLARED_MODEL)))).unwrap();
-        let recorded: Vec<(String, InferenceCallSettings)> = ctx
-            .drain_records()
+        let records = ctx.drain_records();
+        // The payload carried what the record names: its token count is that of the request
+        // built from the recorded settings.
+        for record in &records {
+            assert_eq!(
+                record.input_tokens,
+                expected_input_tokens_with(
+                    &record.origin.model,
+                    record.settings.max_output_tokens,
+                    &record.settings.requested
+                ),
+                "{}",
+                record.origin.source
+            );
+        }
+        let recorded: Vec<(String, InferenceCallSettings)> = records
             .into_iter()
             .map(|record| (record.origin.source, record.settings))
             .collect();
@@ -1555,21 +1620,31 @@ mod tests {
             [
                 (
                     "hook:compactor".to_string(),
-                    settings(COMPACTION_CAP, None, "low")
+                    settings(COMPACTION_CAP, None, "low", &primary)
                 ),
                 (
                     "hook:summary".to_string(),
-                    settings(PRIMARY_CAP, None, "high")
+                    settings(PRIMARY_CAP, None, "high", &primary)
                 ),
                 (
                     "hook:compactor".to_string(),
-                    settings(COMPACTION_CAP, Some(DECLARED_CEILING), "low")
+                    settings(COMPACTION_CAP, Some(DECLARED_CEILING), "low", &compaction)
                 ),
                 (
                     "hook:summary".to_string(),
-                    settings(DECLARED_CAP, Some(DECLARED_WINDOW - DECLARED_CAP), "high")
+                    settings(
+                        DECLARED_CAP,
+                        Some(DECLARED_WINDOW - DECLARED_CAP),
+                        "high",
+                        &CallSettings::NONE
+                    )
                 ),
             ]
+        );
+        assert_ne!(
+            expected_input_tokens_with("manifest-model", PRIMARY_CAP, &primary),
+            expected_input_tokens_with("manifest-model", PRIMARY_CAP, &CallSettings::NONE),
+            "the settings must tokenize for the payload check to discriminate"
         );
 
         let failing = with_envs(self::ctx(
@@ -1585,7 +1660,10 @@ mod tests {
         let records = failing.drain_records();
         assert_eq!(records.len(), 1);
         assert!(records[0].failure.is_some());
-        assert_eq!(records[0].settings, settings(COMPACTION_CAP, None, "low"));
+        assert_eq!(
+            records[0].settings,
+            settings(COMPACTION_CAP, None, "low", &primary)
+        );
     }
 
     /// A spend ceiling refuses a hook's completion before dispatch — both a ceiling too small for

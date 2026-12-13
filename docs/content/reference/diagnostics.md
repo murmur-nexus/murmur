@@ -189,6 +189,7 @@ section that explains it.
 | `E-RUN-067` | `context.capsule_block.omit` names a trust notice the capsule still needs: it has an input that can carry untrusted content | [E-RUN-067](#e-run-067) |
 | `E-RUN-068` | `inference.model`, an `inference.alternates` entry's `model` or `inference.compaction.model` names a model its driver does not serve: the driver's `models:` table lists other models, and the driver does not declare `serves_only_listed_models: false` | [E-RUN-068](#e-run-068) |
 | `E-RUN-069` | An OAuth credential has no usable access token: it is not signed in, or its refresh failed with no valid token left. The keyed request is refused and nothing is sent upstream | [E-RUN-069](#e-run-069) |
+| `E-RUN-070` | `inference.effort`, `inference.thinking`, an `inference.alternates` entry's or `inference.compaction`'s sets a value its driver does not declare for the model, or any value where the driver declares none | [E-RUN-070](#e-run-070) |
 | `E-TOP-001` | Tempo endpoint unreachable, or invalid `--window` format | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-002` | Tempo HTTP query failed (search or trace fetch) | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-003` | Tempo response JSON parse failure | [`mur topology`](cli.md#mur-topology) |
@@ -771,6 +772,37 @@ error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/cale
 The trace records the refusal as a `needs_sign_in` or `refresh_failed`
 [`gateway_credential`](observability-schemas.md#gateway-credential) or
 [`inference_credential`](observability-schemas.md#inference-credential) event.
+
+### E-RUN-070 — the driver does not take the effort or thinking value { #e-run-070 }
+
+A driver declares the [`effort` and `thinking`](manifest.md#inference-effort-thinking) values it
+takes for each model in its own `murmur.yaml` — see
+[Declaring effort and thinking](manifest.md#driver-inference-settings). A `transport: http` capsule
+that sets a value its serving driver does not declare for the model, or any value where the driver
+declares none, is refused at launch, after the model limits resolve, before the session directory
+exists and before any request leaves:
+
+```text
+error[E-RUN-070]: inference.effort is 'max', which driver murmur/driver-openai@1.0.0 does not take for model 'gpt-5.6'; it takes: low, high
+  hint: set inference.effort to one of the values the driver takes, or remove it to use the provider's default — see https://docs.murmur.nexus/reference/diagnostics/#e-run-070
+```
+
+The message names the field, the value, the model, the driver as `name@version`, and the values the
+driver takes, in its order, or `it declares no <effort|thinking> values for that model`. Each field
+is checked against its own driver:
+
+| Field | Checked against |
+|---|---|
+| `inference.effort`, `inference.thinking` | `inference.driver.artifact`, for `inference.model` |
+| `inference.alternates[<index>].effort`, `.thinking` | That alternate's `driver.artifact`, for its `model` |
+| `inference.compaction.effort`, `.thinking`, when written | `inference.driver.artifact`, for `inference.compaction.model`, else `inference.model` |
+
+The first failure is reported, in the order of the table. [`mur doctor`](cli.md#mur-doctor) reports
+the same refusal under `Model limits:` with a `Fix:` line.
+
+**What to do:** set the field to one of the values listed, or remove it to use the provider's
+default. A driver author declares the values the driver takes under `models.<id>.effort`,
+`models.<id>.thinking` or `inference_settings:`.
 
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 

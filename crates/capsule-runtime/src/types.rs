@@ -736,6 +736,9 @@ pub struct StagedSession {
     pub(crate) driver_choices: Option<crate::driver_choice::DriverChoices>,
     /// The output cap a hook's `run-inference` sends for each model it may call.
     pub(crate) hook_output_caps: crate::model_limits::HookOutputCaps,
+    /// The `effort` and `thinking` a hook's `run-inference` sends, by the model it calls and what
+    /// it is called for. Unset under `transport: process` and with no inference block.
+    pub(crate) hook_call_settings: crate::inference_settings::ResolvedInferenceSettings,
     /// The `MURMUR_INFERENCE_DRIVER_CONFIG` a hook's `run-inference` driver sees while the hook
     /// serves `on-compaction`: `inference.driver.config` with `inference.compaction.driver_config`
     /// laid over it. `None` when the manifest sets no overlay, so the call sees the session's.
