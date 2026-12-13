@@ -3316,7 +3316,8 @@ redirect on a loopback port of `127.0.0.1`.
 6. The code is exchanged at `token_url` by a form `POST` of `grant_type=authorization_code`,
    `code`, `redirect_uri`, `client_id`, `code_verifier` and, when the entry names one,
    `client_secret`. Deadlines are 10 seconds to connect and 30 seconds for the whole request; no
-   redirect is followed and at most 64 KiB of the answer is read. A `2xx` answer must carry
+   redirect is followed and at most 64 KiB of the answer is read. An `http` `token_url` is reached
+   directly, whatever `HTTP_PROXY` and `HTTPS_PROXY` say. A `2xx` answer must carry
    `access_token` and `refresh_token`.
 7. The state file is written, then the browser gets its answer.
 
@@ -3389,6 +3390,7 @@ account there to end it.
 |---|---|---|
 | Present | `Signed out of NAME: removed ~/.murmur/oauth/NAME.json`, and that the provider's grant is not revoked | `0` |
 | Absent | `NAME was not signed in: no ~/.murmur/oauth/NAME.json` | `0` |
+| Cannot be examined, locked or removed | `E-IO-003` on standard error | `1` |
 
 ---
 
@@ -6528,7 +6530,7 @@ mur config get -g spend.machine_tokens_per_day
 | `registry.index_url`, `inference.provider`, `inference.model`, `inference.endpoint` | The value. An empty `inference` value is unset |
 | `registry.scopes.allow` | The entries joined with `,`, the form `mur config set` takes back: `murmur,acme`, `*`, or an empty line for `[]` |
 | `spend.machine_tokens_per_day` | The number |
-| `oauth.<NAME>.<field>`, with `-g` | The value as written. `scopes` is joined with `,`; `client_secret` prints the `${NAME}` reference, never a secret |
+| `oauth.<NAME>.<field>`, with `-g` | The value as written. `scopes` is joined with `,`; `client_secret` prints the `${NAME}` reference |
 
 An unset key, or a missing file, prints nothing on stdout, one line on stderr, and exits `0`:
 
@@ -6537,12 +6539,13 @@ mur config get -g spend.machine_tokens_per_day
 # spend.machine_tokens_per_day is not set in ~/.murmur/config.yaml
 ```
 
-Every refusal is `E-CFG-002` and exits `1`:
+Every refusal exits `1`, with `E-CFG-002` unless the table names another code:
 
 | Key | Refusal |
 |---|---|
 | `inference.api_key`, `credentials.<NAME>` | `mur config get does not print <key>`: the value is a secret, and the hint names the file to open |
 | `oauth.<NAME>.<field>` without `-g` | `'<key>' can only be read from the global config`, with a hint giving the `-g` command |
+| `oauth.<NAME>.client_secret` holding anything but a `${NAME}` reference | [`E-CFG-007`](diagnostics.md#e-cfg-007): the value may be the secret itself, and is not printed |
 | A key the config file holds that is edited by hand (the table above) | `mur config get does not read <key>`, with a hint naming the file |
 | Any other key | `unsupported config key '<key>'`, with a hint listing the keys `get` reads |
 

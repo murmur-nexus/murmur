@@ -3264,7 +3264,7 @@ error[E-CFG-006]: spend.machine_tokens_per_day must be a positive whole number o
 
 ### E-CFG-007 — an `oauth:` entry cannot be used { #e-cfg-007 }
 
-`mur run`, `mur doctor`, `mur search` without `--index` and `mur beta list` check the
+`mur run`, `mur doctor`, `mur search` without `--index`, `mur beta list` and `mur auth` check the
 [`oauth:` section](config.md#oauth) of `~/.murmur/config.yaml` before they use the config, and
 refuse the first entry that cannot be used. The message names the file, the entry and the field,
 never a value from the entry. `mur config set` and `mur beta enable` still load and rewrite the
@@ -3285,7 +3285,7 @@ error[E-CFG-007]: /home/ana/.murmur/config.yaml: oauth.GOOGLE_CALENDAR_TOKEN.cli
 | `oauth.<NAME>.<key>: unknown key` | An entry holds `token_url`, `client_id`, `client_secret`, `scopes`, `authorize_url` and `authorize_params` only | Remove the key |
 | `oauth.<NAME>.token_url` | Missing, not an `https` URL (or `http` to `localhost`, `127.0.0.0/8` or `::1`), or holding a user name, password, query, fragment, whitespace or control character | Write the token endpoint as a plain `https` URL |
 | `oauth.<NAME>.client_id` | Missing, empty, blank, holding a control character, or not a string | Write the client ID; quote one YAML reads as a number |
-| `oauth.<NAME>.client_secret` | Not exactly `${NAME}`: the secret itself, a bare name, `$NAME` or a lowercase name | Write `client_secret: ${NAME}` and keep the secret under [`credentials:`](config.md#credentials) or in the environment variable `NAME` |
+| `oauth.<NAME>.client_secret` | Not exactly `${NAME}`: the secret itself, a bare name, `$NAME` or a lowercase name. `mur config get -g` refuses to print such a value | Write `client_secret: ${NAME}` and keep the secret under [`credentials:`](config.md#credentials) or in the environment variable `NAME` |
 | `oauth.<NAME>.scopes`, `oauth.<NAME>.scopes[<i>]` | Not a list, or an item that is not a string, is empty or holds whitespace or a control character | Write one scope per list item |
 | `oauth.<NAME>.authorize_url` | Not an `https` URL (or `http` to `localhost`, `127.0.0.0/8` or `::1`), or holding a user name, password, query, fragment, whitespace or control character | Write the authorize page as a plain `https` URL; its parameters go under `authorize_params` |
 | `oauth.<NAME>.authorize_params`, `oauth.<NAME>.authorize_params.<key>` | Not a map; a key that is not lowercase letters and underscores, or is one `mur auth login` sets itself (`client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `code_challenge`, `code_challenge_method`); a value that is not a string or holds a control character | Write one lowercase key per parameter, and quote a value YAML reads as a number or a boolean |

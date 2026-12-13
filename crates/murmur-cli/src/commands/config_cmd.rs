@@ -605,6 +605,23 @@ fn oauth_value(name: &str, field: OAuthField<'_>) -> Result<Option<String>, CliE
             .and_then(|entry| entry.get("authorize_params"))
             .and_then(|params| params.get(param)),
     };
+    // A hand-edited entry may hold the secret itself: only a `${NAME}` reference is printed.
+    if let (OAuthField::Field("client_secret"), Some(written)) = (field, value) {
+        let is_reference = written
+            .as_str()
+            .is_some_and(|text| oauth_config::client_secret_field(text).is_ok());
+        if !written.is_null() && !is_reference {
+            return Err(oauth_refusal_to_cli(
+                &mur_config_path()?,
+                &oauth_config::OAuthRefusal {
+                    name: Some(name.to_string()),
+                    field: Some("client_secret".to_string()),
+                    reason: "is not a ${NAME} reference, so mur config get does not print it"
+                        .to_string(),
+                },
+            ));
+        }
+    }
     Ok(match value {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.clone()),
@@ -1271,6 +1288,16 @@ mod tests {
             assert!(!error.hint.unwrap_or_default().contains(hidden), "{key}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // A secret written into the entry by hand is not printed.
+        let literal = String::from_utf8(before)
+            .unwrap()
+            .replace("${GOOGLE_CLIENT_SECRET}", "s3cr3t-literal-value");
+        std::fs::write(&path, literal).unwrap();
+        let error = config_value(&key("client_secret"), true).unwrap_err();
+        assert_eq!(error.code, crate::error::E_CFG_007);
+        assert!(!error.message.contains("s3cr3t"), "{}", error.message);
+        assert!(!error.hint.unwrap_or_default().contains("s3cr3t"));
     }
 
     #[test]

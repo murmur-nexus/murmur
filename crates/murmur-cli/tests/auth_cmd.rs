@@ -107,6 +107,11 @@ impl Home {
     fn login(&self, provider: &RecordingUpstream, timeout: &str) -> Login {
         let mut command = self.mur();
         command.args(["auth", "login", NAME, "--no-browser", "--timeout", timeout]);
+        // A proxy nothing listens on: a loopback token endpoint is reached directly.
+        command
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
         Login::start(command, &format!("{}/authorize", provider.endpoint))
     }
 }
@@ -248,7 +253,7 @@ fn login_runs_pkce_on_one_loopback_callback_and_stores_the_tokens() {
                 "access_token": ACCESS,
                 "refresh_token": REFRESH,
                 "expires_in": 3600,
-                "scope": "read",
+                "scope": "read bell\u{7}scope",
                 "token_type": "Bearer",
             })
             .to_string(),
@@ -726,6 +731,14 @@ fn status_and_logout_report_each_credential_without_a_value() {
     for output in [&logout, &again, &after, &gone] {
         assert_no_value(output);
     }
+    // A state file logout cannot look at is a failure, not "not signed in".
+    let kept = home.write_state("A_TOKEN", &json!({"refresh_token": refresh}), 0o600);
+    let dir = kept.parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let unseen = home.run(&["auth", "logout", "A_TOKEN"]);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(error_code(&unseen).as_deref(), Some("E-IO-003"));
+    assert!(kept.exists());
 
     let empty = Home::new("credentials:\n  OTHER: value-one\n");
     let none = empty.run(&["auth", "status"]);

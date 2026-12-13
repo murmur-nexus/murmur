@@ -24,7 +24,7 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use capsule_runtime::{
-    oauth_config::{is_valid_oauth_name, OAuthCredential},
+    oauth_config::{self, is_valid_oauth_name, OAuthCredential},
     oauth_state::{self, AccessToken, SignIn, SignInState},
 };
 use clap::Subcommand;
@@ -161,11 +161,9 @@ fn configured<'a>(
 
 /// `~/.murmur`, beside the global config.
 fn murmur_home() -> Result<PathBuf, CliError> {
-    let config = mur_config_path()?;
-    Ok(config
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".murmur")))
+    let mut path = mur_config_path()?;
+    path.pop();
+    Ok(path)
 }
 
 fn state_failure(name: &str, error: &oauth_state::StateError) -> CliError {
@@ -243,12 +241,6 @@ struct Pkce {
     challenge: String,
 }
 
-impl std::fmt::Debug for Pkce {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Pkce { .. }")
-    }
-}
-
 impl Pkce {
     /// 32 random bytes each for `state` and the verifier, base64url without padding; the
     /// challenge is base64url(SHA-256(verifier)).
@@ -283,16 +275,6 @@ struct Granted {
     expires_at: Option<i64>,
     /// The `scope` the provider answered with; `None` when it gave none.
     scopes: Option<Vec<String>>,
-}
-
-impl std::fmt::Debug for Granted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Granted")
-            .field("tokens", &"<redacted>")
-            .field("expires_at", &self.expires_at)
-            .field("scopes", &self.scopes)
-            .finish()
-    }
 }
 
 fn run_login(name: &str, no_browser: bool, port: u16, timeout: u64) -> Result<(), CliError> {
@@ -436,17 +418,17 @@ fn can_open_browser() -> bool {
             .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// Starts `open` (macOS) or `xdg-open` with `url` as its one argument, no shell, stdio closed.
-/// A failure is ignored: the URL is printed either way. The opener is reaped on a thread of its
-/// own and never waited for.
-fn open_browser(url: &str) {
+/// Starts `open` (macOS) or `xdg-open` with `target`, a URL or a file path, as its one argument,
+/// no shell, stdio closed. A failure is ignored: every caller prints where the target is. The
+/// opener is reaped on a thread of its own and never waited for.
+pub(crate) fn open_browser(target: &str) {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
     if let Ok(mut child) = Command::new(opener)
-        .arg(url)
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -688,13 +670,17 @@ fn exchange(
     if let Some(secret) = client_secret {
         form.push(("client_secret", secret));
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_global(Some(TOKEN_REQUEST_TIMEOUT))
-        .build()
-        .into();
+        .timeout_global(Some(TOKEN_REQUEST_TIMEOUT));
+    // An `http` token URL is loopback: a proxy named in the environment would receive the code
+    // and the client secret in the clear.
+    if entry.token_url.scheme() == "http" {
+        config = config.proxy(None);
+    }
+    let agent: ureq::Agent = config.build().into();
     let response = agent
         .post(entry.token_url.as_str())
         .header("accept", "application/json")
@@ -763,7 +749,13 @@ fn exchange(
         .and_then(|json| json.get("expires_in"))
         .and_then(oauth_state::unix_seconds)
         .map(|seconds| now.saturating_add(seconds));
-    let scopes = field("scope").map(|scope| scope.split_whitespace().map(str::to_string).collect());
+    // Scopes are printed to the terminal: one holding a control character is dropped.
+    let scopes = field("scope").map(|scope| {
+        scope
+            .split_whitespace()
+            .filter_map(|item| oauth_config::scope_item(item).ok())
+            .collect()
+    });
     Ok(Granted {
         access_token: access_token.to_string(),
         refresh_token: refresh_token.to_string(),

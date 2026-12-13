@@ -154,8 +154,15 @@ pub fn store(murmur_home: &Path, name: &str, sign_in: &SignIn) -> Result<PathBuf
 /// was no state file; nothing is created then.
 pub fn remove(murmur_home: &Path, name: &str) -> Result<bool, StateError> {
     let path = state_path(murmur_home, name).ok_or(StateError::InvalidName)?;
-    if std::fs::symlink_metadata(&path).is_err() {
-        return Ok(false);
+    // Only a missing file is "not signed in": one that cannot be examined may still be there.
+    if let Err(error) = std::fs::symlink_metadata(&path) {
+        return match error.kind() {
+            std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err(StateError::Write(format!(
+                "{} could not be examined: {error}",
+                path.display()
+            ))),
+        };
     }
     let _lock = lock_blocking(&lock_path(&path))?;
     match std::fs::remove_file(&path) {
