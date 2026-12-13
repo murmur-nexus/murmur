@@ -374,16 +374,6 @@ pub(crate) fn oauth_credentials(
     }
 }
 
-/// The `oauth.<name>` entry of `config`, after checking the whole section as
-/// [`oauth_credentials`] does. `Ok(None)` when there is no such entry.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn oauth_credential(
-    config: &MurConfig,
-    name: &str,
-) -> Result<Option<OAuthCredential>, CliError> {
-    Ok(oauth_credentials(config)?.remove(name))
-}
-
 /// `E-CFG-004` when the project-level file at `path` holds a `host_paths` key at all, an empty
 /// list included: only the operator's global config may lend a contained capsule a host folder.
 pub(crate) fn refuse_project_host_paths(path: &Path, project: &MurConfig) -> Result<(), CliError> {
@@ -1692,10 +1682,11 @@ oauth:
 
     #[test]
     fn oauth_entry_parses_into_its_typed_model_and_survives_a_rewrite() {
+        let find = |config: &MurConfig, name: &str| {
+            capsule_runtime::oauth_config::oauth_credential(config.oauth.as_ref(), name).unwrap()
+        };
         let config: MurConfig = serde_norway::from_str(OAUTH_YAML).unwrap();
-        let google = oauth_credential(&config, "GOOGLE_CALENDAR_TOKEN")
-            .unwrap()
-            .expect("GOOGLE_CALENDAR_TOKEN");
+        let google = find(&config, "GOOGLE_CALENDAR_TOKEN").expect("GOOGLE_CALENDAR_TOKEN");
         assert_eq!(google.name, "GOOGLE_CALENDAR_TOKEN");
         assert_eq!(
             google.token_url.as_str(),
@@ -1710,16 +1701,12 @@ oauth:
             google.scopes,
             ["https://www.googleapis.com/auth/calendar.readonly"]
         );
-        let local = oauth_credential(&config, "LOCAL_FAKE")
-            .unwrap()
-            .expect("LOCAL_FAKE");
+        let local = find(&config, "LOCAL_FAKE").expect("LOCAL_FAKE");
         assert_eq!(local.client_secret, None);
         assert!(local.scopes.is_empty());
-        let empty = oauth_credential(&config, "EMPTY_SCOPES")
-            .unwrap()
-            .expect("EMPTY_SCOPES");
+        let empty = find(&config, "EMPTY_SCOPES").expect("EMPTY_SCOPES");
         assert!(empty.scopes.is_empty());
-        assert_eq!(oauth_credential(&config, "ABSENT").unwrap(), None);
+        assert_eq!(find(&config, "ABSENT"), None);
 
         let rewritten: MurConfig =
             serde_norway::from_str(&serde_norway::to_string(&config).unwrap()).unwrap();
@@ -1735,10 +1722,7 @@ oauth:
         ] {
             let config: MurConfig = serde_norway::from_str(text).unwrap();
             assert!(config.oauth.is_none(), "{text}");
-            assert_eq!(
-                oauth_credential(&config, "GOOGLE_CALENDAR_TOKEN").unwrap(),
-                None
-            );
+            assert_eq!(find(&config, "GOOGLE_CALENDAR_TOKEN"), None);
             let rendered = serde_norway::to_string(&config).unwrap();
             assert!(!rendered.contains("oauth"), "{rendered}");
             assert!(merge_mur_configs(config, None).oauth.is_none());

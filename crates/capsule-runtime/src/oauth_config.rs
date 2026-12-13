@@ -7,7 +7,7 @@
 //! `credentials:` or in the environment.
 //!
 //! Pure: no file, network, environment or credential read. A caller hands over the section as a
-//! parsed YAML value, so a file another reader refuses still yields it:
+//! parsed YAML value and needs no model of the rest of the file:
 //!
 //! ```ignore
 //! let file: serde_norway::Value = serde_norway::from_str(&raw)?;
@@ -19,8 +19,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use murmur_artifact::manifest::describe_yaml_shape;
+use murmur_artifact::{is_loopback_url_host, parse_env_reference};
 use serde_norway::Value;
-use url::{Host, Url};
+use url::Url;
 
 /// The keys an entry may hold.
 const ENTRY_KEYS: [&str; 4] = ["token_url", "client_id", "client_secret", "scopes"];
@@ -84,7 +86,7 @@ pub fn parse_oauth_section(
                 field: None,
                 reason: format!(
                     "the section must be a map of credential names to entries, not {}",
-                    kind(other)
+                    describe_yaml_shape(other)
                 ),
             })
         }
@@ -95,7 +97,10 @@ pub fn parse_oauth_section(
             return Err(OAuthRefusal {
                 name: None,
                 field: None,
-                reason: format!("an entry name must be a credential name, not {}", kind(key)),
+                reason: format!(
+                    "an entry name must be a credential name, not {}",
+                    describe_yaml_shape(key)
+                ),
             });
         };
         let credential = parse_entry(name, value)?;
@@ -139,7 +144,7 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
             None,
             format!(
                 "the entry must be a map holding token_url and client_id, not {}",
-                kind(value)
+                describe_yaml_shape(value)
             ),
         ));
     };
@@ -155,7 +160,10 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
             other => {
                 return Err(refuse(
                     None,
-                    format!("an entry's keys must be strings, not {}", kind(other)),
+                    format!(
+                        "an entry's keys must be strings, not {}",
+                        describe_yaml_shape(other)
+                    ),
                 ))
             }
         }
@@ -169,7 +177,9 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
     let client_secret = match field("client_secret") {
         None => None,
         Some(value) => Some(
-            secret_reference(value)
+            value
+                .as_str()
+                .and_then(parse_env_reference)
                 .ok_or_else(|| {
                     refuse(
                         Some("client_secret"),
@@ -185,11 +195,8 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
         Some(Value::Sequence(items)) => {
             let mut scopes = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
-                let scope = scope(item).map_err(|reason| OAuthRefusal {
-                    name: Some(name.to_string()),
-                    field: Some(format!("scopes[{index}]")),
-                    reason,
-                })?;
+                let scope = scope(item)
+                    .map_err(|reason| refuse(Some(&format!("scopes[{index}]")), reason))?;
                 scopes.push(scope);
             }
             scopes
@@ -197,7 +204,10 @@ fn parse_entry(name: &str, value: &Value) -> Result<OAuthCredential, OAuthRefusa
         Some(other) => {
             return Err(refuse(
                 Some("scopes"),
-                format!("must be a list of scope strings, not {}", kind(other)),
+                format!(
+                    "must be a list of scope strings, not {}",
+                    describe_yaml_shape(other)
+                ),
             ))
         }
     };
@@ -214,32 +224,29 @@ fn token_url(value: Option<&Value>) -> Result<Url, String> {
     let raw = match value {
         None => return Err("is required".to_string()),
         Some(Value::String(raw)) => raw,
-        Some(other) => return Err(format!("must be a URL string, not {}", kind(other))),
+        Some(other) => {
+            return Err(format!(
+                "must be a URL string, not {}",
+                describe_yaml_shape(other)
+            ))
+        }
     };
-    // `Url::parse` strips tabs and newlines and trims spaces without a word, so a URL that
-    // differs from what was written would otherwise pass.
+    // Checked on the raw string: `Url::parse` silently strips tabs and newlines and trims
+    // spaces, so a URL that differs from what was written would otherwise pass.
     if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err("holds whitespace or a control character".to_string());
     }
     let url = Url::parse(raw).map_err(|error| format!("is not a URL: {error}"))?;
-    let loopback = match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
+    // Parsing an `http` or `https` URL fails without a host, so both schemes accepted here have one.
     match url.scheme() {
         "https" => {}
-        "http" if loopback => {}
+        "http" if is_loopback_url_host(&url) => {}
         _ => {
             return Err(
                 "must be an https URL; http is accepted only for localhost, 127.0.0.0/8 or ::1"
                     .to_string(),
             )
         }
-    }
-    if url.host().is_none() {
-        return Err("has no host".to_string());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("must not hold a user name or password".to_string());
@@ -264,18 +271,11 @@ fn client_id(value: Option<&Value>) -> Result<String, String> {
         Some(Value::Number(_)) => {
             Err("must be a string, not a number: quote it so YAML keeps it as written".to_string())
         }
-        Some(other) => Err(format!("must be a string, not {}", kind(other))),
+        Some(other) => Err(format!(
+            "must be a string, not {}",
+            describe_yaml_shape(other)
+        )),
     }
-}
-
-/// `NAME` from a value that is exactly `${NAME}` with `NAME` in `[A-Z_][A-Z0-9_]*`.
-fn secret_reference(value: &Value) -> Option<&str> {
-    let name = value.as_str()?.strip_prefix("${")?.strip_suffix('}')?;
-    let mut chars = name.chars();
-    let first = chars.next()?;
-    ((first == '_' || first.is_ascii_uppercase())
-        && chars.all(|ch| ch == '_' || ch.is_ascii_uppercase() || ch.is_ascii_digit()))
-    .then_some(name)
 }
 
 fn scope(item: &Value) -> Result<String, String> {
@@ -292,19 +292,9 @@ fn scope(item: &Value) -> Result<String, String> {
             )
         }
         Value::String(scope) => Ok(scope.clone()),
-        other => Err(format!("must be a string, not {}", kind(other))),
-    }
-}
-
-/// What a YAML value is, for a refusal that must not quote it.
-fn kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Sequence(_) => "a list",
-        Value::Mapping(_) => "a map",
-        Value::Tagged(_) => "a tagged value",
+        other => Err(format!(
+            "must be a string, not {}",
+            describe_yaml_shape(other)
+        )),
     }
 }

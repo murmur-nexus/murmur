@@ -292,9 +292,9 @@ leaves its owner permissions as they are, so a home closed with `chmod 500` stay
 
 How each credential would be obtained over OAuth, by credential name. Each key is the `NAME` a
 manifest's [`gateway.api_key: ${NAME}`](manifest.md#gateway-api-key) uses, and each value names
-the token endpoint, the client and the scopes. The section declares a credential for the
-gateway's OAuth support; `mur` checks every entry and requests no token, reads no token state and
-resolves no `client_secret` reference.
+the token endpoint, the client and the scopes. `mur` checks every entry; it requests no token
+and resolves no `client_secret` reference. The gateway does not read this section:
+`gateway.api_key: ${NAME}` resolves from [`credentials:`](#credentials) or the environment.
 
 ```yaml
 oauth:
@@ -322,8 +322,8 @@ a warning naming that file.
 
 | Command | With a malformed entry |
 |---|---|
-| `mur run`, `mur doctor`, `mur search`, `mur beta list` | Refused with [`E-CFG-007`](diagnostics.md#e-cfg-007), naming the file, the entry and the field, never a value |
-| `mur config set`, `mur config get`, `mur beta enable`, `mur beta disable` | Run as usual. A command that rewrites the file keeps the section as written |
+| `mur run`, `mur doctor`, `mur search` without `--index`, `mur beta list` | Refused with [`E-CFG-007`](diagnostics.md#e-cfg-007), naming the file, the entry and the field, never a value |
+| `mur config set`, `mur config get`, `mur beta enable`, `mur beta disable` | Run as usual. A command that rewrites the file keeps every entry |
 
 `mur config set` and `mur config get` refuse a key under `oauth` with `E-CFG-002` and a hint to
 edit `~/.murmur/config.yaml`.
