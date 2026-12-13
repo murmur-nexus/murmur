@@ -723,6 +723,8 @@ fn stage_capsule(
 
     // Minimal inference config so stage_session accepts empty capsule bytes
     let stub_inference = Some(InferenceConfig {
+        effort: None,
+        thinking: None,
         transport: "http".to_string(),
         model: "test-model".to_string(),
         driver: Some(InferenceDriver {

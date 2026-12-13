@@ -22,7 +22,8 @@ The manifest that ships inside a `.mur.zip`, read by `mur build` and `mur publis
 | `input_schema` | string (JSON) or map | no | A `runtime: tool` artifact's parameters, as a JSON Schema object. Offered to the model as the tool's input; every name in its top-level `required` must be present in a call's input or the call is refused before the tool runs. Default: an object with no properties, and no field required. `input` is an accepted older spelling. See [`input_schema`](#input-schema). |
 | `upstream_auth` | map | no | How the artifact's upstream takes its key: `header` and a `value` template with `{key}` exactly once. Read only when the capsule's entry for this artifact declares [`gateway:`](#artifact-gateway); absent or malformed then refuses the launch with [`E-RUN-025`](diagnostics.md#e-run-025). See [`upstream_auth:` block](#upstream-auth). |
 | `auth` | map | no | The credential the artifact needs: whether it needs one, and by which methods. A declaration for people and tools that read the packed manifest; [`mur install`](cli.md#mur-install) prints the credential it names, and `mur run` and `mur index` never read it. Default: absent, nothing declared. A malformed block fails the build with [`E-BLD-010`](diagnostics.md#e-bld-010). See [`auth:` block](#artifact-auth). |
-| `models` | map | no | `runtime: driver` only. Each model id the driver serves, with its `max_output_tokens`, `context_window` and optionally `max_input_tokens` and `vision`. Default: empty. A capsule on the driver takes its output cap, context window and input ceiling from here. See [`models:` block](#driver-models). |
+| `models` | map | no | `runtime: driver` only. Each model id the driver serves, with its `max_output_tokens`, `context_window` and optionally `max_input_tokens`, `vision`, `effort` and `thinking`. Default: empty. A capsule on the driver takes its output cap, context window and input ceiling from here. See [`models:` block](#driver-models). |
+| `inference_settings` | map | no | `runtime: driver` only. The `effort` and `thinking` values the driver takes for a model whose `models:` entry does not list its own. Default: absent, nothing declared. See [Declaring effort and thinking](#driver-inference-settings). |
 | `serves_only_listed_models` | boolean | no | `runtime: driver` only. Whether the driver refuses every model its `models:` table does not list: a capsule on any other model is refused at launch with [`E-RUN-068`](diagnostics.md#e-run-068). Default: `true` when `models:` lists a model, `false` when it lists none. `false` is for a driver that serves models it does not list, such as a gateway or a self-hosted server that serves whatever model it is given. `true` is accepted, means the same as the default, and needs a non-empty `models:` table. See [`models:` block](#driver-models). |
 | `provider_tool` | map | no | `runtime: tool` only. Says the tool is one the model's provider defines itself: `kind: computer` with `display_width` and `display_height`. Default: absent, an ordinary tool. A capsule that declares such a tool must run `sealed`. See [`provider_tool:` block](#provider-tool). |
 | `programs` | map | no | `runtime: tool` only. What each host program the tool runs needs from the host, named portably: by soname, by file name beside a declared library, relative to the program's folder, by system location or by `/etc` name, never by host path, and optionally a pinned download of the program per platform. Default: absent, no needs and no downloads. A capsule gets a program's needs and its pinned copy only when it pins the tool with an `operator` lock origin and grants the program in `capabilities.shell.allow`. See [`programs:` block](#artifact-programs). |
@@ -214,11 +215,13 @@ models:
 
 | Field | Type | Required | Notes |
 |---|---|---:|---|
-| `models.<id>` | map | — | One entry per model id. The id is matched by exact string equality with `inference.model` or an alternate's `model`: no prefix, alias or case folding, so a driver that accepts a dated id and an alias lists both. Must not be empty. No key besides the four below |
+| `models.<id>` | map | — | One entry per model id. The id is matched by exact string equality with `inference.model` or an alternate's `model`: no prefix, alias or case folding, so a driver that accepts a dated id and an alias lists both. Must not be empty. No key besides the six below |
 | `models.<id>.max_output_tokens` | integer | yes | The most output tokens the model produces in one completion. `1` to `4294967295` |
 | `models.<id>.context_window` | integer | yes | The model's context window in tokens. `1` to `4294967295` |
 | `models.<id>.max_input_tokens` | integer | no | The most input tokens the provider accepts in one request for the model. `1` to `4294967295`, and at most `context_window`. With it, every call's [input budget](#inference-max-tokens) is at most this number |
 | `models.<id>.vision` | boolean | no | Whether the model reads images. Absent means unknown, and nothing is refused for it. `false` refuses a `transport: http` capsule that declares a [computer tool](#provider-tool) and runs this model on any driver choice, with [`E-RUN-057`](diagnostics.md#e-run-057) |
+| `models.<id>.effort` | list of strings | no | The `effort` values the driver takes for the model. See [Declaring effort and thinking](#driver-inference-settings) |
+| `models.<id>.thinking` | list | no | The `thinking` values the driver takes for the model: `enabled`, `disabled`. See [Declaring effort and thinking](#driver-inference-settings) |
 | `serves_only_listed_models` | boolean | no | A top-level key beside `models:`. Whether the driver serves only the models its table lists. Default: `true` when the table lists a model, `false` when it lists none. `false` is for a driver that serves models it does not list, such as a gateway or a self-hosted server that serves whatever model it is given: a capsule on an unlisted model launches with no declared limits for it. `true` is accepted, means the same as the default, and needs `runtime: driver` and a non-empty `models:` table |
 
 | Case | Result |
@@ -229,6 +232,47 @@ models:
 | `serves_only_listed_models` malformed: not a boolean, or `true` on an artifact whose `runtime` is not `driver` or with `models:` absent or empty | `mur build` refuses with [`E-BLD-005`](diagnostics.md#e-bld-005); `mur install` and `mur publish` with [`E-REG-011`](diagnostics.md#e-reg-011); a stored driver refuses the launch with [`E-RUN-052`](diagnostics.md#e-run-052) |
 | The table lists no entry for a choice's model, and the driver declares `serves_only_listed_models: false` or lists no models | The capsule's own `inference.max_tokens` and `context.max_tokens` apply; see [Output cap](#inference-max-tokens) |
 | The table lists no entry for `inference.model`, an alternate's `model` or a set `inference.compaction.model`, and the driver does not declare `serves_only_listed_models: false` | `mur run` refuses with [`E-RUN-068`](diagnostics.md#e-run-068), whatever `inference.max_tokens` and `context.max_tokens` say |
+
+### Declaring effort and thinking { #driver-inference-settings }
+
+The [`effort` and `thinking`](#inference-effort-thinking) values a driver takes, declared in the
+driver's own `murmur.yaml`: per model under its `models:` entry, and for every other model under
+the top-level `inference_settings:`. `runtime: driver` only.
+
+```yaml
+models:
+  gpt-5.6:
+    max_output_tokens: 128000
+    context_window: 1050000
+    effort: [none, low, medium, high, xhigh]
+  gpt-5.6-luna:
+    max_output_tokens: 128000
+    context_window: 400000
+    effort: []
+inference_settings:
+  effort: [low, medium, high]
+  thinking: [enabled, disabled]
+```
+
+| Field | Type | Required | Notes |
+|---|---|---:|---|
+| `models.<id>.effort` | list of strings | no | Each value a non-empty string of at most 64 bytes with no whitespace or control character. May be empty |
+| `models.<id>.thinking` | list | no | Each value `enabled` or `disabled`. May be empty |
+| `inference_settings.effort` | list of strings | no | As `models.<id>.effort` |
+| `inference_settings.thinking` | list | no | As `models.<id>.thinking` |
+
+Which list applies to a capsule's model, per key:
+
+| The model's `models:` entry | `inference_settings` | The driver takes |
+|---|---|---|
+| carries the key | any | the entry's list; `effort: []` on the entry takes no effort, whatever `inference_settings` lists |
+| absent, or without the key | carries the key | `inference_settings`'s list |
+| absent, or without the key | without the key, or absent | no value |
+
+| Case | Result |
+|---|---|
+| A list that is not a list, a value that breaks its rule, `inference_settings` that is not a map or holds another key, or either declared on an artifact whose `runtime` is not `driver` | Refused where `models:` is: `mur build` with [`E-BLD-005`](diagnostics.md#e-bld-005), `mur install` and `mur publish` with [`E-REG-011`](diagnostics.md#e-reg-011), a stored driver at launch with [`E-RUN-052`](diagnostics.md#e-run-052) |
+| A capsule sets a value the list that applies does not hold, or any value where none applies | `mur run` and `mur doctor` refuse with [`E-RUN-070`](diagnostics.md#e-run-070) |
 
 ### `provider_tool:` block { #provider-tool }
 
@@ -1525,6 +1569,8 @@ These fields are read under `transport: http`. Setting any of them except `infer
 |---|---|---:|---|
 | `inference.model` | string | yes | Model identifier passed to the driver. |
 | `inference.max_tokens` | integer | no | Maximum output tokens the model may generate **per turn**, for every driver choice. Default: the `max_output_tokens` the driver's [`models:`](#driver-models) table declares for the choice's model; a choice with neither refuses the launch with [`E-RUN-052`](diagnostics.md#e-run-052). Must be > 0; not clamped at the top end. A value at or above a choice's context window leaves it no input budget and refuses the launch with [`E-RUN-055`](diagnostics.md#e-run-055). Distinct from [`context.max_tokens`](#field-context) — see [Output cap](#inference-max-tokens). |
+| `inference.effort` | string | no | The provider's own word for how much effort each primary-choice call asks for (`low`, `high`, `xhigh`, …), sent unchanged as the driver request's top-level `effort`. Default: none sent, so the provider's or driver's default applies. A non-empty string of at most 64 bytes with no whitespace or control character. A value the serving driver does not declare for the model refuses the launch with [`E-RUN-070`](diagnostics.md#e-run-070). See [Effort and thinking](#inference-effort-thinking). |
+| `inference.thinking` | `enabled \| disabled` | no | Whether each primary-choice call asks for thinking, sent as the driver request's top-level `thinking`. Default: none sent. A value the serving driver does not declare refuses the launch with [`E-RUN-070`](diagnostics.md#e-run-070). See [Effort and thinking](#inference-effort-thinking). |
 | `inference.tool_refresh` | `compaction \| immediate` | no | When an artifact installed mid-session, other than by the model's own `pull-artifact`, reaches the tool list the model is offered. Default: `compaction`. See [Tool refresh](#inference-tool-refresh). |
 | `inference.alternates` | list | no | Default: empty. Other driver choices the agent loop may be switched to while the capsule runs. Requires `inference.driver` in `control.settings` or `control.agent_settings`. See [Driver alternates](#inference-alternates). |
 | `inference.retry` | map | no | How a driver call that failed transiently is made again: `max_retries` (0–20, default `6`), `initial_delay_ms` (1–60000, default `1000`) and `max_delay_ms` (1–3600000 and at least `initial_delay_ms`, default `60000`), each an optional integer. Refused under `transport: process`, where the harness retries its own provider calls. See [Retrying transient failures](#inference-retry). |
@@ -1603,6 +1649,8 @@ control:
 | `inference.alternates[].name` | string | yes | Matches `^[a-z][a-z0-9-]{0,62}$`. Unique among the alternates. `primary` is reserved. |
 | `inference.alternates[].model` | string | yes | Model identifier the driver sends. Must not be empty. |
 | `inference.alternates[].driver.artifact` | string | yes | An `artifacts:` entry with `runtime: driver`. The entry must carry its own [`gateway:`](#artifact-gateway), unless it is the primary's driver. |
+| `inference.alternates[].effort` | string | no | The alternate's own `effort`, sent on every agent-loop call under it. Never inherited from `inference.effort`. Default: none sent. See [Effort and thinking](#inference-effort-thinking). |
+| `inference.alternates[].thinking` | `enabled \| disabled` | no | The alternate's own `thinking`, as `effort` is. Default: none sent. |
 | `inference.alternates[].driver.config` | — | — | Refused. `inference.driver.config` applies to every declared driver; per-driver settings go in that driver's `artifacts[].config`. |
 
 Every refusal is `E-MAN-003`, naming the field:
@@ -1655,6 +1703,8 @@ has no compaction step. Under `transport: process`, `threshold`, `model`, `syste
 | `inference.compaction.system_prompt_file` | string | no | Path to a file whose content is passed verbatim as the compaction system prompt. A relative path resolves against the manifest — see [Paths a manifest names](#manifest-relative-paths). Read when the session launches. Mutually exclusive with `inference.compaction.system_prompt`. |
 | `inference.compaction.dump_summaries` | bool | no | Default: `false`. When `true`, every committed compaction appends one JSON line to `out/compaction-summaries.jsonl` in the session's [records directory](workdir.md#compaction-summaries), recording the verbatim summary text plus token counts. |
 | `inference.compaction.max_tokens` | integer | no | Output cap of every `run-inference` call a hook makes while it serves `on-compaction` — the threshold trigger, [`mur run --resume … --resume-mode compact`](cli.md#mur-run) and a seed's overflow summary — and the amount a [spend ceiling](#inference-max-session-tokens) reserves for each. Default: the cap any other hook call sends, under [Output cap sent](#inference-max-tokens). Must be > 0. A value above the `max_output_tokens` the primary driver's [`models:`](#driver-models) table declares for the compaction model (`inference.compaction.model`, else `inference.model`) refuses the launch with [`E-RUN-054`](diagnostics.md#e-run-054); a model the table does not list takes any value. A value at or above the compaction model's window (`context.max_tokens`, else that table entry's `context_window`) leaves compaction calls no input budget and refuses the launch with [`E-RUN-055`](diagnostics.md#e-run-055). Invalid for `transport: process`. |
+| `inference.compaction.effort` | string | no | The `effort` a compaction call on the compaction model sends. Default: none with `inference.compaction.model` set, `inference.effort` without it. Invalid for `transport: process`. See [Effort and thinking](#inference-effort-thinking). |
+| `inference.compaction.thinking` | `enabled \| disabled` | no | The `thinking` a compaction call on the compaction model sends, inherited as `effort` is. Invalid for `transport: process`. |
 | `inference.compaction.driver_config` | mapping | no | Laid over [`inference.driver.config`](#inference-config) for the same calls `inference.compaction.max_tokens` caps, and no others. Shallow: each top-level key replaces the same-named key of `inference.driver.config` or is added beside it, and every other key is kept; a nested mapping replaces the whole value. With no `inference.driver.config`, the mapping alone is sent. The driver validates the merged object as it validates `inference.driver.config`, and names it `inference.driver.config` in its refusal. Default: none, so compaction calls get `inference.driver.config` unchanged. A non-mapping value is refused. Invalid for `transport: process`. |
 
 #### `context` { #field-context }
@@ -2290,6 +2340,60 @@ A capsule that needs exactly one model turn per task sets `inference.max_turns: 
 
 The default is no turn cap, so a turn cut at the output cap goes on to another turn.
 
+#### Effort and thinking { #inference-effort-thinking }
+
+`effort` and `thinking` sit beside `model` under `inference`, under each `inference.alternates`
+entry and under `inference.compaction`. Each is sent unchanged, as a top-level key of the
+[driver request](wit-interfaces.md#request-effort-thinking): nothing translates a value between
+providers, so `effort` is the provider's own word. A key left unset is not sent.
+
+```yaml
+inference:
+  transport: http
+  model: gpt-5.6
+  effort: high
+  thinking: enabled
+  driver: { artifact: murmur/driver-openai }
+  alternates:
+    - { name: cheap, model: gpt-5.6-luna, effort: low, driver: { artifact: murmur/driver-openai } }
+  compaction:
+    model: gpt-5.6-luna
+    effort: low
+```
+
+| Call | `effort` and `thinking` sent |
+|---|---|
+| Agent-loop turn | The selected driver choice's: the primary's on `primary`, the alternate's own on an alternate |
+| A hook's `run-inference` while it serves `on-compaction`, on the compaction model (`model: none` calls `inference.model`) | The compaction values below |
+| Any other hook `run-inference` with `model: none` | The primary's |
+| Any other hook `run-inference` naming a model | Neither |
+
+The compaction model is `inference.compaction.model`, else `inference.model`. The compaction values:
+
+| `inference.compaction` | Per key |
+|---|---|
+| absent | The primary's |
+| with `model` | Its own value; nothing is inherited |
+| without `model` | Its own value when it writes one, else the primary's |
+
+The serving driver declares the values it takes in its own `murmur.yaml` — see
+[Declaring effort and thinking](#driver-inference-settings). `mur run` and `mur doctor` refuse a
+set value the driver does not declare for the model with [`E-RUN-070`](diagnostics.md#e-run-070),
+after the model limits resolve and before any request leaves. Each alternate is checked against its
+own driver; a value `inference.compaction` writes against the primary driver for the compaction
+model. The first failure is reported, in this order: `inference.effort`, `inference.thinking`, each
+alternate's `effort` then `thinking`, `inference.compaction.effort`,
+`inference.compaction.thinking`.
+
+| Manifest | Refused with `E-MAN-003`, naming |
+|---|---|
+| `thinking` other than `enabled` or `disabled` | the field |
+| `effort` that is not a string, is empty, is over 64 bytes or holds whitespace or a control character | the field |
+| `inference.effort`, `inference.thinking`, `inference.compaction.effort` or `inference.compaction.thinking` under `transport: process` | the field: `is not valid with transport: process` |
+
+`reasoning_effort` and `thinking` inside [`inference.driver.config`](#field-inference) are each
+driver's own keys; `mur` passes `driver.config` through unchanged.
+
 #### Output cap: `inference.max_tokens` { #inference-max-tokens }
 
 `inference.max_tokens` is the per-turn **output** cap — the `max_tokens` field of the payload the
@@ -2640,7 +2744,7 @@ inference:
 | Token counts | The harness's own, as its driver reports them, in the `inference` line's `input_tokens` and `output_tokens` — this transport has no runtime estimate, so `input_tokens_actual` and `output_tokens_actual` stay absent. A driver that reports no usage leaves both counts absent, which is not the same as zero. |
 | Spend ceilings | [`inference.max_session_tokens`](#inference-max-session-tokens) and [`spend.machine_tokens_per_day`](config.md#spend) are enforced against those reported counts. |
 | Hook `run-inference` | Unavailable: a hook's [`run-inference`](wit-interfaces.md#murmurruntimeinference) call returns an error, sends nothing, counts toward no spend ceiling, and writes nothing to the trace. |
-| Compaction | Does not run. `context.max_tokens` and `inference.compaction` parse but are inert under this transport, except `inference.compaction.max_tokens` and `inference.compaction.driver_config`, which are refused; the harness manages its own context. |
+| Compaction | Does not run. `context.max_tokens` and `inference.compaction` parse but are inert under this transport, except `inference.compaction.max_tokens`, `inference.compaction.driver_config`, `inference.compaction.effort` and `inference.compaction.thinking`, which are refused; the harness manages its own context. |
 | Tool refresh | The harness's. [`inference.tool_refresh`](#inference-tool-refresh) is refused with `E-MAN-003`; the tool list is bound once per task. |
 | Context seeding | Does not run. The `context.seed_budget` keys parse but are inert, and a `seed-context` an `on-task-start` hook returns is recorded as a rejected [`context_seed`](observability-schemas.md#context-seed) with `reason: "unsupported_transport"`. |
 | Conversation | The harness's. Murmur keeps no message list and writes no `conversation.jsonl`; it maps each context to the harness's own session id in a [harness session map](workdir.md#harness-session-map), which is what [`lifecycle.conversation: threaded`](#lifecycle-conversation) and [`mur run --resume`](cli.md#mur-run) continue. A session the harness cannot find fails the turn with [`E-RUN-036`](diagnostics.md#e-run-036). |

@@ -354,31 +354,42 @@ inference:
   transport: http
   model: glm-5.3
   max_tokens: 16000
+  effort: max
   driver:
     artifact: murmur/driver-zai
-    config:
-      reasoning_effort: max
   compaction:
     max_tokens: 8000
-    driver_config:
-      reasoning_effort: low
+    effort: low
 ```
 
 | Key | What the compaction call gets |
 |---|---|
 | `max_tokens` | This output cap, in place of the `max_output_tokens` the driver's `models:` table declares for the compaction model. Spend ceilings reserve this amount for the call |
-| `driver_config` | `inference.driver.config` with these top-level keys replacing or added to its own. Here the call runs at `reasoning_effort: low`; every agent turn keeps `max` |
+| `effort` | This effort, in place of `inference.effort`. Here the call runs at `low`; every agent turn keeps `max`. `thinking` is set the same way |
+| `driver_config` | `inference.driver.config` with these top-level keys replacing or added to its own, for any other key the driver takes |
 
-Both apply to every `run-inference` call a hook makes while it serves `on-compaction`: the
+They apply to the `run-inference` calls a hook makes while it serves `on-compaction`: the
 threshold trigger, `mur run --resume … --resume-mode compact`, and a seed's overflow summary. Agent
-turns, alternates and calls a hook makes for any other event keep `inference.max_tokens` and
-`inference.driver.config`. Which keys `driver_config` takes, and which values, is the driver's
-own: see the driver's README.
+turns and calls a hook makes for any other event keep `inference.max_tokens` and
+`inference.driver.config`.
+
+`effort` and `thinking` have two further rules, set out in
+[Effort and thinking](../reference/manifest.md#inference-effort-thinking):
+
+- With `compaction.model` set, the compaction call takes neither key from `inference`. Without it, a
+  key `compaction` leaves out takes the primary's.
+- A call that names a model other than the compaction model sends neither key.
+
+The driver's `murmur.yaml` declares which `effort` values a model takes. A driver that declares none
+refuses `effort` with [`E-RUN-070`](../reference/diagnostics.md#e-run-070): set that driver's own
+key under `driver_config` instead. Which keys `driver_config` takes is the driver's own: see the
+driver's README.
 
 A `max_tokens` above the driver's ceiling for the compaction model refuses the launch with
-[`E-RUN-054`](../reference/diagnostics.md#e-run-054), and [`mur doctor`](../reference/cli.md#mur-doctor)
-reports the same. Under `transport: process` both keys are refused: the harness runs its own
-compaction.
+[`E-RUN-054`](../reference/diagnostics.md#e-run-054), and an `effort` the driver does not take for
+the compaction model with [`E-RUN-070`](../reference/diagnostics.md#e-run-070);
+[`mur doctor`](../reference/cli.md#mur-doctor) reports the same. Under `transport: process` all
+four keys are refused: the harness runs its own compaction.
 
 To confirm what the compaction call was sent, run [`mur trace show`](#step-5-verify-compaction-ran-using-the-trace)
 after a session that compacted and read its **Call settings** section. Each row is one caller with
@@ -386,14 +397,14 @@ the output cap and driver config its calls carried. For the manifest above:
 
 ```text
 ── Call settings ────────────────────────────────
-agent  max_tokens 16000  driver_config {"reasoning_effort":"max"}  2 calls  turns 0, 1
-hook:hook-compact  max_tokens 8000  driver_config {"reasoning_effort":"low"}  1 call  turn 0
+agent  max_tokens 16000  driver_config none  2 calls  turns 0, 1
+hook:hook-compact  max_tokens 8000  driver_config none  1 call  turn 0
 ```
 
-The `agent` row carries `inference.max_tokens` and `inference.driver.config`; the compaction hook's
-row carries `inference.compaction.max_tokens` and the merged config. Every `inference` line in
-`trace.jsonl` holds the same two values as
-[`max_output_tokens` and `driver_config`](../reference/observability-schemas.md#inference-call-settings).
+The `agent` row carries `inference.max_tokens`; the compaction hook's row carries
+`inference.compaction.max_tokens`. Every `inference` line in `trace.jsonl` holds the call's
+[`max_output_tokens`, `driver_config`, `effort` and `thinking`](../reference/observability-schemas.md#inference-call-settings):
+`"max"` on the agent's lines and `"low"` on the compaction hook's.
 
 A slow compaction call counts against the compaction hook's own deadline, 30 seconds by default.
 To give the hook longer without changing the deadline of every other call, set it on the hook's
@@ -499,7 +510,8 @@ compaction.
 | `inference.compaction.model: claude-haiku-4-5` | Uses a different (typically cheaper) model for compaction calls |
 | `inference.compaction.dump_summaries: true` | Appends every committed compaction's summary to `out/compaction-summaries.jsonl` in the session's records directory; default `false` |
 | `inference.compaction.max_tokens: 8000` | Caps the compaction call at 8000 output tokens; above the driver's ceiling for the compaction model, the launch is refused with `E-RUN-054`, and at or above the compaction model's window with `E-RUN-055` |
-| `inference.compaction.driver_config: {reasoning_effort: low}` | Runs the compaction call with `reasoning_effort: low` laid over `inference.driver.config`; agent turns keep their own |
+| `inference.compaction.effort: low` | Runs the compaction call at effort `low`; agent turns keep `inference.effort`. A value the driver does not take for the compaction model refuses the launch with `E-RUN-070` |
+| `inference.compaction.driver_config: {…}` | Lays these keys over `inference.driver.config` for the compaction call; agent turns keep their own |
 | `capabilities.limits.deadline_seconds` on the hook's entry | That hook's call deadline, ahead of the capsule-wide value and the 30-second default |
 | No hook bound to `on-compaction` | Non-fatal — session continues with the uncompacted history; `compaction_declined` written to the trace |
 | A bound hook returns a replacement that fails the record check | Non-fatal — the replacement is discarded and the session continues with the uncompacted history; `record_check_failed` and `compaction_declined` written to the trace |

@@ -284,11 +284,6 @@ pub(crate) fn resolve_installed_model_limits<'a>(
     context: Option<&ContextConfig>,
     installed: &[(String, String, String)],
 ) -> Result<Result<Vec<ChoiceModelLimits>, ModelLimitsError>, &'a str> {
-    let find = |driver: &str| {
-        installed
-            .iter()
-            .find(|(name, _, _)| tool_name_of(name) == tool_name_of(driver))
-    };
     let primary = inference
         .driver
         .as_ref()
@@ -300,18 +295,52 @@ pub(crate) fn resolve_installed_model_limits<'a>(
         .map(|alternate| alternate.driver.as_str());
     if let Some(missing) = std::iter::once(primary)
         .chain(alternates)
-        .find(|driver| find(driver).is_none())
+        .find(|driver| find_installed(installed, driver).is_none())
     {
         return Err(missing);
     }
     Ok(resolve_model_limits(inference, context, |driver| {
-        let (label, manifest_yaml) =
-            find(driver).map_or(("", ""), |(_, label, yaml)| (label.as_str(), yaml.as_str()));
-        DriverManifest {
-            label,
-            manifest_yaml,
-        }
+        installed_driver_manifest(installed, driver)
     }))
+}
+
+/// The entry of `installed` for `driver`, matched by tool name.
+fn find_installed<'a>(
+    installed: &'a [(String, String, String)],
+    driver: &str,
+) -> Option<&'a (String, String, String)> {
+    installed
+        .iter()
+        .find(|(name, _, _)| tool_name_of(name) == tool_name_of(driver))
+}
+
+/// `driver`'s label and bundled manifest in `installed`, both empty when it is not there.
+fn installed_driver_manifest<'a>(
+    installed: &'a [(String, String, String)],
+    driver: &str,
+) -> DriverManifest<'a> {
+    let (label, manifest_yaml) = find_installed(installed, driver)
+        .map_or(("", ""), |(_, label, yaml)| (label.as_str(), yaml.as_str()));
+    DriverManifest {
+        label,
+        manifest_yaml,
+    }
+}
+
+/// [`resolve_inference_settings`](capsule_runtime::inference_settings::resolve_inference_settings),
+/// the check `mur run` makes at staging after the model limits, on the driver manifests in
+/// `installed` as [`resolve_installed_model_limits`] reads them. A driver `installed` lacks
+/// declares nothing.
+pub(crate) fn resolve_installed_inference_settings(
+    inference: &InferenceConfig,
+    installed: &[(String, String, String)],
+) -> Result<
+    capsule_runtime::inference_settings::ResolvedInferenceSettings,
+    Box<capsule_runtime::inference_settings::InferenceSettingsError>,
+> {
+    capsule_runtime::inference_settings::resolve_inference_settings(inference, |driver| {
+        installed_driver_manifest(installed, driver)
+    })
 }
 
 /// `<project_dir>/murmur.lock`, or `None` when the project has none. A lockfile that exists but

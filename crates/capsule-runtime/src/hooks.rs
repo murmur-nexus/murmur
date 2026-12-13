@@ -4344,6 +4344,7 @@ mod tests {
             r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"hello from driver"}]}"#,
         );
         let ctx = Arc::new(HookInferenceCtx {
+            call_settings: Default::default(),
             driver_name: "mock-driver".to_string(),
             driver_component: driver,
             model: "manifest-model".to_string(),
@@ -4431,6 +4432,7 @@ mod tests {
             r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"hello from driver"}]}"#,
         );
         Arc::new(HookInferenceCtx {
+            call_settings: Default::default(),
             driver_name: "mock-driver".to_string(),
             driver_component: driver,
             model: "manifest-model".to_string(),
@@ -4467,8 +4469,16 @@ mod tests {
     /// The input tokens of the payload a `run-inference` call from
     /// [`hook_inference_caller_double`] builds at `cap`: it is how a record shows the cap sent.
     fn caller_input_tokens(cap: u32) -> u64 {
-        let payload =
-            crate::agent::build_driver_payload("manifest-model", cap, &[], &[], "", None, None);
+        let payload = crate::agent::build_driver_payload(
+            "manifest-model",
+            cap,
+            &[],
+            &[],
+            "",
+            None,
+            None,
+            &crate::inference_settings::CallSettings::NONE,
+        );
         u64::from(crate::agent::count_tokens(
             &serde_json::to_string(&payload).unwrap(),
         ))

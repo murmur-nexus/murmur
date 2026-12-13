@@ -124,6 +124,7 @@ pub const E_RUN_065: &str = "E-RUN-065"; // a guest worker died or stopped answe
 pub const E_RUN_066: &str = "E-RUN-066"; // a guest worker could not be started, or answered with the wrong protocol
 pub const E_RUN_067: &str = "E-RUN-067"; // context.capsule_block.omit names a trust notice the capsule still needs: it has an input path that can carry untrusted content
 pub const E_RUN_068: &str = "E-RUN-068"; // inference.model, an inference.alternates model or inference.compaction.model names a model its driver's models: table does not list, on a driver that does not declare serves_only_listed_models: false
+pub const E_RUN_070: &str = "E-RUN-070"; // inference.effort, inference.thinking, an inference.alternates entry's or inference.compaction's sets a value its driver's murmur.yaml does not declare for the model
 
 // Capability enforcement
 pub const E_CAP_001: &str = "E-CAP-001"; // capabilities.network.allow entry could not be parsed
@@ -519,6 +520,27 @@ pub(crate) fn model_limits_error(
         ),
     };
     CliError::with_hint(code, error.to_string(), hint)
+}
+
+/// `E-RUN-070` for an `effort` or `thinking` the serving driver does not declare, as `mur run`
+/// and `mur doctor` report it.
+pub(crate) fn inference_settings_error(
+    error: &capsule_runtime::inference_settings::InferenceSettingsError,
+) -> CliError {
+    use capsule_runtime::inference_settings::InferenceSettingsError;
+    let hint = match error {
+        InferenceSettingsError::Undeclared { field, .. } => format!(
+            "set {field} to one of the values the driver takes, or remove it to use the \
+             provider's default — see {}",
+            murmur_artifact::diagnostic_link("E-RUN-070")
+        ),
+        InferenceSettingsError::MalformedDeclaration { .. } => format!(
+            "the driver's own murmur.yaml is at fault; use a release of the driver whose effort \
+             and thinking declarations are well formed — see {}",
+            murmur_artifact::diagnostic_link("E-RUN-070")
+        ),
+    };
+    CliError::with_hint(E_RUN_070, error.to_string(), hint)
 }
 
 impl From<RuntimeError> for CliError {
@@ -1043,6 +1065,7 @@ impl From<RuntimeError> for CliError {
                 "declare the driver artifact in murmur.yaml artifacts: and run `mur run` to install it",
             ),
             RuntimeError::ModelLimits(error) => model_limits_error(&error),
+            RuntimeError::InferenceSettings(error) => inference_settings_error(&error),
             error @ RuntimeError::ProviderToolNeedsVision { .. } => CliError::with_hint(
                 E_RUN_057,
                 error.to_string(),

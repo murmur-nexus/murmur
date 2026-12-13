@@ -102,6 +102,7 @@ before the first task begins
 | `effective_grants.records_dir` | object | The session's [records directory](workdir.md#records-directory), with `runtime_dir`'s four keys: `path` is `<home>/.murmur/records/<workdir root>/<session-id>`, with the literal segment `<session-id>` |
 | `effective_grants.temp_dir` | object | The [session's temporary folder](containment.md#temp-folder) and how the session's commands reach it: `path` (`<home>/.murmur/records/<workdir root>/<session-id>/tmp`, with the literal segment `<session-id>`), `tmpdir` (the value of `TMPDIR`, `TMP` and `TEMP`: `/tmp` when `tmp_mapped` is `true`, `path` when it is `false`), `tmp_mapped` (boolean: whether a literal `/tmp` is the folder), `mapped_by` (`"composed-root"`, `"mount-namespace"`, or `null` when not mapped) and `not_mapped_because` (why a literal `/tmp` is not the folder, `null` when it is). Derived from the tier this session applies, whether the host can give a command a private mount namespace, and whether the workdir is `/tmp` |
 | `effective_grants.process_view` | object | The `/proc` the session's commands see — [A capsule's own `/proc`](containment.md#capsule-proc): `private` (boolean: whether commands see a private `procfs` of the session's PID namespace), `mounted_by` (`"pid-namespace"`, or `null` for the host's `/proc`) and `not_private_because` (why commands see the host's `/proc`, `null` when the view is private). Derived from the tier this session applies and whether the namespace probe mounted a private `procfs` |
+| `effective_grants.inference` | object \| null | The primary driver choice as the manifest writes it: `model` (string, `null` when empty), [`effort`](manifest.md#inference-effort-thinking) and `thinking` (each a string, `null` when unset). `null` for a capsule with no `inference` block. Read from the manifest alone |
 | `effective_grants.resources` | object | The [`capabilities.resources`](resource-limits.md#host-resource-limits) values this session ran under, keyed by the ten field names (`memory_bytes`, `workdir_max_bytes`, `max_open_files`, `max_file_size_bytes`, `max_processes`, `cpu_seconds`, `cgroup_memory_bytes`, `cgroup_pids_max`, `cgroup_cpu_percent`, `cgroup_io_bytes_per_sec`), each `{value, declared}`: `value` is the declared value or the default (`null` for `cpu_seconds` or `cgroup_cpu_percent` left out, which set no limit) and `declared` is `true` when the manifest sets the field. An unconfined session applies only the declared fields |
 | `effective_grants.shell_env` | object | The names, never the values, of the environment a contained session's shell commands start with — [Process environment](manifest.md#process-environment); an [unconfined](containment.md#unconfined) session's commands inherit `mur run`'s environment instead: `baseline` (the names passed through from `mur run`'s environment when it has them set: the default baseline plus `capabilities.shell.baseline_env`, less every name the session sets itself or a credential pattern or `strip_env` removes; sorted), `always_removed` (the credential patterns removed whatever the manifest says, in order), `strip_env` (`capabilities.shell.strip_env`, verbatim) and `session_set` (`HOME`, `MURMUR_RECORDS_DIR`, `MURMUR_RUNTIME_DIR`, `TEMP`, `TMP`, `TMPDIR` and `USERPROFILE`, which the session sets from its own folders). `CARGO_TARGET_DIR` is also the session's when it holds a [build cache](cli.md#mur-build-cache) seed, and is not listed |
 | `effective_grants.manifest_files` | array of object | One object per path the manifest names a file by, in the order `inference.system_prompt_file`, `inference.compaction.system_prompt_file`, then each local-source `artifacts[].source` in manifest order: `key` (the manifest key, `artifacts[<name>].source` for a source), `declared` (the path as written), `resolved` (where it is read from: a host path, or `<scope>/<name>@<version>!/<entry>` inside an installed package) and `base` (`"manifest-folder"` \| `"installed-package"` \| `"host-path"`). `[]` when the manifest names no file. Under `--system-prompt` it holds no `inference.system_prompt_file` row. See [Paths a manifest names](manifest.md#manifest-relative-paths) |
@@ -175,6 +176,8 @@ entry but a `runtime: tool` with no `scope` in a session that is unconfined or h
 | `max_output_tokens` | u32 | The output cap the request carried as `max_tokens`, and the amount the spend meter reserved for the call. Written on every `transport: http` record — agent-loop turn, hook `run-inference` and failed call alike — and never under `transport: process`. See [Call settings](#inference-call-settings) |
 | `input_budget` | u32 \| null | The call's [input budget](manifest.md#inference-max-tokens): the input ceiling, or the context window less `max_output_tokens`, whichever is smaller. An agent-loop turn's compaction check measures against it. `null` when the call's model has no window. Written exactly when `max_output_tokens` is. See [Call settings](#inference-call-settings) |
 | `driver_config` | object \| null | The driver config the call's driver ran with, as `MURMUR_INFERENCE_DRIVER_CONFIG` handed it over, with every credential value the session holds replaced by `[redacted]`. `null` when the driver was handed none. Written exactly when `max_output_tokens` is. See [Call settings](#inference-call-settings) |
+| `effort` | string \| null | The `effort` the request carried as a top-level key, from the manifest's [`effort`](manifest.md#inference-effort-thinking) for the call. `null` when the request carried none. Written exactly when `max_output_tokens` is. See [Call settings](#inference-call-settings) |
+| `thinking` | string \| null | The `thinking` the request carried: `"enabled"` or `"disabled"`, or `null` when it carried none. Written exactly when `max_output_tokens` is. See [Call settings](#inference-call-settings) |
 | `message_ids` | array of string | Ids of the messages this request embedded, in the order they sat in it. Under an active [driver continuation](wit-interfaces.md#stateful-driver-continuation) only the tail the driver has not seen is sent, and this names exactly that tail. Absent when the list is empty: a hook's own completion and the `process` transport both send a message list the runtime never minted |
 | `system_sha` | string | SHA-256 (lowercase hex) of this request's `system` string — the resolved prompt with the `[Capsule]` identity block already prepended |
 | `tools_sha` | string | SHA-256 (lowercase hex) of this request's serialized `tools` array |
@@ -202,11 +205,16 @@ of measurements:
 
 #### Call settings { #inference-call-settings }
 
-`max_output_tokens`, `input_budget` and `driver_config` say how one call was sent. Each record
-carries all three in full: `session_start` holds no baseline for them, and one session can send calls under several
+`max_output_tokens`, `input_budget`, `driver_config`, `effort` and `thinking` say how one call
+was sent. Each record carries all five in full: `session_start` holds no baseline for them, and one session can send calls under several
 settings, because a [controller](manifest.md#field-control) can change `inference.max_tokens` from
 the next call, a driver switch changes the cap to that choice's own, and the compaction call has
 its own cap and config.
+
+`effort` and `thinking` are what the request carried, per the
+[call table](manifest.md#inference-effort-thinking): an agent-loop turn the serving choice's, a
+compaction call on the compaction model the compaction values, any other hook call with
+`model: none` the primary's, and any other hook call naming a model neither.
 
 | Call | `max_output_tokens` | `input_budget` | `driver_config` |
 |---|---|---|---|
@@ -219,7 +227,7 @@ object key or a string, and a number whose digits contain one is written as the 
 `"[redacted]"`. The driver artifact's own [`artifacts[].config`](manifest.md#artifact-config)
 is not recorded here.
 
-A record with none of the three keys is a `transport: process` call, where the harness runs the model and the
+A record with none of the five keys is a `transport: process` call, where the harness runs the model and the
 runtime sets no cap, or a record from a Murmur version that did not write them.
 
 #### Failed calls { #inference-failed }

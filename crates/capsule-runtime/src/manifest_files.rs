@@ -910,11 +910,15 @@ mod tests {
     #[test]
     fn reports_list_declared_paths_in_manifest_order() {
         let inference = murmur_artifact::InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".to_string(),
             model: "test-model".to_string(),
             driver: None,
             command: None,
             compaction: Some(murmur_artifact::CompactionConfig {
+                effort: None,
+                thinking: None,
                 threshold: None,
                 model: None,
                 system_prompt: None,

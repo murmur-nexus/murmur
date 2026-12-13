@@ -7,6 +7,7 @@ use crate::manifest_path::MANIFEST_FILENAME;
 use crate::program_download::{parse_remote_url, RemoteUrlFault};
 use crate::program_needs::key_text;
 use crate::RuntimeType;
+use crate::ThinkingMode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -517,6 +518,203 @@ const MODEL_LIMITS_KEYS: [&str; 4] = [
     "vision",
 ];
 
+/// The keys a `models:` entry and `inference_settings` may hold to declare the values a driver
+/// takes, both optional.
+const DECLARED_SETTINGS_KEYS: [&str; 2] = ["effort", "thinking"];
+
+/// The top-level key of a driver's own `murmur.yaml` that declares the `effort` and `thinking`
+/// values it takes for a model whose `models:` entry does not declare its own.
+pub const INFERENCE_SETTINGS_KEY: &str = "inference_settings";
+
+/// The `effort` and `thinking` values one declaration says a driver takes: a `models:` entry's, or
+/// `inference_settings`'s. Each `None` when the declaration does not carry that key; `Some` of an
+/// empty list declares that no value is taken.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredSettings {
+    pub effort: Option<Vec<String>>,
+    pub thinking: Option<Vec<ThinkingMode>>,
+}
+
+/// Everything a driver's bundled `murmur.yaml` declares about the `effort` and `thinking` values
+/// it takes, per model and as a fallback:
+///
+/// ```yaml
+/// models:
+///   gpt-5.6:
+///     max_output_tokens: 128000
+///     context_window: 1050000
+///     effort: [low, medium, high, xhigh]
+/// inference_settings:
+///   effort: [low, high]
+///   thinking: [enabled, disabled]
+/// ```
+///
+/// Per key, the model's entry's list applies when the entry carries that key, otherwise
+/// `inference_settings`'s, otherwise nothing is declared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriverInferenceSettings {
+    /// Every `models:` entry's declaration, keyed by model id; an entry that declares neither key
+    /// is present with both `None`.
+    pub models: BTreeMap<String, DeclaredSettings>,
+    /// `inference_settings`; both `None` when the key is absent.
+    pub fallback: DeclaredSettings,
+}
+
+impl DriverInferenceSettings {
+    /// The `effort` values the driver takes for `model`, or `None` when it declares none.
+    #[must_use]
+    pub fn effort_for(&self, model: &str) -> Option<&[String]> {
+        self.models
+            .get(model)
+            .and_then(|entry| entry.effort.as_deref())
+            .or(self.fallback.effort.as_deref())
+    }
+
+    /// The `thinking` values the driver takes for `model`, or `None` when it declares none.
+    #[must_use]
+    pub fn thinking_for(&self, model: &str) -> Option<&[ThinkingMode]> {
+        self.models
+            .get(model)
+            .and_then(|entry| entry.thinking.as_deref())
+            .or(self.fallback.thinking.as_deref())
+    }
+}
+
+/// Reads the `effort` and `thinking` declarations of a driver's bundled manifest text: each
+/// `models:` entry's and the top-level `inference_settings`. `Err` exactly where
+/// [`parse_model_limits`] refuses the same text, which includes, at the dotted field at fault: a
+/// declaration that is not a list, an `effort` item that is not a non-empty string of at most
+/// [`crate::EFFORT_MAX_BYTES`] bytes with no whitespace or control character, a `thinking` item
+/// other than `enabled` or `disabled`, `inference_settings` that is not a mapping or holds another
+/// key, and `inference_settings` on an artifact whose `runtime` is not `driver`.
+pub fn parse_inference_settings(
+    manifest_yaml: &str,
+) -> Result<DriverInferenceSettings, ManifestError> {
+    let value = parse_manifest_value(manifest_yaml)?;
+    let Some(root) = value.as_mapping() else {
+        return Ok(DriverInferenceSettings::default());
+    };
+    let table = model_limits_table(root)?;
+    serves_only_listed(root, &table)?;
+    driver_inference_settings(root)
+}
+
+/// The declarations of an artifact manifest's top-level mapping whose `models:` table
+/// [`model_limits_table`] already accepted; see [`parse_inference_settings`].
+fn driver_inference_settings(
+    root: &serde_norway::Mapping,
+) -> Result<DriverInferenceSettings, ManifestError> {
+    let mut settings = DriverInferenceSettings::default();
+    if let Some(block) = root
+        .get(Value::String("models".to_string()))
+        .and_then(Value::as_mapping)
+    {
+        for (key, entry) in block {
+            let (Some(id), Some(entry)) = (key.as_str(), entry.as_mapping()) else {
+                continue;
+            };
+            let declared = declared_settings(entry, &format!("models.{id}"))?;
+            settings.models.insert(id.to_string(), declared);
+        }
+    }
+    let Some(block) = root.get(Value::String(INFERENCE_SETTINGS_KEY.to_string())) else {
+        return Ok(settings);
+    };
+    let block = block
+        .as_mapping()
+        .ok_or_else(|| ManifestError::InvalidType {
+            field: INFERENCE_SETTINGS_KEY.to_string(),
+            expected: "mapping of effort and thinking to the values the driver takes".to_string(),
+            got: yaml_type_name(block),
+        })?;
+    let runtime = optional_string(root, "runtime").unwrap_or_default();
+    if runtime != "driver" {
+        return Err(ManifestError::InvalidValue {
+            field: INFERENCE_SETTINGS_KEY.to_string(),
+            message: format!(
+                "is only valid on an artifact whose runtime is driver; this one is runtime: \
+                 {runtime}"
+            ),
+        });
+    }
+    if let Some(extra) = block.keys().find(|key| {
+        !key.as_str()
+            .is_some_and(|k| DECLARED_SETTINGS_KEYS.contains(&k))
+    }) {
+        return Err(ManifestError::InvalidValue {
+            field: format!(
+                "{INFERENCE_SETTINGS_KEY}.{}",
+                extra
+                    .as_str()
+                    .map_or_else(|| yaml_type_name(extra), str::to_string)
+            ),
+            message: "is not an inference setting; inference_settings holds effort and thinking"
+                .to_string(),
+        });
+    }
+    settings.fallback = declared_settings(block, INFERENCE_SETTINGS_KEY)?;
+    Ok(settings)
+}
+
+/// The `effort` and `thinking` lists of one declaration at `field`, each checked item by item.
+fn declared_settings(
+    block: &serde_norway::Mapping,
+    field: &str,
+) -> Result<DeclaredSettings, ManifestError> {
+    let list = |key: &str| -> Result<Option<(String, &Vec<Value>)>, ManifestError> {
+        let field = format!("{field}.{key}");
+        match block.get(Value::String(key.to_string())) {
+            None => Ok(None),
+            Some(Value::Sequence(items)) => Ok(Some((field, items))),
+            Some(other) => Err(ManifestError::InvalidType {
+                field,
+                expected: format!("list of {key} values"),
+                got: yaml_type_name(other),
+            }),
+        }
+    };
+    let effort = list(DECLARED_SETTINGS_KEYS[0])?
+        .map(|(field, items)| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let field = format!("{field}[{index}]");
+                    let text = item.as_str().ok_or_else(|| ManifestError::InvalidType {
+                        field: field.clone(),
+                        expected: "string".to_string(),
+                        got: yaml_type_name(item),
+                    })?;
+                    match crate::effort_value_problem(text) {
+                        None => Ok(text.to_string()),
+                        Some(message) => Err(ManifestError::InvalidValue { field, message }),
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let thinking = list(DECLARED_SETTINGS_KEYS[1])?
+        .map(|(field, items)| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    item.as_str()
+                        .and_then(ThinkingMode::from_wire)
+                        .ok_or_else(|| ManifestError::InvalidValue {
+                            field: format!("{field}[{index}]"),
+                            message: format!(
+                                "must be one of: {}",
+                                ThinkingMode::ALL.map(ThinkingMode::wire_name).join(", ")
+                            ),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    Ok(DeclaredSettings { effort, thinking })
+}
+
 /// The top-level key under which a driver's own `murmur.yaml` says whether it refuses every model
 /// its `models:` table does not list. Absent, it reads as `true` when the table lists a model and
 /// `false` otherwise; `false` opts a driver that serves models it does not list (a gateway, a
@@ -543,6 +741,7 @@ pub fn parse_model_limits(
     };
     let table = model_limits_table(root)?;
     serves_only_listed(root, &table)?;
+    driver_inference_settings(root)?;
     Ok(table)
 }
 
@@ -557,7 +756,9 @@ pub fn serves_only_listed_models(manifest_yaml: &str) -> Result<bool, ManifestEr
         return Ok(false);
     };
     let table = model_limits_table(root)?;
-    serves_only_listed(root, &table)
+    let only_listed = serves_only_listed(root, &table)?;
+    driver_inference_settings(root)?;
+    Ok(only_listed)
 }
 
 /// The value of `serves_only_listed_models`, checked against the artifact's `runtime` and
@@ -649,10 +850,11 @@ fn model_limits_table(
                 expected: "mapping".to_string(),
                 got: yaml_type_name(entry),
             })?;
-        if let Some(extra) = entry
-            .keys()
-            .find(|key| !key.as_str().is_some_and(|k| MODEL_LIMITS_KEYS.contains(&k)))
-        {
+        if let Some(extra) = entry.keys().find(|key| {
+            !key.as_str().is_some_and(|k| {
+                MODEL_LIMITS_KEYS.contains(&k) || DECLARED_SETTINGS_KEYS.contains(&k)
+            })
+        }) {
             return Err(ManifestError::InvalidValue {
                 field: format!(
                     "{entry_field}.{}",
@@ -660,8 +862,9 @@ fn model_limits_table(
                         .as_str()
                         .map_or_else(|| yaml_type_name(extra), str::to_string)
                 ),
-                message: "is not a model limit; an entry holds max_output_tokens and \
-                          context_window, and optionally max_input_tokens and vision"
+                message: "is not a model key; an entry holds max_output_tokens and \
+                          context_window, and optionally max_input_tokens, vision, effort and \
+                          thinking"
                     .to_string(),
             });
         }
@@ -2479,6 +2682,11 @@ mod model_limits_tests {
             .expect_err("the table is refused")
             .to_string();
         assert_eq!(
+            parse_inference_settings(yaml).map_err(|err| err.to_string()),
+            Err(message.clone()),
+            "parse_inference_settings refuses what parse_model_limits does"
+        );
+        assert_eq!(
             serves_only_listed_models(yaml).map_err(|err| err.to_string()),
             Err(message.clone()),
             "{yaml:?}"
@@ -2593,8 +2801,7 @@ mod model_limits_tests {
             (
                 "models:\n  m:\n    max_output_tokens: 10\n    context_window: 10\n    \
                  max_tokens: 5\n",
-                "field 'models.m.max_tokens' is not a model limit; an entry holds \
-                 max_output_tokens and context_window, and optionally max_input_tokens and vision",
+                "field 'models.m.max_tokens' is not a model key",
             ),
             (
                 "models:\n  m:\n    max_output_tokens: 10\n    context_window: 1050000\n    \
@@ -2637,6 +2844,34 @@ mod model_limits_tests {
             (
                 "serves_only_listed_models: true\nmodels: {}\n",
                 "field 'serves_only_listed_models' is true but the models: table lists no model",
+            ),
+            (
+                "models:\n  m:\n    max_output_tokens: 10\n    context_window: 10\n    \
+                 thinking: [maybe]\n",
+                "field 'models.m.thinking[0]' must be one of: enabled, disabled",
+            ),
+            (
+                "models:\n  m:\n    max_output_tokens: 10\n    context_window: 10\n    \
+                 effort: low\n",
+                "field 'models.m.effort' has invalid type (expected list of effort values, got \
+                 string)",
+            ),
+            (
+                "models:\n  m:\n    max_output_tokens: 10\n    context_window: 10\n    \
+                 effort: [\"\"]\n",
+                "field 'models.m.effort[0]' must not be empty",
+            ),
+            (
+                "inference_settings: [low]\n",
+                "field 'inference_settings' has invalid type (expected mapping",
+            ),
+            (
+                "inference_settings:\n  effort: [low]\n  verbosity: [high]\n",
+                "field 'inference_settings.verbosity' is not an inference setting",
+            ),
+            (
+                "inference_settings:\n  thinking: [on]\n",
+                "field 'inference_settings.thinking[0]' must be one of: enabled, disabled",
             ),
         ] {
             let message = refusal(models);
@@ -2687,6 +2922,10 @@ mod model_limits_tests {
             (
                 "serves_only_listed_models",
                 "serves_only_listed_models: true\n",
+            ),
+            (
+                "inference_settings",
+                "inference_settings:\n  effort: [low]\n",
             ),
         ] {
             let message = refused(&format!("name: t\nversion: 0.1.0\nruntime: tool\n{block}"));

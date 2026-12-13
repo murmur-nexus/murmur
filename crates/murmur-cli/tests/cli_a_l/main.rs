@@ -113,6 +113,8 @@ mod inference_credential_rotation;
 mod inference_gateway;
 #[path = "../inference_retry.rs"]
 mod inference_retry;
+#[path = "../inference_settings.rs"]
+mod inference_settings;
 #[path = "../install_attestation.rs"]
 mod install_attestation;
 #[path = "../install_default_source.rs"]

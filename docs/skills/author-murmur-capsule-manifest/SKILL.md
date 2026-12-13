@@ -139,6 +139,8 @@ Examples of defaults you often do **not** need to restate:
 
 Model limits follow the same rule. `inference.max_turns` omitted means no turn cap; set it only when a task must stop after a fixed number of turns. `inference.max_tokens` and `context.max_tokens` default to the `max_output_tokens` and `context_window` the driver's `models:` table declares for the model. Set `inference.max_tokens` when the driver declares no limits for the model, which otherwise refuses the launch with `E-RUN-052`, or to send a smaller cap. A driver whose `models:` table lists models refuses any other model with `E-RUN-068` whatever the caps say, unless its `murmur.yaml` declares `serves_only_listed_models: false`: change the model to one the error names. Run `mur doctor` to see the cap, window, input ceiling and input budget each driver choice resolves to.
 
+`effort` and `thinking` are optional keys beside `model` under `inference`, each `inference.alternates` entry and `inference.compaction` (`transport: http` only). Leave them out unless the user asks: the driver's `murmur.yaml` must declare the value for the model, and `mur run` and `mur doctor` refuse any other with [`E-RUN-070`](https://docs.murmur.nexus/reference/diagnostics/#e-run-070).
+
 When omission and an explicit empty collection mean different things, preserve that distinction. For example, a tool/driver `network.allow: []` is a deliberate narrowing to zero, while omitting that per-artifact network block means it inherits the capsule ceiling.
 
 ### The weakest declaration defines the posture

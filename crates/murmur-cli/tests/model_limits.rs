@@ -517,6 +517,117 @@ fn unserved_model_is_refused_at_launch() {
     }
 }
 
+/// An `effort` or `thinking` the driver does not declare for the model is refused, `E-RUN-070`,
+/// at launch and by `mur doctor`, before any request leaves: a value outside the model's list, any
+/// value where the driver declares nothing, an alternate's against `inference_settings`, and a
+/// compaction value on another model. A declared value starts.
+#[test]
+fn undeclared_effort_or_thinking_is_refused_at_launch_and_by_doctor() {
+    const DECLARING: &str = "models:\n  test-model:\n    max_output_tokens: 65536\n    \
+                             context_window: 400000\n    effort: [low, high]\n  other-model:\n    \
+                             max_output_tokens: 1000\n    context_window: 2000\n";
+    const ALTERNATE: &str = "  alternates:\n    - name: cheap\n      model: other-model\n      \
+                             effort: max\n      driver:\n        artifact: \
+                             local/murmur-driver-anthropic\n";
+    const SWITCHABLE: &str = "control:\n  settings: [inference.driver]\n";
+    // (row, the driver's models: and inference_settings, inference lines, top-level lines,
+    // the field refused or None for a launch that runs).
+    for (row, declared, inference_extra, top_extra, refused) in [
+        (
+            "a value the model's list lacks",
+            DECLARING.to_string(),
+            "  effort: max\n".to_string(),
+            "",
+            Some(("inference.effort", "'max'", "low, high")),
+        ),
+        (
+            "a value the model's list holds",
+            DECLARING.to_string(),
+            "  effort: high\n".to_string(),
+            "",
+            None,
+        ),
+        (
+            "a driver that declares nothing",
+            TABLE.to_string(),
+            "  thinking: enabled\n".to_string(),
+            "",
+            Some((
+                "inference.thinking",
+                "'enabled'",
+                "declares no thinking values",
+            )),
+        ),
+        (
+            "an alternate against inference_settings",
+            format!("{DECLARING}inference_settings:\n  effort: [low]\n"),
+            ALTERNATE.to_string(),
+            SWITCHABLE,
+            Some(("inference.alternates[0].effort", "'other-model'", "low")),
+        ),
+        (
+            "compaction on another model",
+            DECLARING.to_string(),
+            "  effort: high\n  compaction:\n    model: other-model\n    effort: high\n".to_string(),
+            "",
+            Some((
+                "inference.compaction.effort",
+                "'other-model'",
+                "declares no effort values",
+            )),
+        ),
+    ] {
+        let home = home_with_driver(&declared);
+        let server = common::ScriptedServer::start(script(0));
+        let project = project(&manifest(&server.endpoint, &inference_extra, top_extra));
+        let run = run(&home, &project);
+        let context = format!("{row}\n{}", run.context());
+        let Some((field, named, declared_text)) = refused else {
+            assert_eq!(run.output.status.code(), Some(0), "{context}");
+            assert!(run.lines("E-RUN-070").is_empty(), "{context}");
+            assert_eq!(server.requests().len(), 1, "{context}");
+            continue;
+        };
+        assert_ne!(run.output.status.code(), Some(0), "{context}");
+        let refusal = run.lines("error[E-RUN-070]");
+        assert_eq!(refusal.len(), 1, "{context}");
+        for part in [
+            field,
+            named,
+            "local/murmur-driver-anthropic@0.1.0",
+            declared_text,
+        ] {
+            assert!(refusal[0].contains(part), "{part}: {context}");
+        }
+        assert!(
+            run.stderr
+                .lines()
+                .any(|line| line.contains("hint:") && line.contains(&format!("set {field}"))),
+            "{context}"
+        );
+        assert!(server.requests().is_empty(), "{context}");
+        assert!(!common::records_root(home.path()).exists(), "{context}");
+
+        let doctor = doctor(&home, &project);
+        let context = format!("{row}\n{}", doctor.context());
+        assert_eq!(doctor.output.status.code(), Some(1), "{context}");
+        let finding: Vec<&str> = doctor
+            .stdout
+            .lines()
+            .filter(|line| line.contains("\u{2717}  error[E-RUN-070]"))
+            .collect();
+        assert_eq!(finding.len(), 1, "{context}");
+        assert!(finding[0].contains(field), "{context}");
+        assert!(
+            doctor
+                .stdout
+                .lines()
+                .any(|line| line.contains("Fix:") && line.contains(&format!("set {field}"))),
+            "{context}"
+        );
+    }
+}
+
 /// A stored driver shipping a malformed table refuses the launch, naming the driver and the
 /// field, before any request leaves: an out-of-range limit, and a ceiling above the window.
 #[test]

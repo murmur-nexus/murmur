@@ -239,6 +239,24 @@ Forward it only where the provider defines a field of its own for it: the OpenAI
 Responses APIs accept `prompt_cache_key` in the request body, and the Anthropic Messages API
 rejects a body carrying any field it does not define.
 
+### Effort and thinking { #request-effort-thinking }
+
+A request carries the manifest's [`effort` and `thinking`](manifest.md#inference-effort-thinking)
+for the call as two more top-level keys, beside `model`, never inside `params`:
+
+| Key | Type | Value |
+|---|---|---|
+| `effort` | string | The provider's own effort word, unchanged: `low`, `high`, `xhigh`, `max`, `minimal`, … |
+| `thinking` | string | `enabled` or `disabled` |
+
+A key whose value the manifest leaves unset is absent, so a capsule that sets neither sends the
+request it would without them. Which values a call sends — the serving driver choice's, the
+compaction values, the primary's or neither — is in the
+[call table](manifest.md#inference-effort-thinking). A driver maps each value onto its provider's
+own request field; the values it accepts are the ones its `murmur.yaml`
+[declares](manifest.md#driver-inference-settings), and `mur` refuses any other before the request
+is built.
+
 The [`[Capsule]` block](../concepts/session-loop.md#capsule-block) the runtime prepends to every
 system prompt is a pure function of the manifest: the capsule's name and version, for a formation
 member its roster name, and the facts the manifest fixes — read-only paths, network allowlist,
@@ -1105,6 +1123,7 @@ exported and nothing in the manifest changes.
 | No `model` given | Uses the manifest's `inference.model` |
 | `model` given | Sends that model. If the driver or provider rejects it the call returns an error; the runtime never silently falls back. To retry on the primary model, call again without a model. |
 | No `system-prompt` given | No system prompt is sent |
+| [`effort` and `thinking`](#request-effort-thinking) | Called while the hook serves `on-compaction`, on the compaction model (`inference.compaction.model`, else `inference.model`; no `model` counts as `inference.model`): the compaction values. Otherwise with no `model`: the primary's. Otherwise: neither. See [Effort and thinking](manifest.md#inference-effort-thinking) |
 | Called while the hook serves `on-compaction` | Sends [`inference.compaction.max_tokens`](manifest.md#field-inference) as the output cap and runs the driver under [`inference.compaction.driver_config`](manifest.md#field-inference), each when set. Any other event's call gets the cap in [Output cap sent](manifest.md#inference-max-tokens) and `inference.driver.config` |
 | No driver configured | Returns an error naming `inference.driver.artifact`. The import still links, so the hook itself runs. |
 | Capsule runs under [`transport: process`](manifest.md#transport-process) | Returns an error saying `run-inference` is not available under that transport. Nothing is sent, nothing counts toward a spend ceiling, and nothing is written to the trace. The import still links, so the hook itself runs. |

@@ -1370,6 +1370,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         fs::create_dir_all(tmp.path().join("tools")).unwrap();
         let inference = InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".into(),
             model: "claude-3-haiku".into(),
             driver: Some(InferenceDriver {
@@ -1905,6 +1907,8 @@ mod tests {
         fs::write(skill_dir.join(SKILL_MD_ENTRY), "You are an expert.\n").unwrap();
 
         let inference = InferenceConfig {
+            effort: None,
+            thinking: None,
             transport: "http".into(),
             model: "test-model".into(),
             driver: Some(InferenceDriver {

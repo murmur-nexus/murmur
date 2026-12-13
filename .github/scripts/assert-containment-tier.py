@@ -6,7 +6,7 @@ cgroup scope and a network namespace like any subprocess-capable capsule, then a
 `mur` under test three questions:
 
   1. `mur version --json`: does it publish `run --explain-scope --json` at the schema this
-     script reads (2), and `doctor --json` at schema 1?
+     script reads (3), and `doctor --json` at schema 1?
   2. `mur run --explain-scope --json`: is `achieved_containment` the class, `floor_met`
      true, `landlock_abi` set and `cgroup_scope.status` "delegated"?
   3. `mur doctor --json`, run in the probe's directory: is there no `error` finding? This
@@ -37,7 +37,7 @@ import tempfile
 
 CLASSES = ("scoped", "sealed")
 EXPLAIN_COMMAND = "run --explain-scope --json"
-EXPLAIN_SCHEMA = 2
+EXPLAIN_SCHEMA = 3
 DOCTOR_COMMAND = "doctor --json"
 DOCTOR_SCHEMA = 1
 # Generous: under load a debug `mur` probing namespaces and a cgroup takes seconds, not minutes.

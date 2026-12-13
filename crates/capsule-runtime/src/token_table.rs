@@ -1370,6 +1370,7 @@ mod tests {
             "You are a careful assistant.\n\nAnswer briefly.",
             None,
             Some("cache-key-1"),
+            &crate::inference_settings::CallSettings::NONE,
         );
         cases.push(serde_json::to_string(&payload).unwrap());
         cases.push(serde_json::to_string_pretty(&payload).unwrap());

@@ -39,6 +39,8 @@ fn shell_desc_driver_not_declared_falls_back_to_generic() {
                 ..Default::default()
             },
             inference: Some(InferenceConfig {
+                effort: None,
+                thinking: None,
                 transport: "http".to_string(),
                 model: "test-model".to_string(),
                 driver: Some(InferenceDriver {

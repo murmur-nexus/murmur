@@ -1238,6 +1238,10 @@ pub struct ScopeReport {
     /// by the caller that knows the transport, through [`Self::with_images`]; `null` until then.
     /// Always serialized.
     pub images: Option<ImagesReport>,
+    /// The primary driver choice's model, `effort` and `thinking` as the manifest writes them, or
+    /// `null` for a capsule with no `inference:` block. Set through [`Self::with_inference`];
+    /// always serialized. Read from the manifest alone: no driver is consulted.
+    pub inference: Option<InferenceReport>,
     /// Every `capabilities.resources` value this session runs under, and whether the manifest
     /// declared it or the default applies, from [`CapabilityPolicy::resources`] and
     /// [`CapabilityPolicy::declared_resources`]. Always serialized, every field, on the same terms
@@ -1865,7 +1869,30 @@ pub struct ImagesReport {
     pub keep_applies: bool,
 }
 
+/// The `inference` block of the scope report: the primary choice as the manifest writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InferenceReport {
+    /// `inference.model`; `null` when empty, as a `transport: process` capsule may leave it.
+    pub model: Option<String>,
+    /// `inference.effort`, or `null` when unset.
+    pub effort: Option<String>,
+    /// `inference.thinking`, `"enabled"` or `"disabled"`, or `null` when unset.
+    pub thinking: Option<murmur_artifact::ThinkingMode>,
+}
+
 impl ScopeReport {
+    /// This report with [`Self::inference`] set from `inference`; `None` is a capsule with no
+    /// `inference:` block.
+    #[must_use]
+    pub fn with_inference(mut self, inference: Option<&murmur_artifact::InferenceConfig>) -> Self {
+        self.inference = inference.map(|inference| InferenceReport {
+            model: Some(inference.model.clone()).filter(|model| !model.is_empty()),
+            effort: inference.effort.clone(),
+            thinking: inference.thinking,
+        });
+        self
+    }
+
     /// This report with [`Self::images`] set from `images`, for a capsule on `transport`; `None`
     /// is a capsule with no `inference:` block.
     #[must_use]
@@ -2361,6 +2388,8 @@ pub(crate) fn scope_report_for_tier(
         parent_workdir: None,
         // Set through `with_images` by the caller that holds the manifest's transport.
         images: None,
+        // Set through `with_inference` by the caller that holds the manifest's inference block.
+        inference: None,
         resources: crate::resources::ResourcesReport::new(
             &policy.resources,
             &policy.declared_resources,
@@ -3790,6 +3819,56 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(value["workdir_exec"], false);
+    }
+
+    /// `inference` is the primary's model, `effort` and `thinking` as written, each key `null`
+    /// when unset or empty, and the whole block `null` for a capsule with no `inference:` block.
+    #[test]
+    fn scope_report_json_carries_the_primarys_inference_settings() {
+        let report = || {
+            report_for(
+                &sample_policy(),
+                ContainmentClass::Scoped,
+                EnforcementTier::KernelFull,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                &crate::runtime_dir::RuntimeDirPlacement::outside_for_test(),
+                crate::temp_dir::tier_temp_mapping(crate::sandbox::applied_tier(
+                    EnforcementTier::KernelFull,
+                    ContainmentClass::Scoped,
+                )),
+                IoMaxReport::default(),
+            )
+        };
+        let yaml = "name: cap\nversion: 0.0.1\nartifacts:\n  - name: local/drv\n    version: \
+                    0.1.0\n    runtime: driver\n    gateway:\n      endpoint: \
+                    http://127.0.0.1:1\n      api_key: k\ninference:\n  transport: http\n  \
+                    model: m\n  effort: high\n  thinking: disabled\n  driver:\n    artifact: \
+                    local/drv\n";
+        let mut inference = murmur_artifact::RuntimeManifest::from_yaml_str(yaml)
+            .unwrap()
+            .inference
+            .unwrap();
+        let json = |report: ScopeReport| serde_json::to_value(report).unwrap()["inference"].clone();
+
+        assert_eq!(json(report()), serde_json::Value::Null);
+        assert_eq!(json(report().with_inference(None)), serde_json::Value::Null);
+        assert_eq!(
+            json(report().with_inference(Some(&inference))),
+            serde_json::json!({"model": "m", "effort": "high", "thinking": "disabled"})
+        );
+        inference.model = String::new();
+        inference.effort = None;
+        inference.thinking = None;
+        assert_eq!(
+            json(report().with_inference(Some(&inference))),
+            serde_json::json!({"model": null, "effort": null, "thinking": null})
+        );
     }
 
     /// `--explain-scope` is a diagnostic, not a launch: a capsule declaring `staged_runtime` on a

@@ -7,7 +7,7 @@ use url::Url;
 use crate::{
     artifact_name::{ArtifactName, ArtifactNameError},
     build::artifact_name_format_error,
-    manifest::{REGISTRY_BLOCK_KEY, REGISTRY_BLOCK_MESSAGE},
+    manifest::{describe_yaml_shape, REGISTRY_BLOCK_KEY, REGISTRY_BLOCK_MESSAGE},
     manifest_path::MANIFEST_FILENAME,
     shell_words::split_shell_words,
     trace_capture::{
@@ -1226,6 +1226,66 @@ pub struct InferenceAlternate {
     /// `driver.artifact`: an `artifacts:` entry with `runtime: driver`, which carries its own
     /// `gateway:` unless it is the primary's own driver.
     pub driver: String,
+    /// `effort`: what every agent-loop call under this alternate sends as the request's `effort`.
+    /// Never the primary's: an alternate names its own model, so it inherits nothing.
+    pub effort: Option<String>,
+    /// `thinking`: what every agent-loop call under this alternate sends as the request's
+    /// `thinking`. Never the primary's.
+    pub thinking: Option<ThinkingMode>,
+}
+
+/// The longest `effort` value, in bytes.
+pub const EFFORT_MAX_BYTES: usize = 64;
+
+/// `thinking` in the manifest, in a driver's declaration and on the driver request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingMode {
+    Enabled,
+    Disabled,
+}
+
+impl ThinkingMode {
+    /// Every value, in the order refusals name them.
+    pub const ALL: [ThinkingMode; 2] = [Self::Enabled, Self::Disabled];
+
+    /// The value as written in the manifest, the driver request and `trace.jsonl`.
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// The value `text` names, if it names one.
+    #[must_use]
+    pub fn from_wire(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.wire_name() == text)
+    }
+}
+
+/// Why `value` is not an `effort` value, or `None` when it is one: a non-empty string of at most
+/// [`EFFORT_MAX_BYTES`] bytes with no whitespace or control character. The manifest's keys and a
+/// driver's declared lists are held to the same rule.
+#[must_use]
+pub fn effort_value_problem(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return Some("must not be empty".to_string());
+    }
+    if value.len() > EFFORT_MAX_BYTES {
+        return Some(format!(
+            "is {} bytes; an effort value is at most {EFFORT_MAX_BYTES}",
+            value.len()
+        ));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some(format!(
+            "'{}' holds whitespace or a control character; an effort value is one word",
+            value.escape_debug()
+        ));
+    }
+    None
 }
 
 /// What a `gateway.api_key` names, as the manifest wrote it. Parsing never resolves it: the
@@ -1252,6 +1312,14 @@ impl std::fmt::Debug for ApiKeyReference {
 pub struct InferenceConfig {
     pub transport: String,
     pub model: String,
+    /// `inference.effort`: what every primary-choice call sends as the driver request's
+    /// top-level `effort`, the provider's own word for it. `None` sends nothing, so the provider's
+    /// or driver's default applies. Refused at parse time under `transport: process`.
+    pub effort: Option<String>,
+    /// `inference.thinking`: what every primary-choice call sends as the driver request's
+    /// top-level `thinking`. `None` sends nothing. Refused at parse time under
+    /// `transport: process`.
+    pub thinking: Option<ThinkingMode>,
     /// WASM driver artifact. Always present: the inference driver under `transport: http`, the
     /// process driver under `transport: process`.
     pub driver: Option<InferenceDriver>,
@@ -1394,6 +1462,12 @@ pub struct CompactionConfig {
     /// keys replace or add to those of `inference.driver.config` for the calls `max_tokens`
     /// caps, and for no other call.
     pub driver_config: Option<String>,
+    /// `inference.compaction.effort`: what a compaction call on the compaction model sends as the
+    /// request's `effort`. With no `model` here, an unset value takes `inference.effort`; with a
+    /// `model`, nothing is inherited.
+    pub effort: Option<String>,
+    /// `inference.compaction.thinking`, inherited as [`Self::effort`] is.
+    pub thinking: Option<ThinkingMode>,
 }
 
 // Threshold values are validated to (0.0, 1.0] at parse time so NaN is impossible.
@@ -3075,6 +3149,10 @@ struct RawInferenceConfig {
     alternates: Option<Vec<RawInferenceAlternate>>,
     #[serde(default)]
     retry: Option<RawInferenceRetry>,
+    #[serde(default)]
+    effort: Option<serde_norway::Value>,
+    #[serde(default)]
+    thinking: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3099,6 +3177,10 @@ struct RawInferenceAlternate {
     model: Option<String>,
     #[serde(default)]
     driver: Option<RawInferenceDriver>,
+    #[serde(default)]
+    effort: Option<serde_norway::Value>,
+    #[serde(default)]
+    thinking: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3113,6 +3195,10 @@ struct RawCompactionConfig {
     max_tokens: Option<u32>,
     #[serde(default)]
     driver_config: Option<serde_norway::Value>,
+    #[serde(default)]
+    effort: Option<serde_norway::Value>,
+    #[serde(default)]
+    thinking: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3854,6 +3940,8 @@ impl RawBlock for RawInferenceConfig {
         "tool_refresh",
         "alternates",
         "retry",
+        "effort",
+        "thinking",
     ];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
@@ -3887,7 +3975,7 @@ impl RawBlock for RawInferenceRetry {
 }
 
 impl RawBlock for RawInferenceAlternate {
-    const KNOWN_KEYS: &'static [&'static str] = &["name", "model", "driver"];
+    const KNOWN_KEYS: &'static [&'static str] = &["name", "model", "driver", "effort", "thinking"];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
     }
@@ -3908,6 +3996,8 @@ impl RawBlock for RawCompactionConfig {
         "dump_summaries",
         "max_tokens",
         "driver_config",
+        "effort",
+        "thinking",
     ];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
@@ -6466,10 +6556,14 @@ fn parse_inference(
             let tool_refresh = parse_tool_refresh(raw.tool_refresh.as_deref())?;
             let alternates = parse_alternates(raw.alternates, &driver.artifact, &model)?;
             let retry = parse_inference_retry(raw.retry)?;
+            let effort = parse_effort(raw.effort, "inference.effort")?;
+            let thinking = parse_thinking(raw.thinking, "inference.thinking")?;
 
             Ok(Some(InferenceConfig {
                 transport,
                 model,
+                effort,
+                thinking,
                 driver: Some(driver),
                 command: None,
                 compaction,
@@ -6502,8 +6596,21 @@ fn parse_inference(
                     message: "is not valid with transport: process".to_string(),
                 });
             }
+            // The process driver's launch request carries neither key, so either would be
+            // silently inert here.
+            for (present, key) in [
+                (raw.effort.is_some(), "effort"),
+                (raw.thinking.is_some(), "thinking"),
+            ] {
+                if present {
+                    return Err(RuntimeManifestError::InvalidInferenceConfig {
+                        field: format!("inference.{key}"),
+                        message: "is not valid with transport: process".to_string(),
+                    });
+                }
+            }
             // The harness runs its own compaction, so no `on-compaction` call is made here for
-            // either key to shape.
+            // any of these keys to shape.
             for (present, key) in [
                 (
                     compaction.as_ref().is_some_and(|c| c.max_tokens.is_some()),
@@ -6514,6 +6621,14 @@ fn parse_inference(
                         .as_ref()
                         .is_some_and(|c| c.driver_config.is_some()),
                     "driver_config",
+                ),
+                (
+                    compaction.as_ref().is_some_and(|c| c.effort.is_some()),
+                    "effort",
+                ),
+                (
+                    compaction.as_ref().is_some_and(|c| c.thinking.is_some()),
+                    "thinking",
                 ),
             ] {
                 if present {
@@ -6571,6 +6686,8 @@ fn parse_inference(
             Ok(Some(InferenceConfig {
                 transport,
                 model,
+                effort: None,
+                thinking: None,
                 driver,
                 command,
                 compaction,
@@ -6745,10 +6862,20 @@ fn parse_alternates(
                 ),
             ));
         }
+        let effort = parse_effort(
+            entry.effort,
+            &format!("inference.alternates[{index}].effort"),
+        )?;
+        let thinking = parse_thinking(
+            entry.thinking,
+            &format!("inference.alternates[{index}].thinking"),
+        )?;
         alternates.push(InferenceAlternate {
             name,
             model,
             driver,
+            effort,
+            thinking,
         });
     }
     Ok(alternates)
@@ -7241,6 +7368,8 @@ fn parse_compaction(
     }
     let driver_config =
         driver_config_json(raw.driver_config, "inference.compaction.driver_config")?;
+    let effort = parse_effort(raw.effort, "inference.compaction.effort")?;
+    let thinking = parse_thinking(raw.thinking, "inference.compaction.thinking")?;
 
     Ok(Some(CompactionConfig {
         threshold: raw.threshold,
@@ -7252,7 +7381,59 @@ fn parse_compaction(
         dump_summaries: raw.dump_summaries,
         max_tokens: raw.max_tokens,
         driver_config,
+        effort,
+        thinking,
     }))
+}
+
+/// An `effort` key as written at `field`: absent or `null` is `None`; anything but a string
+/// [`effort_value_problem`] accepts is refused, naming `field`.
+fn parse_effort(
+    raw: Option<serde_norway::Value>,
+    field: &str,
+) -> Result<Option<String>, RuntimeManifestError> {
+    let refuse = |message: String| RuntimeManifestError::InvalidInferenceConfig {
+        field: field.to_string(),
+        message,
+    };
+    match raw {
+        None | Some(serde_norway::Value::Null) => Ok(None),
+        Some(serde_norway::Value::String(value)) => match effort_value_problem(&value) {
+            None => Ok(Some(value)),
+            Some(problem) => Err(refuse(problem)),
+        },
+        Some(other) => Err(refuse(format!(
+            "must be a string, the provider's own effort word; got {}",
+            describe_yaml_shape(&other)
+        ))),
+    }
+}
+
+/// A `thinking` key as written at `field`: absent or `null` is `None`; anything but `enabled` or
+/// `disabled` is refused, naming `field`.
+fn parse_thinking(
+    raw: Option<serde_norway::Value>,
+    field: &str,
+) -> Result<Option<ThinkingMode>, RuntimeManifestError> {
+    let value = match raw {
+        None | Some(serde_norway::Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    value
+        .as_str()
+        .and_then(ThinkingMode::from_wire)
+        .map(Some)
+        .ok_or_else(|| RuntimeManifestError::InvalidInferenceConfig {
+            field: field.to_string(),
+            message: format!(
+                "must be one of: {}; got {}",
+                ThinkingMode::ALL.map(ThinkingMode::wire_name).join(", "),
+                value.as_str().map_or_else(
+                    || describe_yaml_shape(&value).to_string(),
+                    |text| format!("'{}'", text.escape_debug())
+                )
+            ),
+        })
 }
 
 fn optional_trimmed_string(value: Option<String>) -> Option<String> {
@@ -16442,11 +16623,15 @@ mod driver_choice_tests {
                 inference.alternates,
                 vec![
                     InferenceAlternate {
+                        effort: None,
+                        thinking: None,
                         name: "gpt".to_string(),
                         model: "gpt-5".to_string(),
                         driver: "local/alt".to_string(),
                     },
                     InferenceAlternate {
+                        effort: None,
+                        thinking: None,
                         name: "haiku".to_string(),
                         model: "haiku".to_string(),
                         driver: "local/drv".to_string(),
@@ -17669,5 +17854,122 @@ mod code_mode_tests {
             "murmur.yaml: invalid code_mode config for 'code_mode': a script capsule (no \
              inference:) cannot declare code_mode"
         );
+    }
+}
+
+#[cfg(test)]
+mod inference_settings_tests {
+    use super::*;
+
+    const ARTIFACTS: &str = "name: cap\nversion: 0.0.1\nartifacts:\n  - name: local/drv\n    \
+                             version: 0.1.0\n    runtime: driver\n    gateway:\n      endpoint: \
+                             http://127.0.0.1:8080\n      api_key: sk-test\n";
+
+    /// An `http` capsule on `local/drv` with model `m`; `primary`, `alternate` and `compaction`
+    /// are lines written under `inference`, the one alternate entry and `inference.compaction`.
+    fn http(primary: &str, alternate: &str, compaction: &str) -> String {
+        format!(
+            "{ARTIFACTS}inference:\n  transport: http\n  model: m\n  driver:\n    artifact: \
+             local/drv\n{primary}  alternates:\n    - name: cheap\n      model: n\n      \
+             driver:\n        artifact: local/drv\n{alternate}  compaction:\n    \
+             threshold: 0.5\n{compaction}control:\n  settings: [inference.driver]\n"
+        )
+    }
+
+    fn process(lines: &str) -> String {
+        format!(
+            "{ARTIFACTS}inference:\n  transport: process\n  driver:\n    artifact: local/drv\n\
+             {lines}"
+        )
+    }
+
+    /// The six keys are read where they are written, draw no `W-SEC-019`, and each malformed
+    /// value, and each key under `transport: process`, is refused naming its own field.
+    #[test]
+    fn effort_and_thinking_are_read_where_written_and_refused_at_their_field() {
+        let manifest = RuntimeManifest::from_yaml_str(&http(
+            "  effort: xhigh\n  thinking: enabled\n",
+            "      effort: low\n      thinking: disabled\n",
+            "    effort: minimal\n    thinking: disabled\n",
+        ))
+        .unwrap();
+        assert!(
+            manifest.unknown_keys.is_empty(),
+            "{:?}",
+            manifest.unknown_keys
+        );
+        let inference = manifest.inference.unwrap();
+        let compaction = inference.compaction.as_ref().unwrap();
+        let alternate = &inference.alternates[0];
+        assert_eq!(
+            [
+                (inference.effort.as_deref(), inference.thinking),
+                (alternate.effort.as_deref(), alternate.thinking),
+                (compaction.effort.as_deref(), compaction.thinking),
+            ],
+            [
+                (Some("xhigh"), Some(ThinkingMode::Enabled)),
+                (Some("low"), Some(ThinkingMode::Disabled)),
+                (Some("minimal"), Some(ThinkingMode::Disabled)),
+            ]
+        );
+        let unset = RuntimeManifest::from_yaml_str(&http("", "", "")).unwrap();
+        let unset = unset.inference.unwrap();
+        assert_eq!((unset.effort, unset.thinking), (None, None));
+
+        let long = "e".repeat(EFFORT_MAX_BYTES + 1);
+        for (yaml, field) in [
+            (http("  thinking: maybe\n", "", ""), "inference.thinking"),
+            (http("  thinking: true\n", "", ""), "inference.thinking"),
+            (http("  effort: \"\"\n", "", ""), "inference.effort"),
+            (http("  effort: very high\n", "", ""), "inference.effort"),
+            (http("  effort: \"lo\\tw\"\n", "", ""), "inference.effort"),
+            (http("  effort: 3\n", "", ""), "inference.effort"),
+            (http("  effort: [low]\n", "", ""), "inference.effort"),
+            (
+                http(&format!("  effort: {long}\n"), "", ""),
+                "inference.effort",
+            ),
+            (
+                http("", "      thinking: on\n", ""),
+                "inference.alternates[0].thinking",
+            ),
+            (
+                http("", "      effort: \"\"\n", ""),
+                "inference.alternates[0].effort",
+            ),
+            (
+                http("", "", "    effort: very high\n"),
+                "inference.compaction.effort",
+            ),
+            (
+                http("", "", "    thinking: maybe\n"),
+                "inference.compaction.thinking",
+            ),
+            (process("  effort: high\n"), "inference.effort"),
+            (process("  thinking: enabled\n"), "inference.thinking"),
+            (
+                process("  compaction:\n    effort: low\n"),
+                "inference.compaction.effort",
+            ),
+            (
+                process("  compaction:\n    thinking: disabled\n"),
+                "inference.compaction.thinking",
+            ),
+            (
+                process(
+                    "  alternates:\n    - name: cheap\n      model: n\n      effort: low\n      \
+                     thinking: enabled\n      driver:\n        artifact: local/drv\n",
+                ),
+                "inference.alternates",
+            ),
+        ] {
+            match RuntimeManifest::from_yaml_str(&yaml) {
+                Err(RuntimeManifestError::InvalidInferenceConfig { field: refused, .. }) => {
+                    assert_eq!(refused, field, "{yaml}")
+                }
+                other => panic!("expected a refusal at {field}, got {other:?}\n{yaml}"),
+            }
+        }
     }
 }
