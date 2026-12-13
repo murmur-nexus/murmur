@@ -1513,3 +1513,224 @@ fn launch_only_gateway_credential_warns() {
     );
     project.assert_key_recorded_nowhere(&run, MARKER);
 }
+
+// ── OAuth credentials ───────────────────────────────────────────────────────
+
+const OAUTH_ACCESS_OLD: &str = "gwk-735c64ec-access-old-marker";
+const OAUTH_ACCESS_NEW: &str = "gwk-735c64ec-access-new-marker";
+const OAUTH_REFRESH_OLD: &str = "gwk-735c64ec-refresh-old-marker";
+const OAUTH_REFRESH_NEW: &str = "gwk-735c64ec-refresh-new-marker";
+const OAUTH_CLIENT_SECRET: &str = "gwk-735c64ec-client-secret-marker";
+const OAUTH_SECRET_NAME: &str = "GW_OAUTH_SECRET";
+
+impl Project {
+    /// Rewrites the global config with `credentials:` as set so far and an `oauth.<name>` entry
+    /// refreshed at `token_endpoint`'s `/token`, its client secret `${GW_OAUTH_SECRET}`.
+    fn set_oauth(&mut self, name: &str, token_endpoint: &str) {
+        self.set_credential(OAUTH_SECRET_NAME, OAUTH_CLIENT_SECRET);
+        let path = self.config_path();
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&format!(
+            "oauth:\n  {name}:\n    token_url: {token_endpoint}/token\n    client_id: \
+             gw-oauth-client\n    client_secret: ${{{OAUTH_SECRET_NAME}}}\n"
+        ));
+        fs::write(&path, text).unwrap();
+    }
+
+    /// Writes `~/.murmur/oauth/<name>.json` at `0600`, in a directory left at the `0755` a plain
+    /// `mkdir` gives it.
+    fn write_oauth_state(&self, name: &str, state: &Value) -> PathBuf {
+        let dir = self.home.path().join(".murmur").join("oauth");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join(format!("{name}.json"));
+        fs::write(&path, state.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A tool keyed by `oauth.GW_PROBE_KEY` with an access token about to expire: the runtime
+/// refreshes it with one form post carrying the client secret, saves the rotated refresh token,
+/// sends the new bearer, and records the refresh by name only.
+#[test]
+fn oauth_tool_gateway_refreshes_and_records_no_token() {
+    let token_endpoint = RecordingUpstream::with_handler(|_, _| {
+        Reply::json(
+            json!({
+                "access_token": OAUTH_ACCESS_NEW,
+                "refresh_token": OAUTH_REFRESH_NEW,
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            })
+            .to_string(),
+        )
+    });
+    let upstream = RecordingUpstream::replying(UPSTREAM_REPLY);
+    let provider = RecordingUpstream::with_handler(|index, _| {
+        Reply::json(match index {
+            0 => tool_use_turn("first"),
+            _ => end_turn(),
+        })
+    });
+    // `credentials.GW_PROBE_KEY` holds a key too: the `oauth:` entry wins over it.
+    let mut project = agent_project(&provider, &upstream);
+    project.set_oauth(CREDENTIAL, &token_endpoint.endpoint);
+    let state = project.write_oauth_state(
+        CREDENTIAL,
+        &json!({
+            "refresh_token": OAUTH_REFRESH_OLD,
+            "access_token": OAUTH_ACCESS_OLD,
+            "expires_at": now_unix() + 30,
+        }),
+    );
+
+    let run = project.run(&[], &[]);
+    assert!(run.stdout.contains("status:  ok"), "{}", run.context());
+
+    let posts = token_endpoint.requests();
+    assert_eq!(posts.len(), 1, "{}", run.context());
+    let form: BTreeMap<String, String> = url::form_urlencoded::parse(&posts[0].body)
+        .into_owned()
+        .collect();
+    assert_eq!(form["grant_type"], "refresh_token");
+    assert_eq!(form["refresh_token"], OAUTH_REFRESH_OLD);
+    assert_eq!(form["client_secret"], OAUTH_CLIENT_SECRET);
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 1, "{}", run.context());
+    assert_eq!(
+        requests[0].header_values("authorization"),
+        vec![format!("Bearer {OAUTH_ACCESS_NEW}").as_str()]
+    );
+
+    let saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(saved["access_token"], OAUTH_ACCESS_NEW);
+    assert_eq!(saved["refresh_token"], OAUTH_REFRESH_NEW);
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // The wide directory was narrowed, and the state file in it kept.
+    assert_eq!(
+        fs::metadata(state.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    let trace = run.trace();
+    let changes: Vec<&Value> = trace
+        .iter()
+        .filter(|event| event["event_type"] == "gateway_credential")
+        .inspect(|event| {
+            assert_eq!(event["source"], "oauth", "{event}");
+            assert_eq!(event["credential"], CREDENTIAL, "{event}");
+        })
+        .map(|event| &event["change"])
+        .collect();
+    assert_eq!(
+        changes,
+        vec!["refreshed", "refresh_token_rotated"],
+        "{trace:?}"
+    );
+    let session_start = trace
+        .iter()
+        .find(|event| event["event_type"] == "session_start")
+        .expect("a session_start event");
+    let tool = session_start["gateways"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|gateway| gateway["artifact"] == TOOL)
+        .expect("the tool's gateway");
+    assert_eq!(tool["credential_source"], "oauth");
+    assert!(run.warning_lines("W-SEC-027").is_empty(), "{}", run.stderr);
+    for key in [
+        MARKER,
+        OAUTH_ACCESS_OLD,
+        OAUTH_ACCESS_NEW,
+        OAUTH_REFRESH_OLD,
+        OAUTH_REFRESH_NEW,
+        OAUTH_CLIENT_SECRET,
+    ] {
+        project.assert_key_recorded_nowhere(&run, key);
+    }
+}
+
+/// A driver keyed by `oauth.GW_DRIVER_KEY` whose refresh token the endpoint calls
+/// `invalid_grant` fails the task with `E-RUN-069` naming the credential and what to run, and the
+/// provider is never called, although `credentials.GW_DRIVER_KEY` holds a key.
+#[test]
+fn oauth_driver_invalid_grant_fails_with_e_run_069() {
+    let token_endpoint = RecordingUpstream::with_handler(|_, _| Reply {
+        status: 400,
+        content_type: "application/json",
+        body: r#"{"error":"invalid_grant","error_description":"Token has been revoked."}"#
+            .to_string(),
+    });
+    let provider = RecordingUpstream::with_handler(|_, _| Reply::json(end_turn()));
+    let mut project = agent_project_with(&provider, &bare_entry(TOOL));
+    project.set_oauth(DRIVER_CREDENTIAL, &token_endpoint.endpoint);
+    let state = project.write_oauth_state(
+        DRIVER_CREDENTIAL,
+        &json!({"refresh_token": OAUTH_REFRESH_OLD}),
+    );
+
+    let run = project.run(&[], &[]);
+    assert!(!run.ok(), "{}", run.context());
+
+    let errors: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|line| line.contains("error[E-RUN-069]"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{}", run.context());
+    for name in [
+        DRIVER_CREDENTIAL.to_string(),
+        format!("mur auth login {DRIVER_CREDENTIAL}"),
+        format!("mur auth import {DRIVER_CREDENTIAL}"),
+    ] {
+        assert!(errors[0].contains(&name), "{name}: {}", errors[0]);
+    }
+    let result = fs::read_to_string(run.records_dir().join("out").join("result.txt"))
+        .unwrap_or_else(|err| panic!("no out/result.txt ({err}); {}", run.context()));
+    assert!(result.contains(DRIVER_CREDENTIAL), "{result}");
+    assert!(result.contains("mur auth login"), "{result}");
+    assert_eq!(token_endpoint.requests().len(), 1, "{}", run.context());
+    assert!(provider.requests().is_empty(), "{}", run.context());
+
+    let saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(saved["needs_sign_in"], true);
+    let trace = run.trace();
+    let changes: Vec<&Value> = trace
+        .iter()
+        .filter(|event| event["event_type"] == "inference_credential")
+        .map(|event| &event["change"])
+        .collect();
+    assert_eq!(
+        changes,
+        vec!["refresh_failed", "needs_sign_in"],
+        "{trace:?}"
+    );
+    for key in [OAUTH_REFRESH_OLD, OAUTH_CLIENT_SECRET, DRIVER_MARKER] {
+        project.assert_key_recorded_nowhere(&run, key);
+    }
+
+    // With no `credentials.GW_DRIVER_KEY` and nothing exported, the `oauth:` entry alone
+    // satisfies `mur doctor`.
+    project.credentials.remove(DRIVER_CREDENTIAL);
+    project.set_oauth(DRIVER_CREDENTIAL, &token_endpoint.endpoint);
+    let doctor = project.mur(&[]).arg("doctor").output().unwrap();
+    let report = [doctor.stdout, doctor.stderr].concat();
+    let report = String::from_utf8_lossy(&report);
+    assert!(!report.contains("E-CAP-014"), "{report}");
+}

@@ -182,6 +182,7 @@ section that explains it.
 | `E-RUN-066` | A guest worker could not be started, or answered with the wrong protocol | [E-RUN-066](#e-run-066) |
 | `E-RUN-067` | `context.capsule_block.omit` names a trust notice the capsule still needs: it has an input that can carry untrusted content | [E-RUN-067](#e-run-067) |
 | `E-RUN-068` | `inference.model`, an `inference.alternates` entry's `model` or `inference.compaction.model` names a model its driver does not serve: the driver's `models:` table lists other models, and the driver does not declare `serves_only_listed_models: false` | [E-RUN-068](#e-run-068) |
+| `E-RUN-069` | An OAuth credential has no usable access token: it is not signed in, or its refresh failed with no valid token left. The keyed request is refused and nothing is sent upstream | [E-RUN-069](#e-run-069) |
 | `E-TOP-001` | Tempo endpoint unreachable, or invalid `--window` format | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-002` | Tempo HTTP query failed (search or trace fetch) | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-003` | Tempo response JSON parse failure | [`mur topology`](cli.md#mur-topology) |
@@ -731,6 +732,39 @@ connects to the host; the message ends with `nothing was sent to <host>`.
 **What to do:** set the field the message names to one of the models listed, or use a driver that
 serves the model. A driver author whose driver serves models its table does not list, such as a
 gateway, declares `serves_only_listed_models: false` in the driver's `murmur.yaml`.
+
+### E-RUN-069 — an OAuth credential has no usable access token { #e-run-069 }
+
+A gateway whose `api_key` is `${NAME}` with an [`oauth.NAME`](config.md#oauth) entry carries an
+access token refreshed from `~/.murmur/oauth/NAME.json`. When there is none it can carry, the
+request is refused before anything is sent upstream. The code has two reasons:
+
+| Reason | When | Message names |
+|---|---|---|
+| Not signed in | The [state file](config.md#oauth-state-file) is missing, a symlink, open to group or others, not a JSON object, without a `refresh_token`, or marked `needs_sign_in`; the token endpoint answered `invalid_grant`; or the `oauth/` directory is inside a capsule's working or records directory | The credential, the artifact, the reason, and `mur auth login NAME` or `mur auth import NAME` |
+| Token endpoint failed | A refresh failed and no access token that has not expired is held | The credential, the artifact, the token endpoint's host, the reason, and how many seconds until the next attempt |
+
+```text
+error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/calendar' is not signed in (invalid_grant): run `mur auth login GOOGLE_CALENDAR_TOKEN`, or, until that command exists, `mur auth import GOOGLE_CALENDAR_TOKEN`; nothing was sent upstream
+  hint: sign in again with `mur auth login GOOGLE_CALENDAR_TOKEN`, or, until that command exists, `mur auth import GOOGLE_CALENDAR_TOKEN`; or write ~/.murmur/oauth/GOOGLE_CALENDAR_TOKEN.json by hand with the new refresh token, at mode 0600 — see https://docs.murmur.nexus/reference/diagnostics/#e-run-069
+```
+
+```text
+error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/calendar' has no valid access token: its refresh at oauth2.googleapis.com failed (http_status), and the next attempt is allowed in 5 s; nothing was sent upstream
+  hint: check that oauth2.googleapis.com answers and that oauth.GOOGLE_CALENDAR_TOKEN in ~/.murmur/config.yaml names the right token_url, client_id and client_secret; a running capsule retries after the backoff, or at once when ~/.murmur/oauth/GOOGLE_CALENDAR_TOKEN.json changes — see https://docs.murmur.nexus/reference/diagnostics/#e-run-069
+```
+
+`mur auth` is unimplemented: running either command fails. Write the state file by hand, as
+[State file](config.md#oauth-state-file) describes.
+
+| Artifact | What happens |
+|---|---|
+| A tool or hook | Its request fails with the message, starting `E-RUN-069:`. The capsule keeps running |
+| The configured driver, in the agent loop or a hook's `run-inference` | `mur run` prints the error and hint above. The message, without the code, goes to `out/result.txt` and to a [`task_failed`](observability-schemas.md#task-failed) line with `cause: "credential_rejected"`, and the task fails, as for [`E-RUN-027`](#e-run-027) |
+
+The trace records the refusal as a `needs_sign_in` or `refresh_failed`
+[`gateway_credential`](observability-schemas.md#gateway-credential) or
+[`inference_credential`](observability-schemas.md#inference-credential) event.
 
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 

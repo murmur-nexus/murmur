@@ -1015,7 +1015,7 @@ impl AuthMethod {
 pub enum SuppliedBy {
     /// Whoever launches the capsule supplies the token.
     Controller,
-    /// Reserved for a built-in OAuth credential type of the credential gateway, which has none.
+    /// The credential gateway keeps the token fresh, from the operator's `oauth:` entry.
     Gateway,
 }
 

@@ -18,6 +18,9 @@ command echoed, an upstream reflected or a model repeated out of records, logs a
 | Every string under `credentials:` in `~/.murmur/config.yaml` | The [`credentials:` section](config.md#credentials), whatever its shape: map values, a lone scalar, list items | The start of every `mur` command, and again at staging |
 | A resolved `gateway.api_key` | `credentials.NAME`, the environment variable `NAME`, or a literal in `murmur.yaml` — see [Where `${NAME}` is read from](config.md#credentials-precedence) | Staging, and `mur doctor` once it has read the manifest |
 | A rotated key | A new value of `credentials.NAME` read during the session — see [Rotating a key](config.md#credentials-rotation) | The request that reads it. The previous value stays known |
+| An OAuth refresh token | `refresh_token` in an [OAuth state file](config.md#oauth-state-file), or a new one a token endpoint returned | Each read of the state file, and the refresh that returned it. A replaced one stays known |
+| An OAuth access token | `access_token` in an OAuth state file, or one a refresh minted — see [How the gateway uses an entry](config.md#oauth-gateway) | Each read of the state file, and the refresh that minted it, before it is sent or written |
+| An OAuth client secret | The `credentials.NAME` or environment variable `NAME` an `oauth:` entry's `client_secret: ${NAME}` names | The refresh that reads it |
 | An injected secret | A value a controller sets for a [`control.secrets`](control-surface.md#secrets) name | The moment it is set. It stays known after the controller forgets it |
 | A secret-shaped `capabilities.env.allow` value | The host value of an allowed name that looks like a credential and that the credential backstop does not drop, the same names [`W-SEC-024`](diagnostics.md#w-sec-024) warns about | Staging, and `mur doctor` |
 

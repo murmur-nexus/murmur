@@ -121,8 +121,9 @@ pub(crate) struct EnvironmentNames {
     /// Whether this process's own environment counts. False only for the test constructor, so a
     /// unit test's expectations do not depend on what the machine running it exports.
     include_process_env: bool,
-    /// Credential names the global config's `credentials:` map holds a non-empty value for. A
-    /// `gateway.api_key: ${NAME}` is answered from there before the environment is consulted.
+    /// Credential names the global config's `credentials:` map holds a non-empty value for, and
+    /// those its `oauth:` section has an entry for. A `gateway.api_key: ${NAME}` is answered
+    /// from there before the environment is consulted.
     credentials: BTreeSet<String>,
 }
 
@@ -138,11 +139,15 @@ impl EnvironmentNames {
             .ok()
             .flatten()
             .map(|config| {
+                let oauth =
+                    capsule_runtime::oauth_config::parse_oauth_section(config.oauth.as_ref())
+                        .unwrap_or_default();
                 config
                     .credentials
                     .into_iter()
                     .filter(|(_, value)| !value.trim().is_empty())
                     .map(|(name, _)| name)
+                    .chain(oauth.into_keys())
                     .collect()
             })
             .unwrap_or_default();
@@ -190,7 +195,7 @@ impl EnvironmentNames {
     }
 
     /// Whether `reference` is answered before the environment is asked: a `gateway.api_key` whose
-    /// name the global config's `credentials:` map holds.
+    /// name the global config holds under `credentials:` or `oauth:`.
     fn answers_from_credentials(&self, reference: &ReferencedEnvVariable) -> bool {
         reference.is_gateway_credential() && self.credentials.contains(&reference.variable)
     }

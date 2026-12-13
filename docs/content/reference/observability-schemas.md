@@ -91,8 +91,8 @@ before the first task begins
 | `effective_grants_sha256` | string | SHA-256 (lowercase hex) of the exact bytes a full session writes as the value of `effective_grants`. Written only under [`trace.records: light`](manifest.md#trace-records), in place of `effective_grants`. See [Light records](manifest.md#trace-records) for how to recompute it |
 | `unconfined` | object | `effective_grants.unconfined` of an unconfined session, mirrored to the top level. Written only under [`trace.records: light`](manifest.md#trace-records), and only on an unconfined session |
 | `system_prompt_source` | string | `"manifest"` \| `"cli"` \| `"none"` — where the system prompt in effect came from. `"cli"` whenever [`mur run --system-prompt`](cli.md#mur-run) was passed, including when its value was empty and therefore cleared the prompt. Always written, so its absence identifies a trace from a runtime predating the field rather than a session with no prompt |
-| `credential_source` | string | `"config"` \| `"environment"` \| `"manifest"` \| `"keyless"` \| `"none"` — where the inference key this session attaches came from: [`credentials.<NAME>`](config.md#credentials) in the global config, the launching environment, a literal `gateway.api_key` on the driver's entry, a driver entry with [`keyless: true`](manifest.md#gateway-keyless), or no inference gateway at all. Never the key, a hash of it, its length or any part of it |
-| `gateways` | array of object | Every [credential gateway](manifest.md#artifact-gateway) the session holds, the configured driver's first and the rest by artifact name. One object per gateway: `artifact` (the entry's full name, `scope/name`), `host` (the host of `gateway.endpoint`, with its port when one was written), `credential_source` (`"config"` \| `"environment"` \| `"manifest"` \| `"keyless"` as `credential_source` above, or `"injected"` for a name in [`control.secrets`](manifest.md#field-control), supplied by a controller and held in memory only) and `metered` (`true` only for the gateways of the configured `transport: http` driver and of each `inference.alternates` driver, whose calls count toward the spend ceilings). Always written; `[]` when no entry declares `gateway:`. Never a key |
+| `credential_source` | string | `"config"` \| `"environment"` \| `"manifest"` \| `"oauth"` \| `"keyless"` \| `"none"` — where the inference key this session attaches came from: [`credentials.<NAME>`](config.md#credentials) in the global config, the launching environment, a literal `gateway.api_key` on the driver's entry, an [`oauth.<NAME>`](config.md#oauth-gateway) entry whose access token is refreshed from its state file, a driver entry with [`keyless: true`](manifest.md#gateway-keyless), or no inference gateway at all. Never the key, a hash of it, its length or any part of it |
+| `gateways` | array of object | Every [credential gateway](manifest.md#artifact-gateway) the session holds, the configured driver's first and the rest by artifact name. One object per gateway: `artifact` (the entry's full name, `scope/name`), `host` (the host of `gateway.endpoint`, with its port when one was written), `credential_source` (`"config"` \| `"environment"` \| `"manifest"` \| `"keyless"` as `credential_source` above, `"injected"` for a name in [`control.secrets`](manifest.md#field-control), supplied by a controller and held in memory only, or `"oauth"` for an [`oauth.<NAME>`](config.md#oauth-gateway) entry) and `metered` (`true` only for the gateways of the configured `transport: http` driver and of each `inference.alternates` driver, whose calls count toward the spend ceilings). Always written; `[]` when no entry declares `gateway:`. Never a key |
 | `system_prompt_sha256` | string \| null | SHA-256 (lowercase hex) of the prompt as resolved — the manifest's or the override's own text, before the runtime prepends its `[Capsule]` identity block. `null` when no prompt was in effect. Always written, so two sessions can be compared for prompt equality without either trace carrying the prompt itself. Under [`trace.capture: content`](manifest.md#field-trace) those bytes are also stored as `blobs/<system_prompt_sha256>`. Deliberately a different value from `inference.system_sha`, which covers the augmented prompt that went on the wire |
 | `capsule_block` | object \| null | The [`[Capsule]` block](../concepts/session-loop.md#capsule-block) the model received: `standard` (`true` when the manifest omitted no part), `received` (the [part names](manifest.md#context-capsule-block) in the system prompt, in prompt order) and `omitted` (the manifest's [`context.capsule_block.omit`](manifest.md#context-capsule-block), in the order the parts appear in the block). `null` for a session with no agent loop. Written on every `session_start` under every [`trace.records`](manifest.md#field-trace) level, directly after `system_prompt_sha256`. [`mur trace show`](cli.md#mur-trace-show) prints a `capsule:` line when `standard` is `false` |
 | `instruction_files` | array of object \| null | One object per [`inference.instruction_files`](manifest.md#inference-instruction-files) entry, in manifest order: `path` (the entry as written) and `status` (`"read"` \| `"missing"` \| `"same_file"` \| `"outside_work_folder"` \| `"not_a_file"` \| `"not_utf8"` \| `"empty"` \| `"unreadable"`). A `"read"` object adds `resolved` (the path relative to the work folder after links), `bytes` (the file's size), `included_bytes` (what reached the prompt), `truncated` (bool) and `sha256` (of the included text); `"same_file"` adds `same_as` (the earlier entry, as written, that read the same file); `"unreadable"` adds `error`. Always written; `null` when the manifest does not set the field, `[]` for an empty list |
@@ -293,17 +293,28 @@ while running its own code writes none.
 ### `inference_credential` { #inference-credential }
 
 Written when the configured `transport: http` driver's credential is rotated, rejected or cannot
-be read, at the moment it happens.
+be read, or, for an [OAuth credential](config.md#oauth-gateway), refreshed or refused, at the
+moment it happens.
 
 | Field | Type | Notes |
 |---|---|---|
-| `source` | string | `"config"` \| `"environment"` \| `"manifest"` — as `session_start.credential_source` |
+| `source` | string | `"config"` \| `"environment"` \| `"manifest"` \| `"injected"` \| `"oauth"` — as `session_start.credential_source` |
 | `credential` | string | The credential name the driver entry's `gateway.api_key: ${NAME}` referenced. Absent for a manifest literal |
-| `change` | string | `"rotated"` — a re-read found a different key; `"rejected"` — the provider answered `401` and the rejection stood; `"unreadable"` — the config file or its entry could not supply a key, and the last key read stays in use |
-| `trigger` | string | `"file_changed"` — the config file held a different key when a request read it; `"rejection"` — the re-read after a `401`. Only with `change: "rotated"` |
+| `change` | string | One of the values in the table below |
+| `trigger` | string | With `change: "rotated"`: `"file_changed"` — the config file, or an OAuth state file, held a different key when a request read it; `"rejection"` — the re-read after a `401`. With `change: "refreshed"`: `"missing"`, `"expiring"` or `"rejection"` |
 | `status` | u16 | The provider's status, `401`. Only with `change: "rejected"` |
 | `retried` | bool | `true` when the rejected request was the one resend made with a re-read key. Only with `change: "rejected"` |
-| `reason` | string | `"missing"`, `"unreadable"`, `"unparseable"`, `"no_entry"` or `"empty_entry"`. Only with `change: "unreadable"`, which is written once per state of the file and reason |
+| `reason` | string | With `change: "unreadable"`, `"needs_sign_in"` or `"refresh_failed"`; the values in the table below |
+
+| `change` | Written when | `reason` |
+|---|---|---|
+| `"rotated"` | A re-read found a different key | — |
+| `"rejected"` | The provider answered `401` and the rejection stood | — |
+| `"unreadable"` | The config file or its entry could not supply a key, and the last key read stays in use. Written once per state of the file and reason | `"missing"`, `"unreadable"`, `"unparseable"`, `"no_entry"`, `"empty_entry"` |
+| `"refreshed"` | This session's request refreshed an OAuth access token. A session that used a token another refresh wrote records `"rotated"` with `trigger: "file_changed"` instead | — |
+| `"refresh_token_rotated"` | The token endpoint returned a new refresh token, saved in the state file | — |
+| `"refresh_failed"` | One OAuth refresh attempt failed | `"connection"`, `"timeout"`, `"too_large"` (over 64 KiB), `"redirect"`, `"http_status"`, an RFC 6749 error code (`"invalid_request"`, `"invalid_client"`, `"unauthorized_client"`, `"unsupported_grant_type"`, `"invalid_scope"`), `"no_access_token"`, `"unparseable_response"`, `"invalid_grant"`, `"client_secret_missing"`, `"lock_timeout"`, `"lock_unavailable"`, `"state_write_failed"` (the token was minted and is used by this process, but the state file could not be rewritten) |
+| `"needs_sign_in"` | An OAuth credential is not signed in, and its keyed requests are refused with [`E-RUN-069`](diagnostics.md#e-run-069). Written once per period with no usable token | `"missing"`, `"unreadable"`, `"unparseable"`, `"no_refresh_token"`, `"flagged"`, `"invalid_grant"`, `"reachable"` |
 
 No field carries the key, a hash of it, its length or any part of it. See
 [Rotating a key](config.md#credentials-rotation).
@@ -311,7 +322,8 @@ No field carries the key, a hash of it, its length or any part of it. See
 ### `gateway_credential` { #gateway-credential }
 
 Written when the credential of any other artifact's [gateway](manifest.md#artifact-gateway) is
-rotated, rejected or cannot be read, at the moment it happens. Its fields are those of
+rotated, rejected or cannot be read, or, for an [OAuth credential](config.md#oauth-gateway),
+refreshed or refused, at the moment it happens. Its fields are those of
 [`inference_credential`](#inference-credential), read against that artifact's `gateway.api_key`
 and upstream, plus:
 

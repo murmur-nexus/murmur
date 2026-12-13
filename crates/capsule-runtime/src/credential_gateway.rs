@@ -458,11 +458,12 @@ impl CredentialGateway {
             headers: parts.headers,
         };
 
-        // An injected credential no controller has supplied: refused here, so the upstream never
-        // sees a keyless request it would answer with a rejection of its own.
+        // An injected credential no controller has supplied, or an OAuth credential with no
+        // usable access token: refused here, so the upstream never sees a keyless request it
+        // would answer with a rejection of its own.
         let Some(sent) = credential.current().await else {
             return Err(WasiHttpError::InternalError(Some(
-                credential.not_injected_message(),
+                credential.local_refusal_message(),
             )));
         };
         let response = self
@@ -476,7 +477,7 @@ impl CredentialGateway {
             return Ok(response);
         }
 
-        let reread = credential.reread_after_rejection().await;
+        let reread = credential.reread_after_rejection(&sent).await;
         let Some(reread) = reread.filter(|reread| *reread != sent) else {
             credential
                 .record_rejection(StatusCode::UNAUTHORIZED.as_u16(), false)
