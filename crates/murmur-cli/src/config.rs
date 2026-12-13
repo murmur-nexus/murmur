@@ -7,7 +7,9 @@ use std::{
 use murmur_artifact::ContainmentClass;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CliError, E_CFG_004, E_CFG_005, E_IO_001, E_IO_003};
+use capsule_runtime::oauth_config::OAuthCredential;
+
+use crate::error::{oauth_refusal_to_cli, CliError, E_CFG_004, E_CFG_005, E_IO_001, E_IO_003};
 
 /// Runtime feature flag state. Persisted under `beta:` in ~/.murmur/config.yaml.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -81,6 +83,14 @@ pub struct MurConfig {
     /// [`global_cgroup_user_scope`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<CgroupConfig>,
+    /// The `oauth:` section: how each named credential would be obtained over OAuth (see
+    /// [`capsule_runtime::oauth_config`]). Held as raw YAML so a rewrite (`mur config set`,
+    /// `mur beta enable`) keeps every entry as written, a malformed one included. Read from the
+    /// global file only: a project file's `oauth:` is ignored with a warning. The global file's
+    /// section is checked by [`load_effective_mur_config_if_any_exists`] through
+    /// [`oauth_credentials`], refusing a malformed entry with `E-CFG-007`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<serde_norway::Value>,
 }
 
 /// The `cgroup:` section.
@@ -116,6 +126,7 @@ impl Default for MurConfig {
             spend: None,
             host_paths: None,
             cgroup: None,
+            oauth: None,
         }
     }
 }
@@ -248,6 +259,10 @@ pub fn load_effective_mur_config_if_any_exists() -> Result<Option<MurConfig>, Cl
         return Ok(None);
     }
 
+    if let Some(global) = &global_opt {
+        oauth_credentials(global)?;
+    }
+
     if let Some(project) = &project_opt {
         refuse_project_unconfined(project)?;
         refuse_project_host_paths(&project_mur_config_path()?, project)?;
@@ -256,6 +271,9 @@ pub fn load_effective_mur_config_if_any_exists() -> Result<Option<MurConfig>, Cl
             capsule_runtime::report_eprintln!("{warning}");
         }
         if let Some(warning) = project_user_scope_warning(&project_mur_config_path()?, project) {
+            capsule_runtime::report_eprintln!("{warning}");
+        }
+        if let Some(warning) = project_oauth_warning(&project_mur_config_path()?, project) {
             capsule_runtime::report_eprintln!("{warning}");
         }
     }
@@ -307,10 +325,10 @@ pub fn load_containment_config() -> Result<ContainmentConfig, CliError> {
 }
 
 /// Per-key merge of a global and an optional project-level `MurConfig`. `project` values win
-/// for non-empty scalars; `registry.sources` and `beta.enabled` merge as unions; `api_key` and
-/// `credentials` are unconditionally sourced from `global`, never `project`, regardless of their
-/// shape. Returns `global` when `project` is `None`, with an `unconfined` containment dropped as
-/// [`merge_containment`] drops it.
+/// for non-empty scalars; `registry.sources` and `beta.enabled` merge as unions; `api_key`,
+/// `credentials` and `oauth` are unconditionally sourced from `global`, never `project`,
+/// regardless of their shape. Returns `global` when `project` is `None`, with an `unconfined`
+/// containment dropped as [`merge_containment`] drops it.
 pub fn merge_mur_configs(global: MurConfig, project: Option<MurConfig>) -> MurConfig {
     let Some(project) = project else {
         return MurConfig {
@@ -340,6 +358,19 @@ pub fn merge_mur_configs(global: MurConfig, project: Option<MurConfig>) -> MurCo
         spend: merge_spend(global.spend, project.spend),
         host_paths: global.host_paths,
         cgroup: global.cgroup,
+        oauth: global.oauth,
+    }
+}
+
+/// Every entry of `config`'s `oauth:` section, checked; `E-CFG-007` naming
+/// `~/.murmur/config.yaml` ([`mur_config_path`]), the entry and the field for the first that
+/// cannot be used. Empty when the section is absent.
+pub(crate) fn oauth_credentials(
+    config: &MurConfig,
+) -> Result<BTreeMap<String, OAuthCredential>, CliError> {
+    match capsule_runtime::oauth_config::parse_oauth_section(config.oauth.as_ref()) {
+        Ok(credentials) => Ok(credentials),
+        Err(refusal) => Err(oauth_refusal_to_cli(&mur_config_path()?, &refusal)),
     }
 }
 
@@ -557,6 +588,18 @@ fn project_credentials_warning(path: &Path, project: &MurConfig) -> Option<Strin
     (!project.credentials.is_empty()).then(|| {
         format!(
             "warning: {} sets credentials:, but credentials are read from the global config \
+             (~/.murmur/config.yaml) only; these project-level entries will be ignored",
+            path.display()
+        )
+    })
+}
+
+/// The warning printed when the project-level file at `path` holds an `oauth:` key, which nothing
+/// reads. Names the file, never an entry. The section is not checked.
+fn project_oauth_warning(path: &Path, project: &MurConfig) -> Option<String> {
+    project.oauth.is_some().then(|| {
+        format!(
+            "warning: {} sets oauth:, but oauth: is read from the global config \
              (~/.murmur/config.yaml) only; these project-level entries will be ignored",
             path.display()
         )
@@ -1619,5 +1662,326 @@ mod tests {
     fn host_paths_absent_from_a_file_are_absent_from_its_rewrite() {
         let serialized = serde_norway::to_string(&MurConfig::default()).unwrap();
         assert!(!serialized.contains("host_paths"), "{serialized}");
+    }
+
+    const OAUTH_YAML: &str = "\
+oauth:
+  GOOGLE_CALENDAR_TOKEN:
+    token_url: https://oauth2.googleapis.com/token
+    client_id: 1234.apps.googleusercontent.com
+    client_secret: ${GOOGLE_CLIENT_SECRET}
+    scopes: [https://www.googleapis.com/auth/calendar.readonly]
+  LOCAL_FAKE:
+    token_url: http://127.0.0.1:8123/token
+    client_id: local-client
+  EMPTY_SCOPES:
+    token_url: https://auth.example.com/token
+    client_id: empty-scopes-client
+    scopes: []
+";
+
+    #[test]
+    fn oauth_entry_parses_into_its_typed_model_and_survives_a_rewrite() {
+        let find = |config: &MurConfig, name: &str| {
+            capsule_runtime::oauth_config::oauth_credential(config.oauth.as_ref(), name).unwrap()
+        };
+        let config: MurConfig = serde_norway::from_str(OAUTH_YAML).unwrap();
+        let google = find(&config, "GOOGLE_CALENDAR_TOKEN").expect("GOOGLE_CALENDAR_TOKEN");
+        assert_eq!(google.name, "GOOGLE_CALENDAR_TOKEN");
+        assert_eq!(
+            google.token_url.as_str(),
+            "https://oauth2.googleapis.com/token"
+        );
+        assert_eq!(google.client_id, "1234.apps.googleusercontent.com");
+        assert_eq!(
+            google.client_secret.as_deref(),
+            Some("GOOGLE_CLIENT_SECRET")
+        );
+        assert_eq!(
+            google.scopes,
+            ["https://www.googleapis.com/auth/calendar.readonly"]
+        );
+        let local = find(&config, "LOCAL_FAKE").expect("LOCAL_FAKE");
+        assert_eq!(local.client_secret, None);
+        assert!(local.scopes.is_empty());
+        let empty = find(&config, "EMPTY_SCOPES").expect("EMPTY_SCOPES");
+        assert!(empty.scopes.is_empty());
+        assert_eq!(find(&config, "ABSENT"), None);
+
+        let rewritten: MurConfig =
+            serde_norway::from_str(&serde_norway::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            oauth_credentials(&rewritten).unwrap(),
+            oauth_credentials(&config).unwrap()
+        );
+
+        // A file with no oauth: key reads, merges and rewrites as before.
+        for text in [
+            "{}",
+            "credentials:\n  SOME_KEY: some-value\nregistry:\n  index_url: https://example.com/i\n",
+        ] {
+            let config: MurConfig = serde_norway::from_str(text).unwrap();
+            assert!(config.oauth.is_none(), "{text}");
+            assert_eq!(find(&config, "GOOGLE_CALENDAR_TOKEN"), None);
+            let rendered = serde_norway::to_string(&config).unwrap();
+            assert!(!rendered.contains("oauth"), "{rendered}");
+            assert!(merge_mur_configs(config, None).oauth.is_none());
+        }
+
+        // credentials: reads the same with and without an oauth: section beside it.
+        let credentials = "credentials:\n  GOOGLE_CLIENT_SECRET: placeholder-one\n  \
+                           OTHER_KEY: placeholder-two\n";
+        let with: MurConfig =
+            serde_norway::from_str(&format!("{credentials}{OAUTH_YAML}")).unwrap();
+        let without: MurConfig = serde_norway::from_str(credentials).unwrap();
+        assert_eq!(with.credentials.len(), 2);
+        assert_eq!(with.credentials, without.credentials);
+    }
+
+    #[test]
+    fn oauth_malformed_entries_are_e_cfg_007_naming_the_entry_and_the_field() {
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const URL: &str = "    token_url: https://idp.example.org/token\n";
+        const ID: &str = "    client_id: my-client-id\n";
+        let entry = |name: &str, body: &str| format!("oauth:\n  {name}:\n{body}");
+        let field_row = |field: &str, value: &str| {
+            let line = format!("    {field}: {value}\n");
+            match field {
+                "token_url" => entry("X", &format!("{line}{ID}")),
+                "client_id" => entry("X", &format!("{URL}{line}")),
+                _ => entry("X", &format!("{URL}{ID}{line}")),
+            }
+        };
+
+        // (config text, entry name, field, a value from the entry the refusal must not show)
+        let mut rows: Vec<(String, Option<&str>, Option<&str>, &str)> = vec![
+            (
+                entry("lowercase", &format!("{URL}{ID}")),
+                Some("lowercase"),
+                None,
+                "my-client-id",
+            ),
+            (
+                entry("_LEADING", &format!("{URL}{ID}")),
+                Some("_LEADING"),
+                None,
+                "my-client-id",
+            ),
+            (
+                entry("1LEADING", &format!("{URL}{ID}")),
+                Some("1LEADING"),
+                None,
+                "my-client-id",
+            ),
+            (
+                entry("X", "    just-a-string-value\n"),
+                Some("X"),
+                None,
+                "just-a-string-value",
+            ),
+            (entry("X", ID), Some("X"), Some("token_url"), "my-client-id"),
+            (
+                entry("X", URL),
+                Some("X"),
+                Some("client_id"),
+                "idp.example.org",
+            ),
+            (
+                "oauth: [section-item-a, b]\n".to_string(),
+                None,
+                None,
+                "section-item-a",
+            ),
+        ];
+        // (field, value as written in YAML, the value the refusal must not show)
+        let fields: &[(&str, &str, &str)] = &[
+            (
+                "redirect_uri",
+                "https://callback.example.net/cb",
+                "callback.example.net",
+            ),
+            (
+                "token_url",
+                "http://idp.example.org/token",
+                "idp.example.org",
+            ),
+            (
+                "token_url",
+                "ftp://idp.example.org/token",
+                "idp.example.org",
+            ),
+            // The hint's docs link is an https:// URL too, so this row has nothing to look for.
+            ("token_url", "https://", "\u{0}"),
+            (
+                "token_url",
+                "https://user:pw@idp.example.org/token",
+                "user:pw",
+            ),
+            (
+                "token_url",
+                "https://idp.example.org/token?x=1",
+                "idp.example.org",
+            ),
+            (
+                "token_url",
+                "https://idp.example.org/token?",
+                "idp.example.org",
+            ),
+            (
+                "token_url",
+                "https://idp.example.org/token#frag",
+                "idp.example.org",
+            ),
+            (
+                "token_url",
+                "\"https://idp.example.org/to\\tken\"",
+                "idp.example.org",
+            ),
+            (
+                "token_url",
+                "\"https://idp.example.org/to ken\"",
+                "idp.example.org",
+            ),
+            (
+                "token_url",
+                "\"https://idp.example.org/token\\n\"",
+                "idp.example.org",
+            ),
+            ("client_id", "\"\"", "idp.example.org"),
+            ("client_id", "\"   \"", "idp.example.org"),
+            ("client_id", "987654321", "987654321"),
+            ("client_id", "\"ctl\\u0007client\"", "ctl"),
+            (
+                "client_secret",
+                "s3cr3t-literal-value",
+                "s3cr3t-literal-value",
+            ),
+            (
+                "client_secret",
+                "GOOGLE_CLIENT_SECRET",
+                "GOOGLE_CLIENT_SECRET",
+            ),
+            (
+                "client_secret",
+                "$GOOGLE_CLIENT_SECRET",
+                "GOOGLE_CLIENT_SECRET",
+            ),
+            ("client_secret", "\"${lowercase}\"", "lowercase"),
+            ("client_secret", "424242", "424242"),
+            ("scopes", "single-scope-string", "single-scope-string"),
+            ("scopes", "[\"\"]", "idp.example.org"),
+            ("scopes", "[\"alpha beta\"]", "alpha beta"),
+            ("scopes", "[1]", "idp.example.org"),
+        ];
+        for &(field, value, hidden) in fields {
+            rows.push((field_row(field, value), Some("X"), Some(field), hidden));
+        }
+
+        for (text, name, field, hidden) in &rows {
+            let config: MurConfig = serde_norway::from_str(text).expect(text);
+            let error = oauth_credentials(&config).expect_err(text);
+            assert_eq!(error.code, crate::error::E_CFG_007, "{text}");
+            let expected = match (name, field) {
+                (Some(name), Some(field)) => format!("oauth.{name}.{field}"),
+                (Some(name), None) => format!("oauth.{name}: "),
+                (None, _) => "oauth: ".to_string(),
+            };
+            assert!(
+                error.message.contains(&expected),
+                "{text}: {}",
+                error.message
+            );
+            let hint = error.hint.unwrap_or_default();
+            assert!(!error.message.contains(hidden), "{text}: {}", error.message);
+            assert!(!hint.contains(hidden), "{text}: {hint}");
+        }
+
+        for accepted in [
+            "http://127.0.0.1/token",
+            "http://[::1]:9000/token",
+            "http://localhost/token",
+        ] {
+            let text = field_row("token_url", accepted);
+            let config: MurConfig = serde_norway::from_str(&text).unwrap();
+            assert!(oauth_credentials(&config).is_ok(), "{text}");
+        }
+    }
+
+    const LITERAL_SECRET_OAUTH: &str =
+        "oauth:\n  X:\n    token_url: https://auth.example.com/token\n    \
+                                        client_id: c\n    client_secret: s3cr3t-literal-value\n";
+
+    #[test]
+    fn a_malformed_global_oauth_entry_refuses_the_merged_config_but_not_a_rewrite() {
+        let (_home_dir, home) = host_paths_scratch();
+        let (_cwd_dir, cwd) = host_paths_scratch();
+        let _env = test_env::EnvGuard::set_up(&home, &cwd);
+        let global_path = home.join(".murmur/config.yaml");
+        std::fs::create_dir_all(home.join(".murmur")).unwrap();
+        std::fs::write(&global_path, LITERAL_SECRET_OAUTH).unwrap();
+
+        let error = load_effective_mur_config_if_any_exists().unwrap_err();
+        assert_eq!(error.code, crate::error::E_CFG_007);
+        assert!(
+            error.message.contains(&global_path.display().to_string()),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("oauth.X.client_secret"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("s3cr3t"), "{}", error.message);
+        assert!(!error.hint.unwrap_or_default().contains("s3cr3t"));
+
+        let mut config = load_mur_config().unwrap();
+        config.spend = Some(SpendConfig {
+            machine_tokens_per_day: Some(5_000_000),
+        });
+        save_mur_config(&config).unwrap();
+        let reread = load_mur_config().unwrap();
+        assert_eq!(reread.oauth, config.oauth);
+        assert_eq!(
+            reread.oauth,
+            serde_norway::from_str::<MurConfig>(LITERAL_SECRET_OAUTH)
+                .unwrap()
+                .oauth
+        );
+
+        // A malformed project oauth: is never checked: the merged config keeps the global one.
+        std::fs::write(&global_path, OAUTH_YAML).unwrap();
+        std::fs::create_dir_all(cwd.join(".murmur")).unwrap();
+        std::fs::write(cwd.join(".murmur/config.yaml"), LITERAL_SECRET_OAUTH).unwrap();
+        let merged = load_effective_mur_config_if_any_exists().unwrap().unwrap();
+        assert_eq!(
+            merged.oauth,
+            serde_norway::from_str::<MurConfig>(OAUTH_YAML)
+                .unwrap()
+                .oauth
+        );
+    }
+
+    #[test]
+    fn oauth_comes_from_the_global_config_only() {
+        let global: MurConfig = serde_norway::from_str(OAUTH_YAML).unwrap();
+        let project: MurConfig = serde_norway::from_str(LITERAL_SECRET_OAUTH).unwrap();
+
+        let path = Path::new("/work/.murmur/config.yaml");
+        let warning = project_oauth_warning(path, &project).expect("a warning");
+        assert!(warning.contains("/work/.murmur/config.yaml"), "{warning}");
+        assert!(warning.contains("oauth"), "{warning}");
+        for value in ["s3cr3t", "auth.example.com", "client_id: c"] {
+            assert!(!warning.contains(value), "{warning}");
+        }
+        assert!(project_oauth_warning(path, &MurConfig::default()).is_none());
+
+        let merged = merge_mur_configs(global.clone(), Some(project.clone()));
+        assert_eq!(merged.oauth, global.oauth);
+        assert!(oauth_credentials(&merged).is_ok());
+        assert_eq!(
+            merge_mur_configs(MurConfig::default(), Some(project)).oauth,
+            None
+        );
     }
 }

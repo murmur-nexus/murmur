@@ -1,4 +1,4 @@
-use std::{fs, net::IpAddr, path::Path};
+use std::{fs, path::Path};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -7365,9 +7365,8 @@ fn parse_artifact_gateway(
 /// gateway-addressed request is readdressed before any `network.allow` rule is consulted, so
 /// nothing else confines the destination.
 ///
-/// Accepted: an `https://` URL with a host, or an `http://` URL whose host is `localhost` or an
-/// IP literal for which [`IpAddr::is_loopback`] returns true (`127.0.0.0/8`, `::1`). An optional
-/// port and path are kept.
+/// Accepted: an `https://` URL with a host, or an `http://` URL to a loopback host
+/// ([`is_loopback_url_host`]). An optional port and path are kept.
 ///
 /// Refused:
 /// - `${` anywhere, checked before parsing: the field is never interpolated, and the URL parser
@@ -7430,21 +7429,25 @@ fn validate_gateway_endpoint(artifact: &str, endpoint: &str) -> Result<(), Strin
             "which carries a fragment — write the upstream without one".to_string(),
         ));
     }
-    if url.scheme() == "http" {
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let is_loopback = bare == "localhost"
-            || bare
-                .parse::<IpAddr>()
-                .map(|ip| ip.is_loopback())
-                .unwrap_or(false);
-        if !is_loopback {
-            return Err(refuse(format!(
-                "which uses plain http:// with non-loopback host '{host}' — use https:// for a \
-                 remote upstream, or http://localhost or a loopback IP literal for a local one"
-            )));
-        }
+    if url.scheme() == "http" && !is_loopback_url_host(&url) {
+        return Err(refuse(format!(
+            "which uses plain http:// with non-loopback host '{host}' — use https:// for a \
+             remote upstream, or http://localhost or a loopback IP literal for a local one"
+        )));
     }
     Ok(())
+}
+
+/// Whether `url` addresses a loopback host, the only kind plain `http` may reach: `localhost`, or
+/// an IP literal for which `is_loopback` returns true (`127.0.0.0/8`, `::1`, and not
+/// `::ffff:127.0.0.1` or `0.0.0.0`).
+pub fn is_loopback_url_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// `endpoint` with everything before the last `@` of its authority replaced by `***`.
@@ -7727,7 +7730,8 @@ fn driver_config_json(
     })
 }
 
-fn parse_env_reference(value: &str) -> Option<&str> {
+/// `NAME` from a value that is exactly `${NAME}` with `NAME` in `[A-Z_][A-Z0-9_]*`.
+pub fn parse_env_reference(value: &str) -> Option<&str> {
     if !value.starts_with("${") || !value.ends_with('}') {
         return None;
     }

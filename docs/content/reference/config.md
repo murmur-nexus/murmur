@@ -32,6 +32,7 @@ Where both files set a value, the effective config is built per field:
 | `containment` | **Strongest wins**: a project file may raise the class the global file asked for, never lower it. `unconfined` is global-only: in the global file it chooses the [unconfined stance](containment.md#unconfined), which `mur` refuses as root with [`E-RUN-063`](diagnostics.md#e-run-063), and takes no part in the merge, and in a project file it is refused with [`E-CFG-005`](diagnostics.md#e-cfg-005). See [Containment class](containment.md#field-containment) |
 | `spend.machine_tokens_per_day` | **Lowest wins**: a project file may lower the ceiling, never raise it. See [`spend:` section](#spend) |
 | `cgroup.user_scope` | Always the global value. A project file setting it is ignored, with the line `<path> sets cgroup.user_scope, which only ~/.murmur/config.yaml may set; it is ignored` on stderr — see [`cgroup:` section](#cgroup) |
+| `oauth` | Always the global map. A project file's `oauth:` is ignored, with a warning naming that file, and is never checked — see [`oauth:` section](#oauth) |
 | `host_paths` | Always the global list. A project file holding the key at all, `host_paths: []` included, is refused with [`E-CFG-004`](diagnostics.md#e-cfg-004) by every command that reads the config — see [`host_paths:` section](#host-paths) |
 
 The base of the merge is the global file, or an empty config when `~/.murmur/config.yaml` is
@@ -286,6 +287,51 @@ Every mode marked `0700` or `0600` is set again on each write, not only when the
 except for `token_tables/`, which keeps the mode it has.
 A `mur run` that writes under an existing `~/.murmur` removes its group and other permissions and
 leaves its owner permissions as they are, so a home closed with `chmod 500` stays closed.
+
+### `oauth:` section { #oauth }
+
+How each credential would be obtained over OAuth, by credential name. Each key is the `NAME` a
+manifest's [`gateway.api_key: ${NAME}`](manifest.md#gateway-api-key) uses, and each value names
+the token endpoint, the client and the scopes. `mur` checks every entry; it requests no token
+and resolves no `client_secret` reference. The gateway does not read this section:
+`gateway.api_key: ${NAME}` resolves from [`credentials:`](#credentials) or the environment.
+
+```yaml
+oauth:
+  GOOGLE_CALENDAR_TOKEN:
+    token_url: https://oauth2.googleapis.com/token
+    client_id: 1234.apps.googleusercontent.com
+    client_secret: ${GOOGLE_CLIENT_SECRET}
+    scopes: [https://www.googleapis.com/auth/calendar.readonly]
+```
+
+| Key | Type | Required | Rule |
+|---|---|---|---|
+| `<NAME>` | map | — | The credential name: an uppercase letter, then uppercase letters, digits and underscores. The map holds the four keys below and no other |
+| `token_url` | string | yes | The token endpoint: an `https` URL, or an `http` URL whose host is `localhost`, an address in `127.0.0.0/8` or `::1`. It has a host, and no user name or password, query (`?`), fragment (`#`), whitespace or control character |
+| `client_id` | string | yes | Not empty or blank, with no control character. Quote an ID that YAML would read as a number |
+| `client_secret` | string | no | Exactly `${NAME}`, a reference to a credential: `NAME` is uppercase letters, digits and underscores, starting with a letter or underscore |
+| `scopes` | list of strings | no | One scope per item, each non-empty with no whitespace. Absent, `null` and `[]` are no scopes |
+
+`client_secret` never holds the secret. The secret itself is `credentials.NAME` in this file
+([`credentials:` section](#credentials)) or the environment variable `NAME`, so every value
+under `oauth:` can be shown without exposing one.
+
+The section is read from `~/.murmur/config.yaml` only. A project file's `oauth:` is ignored, with
+a warning naming that file.
+
+| Command | With a malformed entry |
+|---|---|
+| `mur run`, `mur doctor`, `mur search` without `--index`, `mur beta list` | Refused with [`E-CFG-007`](diagnostics.md#e-cfg-007), naming the file, the entry and the field, never a value |
+| `mur config set`, `mur config get`, `mur beta enable`, `mur beta disable` | Run as usual. A command that rewrites the file keeps every entry |
+
+`mur config set` and `mur config get` refuse a key under `oauth` with `E-CFG-002` and a hint to
+edit `~/.murmur/config.yaml`.
+
+An older `mur` reads a file holding `oauth:` without complaint and ignores the section, and its
+`mur config set`, `mur beta enable` and `mur beta disable` rewrite the file without it.
+`/etc/murmur/config.yaml` holds `registry.scopes.allow` only, so `oauth:` there is refused with
+[`E-CFG-003`](diagnostics.md#e-cfg-003).
 
 ### `registry:` section
 
