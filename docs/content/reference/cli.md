@@ -1345,7 +1345,7 @@ When `mur-roost` is not on `PATH` either, the error adds `mur-roost was not foun
 
 For the same capsule, `mur doctor` also prints an `Environment requirements` block: what the capsule's spawn closure — that capsule plus the transitive closure of its `capabilities.spawn.allow` — needs from the environment before its first token is spent. It resolves each named capsule to an exact version: `murmur.lock` pins it if the lockfile holds an entry for the name, otherwise the project store (`.murmur/artifacts/`) decides alone if it holds the name at all, otherwise the global store (`~/.murmur/artifacts/`). No version is guessed — a name that no single source settles is listed as one the walk could not inspect. Nothing is launched and no daemon is contacted.
 
-The block also reports every variable the project manifest itself references as `${VAR}` and neither this shell nor the workspace `.env` sets. [`gateway.api_key`](manifest.md#gateway-api-key) on an artifact entry is the manifest field that takes such a reference. A capsule declaring no `spawn.allow` has nothing to walk, so it gets a block only when it has such a reference to report.
+The block also reports every variable the project manifest itself references as `${VAR}` and neither this shell nor the workspace `.env` sets. [`gateway.api_key`](manifest.md#gateway-api-key) on an artifact entry is the manifest field that takes such a reference, and a name the global config holds under [`credentials:`](config.md#credentials) or [`oauth:`](config.md#oauth) is not reported. A capsule declaring no `spawn.allow` has nothing to walk, so it gets a block only when it has such a reference to report.
 
 `mur doctor` always prints one `door:` line saying who may call the capsule's A2A door:
 

@@ -297,6 +297,24 @@ pub(crate) fn private_subdir(
     create: bool,
     reachable: impl Fn(&Path) -> bool,
 ) -> Option<(PathBuf, bool)> {
+    let (dir, widened) = narrowed_subdir(home, name, create, reachable)?;
+    if widened {
+        for (path, _) in direct_files(&dir) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Some((dir, widened))
+}
+
+/// [`private_subdir`] without the emptying, for files that cannot be rebuilt: a directory found
+/// wider than owner-only is narrowed and keeps what it holds, so each file needs its own owner
+/// and mode check. The flag says whether this call found it wider.
+pub(crate) fn narrowed_subdir(
+    home: &Path,
+    name: &str,
+    create: bool,
+    reachable: impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, bool)> {
     if reachable(home) {
         return None;
     }
@@ -314,11 +332,6 @@ pub(crate) fn private_subdir(
     }
     if !held_private(&dir) || reachable(&dir) {
         return None;
-    }
-    if widened {
-        for (path, _) in direct_files(&dir) {
-            let _ = std::fs::remove_file(path);
-        }
     }
     Some((dir, widened))
 }

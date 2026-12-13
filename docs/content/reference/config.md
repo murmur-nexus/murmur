@@ -391,6 +391,7 @@ refusals are recorded as [`gateway_credential`](observability-schemas.md#gateway
 
 `~/.murmur/oauth/<NAME>.json`, mode `0600`, in `~/.murmur/oauth/` at `0700`. No `mur` command
 writes it: create it by hand with the refresh token from your provider's sign-in, then `chmod 600`.
+A wider `oauth/` directory is set to `0700` by the next `mur run` that uses it.
 
 ```json
 {

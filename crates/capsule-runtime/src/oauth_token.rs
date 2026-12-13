@@ -377,27 +377,55 @@ impl OAuthToken {
 
     /// The access token a request carries now, refreshing first when the state file holds none,
     /// or one that expires within [`REFRESH_AHEAD`], or the one `rejected` names.
-    pub(crate) async fn obtain(&self, reach: &OAuthReach, rejected: Option<&str>) -> OAuthOutcome {
-        let mut events = Vec::new();
-        let result = self.obtain_into(reach, rejected, &mut events).await;
-        OAuthOutcome { result, events }
-    }
-
-    async fn obtain_into(
-        &self,
+    ///
+    /// A refresh runs as a task of its own and finishes even when the caller is dropped: a token
+    /// endpoint that rotates has already spent the old refresh token, so the new one must reach
+    /// the state file.
+    pub(crate) async fn obtain(
+        self: &Arc<Self>,
         reach: &OAuthReach,
         rejected: Option<&str>,
-        events: &mut Vec<CredentialChange>,
-    ) -> Result<Obtained, OAuthUnavailable> {
-        let read = self.read(reach)?;
-        let Some(_) = read.refresh_trigger(rejected, now_unix()) else {
-            return Ok(Obtained {
+    ) -> OAuthOutcome {
+        let done = |result| OAuthOutcome {
+            result,
+            events: Vec::new(),
+        };
+        let read = match self.read(reach) {
+            Ok(read) => read,
+            Err(unavailable) => return done(Err(unavailable)),
+        };
+        if read.refresh_trigger(rejected, now_unix()).is_none() {
+            return done(Ok(Obtained {
                 token: read.access_token.unwrap_or_default(),
                 refreshed: None,
                 picked_up: false,
-            });
-        };
+            }));
+        }
+        let token = Arc::clone(self);
+        let reach = reach.clone();
+        let rejected = rejected.map(str::to_string);
+        let refresh = tokio::spawn(async move {
+            let mut events = Vec::new();
+            let result = token
+                .refresh_held(&reach, rejected.as_deref(), read, &mut events)
+                .await;
+            OAuthOutcome { result, events }
+        });
+        // Nothing aborts the task, so a join error is its panic.
+        refresh
+            .await
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+    }
 
+    /// Refreshes under the in-process guard and the lock file, unless the holder waited on
+    /// already did. `read` is the state that called for the refresh.
+    async fn refresh_held(
+        &self,
+        reach: &OAuthReach,
+        rejected: Option<&str>,
+        read: StateFile,
+        events: &mut Vec<CredentialChange>,
+    ) -> Result<Obtained, OAuthUnavailable> {
         #[cfg(test)]
         self.guard_entries
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -429,25 +457,7 @@ impl OAuthToken {
         if let Some(reason) = self.state_path.parent().and_then(|dir| reach.refusal(dir)) {
             return Err(refuse(reason));
         }
-        let mut file = match crate::owner_only_file::open(&self.state_path) {
-            Ok(Some(file)) => file,
-            Ok(None) => return Err(refuse("missing")),
-            Err(_) => return Err(refuse("unreadable")),
-        };
-        let mut text = Vec::new();
-        if (&mut file)
-            .take(MAX_STATE_FILE + 1)
-            .read_to_end(&mut text)
-            .is_err()
-        {
-            return Err(refuse("unreadable"));
-        }
-        if text.len() as u64 > MAX_STATE_FILE {
-            return Err(refuse("unparseable"));
-        }
-        let Ok(Value::Object(keys)) = serde_json::from_slice::<Value>(&text) else {
-            return Err(refuse("unparseable"));
-        };
+        let keys = self.read_keys().map_err(refuse)?;
         // Registered before any check can refuse the file, so a token in a flagged file is masked.
         for key in ["refresh_token", "access_token"] {
             if let Some(Value::String(token)) = keys.get(key) {
@@ -488,6 +498,33 @@ impl OAuthToken {
             None => {}
         }
         Ok(state)
+    }
+
+    /// The state file's object, or why there is none: `missing`, `unreadable` or `unparseable`.
+    fn read_keys(&self) -> Result<Map<String, Value>, &'static str> {
+        let file = match crate::owner_only_file::open(&self.state_path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Err("missing"),
+            Err(_) => return Err("unreadable"),
+        };
+        let mut text = Vec::new();
+        file.take(MAX_STATE_FILE + 1)
+            .read_to_end(&mut text)
+            .map_err(|_| "unreadable")?;
+        if text.len() as u64 > MAX_STATE_FILE {
+            return Err("unparseable");
+        }
+        match serde_json::from_slice(&text) {
+            Ok(Value::Object(keys)) => Ok(keys),
+            _ => Err("unparseable"),
+        }
+    }
+
+    /// Replaces the state file with `keys`, owner-only, by a rename.
+    fn write_keys(&self, keys: Map<String, Value>) -> Result<(), String> {
+        let bytes =
+            serde_json::to_vec_pretty(&Value::Object(keys)).map_err(|error| error.to_string())?;
+        crate::murmur_home::write_private_file(&self.state_path, &bytes)
     }
 
     fn lock_backoff(&self) -> std::sync::MutexGuard<'_, Backoff> {
@@ -662,9 +699,7 @@ impl OAuthToken {
         let refresh_token = rotated.unwrap_or_else(|| state.refresh_token.clone());
         keys.insert("refresh_token".into(), Value::String(refresh_token.clone()));
         keys.remove("needs_sign_in");
-        let written = serde_json::to_vec_pretty(&Value::Object(keys))
-            .map_err(|_| String::new())
-            .and_then(|bytes| crate::murmur_home::write_private_file(&self.state_path, &bytes));
+        let written = self.write_keys(keys);
         let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
         match written {
             Ok(()) => *unsaved = None,
@@ -699,18 +734,7 @@ impl OAuthToken {
     fn mark_needs_sign_in(&self, state: &StateFile) {
         self.lock_backoff().refused = Some(state.refresh_token.clone());
         *self.unsaved.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let Ok(Some(mut file)) = crate::owner_only_file::open(&self.state_path) else {
-            return;
-        };
-        let mut text = Vec::new();
-        if (&mut file)
-            .take(MAX_STATE_FILE)
-            .read_to_end(&mut text)
-            .is_err()
-        {
-            return;
-        }
-        let Ok(Value::Object(mut keys)) = serde_json::from_slice::<Value>(&text) else {
+        let Ok(mut keys) = self.read_keys() else {
             return;
         };
         if keys.get("refresh_token").and_then(Value::as_str) != Some(&state.file_refresh_token) {
@@ -718,9 +742,8 @@ impl OAuthToken {
         }
         keys.remove("access_token");
         keys.insert("needs_sign_in".into(), Value::Bool(true));
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(keys)) {
-            let _ = crate::murmur_home::write_private_file(&self.state_path, &bytes);
-        }
+        // Unwritable: the in-memory `refused` set above still keeps the token unused.
+        let _ = self.write_keys(keys);
     }
 
     /// Sends the refresh request and reads its answer: the status and at most
@@ -1449,7 +1472,7 @@ mod tests {
     }
 
     /// A rotated refresh token is in the state file before the new access token reaches the
-    /// upstream, and both new tokens are masked.
+    /// upstream, both new tokens are masked, and a dropped request does not lose a rotation.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rotated_refresh_token_is_saved_before_use() {
         let home = Home::new();
@@ -1494,6 +1517,27 @@ mod tests {
                 crate::secret_mask::MARKER
             );
         }
+
+        // A request dropped while the endpoint answers: the rotation is saved all the same.
+        let home = Home::new();
+        home.write_state(&json!({"refresh_token": REFRESH}));
+        let gate = Gate::default();
+        let held = gate.clone();
+        let endpoint = Server::start(move |_, _| {
+            held.wait();
+            granted(NEW, Some(ROTATED), None)
+        });
+        let credential = oauth_credential("tool", home.token(&endpoint.endpoint, false));
+        let keyed = gateway(&upstream_ok(), &credential);
+        let sent = tokio::spawn(async move { send(&keyed).await });
+        endpoint.wait_for(1);
+        sent.abort();
+        assert!(sent.await.unwrap_err().is_cancelled());
+        gate.open();
+        wait_until("the dropped request's rotation was saved", || {
+            home.state()["refresh_token"] == ROTATED
+        })
+        .await;
     }
 
     /// `invalid_grant` marks the state file, fails every request locally with `E-RUN-069`

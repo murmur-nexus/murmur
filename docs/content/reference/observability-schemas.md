@@ -322,7 +322,8 @@ No field carries the key, a hash of it, its length or any part of it. See
 ### `gateway_credential` { #gateway-credential }
 
 Written when the credential of any other artifact's [gateway](manifest.md#artifact-gateway) is
-rotated, rejected or cannot be read, at the moment it happens. Its fields are those of
+rotated, rejected or cannot be read, or, for an [OAuth credential](config.md#oauth-gateway),
+refreshed or refused, at the moment it happens. Its fields are those of
 [`inference_credential`](#inference-credential), read against that artifact's `gateway.api_key`
 and upstream, plus:
 

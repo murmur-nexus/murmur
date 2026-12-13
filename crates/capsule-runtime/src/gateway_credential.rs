@@ -236,7 +236,7 @@ pub(crate) struct OAuthStaging {
 }
 
 impl OAuthStaging {
-    /// No `oauth:` entry: every credential resolves as it did before OAuth sources existed.
+    /// No `oauth:` entry: every credential resolves from its other sources.
     pub(crate) fn none() -> Self {
         Self {
             entries: BTreeMap::new(),
@@ -279,8 +279,9 @@ impl OAuthStaging {
                 .iter()
                 .any(|root| crate::murmur_home::reachable_from(path, root))
         };
+        // Never emptied: the refresh tokens here cannot be minted again.
         let held = self.murmur_home.as_deref().and_then(|home| {
-            crate::murmur_home::private_subdir(home, crate::oauth_token::OAUTH_DIR, true, reaches)
+            crate::murmur_home::narrowed_subdir(home, crate::oauth_token::OAUTH_DIR, true, reaches)
         });
         let state_dir = match (&held, &self.murmur_home) {
             (Some((dir, _)), _) => dir.clone(),

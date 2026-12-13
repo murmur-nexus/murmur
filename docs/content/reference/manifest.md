@@ -143,7 +143,7 @@ auth:
 | `auth.methods[].endpoint` | string | no | The upstream the credential is for. An `https://` URL, or an `http://` URL to `127.0.0.1`, `[::1]` or `localhost`, written out in full with a host and no whitespace, control character, backslash, user information, query or fragment |
 | `auth.methods[].scopes` | list<string> | no | `oauth2` only. The scopes the token must grant, each a non-empty string. An empty list is accepted |
 | `auth.methods[].expires` | boolean | no | `oauth2` only. Whether the token expires and has to be refreshed |
-| `auth.methods[].supplied_by` | string | no | `oauth2` only. `controller`: whoever launches the capsule supplies the token. `gateway` is reserved for a built-in OAuth credential type of the credential gateway, which does not exist |
+| `auth.methods[].supplied_by` | string | no | `oauth2` only. `controller`: whoever launches the capsule supplies the token. `gateway`: the credential gateway keeps the token fresh, from the operator's [`oauth:`](config.md#oauth-gateway) entry for this name |
 | `auth.methods[].note` | string | no | Anything else a person needs to know. At most 200 characters, counted as Unicode characters, no control character |
 
 No other key is accepted, in the block or in a method.

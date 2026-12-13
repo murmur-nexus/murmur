@@ -733,7 +733,6 @@ connects to the host; the message ends with `nothing was sent to <host>`.
 serves the model. A driver author whose driver serves models its table does not list, such as a
 gateway, declares `serves_only_listed_models: false` in the driver's `murmur.yaml`.
 
-
 ### E-RUN-069 — an OAuth credential has no usable access token { #e-run-069 }
 
 A gateway whose `api_key` is `${NAME}` with an [`oauth.NAME`](config.md#oauth) entry carries an
@@ -766,6 +765,7 @@ error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/cale
 The trace records the refusal as a `needs_sign_in` or `refresh_failed`
 [`gateway_credential`](observability-schemas.md#gateway-credential) or
 [`inference_credential`](observability-schemas.md#inference-credential) event.
+
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 
 [`mur run --resume <session>`](cli.md#mur-run) resolves a session address to the context id that

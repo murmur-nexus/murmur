@@ -1537,12 +1537,12 @@ impl Project {
         fs::write(&path, text).unwrap();
     }
 
-    /// Writes `~/.murmur/oauth/<name>.json` as a person or `mur auth` would: `0600` in a `0700`
-    /// directory.
+    /// Writes `~/.murmur/oauth/<name>.json` at `0600`, in a directory left at the `0755` a plain
+    /// `mkdir` gives it.
     fn write_oauth_state(&self, name: &str, state: &Value) -> PathBuf {
         let dir = self.home.path().join(".murmur").join("oauth");
         fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         let path = dir.join(format!("{name}.json"));
         fs::write(&path, state.to_string()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1616,6 +1616,15 @@ fn oauth_tool_gateway_refreshes_and_records_no_token() {
     assert_eq!(
         fs::metadata(&state).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+    // The wide directory was narrowed, and the state file in it kept.
+    assert_eq!(
+        fs::metadata(state.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
     );
 
     let trace = run.trace();
@@ -1715,4 +1724,13 @@ fn oauth_driver_invalid_grant_fails_with_e_run_069() {
     for key in [OAUTH_REFRESH_OLD, OAUTH_CLIENT_SECRET, DRIVER_MARKER] {
         project.assert_key_recorded_nowhere(&run, key);
     }
+
+    // With no `credentials.GW_DRIVER_KEY` and nothing exported, the `oauth:` entry alone
+    // satisfies `mur doctor`.
+    project.credentials.remove(DRIVER_CREDENTIAL);
+    project.set_oauth(DRIVER_CREDENTIAL, &token_endpoint.endpoint);
+    let doctor = project.mur(&[]).arg("doctor").output().unwrap();
+    let report = [doctor.stdout, doctor.stderr].concat();
+    let report = String::from_utf8_lossy(&report);
+    assert!(!report.contains("E-CAP-014"), "{report}");
 }
