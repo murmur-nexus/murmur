@@ -88,6 +88,12 @@ const HAND_EDIT_KEYS: &[HandEditKey] = &[
         global_only: true,
         reason: "cgroup.user_scope is a systemd unit name that only the global config may set",
     },
+    HandEditKey {
+        key: "oauth",
+        section: None,
+        global_only: true,
+        reason: "oauth is a map of OAuth credential entries that only the global config may hold",
+    },
 ];
 
 impl HandEditKey {
@@ -835,6 +841,8 @@ mod tests {
             ("host_paths[0].path", true),
             ("cgroup.user_scope", true),
             ("cgroup", true),
+            ("oauth", true),
+            ("oauth.GOOGLE_CALENDAR_TOKEN.client_id", true),
         ];
 
         for &(key, global_only) in cases {
@@ -1027,8 +1035,9 @@ mod tests {
         }
     }
 
-    /// Every key path `serde` writes for `value`; a sequence is one leaf at its path, and each
-    /// `credentials` entry is its own `credentials.<NAME>` path.
+    /// Every key path `serde` writes for `value`; a sequence is one leaf at its path, each
+    /// `credentials` entry is its own `credentials.<NAME>` path, and `oauth` is one leaf, since
+    /// `MurConfig` holds it as raw YAML.
     fn key_paths(value: &serde_norway::Value, prefix: &str, paths: &mut Vec<String>) {
         match value {
             serde_norway::Value::Mapping(mapping) => {
@@ -1039,6 +1048,10 @@ mod tests {
                     } else {
                         format!("{prefix}.{key}")
                     };
+                    if path == "oauth" {
+                        paths.push(path);
+                        continue;
+                    }
                     key_paths(child, &path, paths);
                 }
             }
@@ -1093,6 +1106,12 @@ mod tests {
             cgroup: Some(CgroupConfig {
                 user_scope: Some("mur.scope".to_string()),
             }),
+            oauth: Some(
+                serde_norway::from_str(
+                    "GOOGLE_CALENDAR_TOKEN: {token_url: https://example.com/token, client_id: c}",
+                )
+                .expect("oauth"),
+            ),
         };
         let mut paths = Vec::new();
         key_paths(

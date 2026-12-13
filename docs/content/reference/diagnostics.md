@@ -51,6 +51,7 @@ section that explains it.
 | `E-CFG-004` | A `host_paths` entry cannot be used: it is malformed, it is named outside `~/.murmur/config.yaml`, or it cannot be honoured on this host | [E-CFG-004](#e-cfg-004) |
 | `E-CFG-005` | A project's `.murmur/config.yaml` says `containment: unconfined`, which only the global config may | [E-CFG-005](#e-cfg-005) |
 | `E-CFG-006` | `mur config set` given a value its key cannot hold | [E-CFG-006](#e-cfg-006) |
+| `E-CFG-007` | An `oauth:` entry in `~/.murmur/config.yaml` cannot be used | [E-CFG-007](#e-cfg-007) |
 | `E-DEPLOY-001` | No `--host` given, or an `--env` value is not `KEY=VALUE` | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-003` | The deploy target was unreachable (`host unreachable`), refused the SSH login (`login refused`, quoting what the server said), or an upload or command on it failed | [`mur deploy run`](cli.md#mur-deploy-run) |
 | `E-DEPLOY-004` | The deployed capsule printed no usable startup line within 120 s; its unit was stopped, the deploy's files and `.env` were removed from the host, and nothing was recorded | [The capsule's service](cli.md#deploy-service) |
@@ -3220,6 +3221,31 @@ error[E-CFG-006]: spend.machine_tokens_per_day must be a positive whole number o
 | Key | Accepted value | Fix |
 |---|---|---|
 | [`spend.machine_tokens_per_day`](config.md#spend) | A whole number from `1` to `18446744073709551615`, digits only | Give the ceiling as digits, such as `20000000`. To remove the ceiling, delete the key from the file |
+
+### E-CFG-007 — an `oauth:` entry cannot be used { #e-cfg-007 }
+
+`mur run`, `mur doctor`, `mur search` and `mur beta list` check the
+[`oauth:` section](config.md#oauth) of `~/.murmur/config.yaml` before they use the config, and
+refuse the first entry that cannot be used. The message names the file, the entry and the field,
+never a value from the entry. `mur config set` and `mur beta enable` still load and rewrite the
+file, keeping the entry as written. While the entry stands, beta gating reads as no beta feature
+enabled.
+
+```text
+error[E-CFG-007]: /home/ana/.murmur/config.yaml: oauth.GOOGLE_CALENDAR_TOKEN.client_secret: must be a ${NAME} reference to a credential, never the secret itself
+  hint: write `client_secret: ${NAME}` in /home/ana/.murmur/config.yaml and keep the secret itself under credentials.NAME in that file or in the environment variable NAME — see https://docs.murmur.nexus/reference/diagnostics/#e-cfg-007
+```
+
+| Message names | Why it is refused | Fix |
+|---|---|---|
+| `oauth: the section must be a map` | `oauth:` is a map of credential names to entries | Write one `NAME:` key per credential |
+| `oauth.<NAME>: an entry name must be a credential name` | An entry name is an uppercase letter, then uppercase letters, digits and underscores | Rename the entry to the `NAME` the manifest's `gateway.api_key: ${NAME}` uses |
+| `oauth.<NAME>: the entry must be a map` | An entry holds `token_url`, `client_id` and the optional keys | Write the entry as a map |
+| `oauth.<NAME>.<key>: unknown key` | An entry holds `token_url`, `client_id`, `client_secret` and `scopes` only | Remove the key |
+| `oauth.<NAME>.token_url` | Missing, not an `https` URL (or `http` to `localhost`, `127.0.0.0/8` or `::1`), or holding a user name, password, query, fragment, whitespace or control character | Write the token endpoint as a plain `https` URL |
+| `oauth.<NAME>.client_id` | Missing, empty, blank, holding a control character, or not a string | Write the client ID; quote one YAML reads as a number |
+| `oauth.<NAME>.client_secret` | Not exactly `${NAME}`: the secret itself, a bare name, `$NAME` or a lowercase name | Write `client_secret: ${NAME}` and keep the secret under [`credentials:`](config.md#credentials) or in the environment variable `NAME` |
+| `oauth.<NAME>.scopes`, `oauth.<NAME>.scopes[<i>]` | Not a list, or an item that is not a string, is empty or holds whitespace | Write one scope per list item |
 
 ---
 

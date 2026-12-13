@@ -301,6 +301,7 @@ pub const E_CFG_003: &str = "E-CFG-003"; // registry: in a config file cannot be
 pub const E_CFG_004: &str = "E-CFG-004"; // a host_paths entry is malformed, named outside ~/.murmur/config.yaml, or cannot be honoured on this host
 pub const E_CFG_005: &str = "E-CFG-005"; // a project config says containment: unconfined, which only the global config may
 pub const E_CFG_006: &str = "E-CFG-006"; // mur config set given a value its key cannot hold
+pub const E_CFG_007: &str = "E-CFG-007"; // an oauth: entry in ~/.murmur/config.yaml cannot be used: a name that is no credential name, an unknown key, a token_url that is not https (or http to loopback) or holds user info, a query or a fragment, a missing or non-string client_id, a client_secret that is not a ${NAME} reference, or a scope that is not one non-empty word
 
 #[derive(Debug, Clone)]
 pub struct CliError {
@@ -415,6 +416,35 @@ pub(crate) fn host_path_refusal_to_cli(
             "fix or remove this entry under host_paths: in ~/.murmur/config.yaml; mur run refuses \
              a host folder it cannot honour rather than launch without it — see {}",
             murmur_artifact::diagnostic_link("E-CFG-004")
+        ),
+    )
+}
+
+/// `E-CFG-007` for an `oauth:` entry in the config file at `path` that cannot be used, naming the
+/// entry and the field. A `client_secret` refusal's hint says to write a `${NAME}` reference.
+pub(crate) fn oauth_refusal_to_cli(
+    path: &Path,
+    refusal: &capsule_runtime::oauth_config::OAuthRefusal,
+) -> CliError {
+    let fix = if refusal.field.as_deref() == Some("client_secret") {
+        format!(
+            "write `client_secret: ${{NAME}}` in {} and keep the secret itself under \
+             credentials.NAME in that file or in the environment variable NAME",
+            path.display()
+        )
+    } else {
+        format!(
+            "fix or remove this entry under oauth: in {}; every command that reads the merged \
+             config checks the section first",
+            path.display()
+        )
+    };
+    CliError::with_hint(
+        E_CFG_007,
+        format!("{}: {refusal}", path.display()),
+        format!(
+            "{fix} — see {}",
+            murmur_artifact::diagnostic_link("E-CFG-007")
         ),
     )
 }
