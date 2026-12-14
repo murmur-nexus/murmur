@@ -779,9 +779,8 @@ A driver declares the [`effort` and `thinking`](manifest.md#inference-effort-thi
 takes for each model in its own `murmur.yaml` — see
 [Declaring effort and thinking](manifest.md#driver-inference-settings). A capsule that sets a value
 its serving driver does not declare for the model, or any value where the driver declares none, is
-refused at launch, after the model limits resolve, before the session directory exists and before
-any request leaves or any harness is spawned. Under `transport: process` the serving driver is the
-process driver:
+refused at launch, before the session directory exists and before any request leaves or any harness
+is spawned. Under `transport: process` the serving driver is the process driver.
 
 ```text
 error[E-RUN-070]: inference.effort is 'max', which driver murmur/driver-openai@1.0.0 does not take for model 'gpt-5.6'; it takes: low, high

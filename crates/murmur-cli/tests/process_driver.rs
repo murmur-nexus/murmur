@@ -310,9 +310,9 @@ fn a_driver_built_against_0_2_0_is_refused_with_the_install_that_fixes_it() {
     assert!(text.contains("mur install"), "{text}");
 }
 
-/// An installed driver built against `@0.3.0`, the version every process driver was built
-/// against before `@0.4.0`, is refused at launch naming WIT level 9 and `murmur:driver@0.7.0`,
-/// with the install that fixes it. Its component is the frozen copy under `process-driver-v3/`.
+/// An installed driver built against the retired `@0.3.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
+/// `process-driver-v3/`.
 #[test]
 fn a_driver_built_against_0_3_0_is_refused_with_the_install_that_fixes_it() {
     if common::skip_without_host_support(
@@ -336,9 +336,8 @@ fn a_driver_built_against_0_3_0_is_refused_with_the_install_that_fixes_it() {
     assert!(text.contains("mur install"), "{text}");
 }
 
-/// An installed driver built against `@0.4.0`, the version every process driver was built
-/// against before `@0.5.0` added the login check, is refused at launch naming WIT level 9 and
-/// `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
+/// An installed driver built against the retired `@0.4.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
 /// `process-driver-v4/`.
 #[test]
 fn a_driver_built_against_0_4_0_is_refused_with_the_install_that_fixes_it() {
@@ -363,9 +362,8 @@ fn a_driver_built_against_0_4_0_is_refused_with_the_install_that_fixes_it() {
     assert!(text.contains("mur install"), "{text}");
 }
 
-/// An installed driver built against `@0.5.0`, the version every process driver was built against
-/// before `@0.6.0` added the harness's declared needs, is refused at launch naming WIT level 9 and
-/// `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
+/// An installed driver built against the retired `@0.5.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
 /// `process-driver-v5/`.
 #[test]
 fn a_driver_built_against_0_5_0_is_refused_with_the_install_that_fixes_it() {
@@ -390,10 +388,9 @@ fn a_driver_built_against_0_5_0_is_refused_with_the_install_that_fixes_it() {
     assert!(text.contains("mur install"), "{text}");
 }
 
-/// An installed driver built against `@0.6.0`, the version every process driver was built against
-/// before `@0.7.0` added the manifest's effort and thinking to the launch request, is refused at
-/// launch naming WIT level 9 and `murmur:driver@0.7.0`, with the install that fixes it. Its
-/// component is the frozen copy under `process-driver-v6/`.
+/// An installed driver built against the retired `@0.6.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
+/// `process-driver-v6/`.
 #[test]
 fn a_driver_built_against_0_6_0_is_refused_with_the_install_that_fixes_it() {
     if common::skip_without_host_support(
@@ -415,6 +412,7 @@ fn a_driver_built_against_0_6_0_is_refused_with_the_install_that_fixes_it() {
         "{text}"
     );
     assert!(text.contains("mur install"), "{text}");
+    assert!(text.contains("rebuild"), "{text}");
 }
 
 #[test]

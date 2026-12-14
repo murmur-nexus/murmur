@@ -259,8 +259,7 @@ is built.
 
 A `transport: process` capsule's two values reach its process driver in
 [`launch-request.effort` and `launch-request.thinking`](#process-effort-thinking), on every harness
-launch. The process driver declares what it takes the same way, with `inference_settings` or
-`models.<id>` in its `murmur.yaml`, and `mur` refuses any other before the harness is spawned.
+launch.
 
 The [`[Capsule]` block](../concepts/session-loop.md#capsule-block) the runtime prepends to every
 system prompt is a pure function of the manifest: the capsule's name and version, for a formation
@@ -1328,11 +1327,9 @@ directly after `model`, the same on every launch of a run, new or resumed:
 | `thinking` | `option<string>` | `inference.thinking`: `enabled` or `disabled` |
 
 A field whose key the manifest leaves unset is `none`, and the harness's own default applies. The
-driver passes each value to its harness in the harness's own terms; the values it takes are the
-ones its `murmur.yaml` [declares](manifest.md#driver-inference-settings) under
-`inference_settings` or `models.<id>`, and with no `inference.model` only `inference_settings`
-applies. `mur run` refuses any other with [`E-RUN-070`](diagnostics.md#e-run-070) before the
-harness is spawned, and `mur doctor` reports the same refusal.
+driver passes each value to its harness in the harness's own terms. A driver receives only values
+its `murmur.yaml` [declares](manifest.md#driver-inference-settings): `mur run` refuses any other
+with [`E-RUN-070`](diagnostics.md#e-run-070) before the harness is spawned.
 
 ### What the harness spent { #process-usage }
 

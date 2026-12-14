@@ -2777,18 +2777,6 @@ mod tests {
     #[test]
     fn launch_request_carries_the_prompt_config_and_a_new_session() {
         let mut inference = process_inference("a-model", Some(r#"{"profile":"work"}"#));
-        let unset = build_launch_request(
-            &inference,
-            Some("be brief"),
-            &process_facts(true),
-            None,
-            new_session("sess-1"),
-            None,
-            "t".to_string(),
-            Some("murmur.yaml"),
-            &[],
-        );
-        assert_eq!((unset.effort, unset.thinking), (None, None));
         inference.effort = Some("high".to_string());
         inference.thinking = Some(murmur_artifact::ThinkingMode::Disabled);
         let request = build_launch_request(

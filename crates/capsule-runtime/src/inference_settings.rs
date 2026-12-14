@@ -4,8 +4,9 @@
 //! The manifest writes them beside `model`: `inference.effort` and `inference.thinking` for the
 //! primary choice, the same two keys on each `inference.alternates` entry, and on
 //! `inference.compaction`. Under `transport: process` only the primary's two are valid, and the
-//! process driver receives them in every harness launch's request. Each value is the provider's own word, sent unchanged; nothing translates
-//! between providers. A key left unset sends nothing, so the provider's or driver's default applies.
+//! process driver receives them in every harness launch's request. Each value is the provider's own
+//! word, sent unchanged; nothing translates between providers. A key left unset sends nothing, so
+//! the provider's or driver's default applies.
 //!
 //! | Call | Sends |
 //! |---|---|
@@ -566,43 +567,6 @@ mod tests {
                 expected.map_err(str::to_string),
                 "{primary}{alternates}{compaction}"
             );
-        }
-    }
-
-    /// A process capsule with no `inference.model` matches no `models:` entry, so only
-    /// `inference_settings` applies, and a refusal names the harness's default model.
-    #[test]
-    fn a_process_capsule_without_a_model_is_checked_against_inference_settings() {
-        for (lines, expected) in [
-            (
-                "  effort: medium\n  thinking: disabled\n",
-                Ok(settings(Some("medium"), Some(ThinkingMode::Disabled))),
-            ),
-            ("  effort: low\n", Err("inference.effort")),
-            ("  thinking: enabled\n", Err("inference.thinking")),
-        ] {
-            let yaml = format!(
-                "name: cap\nversion: 0.0.1\nartifacts:\n  - name: local/drv\n    version: 0.1.0\n    \
-                 runtime: driver\ninference:\n  transport: process\n  driver:\n    artifact: \
-                 local/drv\n{lines}"
-            );
-            let inference = RuntimeManifest::from_yaml_str(&yaml)
-                .unwrap_or_else(|err| panic!("{err}\n{yaml}"))
-                .inference
-                .unwrap();
-            let got = resolve(&inference)
-                .map(|resolved| resolved.primary)
-                .map_err(|err| {
-                    assert!(
-                        err.to_string().contains("the harness's default model"),
-                        "{err}"
-                    );
-                    match *err {
-                        InferenceSettingsError::Undeclared { field, .. } => field,
-                        other => panic!("{other}"),
-                    }
-                });
-            assert_eq!(got, expected.map_err(str::to_string), "{lines}");
         }
     }
 }

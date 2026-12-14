@@ -2046,8 +2046,6 @@ fn report_process_harness(
         return;
     };
     let reference = &driver.reference;
-    // Staging checks `inference.effort` and `inference.thinking` against the driver's declaration
-    // before it loads the driver, so a refusal here is the only line of the block.
     if let Err(error) = resolve_installed_inference_settings(inference, installed) {
         let error = crate::error::inference_settings_error(&error);
         capsule_runtime::report_println!("Process harness ({reference}):");

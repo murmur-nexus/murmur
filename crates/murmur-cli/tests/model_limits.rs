@@ -601,12 +601,17 @@ fn undeclared_effort_or_thinking_is_refused_at_launch_and_by_doctor() {
     const PROCESS_SETTINGS: &str = "inference_settings:\n  effort: [low, high]\n";
     const PROCESS_MODEL: &str = "models:\n  m:\n    max_output_tokens: 1000\n    \
                                  context_window: 2000\n    effort: [low]\n";
+    const PROCESS_HIGH: &str = "inference_settings:\n  effort: [high]\n";
     for (row, declared, inference_extra, refused) in [
         (
             "process: a value inference_settings lacks, for the harness's default model",
             PROCESS_SETTINGS.to_string(),
             "  effort: max\n",
-            Some(("inference.effort", "'max'", "low, high")),
+            Some((
+                "inference.effort",
+                "'max'",
+                "the harness's default model; it takes: low, high",
+            )),
         ),
         (
             "process: a driver that declares nothing",
@@ -620,14 +625,14 @@ fn undeclared_effort_or_thinking_is_refused_at_launch_and_by_doctor() {
         ),
         (
             "process: the model's entry wins over inference_settings",
-            format!("{PROCESS_MODEL}{PROCESS_SETTINGS}"),
+            format!("{PROCESS_MODEL}{PROCESS_HIGH}"),
             "  model: m\n  effort: high\n",
             Some(("inference.effort", "'high'", "it takes: low")),
         ),
         (
-            "process: a value inference_settings holds",
-            PROCESS_SETTINGS.to_string(),
-            "  effort: high\n",
+            "process: a value only the model's entry holds",
+            format!("{PROCESS_MODEL}{PROCESS_HIGH}"),
+            "  model: m\n  effort: low\n",
             None,
         ),
     ] {

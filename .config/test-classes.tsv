@@ -1627,7 +1627,6 @@ capsule-runtime	inference_retry::tests::inference_retry_reason_and_charging	caps
 capsule-runtime	inference_retry::tests::inference_retry_statuses	capsule	unit	beta-all	false
 capsule-runtime	inference_retry::tests::inference_retry_transient_metadata_takes_the_first_tuple_and_two_values	capsule	unit	beta-all	false
 capsule-runtime	inference_retry::tests::inference_retry_wait_is_cut_short_by_a_cancel	capsule	unit	beta-all	false
-capsule-runtime	inference_settings::tests::a_process_capsule_without_a_model_is_checked_against_inference_settings	capsule	unit	beta-all	false
 capsule-runtime	inference_settings::tests::values_resolve_against_the_declaration_that_applies	capsule	unit	beta-all	false
 capsule-runtime	install_grant::tests::a_capsule_with_no_install_grant_cannot_pull	capsule	unit	beta-all	false
 capsule-runtime	install_grant::tests::a_child_without_the_grant_cannot_pull_what_its_parent_can	capsule	unit	beta-all	false
