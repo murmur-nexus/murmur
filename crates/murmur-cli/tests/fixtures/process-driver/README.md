@@ -2,10 +2,10 @@
 
 A test-only process driver, and a fake harness for it to drive, for `tests/process_driver.rs`,
 `tests/process_runner.rs` and the process driver runner's own tests. The driver exports
-`murmur:driver/process@0.6.0` from the `process-driver` world and imports nothing but WASI.
+`murmur:driver/process@0.7.0` from the `process-driver` world and imports nothing but WASI.
 
-Drivers built against the retired `@0.1.0` to `@0.5.0` live next door, in
-`../process-driver-v1/` to `../process-driver-v5/`, each with the frozen `.wit` it was built from; they exist only to be
+Drivers built against the retired `@0.1.0` to `@0.6.0` live next door, in
+`../process-driver-v1/` to `../process-driver-v6/`, each with the frozen `.wit` it was built from; they exist only to be
 refused.
 
 Seven components are committed under `tool/`, all built from `src/process-driver`:
@@ -47,7 +47,7 @@ contains `refuse-launch`. Otherwise `ok` with:
 
 | Field | Value |
 | --- | --- |
-| `args` | `["--session", <session.id>, "--mode", "new" or "resume"]`, then `["--model", <model>]` when `model` is set |
+| `args` | `["--session", <session.id>, "--mode", "new" or "resume"]`, then `["--model", <model>]` when `model` is set, `["--effort", <effort>]` when `effort` is set and `["--thinking", <thinking>]` when `thinking` is set |
 | `env-set` | `[("FIXTURE_FILES", "{files_dir}")]`, then the three bridge variables below when `bridge` is set |
 | `files` | one file, `config.json`, holding `config`, or `{}` when `config` is `none` |
 | `stdin` | the task's bytes followed by `\n` |
@@ -157,6 +157,7 @@ to bridge: the `session-status` and `quota` profiles' `session-status` calls nee
 | Profile | What it does |
 | --- | --- |
 | `happy` | One `text` and one `end`, result `HAPPY-RESULT` |
+| `settings` | One `text` and one `end`, result `SETTINGS effort=<e> thinking=<t>`: the `--effort` and `--thinking` values its command line carried, `none` for each it did not |
 | `held` | `happy` with the turn held open first for `FIXTURE_HARNESS_HOLD_SECS` seconds (1 by default), or until the path `FIXTURE_HARNESS_RELEASE` names exists when that is set and comes first, result `HELD-RESULT` |
 | `usage` | Two cumulative `usage` lines around one `text`, ending at `in=120 out=30` with `cache-read=900 cache-creation=64 thinking=2`, then `end USAGE-RESULT` |
 | `usage-zero` | One `usage in=0 out=0`, then `end ZERO-RESULT`: a harness reporting that it spent nothing |

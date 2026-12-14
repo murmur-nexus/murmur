@@ -1,4 +1,4 @@
-package murmur:driver@0.6.0;
+package murmur:driver@0.7.0;
 
 /// The contract between the runtime and a process driver: an artifact that knows how to drive
 /// one harness CLI. Pure translation; the runtime grants it nothing.
@@ -141,6 +141,12 @@ interface process {
   record launch-request {
     /// The manifest's `inference.model`; `none` leaves the choice to the harness.
     model: option<string>,
+    /// The manifest's `inference.effort`, the provider's own word, unchanged; `none` when the
+    /// manifest sets none, so the harness's default applies.
+    effort: option<string>,
+    /// The manifest's `inference.thinking`: `enabled` or `disabled`; `none` when the manifest sets
+    /// none.
+    thinking: option<string>,
     /// The runtime's full system prompt for the turn, notices included.
     system-prompt: string,
     /// The manifest's `inference.driver.config` as JSON; `none` when the manifest wrote none.

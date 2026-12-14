@@ -1,9 +1,10 @@
-//! The `effort` and `thinking` each `transport: http` driver request carries, resolved once at
-//! launch.
+//! The `effort` and `thinking` each `transport: http` driver request and each `transport: process`
+//! launch request carries, resolved once at launch.
 //!
 //! The manifest writes them beside `model`: `inference.effort` and `inference.thinking` for the
 //! primary choice, the same two keys on each `inference.alternates` entry, and on
-//! `inference.compaction`. Each value is the provider's own word, sent unchanged; nothing translates
+//! `inference.compaction`. Under `transport: process` only the primary's two are valid, and the
+//! process driver receives them in every harness launch's request. Each value is the provider's own word, sent unchanged; nothing translates
 //! between providers. A key left unset sends nothing, so the provider's or driver's default applies.
 //!
 //! | Call | Sends |
@@ -23,8 +24,9 @@
 //! wins over `inference_settings`. [`resolve_inference_settings`] refuses, `E-RUN-070`, any set
 //! value the serving driver does not declare for its model, including any value at all where it
 //! declares nothing. Staging and `mur doctor` both resolve through it, after
-//! [`crate::model_limits::resolve_model_limits`]. `transport: process` resolves nothing: the
-//! manifest parser refuses the keys there.
+//! [`crate::model_limits::resolve_model_limits`]. Under `transport: process` the declaration is the
+//! process driver's, and with no `inference.model` (the harness picks) only its
+//! `inference_settings` applies.
 
 use std::collections::BTreeMap;
 
@@ -108,8 +110,8 @@ impl CallSettings {
 }
 
 /// What a hook's `run-inference` sends, from a manifest whose every set value the serving drivers
-/// accepted. An agent-loop call takes its settings from its driver choice. Everything is unset
-/// under `transport: process`.
+/// accepted. An agent-loop call takes its settings from its driver choice. Under
+/// `transport: process` only [`Self::primary`] is set, and it is what every launch request carries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedInferenceSettings {
     /// The primary driver choice's ([`CallSettings::of_primary`]).
@@ -147,7 +149,8 @@ impl ResolvedInferenceSettings {
 pub enum InferenceSettingsError {
     /// A manifest field sets a value its serving driver does not declare for the model.
     #[error(
-        "{field} is '{value}', which driver {driver} does not take for model '{model}'; {declared_text}",
+        "{field} is '{value}', which driver {driver} does not take for {model_text}; {declared_text}",
+        model_text = model_text(.model),
         declared_text = declared_text(.setting, .declared)
     )]
     Undeclared {
@@ -157,6 +160,7 @@ pub enum InferenceSettingsError {
         /// `effort` or `thinking`.
         setting: &'static str,
         value: String,
+        /// Empty for a process capsule that leaves the model to its harness.
         model: String,
         /// The driver artifact as `name@version`.
         driver: String,
@@ -169,6 +173,14 @@ pub enum InferenceSettingsError {
     MalformedDeclaration { driver: String, reason: String },
 }
 
+fn model_text(model: &str) -> String {
+    if model.is_empty() {
+        "the harness's default model".to_string()
+    } else {
+        format!("model '{model}'")
+    }
+}
+
 fn declared_text(setting: &str, declared: &[String]) -> String {
     if declared.is_empty() {
         format!("it declares no {setting} values for that model")
@@ -178,8 +190,12 @@ fn declared_text(setting: &str, declared: &[String]) -> String {
 }
 
 /// Checks every `effort` and `thinking` `inference` sets against the driver that serves it and
-/// returns what a hook's call sends. Under `transport: process` nothing is checked and everything is
-/// unset.
+/// returns what a hook's call sends.
+///
+/// Under `transport: process` only `inference.effort` then `inference.thinking` are checked, against
+/// the process driver for `inference.model`; an empty model matches no `models:` entry, so only the
+/// driver's `inference_settings` applies. The result sets [`ResolvedInferenceSettings::primary`]
+/// alone: a hook's `run-inference` is unavailable on that transport.
 ///
 /// The order, first failure reported: `inference.effort`, `inference.thinking`, each alternate's
 /// `effort` then `thinking` in manifest order, then `inference.compaction.effort` and
@@ -194,9 +210,11 @@ pub fn resolve_inference_settings<'a>(
     inference: &InferenceConfig,
     mut driver_manifest: impl FnMut(&str) -> DriverManifest<'a>,
 ) -> Result<ResolvedInferenceSettings, Box<InferenceSettingsError>> {
-    if inference.transport != "http" {
-        return Ok(ResolvedInferenceSettings::default());
-    }
+    let process = match inference.transport.as_str() {
+        "http" => false,
+        "process" => true,
+        _ => return Ok(ResolvedInferenceSettings::default()),
+    };
     let primary_driver = inference
         .driver
         .as_ref()
@@ -214,6 +232,13 @@ pub fn resolve_inference_settings<'a>(
         inference.model.as_str(),
         &primary,
     )];
+    if process {
+        check_declared(checks, &mut driver_manifest)?;
+        return Ok(ResolvedInferenceSettings {
+            primary,
+            ..ResolvedInferenceSettings::default()
+        });
+    }
     let alternates: Vec<CallSettings> = inference
         .alternates
         .iter()
@@ -242,7 +267,22 @@ pub fn resolve_inference_settings<'a>(
         compaction_model.as_str(),
         &compaction_written,
     ));
+    check_declared(checks, &mut driver_manifest)?;
 
+    Ok(ResolvedInferenceSettings {
+        primary,
+        model: inference.model.clone(),
+        compaction: CallSettings::of_compaction(inference),
+        compaction_model,
+    })
+}
+
+/// Refuses the first `(field prefix, driver, model, settings)` whose set value `driver` does not
+/// declare for `model`, in order; each driver's declaration is parsed once.
+fn check_declared<'a>(
+    checks: Vec<(String, &str, &str, &CallSettings)>,
+    driver_manifest: &mut impl FnMut(&str) -> DriverManifest<'a>,
+) -> Result<(), Box<InferenceSettingsError>> {
     let mut declarations: BTreeMap<&str, (String, DriverInferenceSettings)> = BTreeMap::new();
     for (prefix, driver, model, settings) in checks {
         if settings.effort.is_none() && settings.thinking.is_none() {
@@ -292,13 +332,7 @@ pub fn resolve_inference_settings<'a>(
             }
         }
     }
-
-    Ok(ResolvedInferenceSettings {
-        primary,
-        model: inference.model.clone(),
-        compaction: CallSettings::of_compaction(inference),
-        compaction_model,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -532,6 +566,43 @@ mod tests {
                 expected.map_err(str::to_string),
                 "{primary}{alternates}{compaction}"
             );
+        }
+    }
+
+    /// A process capsule with no `inference.model` matches no `models:` entry, so only
+    /// `inference_settings` applies, and a refusal names the harness's default model.
+    #[test]
+    fn a_process_capsule_without_a_model_is_checked_against_inference_settings() {
+        for (lines, expected) in [
+            (
+                "  effort: medium\n  thinking: disabled\n",
+                Ok(settings(Some("medium"), Some(ThinkingMode::Disabled))),
+            ),
+            ("  effort: low\n", Err("inference.effort")),
+            ("  thinking: enabled\n", Err("inference.thinking")),
+        ] {
+            let yaml = format!(
+                "name: cap\nversion: 0.0.1\nartifacts:\n  - name: local/drv\n    version: 0.1.0\n    \
+                 runtime: driver\ninference:\n  transport: process\n  driver:\n    artifact: \
+                 local/drv\n{lines}"
+            );
+            let inference = RuntimeManifest::from_yaml_str(&yaml)
+                .unwrap_or_else(|err| panic!("{err}\n{yaml}"))
+                .inference
+                .unwrap();
+            let got = resolve(&inference)
+                .map(|resolved| resolved.primary)
+                .map_err(|err| {
+                    assert!(
+                        err.to_string().contains("the harness's default model"),
+                        "{err}"
+                    );
+                    match *err {
+                        InferenceSettingsError::Undeclared { field, .. } => field,
+                        other => panic!("{other}"),
+                    }
+                });
+            assert_eq!(got, expected.map_err(str::to_string), "{lines}");
         }
     }
 }

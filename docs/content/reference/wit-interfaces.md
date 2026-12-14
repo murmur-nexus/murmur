@@ -257,6 +257,11 @@ own request field; the values it accepts are the ones its `murmur.yaml`
 [declares](manifest.md#driver-inference-settings), and `mur` refuses any other before the request
 is built.
 
+A `transport: process` capsule's two values reach its process driver in
+[`launch-request.effort` and `launch-request.thinking`](#process-effort-thinking), on every harness
+launch. The process driver declares what it takes the same way, with `inference_settings` or
+`models.<id>` in its `murmur.yaml`, and `mur` refuses any other before the harness is spawned.
+
 The [`[Capsule]` block](../concepts/session-loop.md#capsule-block) the runtime prepends to every
 system prompt is a pure function of the manifest: the capsule's name and version, for a formation
 member its roster name, and the facts the manifest fixes — read-only paths, network allowlist,
@@ -469,7 +474,7 @@ Past the grant, a refusal opens with one of three further tokens:
 | Token | Refused when | Example |
 |---|---|---|
 | `not-found:` | No allowed place holds the version | `not-found: 'murmur/tool-edit@1.0.0' is in neither the project store nor the global store, and capabilities.install.from is [stores], so this capsule fetches from no source` |
-| `does-not-fit:` | The payload's interfaces do not fit the served level | `does-not-fit: [E-WIT-LEVEL-001] artifact 'murmur/tool-edit@2.0.0' does not fit WIT level 8, the level this mur serves: …; murmur/tool-edit@1.0.0 is the newest version in the global store that fits level 8` |
+| `does-not-fit:` | The payload's interfaces do not fit the served level | `does-not-fit: [E-WIT-LEVEL-001] artifact 'murmur/tool-edit@2.0.0' does not fit WIT level 9, the level this mur serves: …; murmur/tool-edit@1.0.0 is the newest version in the global store that fits level 9` |
 | `not-fetched:` | The scope's source could not be read or failed a check, or the scope's owner id differs from the one `murmur.lock` records | `not-fetched: [E-REG-010] could not resolve ana/tool-edit@0.3.0: the owner of scope 'ana' has changed: …` |
 
 A version or hash that conflicts with an existing `murmur.lock` pin is refused with
@@ -1312,6 +1317,23 @@ check — see [Process driver](manifest.md#process-driver).
 Every record, field and event is documented in
 [`process-driver.wit`](https://github.com/murmur-nexus/murmur/blob/main/crates/capsule-runtime/wit/process-driver.wit).
 
+### Effort and thinking { #process-effort-thinking }
+
+`launch-request` carries the manifest's [`effort` and `thinking`](manifest.md#inference-effort-thinking)
+directly after `model`, the same on every launch of a run, new or resumed:
+
+| Field | Type | Value |
+|---|---|---|
+| `effort` | `option<string>` | `inference.effort`, the provider's own word, unchanged |
+| `thinking` | `option<string>` | `inference.thinking`: `enabled` or `disabled` |
+
+A field whose key the manifest leaves unset is `none`, and the harness's own default applies. The
+driver passes each value to its harness in the harness's own terms; the values it takes are the
+ones its `murmur.yaml` [declares](manifest.md#driver-inference-settings) under
+`inference_settings` or `models.<id>`, and with no `inference.model` only `inference_settings`
+applies. `mur run` refuses any other with [`E-RUN-070`](diagnostics.md#e-run-070) before the
+harness is spawned, and `mur doctor` reports the same refusal.
+
 ### What the harness spent { #process-usage }
 
 A driver reports its harness's token counts through the `usage` event, whose payload is the
@@ -1538,7 +1560,7 @@ serve it.
 | `murmur:runtime` | `0.4.0` |
 | `murmur:host` | `0.1.0` |
 | `murmur:runtime-guest` | `0.1.0` |
-| `murmur:driver` | `0.6.0` |
+| `murmur:driver` | `0.7.0` |
 | `murmur:bus` | `0.1.0` |
 
 | Tier | When |

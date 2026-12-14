@@ -1706,6 +1706,8 @@ process exists
 | `binary_source` | string | `"inference.command"` or `"the process driver's describe()"` — which named the binary |
 | `harness_version` | string \| null | The line the binary printed for its version arguments. `null` when it could not be read |
 | `version_tested` | bool | Whether that line names a version the driver lists as tested. See [`W-RUN-002`](diagnostics.md#w-run-002) |
+| `effort` | string \| null | The `effort` this launch's request handed the driver: [`inference.effort`](manifest.md#inference-effort-thinking), unchanged. `null` when the manifest sets none. Always present |
+| `thinking` | string \| null | The `thinking` this launch's request handed the driver: `"enabled"` or `"disabled"`, from [`inference.thinking`](manifest.md#inference-effort-thinking). `null` when the manifest sets none. Always present |
 | `harness_session_id` | string | The session id handed to the driver. Distinct from `session_id`, the murmur session |
 | `session_mode` | string | `"new"` or `"resume"` — whether this run started the harness on a fresh session or continued the one its context already had |
 | `args_count` | u32 | How many arguments the driver asked for. Never the arguments |

@@ -6596,19 +6596,10 @@ fn parse_inference(
                     message: "is not valid with transport: process".to_string(),
                 });
             }
-            // The process driver's launch request carries neither key, so either would be
-            // silently inert here.
-            for (present, key) in [
-                (raw.effort.is_some(), "effort"),
-                (raw.thinking.is_some(), "thinking"),
-            ] {
-                if present {
-                    return Err(RuntimeManifestError::InvalidInferenceConfig {
-                        field: format!("inference.{key}"),
-                        message: "is not valid with transport: process".to_string(),
-                    });
-                }
-            }
+            // The process driver's launch request carries both, for the driver to pass to its
+            // harness.
+            let effort = parse_effort(raw.effort, "inference.effort")?;
+            let thinking = parse_thinking(raw.thinking, "inference.thinking")?;
             // The harness runs its own compaction, so no `on-compaction` call is made here for
             // any of these keys to shape.
             for (present, key) in [
@@ -6686,8 +6677,8 @@ fn parse_inference(
             Ok(Some(InferenceConfig {
                 transport,
                 model,
-                effort: None,
-                thinking: None,
+                effort,
+                thinking,
                 driver,
                 command,
                 compaction,
@@ -17876,15 +17867,18 @@ mod inference_settings_tests {
         )
     }
 
+    /// A `process` capsule on `local/drv`, which carries no gateway; `lines` are written under
+    /// `inference`.
     fn process(lines: &str) -> String {
         format!(
-            "{ARTIFACTS}inference:\n  transport: process\n  driver:\n    artifact: local/drv\n\
-             {lines}"
+            "name: cap\nversion: 0.0.1\nartifacts:\n  - name: local/drv\n    version: 0.1.0\n    \
+             runtime: driver\ninference:\n  transport: process\n  driver:\n    artifact: \
+             local/drv\n{lines}"
         )
     }
 
     /// The six keys are read where they are written, draw no `W-SEC-019`, and each malformed
-    /// value, and each key under `transport: process`, is refused naming its own field.
+    /// value, and each key `transport: process` does not take, is refused naming its own field.
     #[test]
     fn effort_and_thinking_are_read_where_written_and_refused_at_their_field() {
         let manifest = RuntimeManifest::from_yaml_str(&http(
@@ -17916,6 +17910,19 @@ mod inference_settings_tests {
         let unset = RuntimeManifest::from_yaml_str(&http("", "", "")).unwrap();
         let unset = unset.inference.unwrap();
         assert_eq!((unset.effort, unset.thinking), (None, None));
+        let harness =
+            RuntimeManifest::from_yaml_str(&process("  effort: high\n  thinking: enabled\n"))
+                .unwrap();
+        assert!(
+            harness.unknown_keys.is_empty(),
+            "{:?}",
+            harness.unknown_keys
+        );
+        let harness = harness.inference.unwrap();
+        assert_eq!(
+            (harness.effort.as_deref(), harness.thinking),
+            (Some("high"), Some(ThinkingMode::Enabled))
+        );
 
         let long = "e".repeat(EFFORT_MAX_BYTES + 1);
         for (yaml, field) in [
@@ -17946,8 +17953,8 @@ mod inference_settings_tests {
                 http("", "", "    thinking: maybe\n"),
                 "inference.compaction.thinking",
             ),
-            (process("  effort: high\n"), "inference.effort"),
-            (process("  thinking: enabled\n"), "inference.thinking"),
+            (process("  thinking: maybe\n"), "inference.thinking"),
+            (process("  effort: very high\n"), "inference.effort"),
             (
                 process("  compaction:\n    effort: low\n"),
                 "inference.compaction.effort",

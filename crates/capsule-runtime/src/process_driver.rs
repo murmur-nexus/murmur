@@ -37,7 +37,7 @@ impl QuotaState {
 }
 
 /// The instance name every process driver exports.
-pub const PROCESS_DRIVER_IFACE: &str = "murmur:driver/process@0.6.0";
+pub const PROCESS_DRIVER_IFACE: &str = "murmur:driver/process@0.7.0";
 
 /// Every version of the process interface starts with this, so an export built against another
 /// version is still recognised as a process driver.
@@ -306,7 +306,8 @@ enum DriverBody {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum DriverCall {
     Describe,
-    Launch(LaunchRequest),
+    /// Boxed: the request is many times the size of every other call.
+    Launch(Box<LaunchRequest>),
     Parse(Vec<String>),
     ClassifyExit(ExitStatus),
     ReadLogin(LoginOutput),
@@ -397,7 +398,7 @@ impl ProcessDriver {
     pub(crate) async fn call(&mut self, call: DriverCall) -> Result<DriverAnswer, RuntimeError> {
         Ok(match call {
             DriverCall::Describe => DriverAnswer::Description(self.describe().await?),
-            DriverCall::Launch(request) => DriverAnswer::Launch(self.launch(request).await?),
+            DriverCall::Launch(request) => DriverAnswer::Launch(self.launch(*request).await?),
             DriverCall::Parse(lines) => DriverAnswer::Events(self.parse(lines).await?),
             DriverCall::ClassifyExit(exit) => DriverAnswer::Event(self.classify_exit(exit).await?),
             DriverCall::ReadLogin(output) => DriverAnswer::Login(self.read_login(output).await?),
@@ -533,7 +534,7 @@ impl ProcessDriver {
     ) -> Result<Result<LaunchPlan, String>, RuntimeError> {
         if let DriverBody::Remote(remote) = &self.body {
             return match remote
-                .call(DriverCall::Launch(request), &self.call_deadlines)
+                .call(DriverCall::Launch(Box::new(request)), &self.call_deadlines)
                 .await?
             {
                 DriverAnswer::Launch(plan) => Ok(plan),
@@ -1059,7 +1060,7 @@ mod tests {
         assert!(message.contains("'d@1.0.0'"), "{message}");
         assert!(
             message.contains(
-                "it imports murmur:text/chunks@0.1.0, and level 8 has no version of murmur:text"
+                "it imports murmur:text/chunks@0.1.0, and level 9 has no version of murmur:text"
             ),
             "{message}"
         );
@@ -1366,6 +1367,8 @@ mod tests {
         ));
         let request = LaunchRequest {
             model: None,
+            effort: None,
+            thinking: None,
             system_prompt: String::new(),
             config: None,
             bridge: Some(Bridge {

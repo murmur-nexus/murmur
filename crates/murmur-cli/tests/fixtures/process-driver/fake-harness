@@ -32,13 +32,18 @@ if [ "${1:-}" = "--version" ]; then
 fi
 
 # The driver puts the session on the harness's own command line, which is where a profile with a
-# memory of its own reads it: `--session <id> --mode new|resume`, plus `--model <m>` when set.
+# memory of its own reads it: `--session <id> --mode new|resume`, plus `--model <m>`,
+# `--effort <e>` and `--thinking <t>` when set.
 SESSION=""
 MODE=""
+EFFORT=""
+THINKING=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --session) SESSION="${2:-}"; shift 2 ;;
     --mode) MODE="${2:-}"; shift 2 ;;
+    --effort) EFFORT="${2:-}"; shift 2 ;;
+    --thinking) THINKING="${2:-}"; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -223,6 +228,13 @@ case "${FIXTURE_HARNESS_PROFILE:-happy}" in
     echo "started fixture-session-1"
     echo "text HAPPY-RESULT"
     echo "end HAPPY-RESULT"
+    ;;
+  settings)
+    # Answers with the `--effort` and `--thinking` values its command line carried, `none` for
+    # each it did not.
+    echo "started fixture-session-1"
+    echo "text SETTINGS effort=${EFFORT:-none} thinking=${THINKING:-none}"
+    echo "end SETTINGS effort=${EFFORT:-none} thinking=${THINKING:-none}"
     ;;
   held)
     # `happy`, with the turn held open for $FIXTURE_HARNESS_HOLD_SECS seconds (1 by default) before

@@ -1434,14 +1434,14 @@ mod tests {
         assert!(
             err.starts_with(
                 "does-not-fit: [E-WIT-LEVEL-001] artifact 'local/tool-editor@2.0.0' does not fit \
-                 WIT level 8, the level this mur serves: it imports \
-                 murmur:tool-registry/invoke@9.9.9, and level 8 has murmur:tool-registry@"
+                 WIT level 9, the level this mur serves: it imports \
+                 murmur:tool-registry/invoke@9.9.9, and level 9 has murmur:tool-registry@"
             ),
             "{err}"
         );
         assert!(
             err.ends_with(
-                "; local/tool-editor@1.0.0 is the newest version in the store that fits level 8"
+                "; local/tool-editor@1.0.0 is the newest version in the store that fits level 9"
             ),
             "{err}"
         );
@@ -1606,7 +1606,7 @@ mod tests {
             "{err}"
         );
         assert!(
-            err.ends_with("; no version of local/tool-editor in the store fits level 8"),
+            err.ends_with("; no version of local/tool-editor in the store fits level 9"),
             "{err}"
         );
         assert_eq!(snapshot(&project, &state), before);
