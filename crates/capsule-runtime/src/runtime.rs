@@ -10399,7 +10399,8 @@ fn stage_driver_choices(
 /// or `thinking` its driver does not declare, and with [`RuntimeError::ProviderToolNeedsVision`]
 /// when `provider_tools` holds a computer tool and a choice's model is `vision: false`. Also
 /// returns every such choice, which a runtime pull of a computer tool is checked against, and the
-/// settings a hook's `run-inference` sends. Under `transport: process` nothing is resolved.
+/// settings a hook's `run-inference` sends. Under `transport: process` no limit is resolved, and
+/// only `inference.effort` and `inference.thinking` are checked, against the process driver.
 #[allow(clippy::too_many_arguments)]
 fn stage_model_limits(
     inference: &InferenceConfig,

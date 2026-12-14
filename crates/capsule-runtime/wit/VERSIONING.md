@@ -25,7 +25,7 @@ Current versions:
 | `murmur:host`            | `0.1.0`  |
 | `murmur:runtime`         | `0.4.0`  |
 | `murmur:runtime-guest`   | `0.1.0`  |
-| `murmur:driver`          | `0.6.0`  |
+| `murmur:driver`          | `0.7.0`  |
 | `murmur:bus`             | `0.1.0`  |
 
 `SERVED_WIT_PACKAGES` in `capsule-runtime` (`src/wit_versions.rs`) must move with this table:
@@ -526,6 +526,28 @@ changed and no committed component was rebuilt. An artifact therefore fits level
 it fits level 7, unless it imports the new package, which fits level 8 only. The host links the
 interface into the one artifact `code_mode.repl` names and refuses any other artifact importing
 it at launch (`E-CAP-022`).
+
+`murmur:driver` then went to `0.7.0`, WIT level 9, so a process driver can pass
+the manifest's `inference.effort` and `inference.thinking` to its harness.
+`launch-request` gained two fields directly after `model`: `effort:
+option<string>`, the manifest's value unchanged, and `thinking: option<string>`,
+`enabled` or `disabled`; each is `none` when the manifest sets none, so the
+harness's default applies. `thinking` is a string because it carries the
+manifest's word, as the HTTP driver request does, never a translation. A field
+added to a record is breaking under the rule below, so the minor moved. Its
+instance name is now `murmur:driver/process@0.7.0`. `mur run` checks both
+values against what the process driver's `murmur.yaml` declares before the
+harness is spawned (`E-RUN-070`).
+
+The cost was paid knowingly. Every installed `@0.6.0` driver is refused at
+launch with `E-WIT-LEVEL-001` the moment `mur` upgrades: it does not fit WIT
+level 9, it exports `murmur:driver/process@0.6.0`, and level 9 has
+`murmur:driver@0.7.0`. Every published process driver (Claude Code, Codex,
+Grok) must be rebuilt against `0.7.0`. One `@0.6.0` component stays committed
+under `crates/murmur-cli/tests/fixtures/process-driver-v6/`, beside the older
+ones and with its own frozen `.wit`, so that refusal stays testable. No other
+package moved, so an artifact whose interfaces name no `murmur:driver`
+interface fits level 9 exactly when it fits level 8.
 
 **A wholly new interface added to a package that already has published
 consumers goes in a new package at `0.1.0`.** No existing instance name changes,

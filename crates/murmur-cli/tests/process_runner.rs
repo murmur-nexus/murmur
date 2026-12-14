@@ -107,6 +107,11 @@ struct Built {
     /// Names `capabilities.env.allow` declares beyond `HOME`, `PATH` and
     /// `FIXTURE_HARNESS_PROFILE`.
     env_allow: Vec<String>,
+    /// Lines written under `inference:`, such as `  effort: high\n`.
+    inference_lines: String,
+    /// Lines appended to the published driver's own `murmur.yaml`, such as its
+    /// `inference_settings:` declaration.
+    driver_declares: String,
 }
 
 impl Built {
@@ -125,7 +130,21 @@ impl Built {
             home_off_tmp: false,
             session_status: false,
             env_allow: Vec::new(),
+            inference_lines: String::new(),
+            driver_declares: String::new(),
         }
+    }
+
+    /// Also write `lines` under the capsule's `inference:`.
+    fn inference_lines(mut self, lines: &str) -> Self {
+        self.inference_lines = lines.to_string();
+        self
+    }
+
+    /// Append `yaml` to the published driver's `murmur.yaml`.
+    fn driver_declares(mut self, yaml: &str) -> Self {
+        self.driver_declares = yaml.to_string();
+        self
     }
 
     /// Also declare `names` under `capabilities.env.allow`.
@@ -200,7 +219,7 @@ impl Built {
             DRIVER,
             DRIVER_VERSION,
             &self.driver_wasm,
-            "",
+            &self.driver_declares,
         );
         common::publish_local(&home, &driver).success();
 
@@ -286,7 +305,8 @@ impl Built {
                 "name: process-runner\nversion: 0.1.0\nartifacts:\n{entries}\
                  capabilities:\n  env:\n    allow: [{env_allow}]\n{shell}\
                  {session_status}inference:\n  transport: process\n  driver:\n    artifact: {DRIVER}\n{config}\
-                 {command}{model}{max_turns}{lifecycle}"
+                 {command}{model}{max_turns}{inference_lines}{lifecycle}",
+                inference_lines = self.inference_lines
             ),
         )
         .unwrap();
@@ -520,6 +540,42 @@ fn s1_a_process_capsule_runs_its_harness_and_records_one_turn() {
     assert!(run.of_type("harness_warning").is_empty(), "{}", run.text);
     assert!(!run.text.contains("warning[W-RUN-002]"), "{}", run.text);
     assert!(!run.text.contains("warning[W-SEC-031]"), "{}", run.text);
+}
+
+/// `inference.effort` and `inference.thinking` reach the driver in its launch request unchanged,
+/// and `harness_start` records what the request carried; an unset key reaches it as `none` and is
+/// recorded as `null`.
+#[test]
+fn effort_and_thinking_reach_the_driver_and_harness_start() {
+    if common::skip_without_host_support("effort_and_thinking_reach_the_driver_and_harness_start") {
+        return;
+    }
+    for (lines, declares, result, effort, thinking) in [
+        (
+            "  effort: high\n  thinking: enabled\n",
+            "inference_settings:\n  effort: [low, high]\n  thinking: [enabled, disabled]\n",
+            "SETTINGS effort=high thinking=enabled",
+            serde_json::json!("high"),
+            serde_json::json!("enabled"),
+        ),
+        (
+            "",
+            "",
+            "SETTINGS effort=none thinking=none",
+            Value::Null,
+            Value::Null,
+        ),
+    ] {
+        let capsule = Built::new()
+            .inference_lines(lines)
+            .driver_declares(declares)
+            .build();
+        let run = capsule.run("settings", &[]).succeeded();
+        assert_eq!(run.result(), result, "{}", run.text);
+        let start = run.one("harness_start");
+        assert_eq!(start.get("effort"), Some(&effort), "{start}");
+        assert_eq!(start.get("thinking"), Some(&thinking), "{start}");
+    }
 }
 
 // ── S2: the binary the driver names ───────────────────────────────────────────

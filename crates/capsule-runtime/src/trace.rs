@@ -2354,6 +2354,10 @@ pub(crate) struct HarnessStart {
     pub harness_version: Option<String>,
     /// Whether [`Self::harness_version`] matched one of the driver's `tested-versions`.
     pub version_tested: bool,
+    /// The `effort` and `thinking` this launch's request handed the driver: the manifest's
+    /// `inference.effort` and `inference.thinking` wire name, or `null` for a key it does not set.
+    pub effort: Option<String>,
+    pub thinking: Option<String>,
     /// The harness session id the runtime minted for this run, and whether it started or resumed.
     pub harness_session_id: String,
     pub session_mode: String,
@@ -11366,6 +11370,8 @@ mod tests {
             binary_source: "describe".to_string(),
             harness_version: None,
             version_tested: false,
+            effort: None,
+            thinking: None,
             harness_session_id: "h".to_string(),
             session_mode: "new".to_string(),
             args_count: 0,

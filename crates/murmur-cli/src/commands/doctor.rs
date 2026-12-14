@@ -2002,6 +2002,10 @@ const HARNESS_LOGIN_UNCHECKED_FIX: &str =
 /// reads it as logged in, all asked through [`capsule_runtime::check_process_harness`] from the
 /// driver, binary, environment and probes `mur run` uses.
 ///
+/// `inference.effort` and `inference.thinking` are checked first, against the driver's
+/// declaration in `installed`, as staging checks them; a refusal is `E-RUN-070` and the block's
+/// only line.
+///
 /// `driver` is the inference driver when the checklist passed it. When it did not, the checklist
 /// already counted why, so the block is one line and no finding; so is a driver declared with
 /// `source:` (`local_source`), whose bytes doctor does not hold. A refusal staging would make
@@ -2013,6 +2017,7 @@ fn report_process_harness(
     runtime_manifest: &RuntimeManifest,
     driver: Option<&InstalledDriver>,
     local_source: bool,
+    installed: &[(String, String, String)],
     policy: &capsule_runtime::CapabilityPolicy,
     project_root: &Path,
     findings: &mut Findings,
@@ -2041,6 +2046,20 @@ fn report_process_harness(
         return;
     };
     let reference = &driver.reference;
+    if let Err(error) = resolve_installed_inference_settings(inference, installed) {
+        let error = crate::error::inference_settings_error(&error);
+        capsule_runtime::report_println!("Process harness ({reference}):");
+        capsule_runtime::report_println!("  \u{2717}  error[{}]: {}", error.code, error.message);
+        findings.coded(
+            error.code,
+            DoctorBlock::Harness,
+            Some(reference.clone()),
+            &error.message,
+            error.hint.unwrap_or_default(),
+        );
+        capsule_runtime::report_println!();
+        return;
+    }
     let check = match capsule_runtime::check_process_harness(
         &driver.bytes,
         &driver.name,
@@ -3516,6 +3535,7 @@ fn check_project(
         &runtime_manifest,
         process_driver.as_ref(),
         process_driver_local_source,
+        &installed_manifests,
         &capability_policy,
         &project_root,
         &mut findings,

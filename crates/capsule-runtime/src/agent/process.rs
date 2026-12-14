@@ -390,6 +390,10 @@ pub(super) fn build_launch_request(
 ) -> LaunchRequest {
     LaunchRequest {
         model: Some(inference.model.trim().to_string()).filter(|m| !m.is_empty()),
+        effort: inference.effort.clone(),
+        thinking: inference
+            .thinking
+            .map(|thinking| thinking.wire_name().to_string()),
         system_prompt: build_process_system_prompt(system_prompt, facts, manifest_file, omit),
         config: inference
             .driver
@@ -1140,6 +1144,7 @@ async fn run_harness(
         message,
     };
     let launch_system_prompt = request.system_prompt.clone();
+    let (launch_effort, launch_thinking) = (request.effort.clone(), request.thinking.clone());
     let plan: LaunchPlan = driver.launch(request).await?.map_err(launch_error)?;
 
     let files_dir = FilesDir::create(&store_state.runtime_dirs.harness).map_err(launch_error)?;
@@ -1205,6 +1210,8 @@ async fn run_harness(
         binary_source: staged.binary_source.clone(),
         harness_version,
         version_tested,
+        effort: launch_effort,
+        thinking: launch_thinking,
         harness_session_id: session.id().to_string(),
         session_mode: session_mode_name(session.mode()).to_string(),
         args_count: args.len(),
@@ -2769,7 +2776,9 @@ mod tests {
 
     #[test]
     fn launch_request_carries_the_prompt_config_and_a_new_session() {
-        let inference = process_inference("a-model", Some(r#"{"profile":"work"}"#));
+        let mut inference = process_inference("a-model", Some(r#"{"profile":"work"}"#));
+        inference.effort = Some("high".to_string());
+        inference.thinking = Some(murmur_artifact::ThinkingMode::Disabled);
         let request = build_launch_request(
             &inference,
             Some("be brief"),
@@ -2782,6 +2791,8 @@ mod tests {
             &[],
         );
         assert_eq!(request.model.as_deref(), Some("a-model"));
+        assert_eq!(request.effort.as_deref(), Some("high"));
+        assert_eq!(request.thinking.as_deref(), Some("disabled"));
         assert_eq!(
             request.system_prompt,
             build_process_system_prompt(

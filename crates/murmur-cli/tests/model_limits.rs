@@ -167,13 +167,15 @@ impl Run {
     }
 }
 
-/// `mur run --task … --lifecycle-after-task exit` on `project`.
+/// `mur run --task … --lifecycle-after-task exit` on `project`. A process capsule's fake harness
+/// runs its `happy` profile.
 fn run(home: &TempDir, project: &Project) -> Run {
     Run::of(
         Command::cargo_bin("mur")
             .unwrap()
             .env("HOME", home.path())
             .env("MURMUR_A2A_TIMEOUT_SECS", "1")
+            .env("FIXTURE_HARNESS_PROFILE", "happy")
             .current_dir(project.dir.path())
             .args([
                 "run",
@@ -520,7 +522,8 @@ fn unserved_model_is_refused_at_launch() {
 /// An `effort` or `thinking` the driver does not declare for the model is refused, `E-RUN-070`,
 /// at launch and by `mur doctor`, before any request leaves: a value outside the model's list, any
 /// value where the driver declares nothing, an alternate's against `inference_settings`, and a
-/// compaction value on another model. A declared value starts.
+/// compaction value on another model. A declared value starts. A `transport: process` capsule is
+/// checked against its process driver the same way, before the harness is spawned.
 #[test]
 fn undeclared_effort_or_thinking_is_refused_at_launch_and_by_doctor() {
     const DECLARING: &str = "models:\n  test-model:\n    max_output_tokens: 65536\n    \
@@ -582,50 +585,157 @@ fn undeclared_effort_or_thinking_is_refused_at_launch_and_by_doctor() {
         let project = project(&manifest(&server.endpoint, &inference_extra, top_extra));
         let run = run(&home, &project);
         let context = format!("{row}\n{}", run.context());
-        let Some((field, named, declared_text)) = refused else {
+        let Some(refused) = refused else {
             assert_eq!(run.output.status.code(), Some(0), "{context}");
             assert!(run.lines("E-RUN-070").is_empty(), "{context}");
             assert_eq!(server.requests().len(), 1, "{context}");
             continue;
         };
-        assert_ne!(run.output.status.code(), Some(0), "{context}");
-        let refusal = run.lines("error[E-RUN-070]");
-        assert_eq!(refusal.len(), 1, "{context}");
-        for part in [
-            field,
-            named,
-            "local/murmur-driver-anthropic@0.1.0",
-            declared_text,
-        ] {
-            assert!(refusal[0].contains(part), "{part}: {context}");
-        }
-        assert!(
-            run.stderr
-                .lines()
-                .any(|line| line.contains("hint:") && line.contains(&format!("set {field}"))),
-            "{context}"
-        );
+        assert_settings_refused(row, &run, &home, &project, refused, DRIVER);
         assert!(server.requests().is_empty(), "{context}");
-        assert!(!common::records_root(home.path()).exists(), "{context}");
+    }
 
-        let doctor = doctor(&home, &project);
-        let context = format!("{row}\n{}", doctor.context());
-        assert_eq!(doctor.output.status.code(), Some(1), "{context}");
-        let finding: Vec<&str> = doctor
+    // The fixture process driver, declaring with `inference_settings` and `models:` as an http
+    // driver does; the harness is never spawned for a refused launch.
+    const PROCESS_DRIVER: &str = "local/fixture-process-driver";
+    const PROCESS_SETTINGS: &str = "inference_settings:\n  effort: [low, high]\n";
+    const PROCESS_MODEL: &str = "models:\n  m:\n    max_output_tokens: 1000\n    \
+                                 context_window: 2000\n    effort: [low]\n";
+    const PROCESS_HIGH: &str = "inference_settings:\n  effort: [high]\n";
+    for (row, declared, inference_extra, refused) in [
+        (
+            "process: a value inference_settings lacks, for the harness's default model",
+            PROCESS_SETTINGS.to_string(),
+            "  effort: max\n",
+            Some((
+                "inference.effort",
+                "'max'",
+                "the harness's default model; it takes: low, high",
+            )),
+        ),
+        (
+            "process: a driver that declares nothing",
+            String::new(),
+            "  thinking: enabled\n",
+            Some((
+                "inference.thinking",
+                "'enabled'",
+                "declares no thinking values",
+            )),
+        ),
+        (
+            "process: the model's entry wins over inference_settings",
+            format!("{PROCESS_MODEL}{PROCESS_HIGH}"),
+            "  model: m\n  effort: high\n",
+            Some(("inference.effort", "'high'", "it takes: low")),
+        ),
+        (
+            "process: a value only the model's entry holds",
+            format!("{PROCESS_MODEL}{PROCESS_HIGH}"),
+            "  model: m\n  effort: low\n",
+            None,
+        ),
+    ] {
+        if refused.is_none()
+            && common::skip_without_host_support(
+                "undeclared_effort_or_thinking_is_refused_at_launch_and_by_doctor",
+            )
+        {
+            continue;
+        }
+        let home = TempDir::new().unwrap();
+        let artifacts = TempDir::new().unwrap();
+        let driver = common::create_driver_artifact_with_auth(
+            artifacts.path(),
+            PROCESS_DRIVER,
+            DRIVER_VERSION,
+            &common::fixture_path("process-driver/tool/process-driver.wasm"),
+            &declared,
+        );
+        common::publish_local(&home, &driver).success();
+        let dir = TempDir::new().unwrap();
+        let harness = dir.path().join("fake-harness");
+        fs::copy(
+            common::fixture_path("process-driver/fake-harness"),
+            &harness,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&harness).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(&harness, perms).unwrap();
+        let manifest = dir.path().join("murmur.yaml");
+        fs::write(
+            &manifest,
+            format!(
+                "name: limits\nversion: 0.1.0\nartifacts:\n  - name: {PROCESS_DRIVER}\n    \
+                 version: {DRIVER_VERSION}\n    runtime: driver\ncapabilities:\n  env:\n    \
+                 allow: [HOME, PATH, FIXTURE_HARNESS_PROFILE]\ninference:\n  transport: process\n  \
+                 driver:\n    artifact: {PROCESS_DRIVER}\n  command: {}\n{inference_extra}",
+                harness.display()
+            ),
+        )
+        .unwrap();
+        let project = Project { dir, manifest };
+        let run = run(&home, &project);
+        let context = format!("{row}\n{}", run.context());
+        let Some(refused) = refused else {
+            assert_eq!(run.output.status.code(), Some(0), "{context}");
+            assert!(run.lines("E-RUN-070").is_empty(), "{context}");
+            assert_eq!(events(&run.trace(), "harness_start").len(), 1, "{context}");
+            continue;
+        };
+        assert_settings_refused(row, &run, &home, &project, refused, PROCESS_DRIVER);
+    }
+}
+
+/// `run` was refused with one `E-RUN-070` line naming `field`, the value `named`, `driver` at
+/// `DRIVER_VERSION` and `declared_text`, with a hint to set `field`, before any session's records
+/// existed; and `mur doctor` on the same project exits 1 with one such finding.
+fn assert_settings_refused(
+    row: &str,
+    run: &Run,
+    home: &TempDir,
+    project: &Project,
+    (field, named, declared_text): (&str, &str, &str),
+    driver: &str,
+) {
+    let context = format!("{row}\n{}", run.context());
+    assert_ne!(run.output.status.code(), Some(0), "{context}");
+    let refusal = run.lines("error[E-RUN-070]");
+    assert_eq!(refusal.len(), 1, "{context}");
+    for part in [
+        field,
+        named,
+        &format!("{driver}@{DRIVER_VERSION}"),
+        declared_text,
+    ] {
+        assert!(refusal[0].contains(part), "{part}: {context}");
+    }
+    assert!(
+        run.stderr
+            .lines()
+            .any(|line| line.contains("hint:") && line.contains(&format!("set {field}"))),
+        "{context}"
+    );
+    assert!(!common::records_root(home.path()).exists(), "{context}");
+
+    let doctor = doctor(home, project);
+    let context = format!("{row}\n{}", doctor.context());
+    assert_eq!(doctor.output.status.code(), Some(1), "{context}");
+    let finding: Vec<&str> = doctor
+        .stdout
+        .lines()
+        .filter(|line| line.contains("\u{2717}  error[E-RUN-070]"))
+        .collect();
+    assert_eq!(finding.len(), 1, "{context}");
+    assert!(finding[0].contains(field), "{context}");
+    assert!(
+        doctor
             .stdout
             .lines()
-            .filter(|line| line.contains("\u{2717}  error[E-RUN-070]"))
-            .collect();
-        assert_eq!(finding.len(), 1, "{context}");
-        assert!(finding[0].contains(field), "{context}");
-        assert!(
-            doctor
-                .stdout
-                .lines()
-                .any(|line| line.contains("Fix:") && line.contains(&format!("set {field}"))),
-            "{context}"
-        );
-    }
+            .any(|line| line.contains("Fix:") && line.contains(&format!("set {field}"))),
+        "{context}"
+    );
 }
 
 /// A stored driver shipping a malformed table refuses the launch, naming the driver and the

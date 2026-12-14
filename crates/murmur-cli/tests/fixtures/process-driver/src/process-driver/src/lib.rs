@@ -68,6 +68,14 @@ impl Guest for Fixture {
             args.push("--model".to_string());
             args.push(model);
         }
+        if let Some(effort) = request.effort {
+            args.push("--effort".to_string());
+            args.push(effort);
+        }
+        if let Some(thinking) = request.thinking {
+            args.push("--thinking".to_string());
+            args.push(thinking);
+        }
         let mut env_set = vec![("FIXTURE_FILES".to_string(), "{files_dir}".to_string())];
         if let Some(bridge) = request.bridge {
             let prefix = format!("{}__", bridge.server_name);

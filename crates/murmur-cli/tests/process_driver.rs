@@ -54,6 +54,11 @@ fn v5_wasm() -> PathBuf {
     common::fixture_path("process-driver-v5/tool/process-driver-v5.wasm")
 }
 
+/// A driver built against the frozen `@0.6.0` WIT beside it.
+fn v6_wasm() -> PathBuf {
+    common::fixture_path("process-driver-v6/tool/process-driver-v6.wasm")
+}
+
 /// An http driver built against the retired `murmur:text@0.1.0`, frozen beside its README.
 fn text_stream_wasm() -> PathBuf {
     common::fixture_path("streaming-driver-text/tool/streaming-driver.wasm")
@@ -261,7 +266,7 @@ fn http_driver_under_process_is_refused() {
     let text = capsule.run_refused();
     assert!(text.contains("E-RUN-029"), "{text}");
     assert!(text.contains(&format!("'{name}@0.1.0'")), "{text}");
-    assert!(text.contains("murmur:driver/process@0.6.0"), "{text}");
+    assert!(text.contains("murmur:driver/process@0.7.0"), "{text}");
 }
 
 /// The host accepts exactly one version of the interface, so a driver built against the retired
@@ -277,8 +282,8 @@ fn a_driver_built_against_the_retired_version_is_refused() {
     let text = capsule.run_refused();
     assert!(text.contains("error[E-WIT-LEVEL-001]"), "{text}");
     assert!(!text.contains("E-RUN-029"), "{text}");
-    assert!(text.contains("does not fit WIT level 8"), "{text}");
-    assert!(text.contains("level 8 has murmur:driver@0.6.0"), "{text}");
+    assert!(text.contains("does not fit WIT level 9"), "{text}");
+    assert!(text.contains("level 9 has murmur:driver@0.7.0"), "{text}");
     assert!(text.contains("murmur:driver/process@0.1.0"), "{text}");
     assert!(text.contains("rebuild"), "{text}");
 }
@@ -298,16 +303,16 @@ fn a_driver_built_against_0_2_0_is_refused_with_the_install_that_fixes_it() {
     println!("{text}");
     assert!(text.contains("error[E-WIT-LEVEL-001]"), "{text}");
     assert!(!text.contains("E-RUN-029"), "{text}");
-    assert!(text.contains("does not fit WIT level 8"), "{text}");
+    assert!(text.contains("does not fit WIT level 9"), "{text}");
     assert!(text.contains(&format!("'{name}@{VERSION}'")), "{text}");
     assert!(text.contains("murmur:driver/process@0.2.0"), "{text}");
-    assert!(text.contains("level 8 has murmur:driver@0.6.0"), "{text}");
+    assert!(text.contains("level 9 has murmur:driver@0.7.0"), "{text}");
     assert!(text.contains("mur install"), "{text}");
 }
 
-/// An installed driver built against `@0.3.0`, the version every process driver was built
-/// against before `@0.4.0`, is refused at launch naming WIT level 8 and `murmur:driver@0.5.0`,
-/// with the install that fixes it. Its component is the frozen copy under `process-driver-v3/`.
+/// An installed driver built against the retired `@0.3.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
+/// `process-driver-v3/`.
 #[test]
 fn a_driver_built_against_0_3_0_is_refused_with_the_install_that_fixes_it() {
     if common::skip_without_host_support(
@@ -323,17 +328,16 @@ fn a_driver_built_against_0_3_0_is_refused_with_the_install_that_fixes_it() {
     assert!(!text.contains("E-RUN-029"), "{text}");
     assert!(
         text.contains(&format!(
-            "artifact '{name}@{VERSION}' does not fit WIT level 8, the level this mur serves: it \
-             exports murmur:driver/process@0.3.0, and level 8 has murmur:driver@0.6.0"
+            "artifact '{name}@{VERSION}' does not fit WIT level 9, the level this mur serves: it \
+             exports murmur:driver/process@0.3.0, and level 9 has murmur:driver@0.7.0"
         )),
         "{text}"
     );
     assert!(text.contains("mur install"), "{text}");
 }
 
-/// An installed driver built against `@0.4.0`, the version every process driver was built
-/// against before `@0.5.0` added the login check, is refused at launch naming WIT level 8 and
-/// `murmur:driver@0.6.0`, with the install that fixes it. Its component is the frozen copy under
+/// An installed driver built against the retired `@0.4.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
 /// `process-driver-v4/`.
 #[test]
 fn a_driver_built_against_0_4_0_is_refused_with_the_install_that_fixes_it() {
@@ -350,17 +354,16 @@ fn a_driver_built_against_0_4_0_is_refused_with_the_install_that_fixes_it() {
     assert!(!text.contains("E-RUN-029"), "{text}");
     assert!(
         text.contains(&format!(
-            "artifact '{name}@{VERSION}' does not fit WIT level 8, the level this mur serves: it \
-             exports murmur:driver/process@0.4.0, and level 8 has murmur:driver@0.6.0"
+            "artifact '{name}@{VERSION}' does not fit WIT level 9, the level this mur serves: it \
+             exports murmur:driver/process@0.4.0, and level 9 has murmur:driver@0.7.0"
         )),
         "{text}"
     );
     assert!(text.contains("mur install"), "{text}");
 }
 
-/// An installed driver built against `@0.5.0`, the version every process driver was built against
-/// before `@0.6.0` added the harness's declared needs, is refused at launch naming WIT level 8 and
-/// `murmur:driver@0.6.0`, with the install that fixes it. Its component is the frozen copy under
+/// An installed driver built against the retired `@0.5.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
 /// `process-driver-v5/`.
 #[test]
 fn a_driver_built_against_0_5_0_is_refused_with_the_install_that_fixes_it() {
@@ -377,12 +380,39 @@ fn a_driver_built_against_0_5_0_is_refused_with_the_install_that_fixes_it() {
     assert!(!text.contains("E-RUN-029"), "{text}");
     assert!(
         text.contains(&format!(
-            "artifact '{name}@{VERSION}' does not fit WIT level 8, the level this mur serves: it \
-             exports murmur:driver/process@0.5.0, and level 8 has murmur:driver@0.6.0"
+            "artifact '{name}@{VERSION}' does not fit WIT level 9, the level this mur serves: it \
+             exports murmur:driver/process@0.5.0, and level 9 has murmur:driver@0.7.0"
         )),
         "{text}"
     );
     assert!(text.contains("mur install"), "{text}");
+}
+
+/// An installed driver built against the retired `@0.6.0` is refused at launch naming WIT level 9
+/// and `murmur:driver@0.7.0`, with the install that fixes it. Its component is the frozen copy under
+/// `process-driver-v6/`.
+#[test]
+fn a_driver_built_against_0_6_0_is_refused_with_the_install_that_fixes_it() {
+    if common::skip_without_host_support(
+        "a_driver_built_against_0_6_0_is_refused_with_the_install_that_fixes_it",
+    ) {
+        return;
+    }
+    let name = "local/v6-process-driver";
+    let capsule = Capsule::process(name, &v6_wasm(), &["HOME"]);
+    let text = capsule.run_refused();
+    println!("{text}");
+    assert!(text.contains("error[E-WIT-LEVEL-001]"), "{text}");
+    assert!(!text.contains("E-RUN-029"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "artifact '{name}@{VERSION}' does not fit WIT level 9, the level this mur serves: it \
+             exports murmur:driver/process@0.6.0, and level 9 has murmur:driver@0.7.0"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("mur install"), "{text}");
+    assert!(text.contains("rebuild"), "{text}");
 }
 
 #[test]
@@ -423,12 +453,12 @@ fn a_driver_built_against_murmur_text_is_refused_with_the_install_that_fixes_it(
     println!("{text}");
     assert!(text.contains("error[E-WIT-LEVEL-001]"), "{text}");
     assert!(!text.contains("E-RUN-029"), "{text}");
-    assert!(text.contains("does not fit WIT level 8"), "{text}");
+    assert!(text.contains("does not fit WIT level 9"), "{text}");
     assert!(text.contains(&format!("'{name}@{VERSION}'")), "{text}");
     assert!(text.contains("murmur:text/chunks@0.1.0"), "{text}");
     assert!(
         text.contains(
-            "imports murmur:text/chunks@0.1.0, and level 8 has no version of murmur:text"
+            "imports murmur:text/chunks@0.1.0, and level 9 has no version of murmur:text"
         ),
         "{text}"
     );
@@ -463,13 +493,13 @@ fn a_declared_driver_that_is_not_the_inference_driver_is_refused_too() {
     println!("{text}");
     assert!(text.contains("error[E-WIT-LEVEL-001]"), "{text}");
     assert!(!text.contains("E-RUN-029"), "{text}");
-    assert!(text.contains("does not fit WIT level 8"), "{text}");
+    assert!(text.contains("does not fit WIT level 9"), "{text}");
     assert!(text.contains(&format!("'{second}@{VERSION}'")), "{text}");
     assert!(!text.contains(&format!("'{inference_driver}@")), "{text}");
     assert!(text.contains("murmur:text/chunks@0.1.0"), "{text}");
     assert!(
         text.contains(
-            "imports murmur:text/chunks@0.1.0, and level 8 has no version of murmur:text"
+            "imports murmur:text/chunks@0.1.0, and level 9 has no version of murmur:text"
         ),
         "{text}"
     );

@@ -777,10 +777,10 @@ The trace records the refusal as a `needs_sign_in` or `refresh_failed`
 
 A driver declares the [`effort` and `thinking`](manifest.md#inference-effort-thinking) values it
 takes for each model in its own `murmur.yaml` — see
-[Declaring effort and thinking](manifest.md#driver-inference-settings). A `transport: http` capsule
-that sets a value its serving driver does not declare for the model, or any value where the driver
-declares none, is refused at launch, after the model limits resolve, before the session directory
-exists and before any request leaves:
+[Declaring effort and thinking](manifest.md#driver-inference-settings). A capsule that sets a value
+its serving driver does not declare for the model, or any value where the driver declares none, is
+refused at launch, before the session directory exists and before any request leaves or any harness
+is spawned. Under `transport: process` the serving driver is the process driver.
 
 ```text
 error[E-RUN-070]: inference.effort is 'max', which driver murmur/driver-openai@1.0.0 does not take for model 'gpt-5.6'; it takes: low, high
@@ -797,8 +797,13 @@ is checked against its own driver:
 | `inference.alternates[<index>].effort`, `.thinking` | That alternate's `driver.artifact`, for its `model` |
 | `inference.compaction.effort`, `.thinking`, when written | `inference.driver.artifact`, for `inference.compaction.model`, else `inference.model` |
 
+A `transport: process` capsule with no `inference.model` leaves the model to its harness: only the
+process driver's `inference_settings` applies, and the message names `the harness's default model`
+in place of `model '<id>'`.
+
 The first failure is reported, in the order of the table. [`mur doctor`](cli.md#mur-doctor) reports
-the same refusal under `Model limits:` with a `Fix:` line.
+the same refusal with a `Fix:` line, under `Model limits:` for `transport: http` and under
+`Process harness` for `transport: process`.
 
 **What to do:** set the field to one of the values listed, or remove it to use the provider's
 default. A driver author declares the values the driver takes under `models.<id>.effort`,

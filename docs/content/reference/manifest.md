@@ -237,7 +237,9 @@ models:
 
 The [`effort` and `thinking`](#inference-effort-thinking) values a driver takes, declared in the
 driver's own `murmur.yaml`: per model under its `models:` entry, and for every other model under
-the top-level `inference_settings:`. `runtime: driver` only.
+the top-level `inference_settings:`. `runtime: driver` only, which covers a
+[process driver](#process-driver): a process capsule with no `inference.model` matches no `models:`
+entry, so only `inference_settings` applies to it.
 
 ```yaml
 models:
@@ -1562,8 +1564,8 @@ model. These fields are read under both transports:
 | `inference.system_prompt_artifact` | string | no | The `name`, as written, of an artifact declared in `artifacts:` whose payload is bound as the system prompt — see [`inference.system_prompt_artifact`](#inference-system-prompt-artifact). |
 | `inference.instruction_files` | list of strings | no | Default: none. Files in the work folder appended to the system prompt at launch, each as one labelled block after the manifest's own prompt. Each entry must be a relative path with no `..` component; an empty, absolute or escaping entry fails with `E-MAN-003`. See [`inference.instruction_files`](#inference-instruction-files). |
 
-These fields are read under `transport: http`. Setting any of them except `inference.model` under
-`transport: process` is a manifest error:
+These fields are read under `transport: http`. Setting any of them except `inference.model`,
+`inference.effort` and `inference.thinking` under `transport: process` is a manifest error:
 
 | Field | Type | Required | Notes |
 |---|---|---:|---|
@@ -1689,11 +1691,13 @@ These fields are read under `transport: process`:
 |---|---|---:|---|
 | `inference.command` | string | no | The executable to run instead of the one the [process driver](#process-driver)'s `describe()` names. A value containing `/` is used as a path; a bare name is looked up on `PATH`. Invalid for `transport: http`. |
 | `inference.model` | string | no | Model identifier handed to the driver. Omitted, the harness uses its own configured default. |
+| `inference.effort` | string | no | The provider's own effort word, handed to the process driver unchanged in every launch request. Default: none, so the harness's default applies. A value the process driver does not declare for `inference.model` refuses the launch with [`E-RUN-070`](diagnostics.md#e-run-070). See [Effort and thinking](#inference-effort-thinking). |
+| `inference.thinking` | `enabled \| disabled` | no | Handed to the process driver in every launch request. Default: none. A value the process driver does not declare refuses the launch with [`E-RUN-070`](diagnostics.md#e-run-070). |
 
 The `inference.compaction` block takes effect only under `transport: http`; the process transport
 has no compaction step. Under `transport: process`, `threshold`, `model`, `system_prompt`,
-`system_prompt_file` and `dump_summaries` are accepted and inert, and `max_tokens` and
-`driver_config` are refused with "is not valid with transport: process".
+`system_prompt_file` and `dump_summaries` are accepted and inert, and `max_tokens`,
+`driver_config`, `effort` and `thinking` are refused with "is not valid with transport: process".
 
 | Field | Type | Required | Notes |
 |---|---|---:|---|
@@ -2385,11 +2389,17 @@ model. The first failure is reported, in this order: `inference.effort`, `infere
 alternate's `effort` then `thinking`, `inference.compaction.effort`,
 `inference.compaction.thinking`.
 
+Under `transport: process` only `inference.effort` and `inference.thinking` are valid. They reach
+the process driver in [`launch-request`](wit-interfaces.md#process-effort-thinking) on every
+harness launch, and are checked against the process driver's declaration for `inference.model`;
+with no `inference.model` the harness picks its model, and only the driver's `inference_settings`
+applies.
+
 | Manifest | Refused with `E-MAN-003`, naming |
 |---|---|
 | `thinking` other than `enabled` or `disabled` | the field |
 | `effort` that is not a string, is empty, is over 64 bytes or holds whitespace or a control character | the field |
-| `inference.effort`, `inference.thinking`, `inference.compaction.effort` or `inference.compaction.thinking` under `transport: process` | the field: `is not valid with transport: process` |
+| `inference.compaction.effort` or `inference.compaction.thinking` under `transport: process` | the field: `is not valid with transport: process` |
 
 `reasoning_effort` and `thinking` inside [`inference.driver.config`](#field-inference) are each
 driver's own keys; `mur` passes `driver.config` through unchanged.

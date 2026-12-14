@@ -188,6 +188,8 @@ mod tests {
     fn request(bridge: bool, config: Option<String>) -> LaunchRequest {
         LaunchRequest {
             model: None,
+            effort: None,
+            thinking: None,
             system_prompt: "system".to_string(),
             config,
             bridge: bridge.then(|| Bridge {
