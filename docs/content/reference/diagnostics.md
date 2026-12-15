@@ -2204,7 +2204,7 @@ With the profile `unconfined`, the refusal reads the profiles the kernel has loa
 | Loaded and not attached | The profile named for this path is loaded and `mur` still runs unconfined, so the loaded profile may be out of date | `sudo apparmor_parser -r /etc/apparmor.d/mur-sealed`; for a checkout build, `sudo scripts/install-dev-apparmor.sh` from that checkout |
 
 Where the loaded profiles or the binary's path cannot be read, the refusal gives the install
-command and the checkout script together. [Install mur](../getting-started/install.md) lists the
+command and the checkout script together. [Install mur by hand](../how-to/install-mur-by-hand.md) lists the
 paths the shipped profiles name.
 
 This applies to **every** Linux capsule that can spawn a subprocess, including one whose

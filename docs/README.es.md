@@ -27,7 +27,7 @@ macOS (Apple Silicon / Intel) y Linux x86_64
 curl -fsSL https://install.murmur.rs | sh
 ```
 
-Los binarios de Linux requieren glibc 2.34 o superior (Debian 12+, Ubuntu 22.04+, RHEL 9+). En sistemas más antiguos, otras plataformas o hosts con AppArmor (Ubuntu 23.10+), consulta [Instalar mur](https://docs.murmur.nexus/getting-started/install/), o compila desde el código fuente con `cargo install murmur-cli` tras los requisitos de [BUILD.md](../BUILD.md).
+Los binarios de Linux requieren glibc 2.34 o superior (Debian 12+, Ubuntu 22.04+, RHEL 9+). En sistemas más antiguos u otras plataformas, compila desde el código fuente con `cargo install murmur-cli` tras los requisitos de [BUILD.md](../BUILD.md).
 
 ## Cómo funciona
 
@@ -86,7 +86,7 @@ Los harnesses de agentes cambian sin previo aviso y cada proveedor impone opinio
 - Agnóstico de modelo y de lenguaje (cualquier cosa que compile a un componente WASM)
 - Nativo de OCI (despliega en una VM o en Kubernetes)
 
-[Leer más >](https://murmur.nexus/blog/the-pharmakon-of-a-billion-capsules)
+[Leer más >](https://murmur.nexus/blog/your-agent-is-a-file/)
 
 ## Contribuir
 

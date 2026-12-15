@@ -305,7 +305,7 @@ whose unprivileged-userns hardening was switched off.
 Under `withheld` with `mur` unconfined, `mur doctor`, `E-CAP-005` and `E-CAP-003` read the
 profiles the kernel has loaded and the path `mur` runs from, and name one case: no profile loaded,
 binary path not profiled (including a symlink that resolves to an unprofiled file), or a loaded
-profile that does not attach. Each case names its own command; [Install mur](../getting-started/install.md)
+profile that does not attach. Each case names its own command; [Install mur by hand](../how-to/install-mur-by-hand.md)
 lists the paths the shipped profiles name.
 
 A checkout build runs as `./target/debug/mur` or `./target/release/mur`, which no shipped profile

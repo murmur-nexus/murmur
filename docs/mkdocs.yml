@@ -112,7 +112,7 @@ hooks:
 
 extra:
   v:
-    model_anthropic: "claude-sonnet-5"
+    model_anthropic: "claude-sonnet-5-5"
     model_openai: "o3-mini-high"
     model_deepseek: "deepseek-r1"
     model_anthropic_small: "claude-haiku-4-5"
@@ -157,6 +157,7 @@ nav:
       - Observability: concepts/observability.md
       - Sources and stores: concepts/registry.md
   - How-to Guides:
+      - Install mur by hand: how-to/install-mur-by-hand.md
       - Configure a long-running capsule: how-to/long-running-capsule.md
       - Lock down a capsule's capabilities: how-to/lock-down-capsule.md
       - Connect two capsules with A2A messaging: how-to/capsules-a2a-messaging.md

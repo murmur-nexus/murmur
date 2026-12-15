@@ -27,7 +27,7 @@ macOS(Apple Silicon / Intel)和 Linux x86_64
 curl -fsSL https://install.murmur.rs | sh
 ```
 
-Linux 二进制文件需要 glibc 2.34 或更高版本(Debian 12+、Ubuntu 22.04+、RHEL 9+)。较旧的系统、其他平台或启用 AppArmor 的主机(Ubuntu 23.10+),请参阅[安装 mur](https://docs.murmur.nexus/getting-started/install/),或在满足 [BUILD.md](../BUILD.md) 所列前置条件后通过 `cargo install murmur-cli` 从源码构建。
+Linux 二进制文件需要 glibc 2.34 或更高版本(Debian 12+、Ubuntu 22.04+、RHEL 9+)。较旧的系统或其他平台,请在满足 [BUILD.md](../BUILD.md) 所列前置条件后通过 `cargo install murmur-cli` 从源码构建。
 
 ## 工作原理
 
@@ -86,7 +86,7 @@ Pong!
 - 与模型无关、与语言无关(任何能编译为 WASM 组件的语言)
 - 原生支持 OCI(可部署到虚拟机或 Kubernetes)
 
-[了解更多 >](https://murmur.nexus/blog/the-pharmakon-of-a-billion-capsules)
+[了解更多 >](https://murmur.nexus/blog/your-agent-is-a-file/)
 
 ## 参与贡献
 

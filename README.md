@@ -27,7 +27,7 @@ MacOS (Apple Silicon / Intel) and Linux x86_64
 curl -fsSL https://install.murmur.rs | sh
 ```
 
-Linux binaries need glibc 2.34 or newer (Debian 12+, Ubuntu 22.04+, RHEL 9+). On older systems, other platforms, or hosts with AppArmor (Ubuntu 23.10+), see [Install mur](https://docs.murmur.nexus/getting-started/install/), or build from source with `cargo install murmur-cli` after the prerequisites in [BUILD.md](BUILD.md).
+Linux binaries need glibc 2.34 or newer (Debian 12+, Ubuntu 22.04+, RHEL 9+). On older systems or other platforms, build from source with `cargo install murmur-cli` after the prerequisites in [BUILD.md](BUILD.md).
 
 ## How it works
 
@@ -87,7 +87,7 @@ Agent harnesses shift under you without warning, and every vendor ships opinions
 - Model-agnostic and language-agnostic (anything that compiles to a WASM component)
 - OCI-native (deploy to a VM or Kubernetes)
 
-[Read more >](https://murmur.nexus/blog/the-pharmakon-of-a-billion-capsules)
+[Read more >](https://murmur.nexus/blog/your-agent-is-a-file/)
 
 ## Contributing
 
