@@ -487,6 +487,18 @@ fn text_tally(text: &str) -> (Vec<u64>, Vec<String>) {
     (numbers, fixes)
 }
 
+/// `line` without the reason a `delegated parent:` or `delegated scope:` line ends with. It can
+/// quote the systemd user manager, which may answer one run and time out on the next.
+fn without_cgroup_reason(line: &str) -> &str {
+    let label = line.trim_start();
+    if label.starts_with("delegated parent: ") || label.starts_with("delegated scope: ") {
+        line.split_once(" \u{2014} ")
+            .map_or(line, |(verdict, _)| verdict)
+    } else {
+        line
+    }
+}
+
 /// S3: the document's findings are the text run's `Fix:` lines, in order, and its counts are the
 /// tally's; a warning alone leaves the verdict `ready`.
 #[test]
@@ -530,8 +542,8 @@ fn the_json_findings_are_the_fix_lines_in_order() {
         // Every line the text form prints on stdout is on stderr under `--json`, in order, among
         // the lines both forms print on stderr.
         let json_stderr = stderr(&json_run);
-        let mut remaining = json_stderr.lines();
-        for line in stdout(&text_run).lines() {
+        let mut remaining = json_stderr.lines().map(without_cgroup_reason);
+        for line in stdout(&text_run).lines().map(without_cgroup_reason) {
             assert!(
                 remaining.any(|candidate| candidate == line),
                 "{line:?} is missing from, or out of order in, the --json stderr:\n{json_stderr}"

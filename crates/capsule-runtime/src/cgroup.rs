@@ -4482,13 +4482,18 @@ mod tests {
             "the watcher left {:?} of {members:?} in the scope",
             scope.member_pids()
         );
+        // `cgroup.procs` can drop an exiting process before its state turns to zombie.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for pid in members {
-            assert!(
-                !Path::new(&format!("/proc/{pid}")).exists()
-                    || std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                        .is_ok_and(|stat| stat.contains(") Z ")),
-                "{pid} is still running"
-            );
+            while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{pid} is still running"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         let status = child.wait().expect("bash is reaped");
         assert_eq!(
