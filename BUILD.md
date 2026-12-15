@@ -34,7 +34,7 @@ Both include every beta feature, each refused until `mur beta enable <name>`; bu
 `--no-default-features` leaves them out.
 
 On Ubuntu 23.10 and later, each of these install paths needs an AppArmor profile:
-[Other install locations](https://docs.murmur.nexus/getting-started/install/#other-install-locations)
+[Other install locations](https://docs.murmur.nexus/how-to/install-mur-by-hand/#other-install-locations)
 names it and gives the steps.
 
 ## When a Linux build stops with a libseccomp message

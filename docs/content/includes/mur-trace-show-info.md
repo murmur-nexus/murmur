@@ -16,5 +16,5 @@
     ```
 
     Use `--workdir <path>` if your session directories are not under `./workdir`. Every command
-    that names a session takes the same addresses — see
+    that names a session takes the same addresses; see
     [Session addresses](../reference/cli.md#session-addresses).

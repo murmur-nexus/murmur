@@ -8,7 +8,7 @@
     mur config set -g registry.scopes.allow murmur,<owner>
     ```
 
-    **Option A — install by full name**, with or without a version. The scope's source is its
+    **Option A: install by full name**, with or without a version. The scope's source is its
     owner's `murmur-artifacts` repository:
 
     ```bash
@@ -24,7 +24,7 @@
           token: "${GITHUB_TOKEN}"
     ```
 
-    **Option B — pass a full GitHub reference**, which names the repository and release itself:
+    **Option B: pass a full GitHub reference**, which names the repository and release itself:
 
     ```bash
     mur install github:<owner>/<repo>@<tag>
