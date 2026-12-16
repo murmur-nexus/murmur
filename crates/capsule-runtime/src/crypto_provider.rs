@@ -9,6 +9,6 @@
 /// on the first TLS connection when those features name more than one provider, which any
 /// dependency in the build can cause. A second call does nothing.
 pub fn install_process_default() {
-    // An `Err` means a default is already installed; only this function installs one.
+    // `Err` means a default is already in place, and it stays.
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
