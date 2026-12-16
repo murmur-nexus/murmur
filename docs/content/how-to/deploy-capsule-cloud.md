@@ -33,7 +33,7 @@ The relevant manifest options are:
 ## Step 1 — get `mur deploy`
 
 Install `mur` from the [install script](../getting-started/install.md) or with
-`cargo install murmur-cli`. Check that yours includes `mur deploy`:
+`cargo install --locked murmur-cli`. Check that yours includes `mur deploy`:
 
 ```bash
 mur deploy --help

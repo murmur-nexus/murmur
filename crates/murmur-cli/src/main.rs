@@ -794,6 +794,7 @@ fn main() {
             "mur: warning: failed to harden process against /proc environ reads: {e}"
         );
     }
+    capsule_runtime::crypto_provider::install_process_default();
 
     // A guest worker is this binary re-executed by `mur run`: intercepted before any
     // configuration is read, so the worker reads nothing of its own.

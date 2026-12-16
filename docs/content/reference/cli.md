@@ -6402,7 +6402,7 @@ includes it:
 
 | Your `mur` | Beta features it includes |
 |---|---|
-| A release after 0.14.0, from the [install script](../getting-started/install.md) or `cargo install murmur-cli`; or a `cargo build` in a checkout | Every one; `mur beta enable <feature>` is all it takes |
+| A release after 0.14.0, from the [install script](../getting-started/install.md) or `cargo install --locked murmur-cli`; or a `cargo build` in a checkout | Every one; `mur beta enable <feature>` is all it takes |
 | Built with `--no-default-features`, or a release up to 0.14.0 | None |
 
 [`mur beta list`](#mur-beta-list) shows which yours includes.
@@ -6431,7 +6431,7 @@ same answer as the command itself. `mur --help` lists a beta command only once i
 | Your `mur` | The message says | What to do |
 |---|---|---|
 | Includes the feature, which is not enabled | `which is not enabled` | `mur beta enable <feature>` |
-| Was built without the feature | `which this build of mur does not include` | Install a release after 0.14.0 with the [install script](../getting-started/install.md) or `cargo install murmur-cli`, or rebuild without `--no-default-features`; then enable it |
+| Was built without the feature | `which this build of mur does not include` | Install a release after 0.14.0 with the [install script](../getting-started/install.md) or `cargo install --locked murmur-cli`, or rebuild without `--no-default-features`; then enable it |
 
 ```bash
 mur topology

@@ -135,6 +135,7 @@ fn main() {
             "mur-roost: warning: failed to harden process against /proc environ reads: {e}"
         );
     }
+    capsule_runtime::crypto_provider::install_process_default();
 
     let args = match parse_args() {
         Ok(a) => a,

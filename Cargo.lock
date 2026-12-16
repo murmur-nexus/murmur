@@ -258,6 +258,7 @@ dependencies = [
  "postcard",
  "ring",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "serde_norway",
