@@ -27,7 +27,7 @@ macOS(Apple Silicon / Intel)和 Linux x86_64
 curl -fsSL https://install.murmur.rs | sh
 ```
 
-Linux 二进制文件需要 glibc 2.34 或更高版本(Debian 12+、Ubuntu 22.04+、RHEL 9+)。较旧的系统或其他平台,请在满足 [BUILD.md](../BUILD.md) 所列前置条件后通过 `cargo install murmur-cli` 从源码构建。
+Linux 二进制文件需要 glibc 2.34 或更高版本(Debian 12+、Ubuntu 22.04+、RHEL 9+)。较旧的系统或其他平台,请在满足 [BUILD.md](../BUILD.md) 所列前置条件后通过 `cargo install --locked murmur-cli` 从源码构建。
 
 ## 工作原理
 

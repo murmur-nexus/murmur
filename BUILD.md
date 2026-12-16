@@ -27,8 +27,10 @@ package provides `libseccomp.so`, which `mur` and `mur-roost` link against.
 
 | Source | Command | Binaries land in |
 |---|---|---|
-| crates.io | `cargo install murmur-cli` and `cargo install mur-roost` | `~/.cargo/bin` |
+| crates.io | `cargo install --locked murmur-cli` and `cargo install --locked mur-roost` | `~/.cargo/bin` |
 | A checkout of this repository | `cargo build --release -p murmur-cli -p mur-roost` | `target/release/` |
+
+`--locked` builds with the versions `Cargo.lock` pins, the ones CI tests.
 
 Both include every beta feature, each refused until `mur beta enable <name>`; building with
 `--no-default-features` leaves them out.

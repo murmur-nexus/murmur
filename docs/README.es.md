@@ -27,7 +27,7 @@ macOS (Apple Silicon / Intel) y Linux x86_64
 curl -fsSL https://install.murmur.rs | sh
 ```
 
-Los binarios de Linux requieren glibc 2.34 o superior (Debian 12+, Ubuntu 22.04+, RHEL 9+). En sistemas más antiguos u otras plataformas, compila desde el código fuente con `cargo install murmur-cli` tras los requisitos de [BUILD.md](../BUILD.md).
+Los binarios de Linux requieren glibc 2.34 o superior (Debian 12+, Ubuntu 22.04+, RHEL 9+). En sistemas más antiguos u otras plataformas, compila desde el código fuente con `cargo install --locked murmur-cli` tras los requisitos de [BUILD.md](../BUILD.md).
 
 ## Cómo funciona
 

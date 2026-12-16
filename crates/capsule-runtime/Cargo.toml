@@ -50,6 +50,9 @@ ring = { version = "0.17", default-features = false }
 # Safe `openat`/`mkdirat`/`renameat`/`unlinkat`/`fstatat` for `workdir_fs`'s no-follow walk, and
 # `mmap` for the shared token table (`token_table`).
 rustix = { version = "1", features = ["fs", "mm", "param", "process"] }
+# The process-wide TLS provider is installed by `crypto_provider`, not picked from whichever
+# providers the build's dependencies compile into rustls.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_norway = "0.9.42"

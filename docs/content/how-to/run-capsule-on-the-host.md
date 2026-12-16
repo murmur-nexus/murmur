@@ -138,7 +138,7 @@ session: ses_019ed2af53da75c2aefee84ee10c34af
 status:  ok
 ```
 
-A command such as `cargo install --path . && sudo -n systemctl restart my-svc` now runs as you.
+A command such as `cargo install --locked --path . && sudo -n systemctl restart my-svc` now runs as you.
 murmur does not manage `sudo`: `sudo -n` succeeds only where your sudoers lets you run that command
 without a password.
 

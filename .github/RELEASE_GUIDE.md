@@ -110,7 +110,7 @@ CI generates it as a build artifact; committing it is manual.
 
 Both published install paths, on a machine that is not the build host:
 
-- **crates.io** — `cargo install murmur-cli --version X.Y.Z`
+- **crates.io** — `cargo install --locked murmur-cli --version X.Y.Z`
 - **curl** — the published `install.murmur.rs` one-liner, which exercises tag
   resolution, platform detection, asset download and checksum verification
 

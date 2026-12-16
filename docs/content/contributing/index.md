@@ -12,7 +12,7 @@ the PR if the block is missing or malformed.
 
 When a new capability is not ready for all users, gate it behind a Cargo feature and a runtime
 flag. The Cargo feature joins `beta-all`, which `murmur-cli`'s `default` enables, so the feature
-ships in every release build, `cargo install murmur-cli` and `cargo build`, refused until the user
+ships in every release build, `cargo install --locked murmur-cli` and `cargo build`, refused until the user
 enables its flag. Only a `--no-default-features` build leaves it out. The full lifecycle:
 
 ```
