@@ -129,7 +129,8 @@ GOOGLE_CALENDAR_TOKEN  signed in
   refreshed     2026-12-12 09:04 UTC
 ```
 
-`mur auth status` with no name lists every `oauth:` entry. No token is ever printed.
+`mur auth status` with no name lists every `oauth:` entry. No token is ever printed. A program
+reads the same state with [`mur auth status --json`](../reference/cli.md#mur-auth-status-json).
 
 ## Step 5 — key a capsule with the credential
 

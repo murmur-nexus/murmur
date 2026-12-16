@@ -96,6 +96,7 @@ loses its key.
 | Key | Number | Output |
 |---|---:|---|
 | `auth import` | 1 | [`mur auth import`](#mur-auth-import): reads one refresh token on standard input; exit 0 when it is stored, 1 with `E-AUTH-001` or `E-AUTH-005` when it is refused |
+| `auth status --json` | 1 | [`mur auth status --json`](#mur-auth-status-json) |
 | `control show --json` | 1 | [`mur control`](#mur-control) |
 | `conversation ls --json` | 1 | [`mur conversation ls`](#mur-conversation-ls) |
 | `conversation show --json` | 1 | [`mur conversation show`](#mur-conversation-show) |
@@ -3250,7 +3251,7 @@ Sign in to an OAuth credential declared under [`oauth.NAME`](config.md#oauth) in
 ```bash
 mur auth import <NAME>
 mur auth login <NAME> [--no-browser] [--port <n>] [--timeout <seconds>]
-mur auth status [<NAME>]
+mur auth status [<NAME>] [--json]
 mur auth logout <NAME>
 ```
 
@@ -3403,6 +3404,47 @@ GOOGLE_CALENDAR_TOKEN  signed in
 
 `scopes` shows the state file's `scopes`, else the configured scopes followed by `(configured)`.
 `refreshed` is shown when the file holds `refreshed_at`. With no `oauth:` entry, one line says so.
+
+#### `--json` { #mur-auth-status-json }
+
+`mur auth status [<NAME>] --json` prints one JSON object on standard output, with one object under
+`credentials` per credential, in the same order as the text form. With no `oauth:` entry it is
+`{"credentials": []}`. A refusal prints nothing on standard output, with the error code on standard
+error and exit status `1`, as the text form does.
+
+```json
+{
+  "credentials": [
+    {
+      "name": "GOOGLE_CALENDAR_TOKEN",
+      "state": "signed_in",
+      "reason": null,
+      "access": "fresh",
+      "fresh": true,
+      "expires_at": 1797069840,
+      "refreshed_at": 1797066240,
+      "scopes": [
+        "https://www.googleapis.com/auth/calendar.readonly"
+      ]
+    }
+  ]
+}
+```
+
+Every credential object has all eight keys:
+
+| Key | Type | Holds |
+|---|---|---|
+| `name` | string | The `oauth.NAME` entry's name |
+| `state` | string | `signed_in`, `needs_sign_in`, `not_signed_in` or `not_usable`, as in the table above |
+| `reason` | string or `null` | For `not_usable`, why the state file is not used, in the words the text form prints. Written for people, not for parsing. `null` for every other state |
+| `access` | string or `null` | For `signed_in`: `none` (no access token yet), `fresh`, `expiring` (expired, or expiring within 60 seconds) or `expiry_unknown`. `null` for every other state |
+| `fresh` | boolean | `true` only when an access token is held whose `expires_at` is more than 60 seconds from now |
+| `expires_at` | integer or `null` | The access token's expiry, in Unix seconds, from the state file. `null` when the file holds none or the state is not `signed_in` |
+| `refreshed_at` | integer or `null` | When the access token was last minted, in Unix seconds. `null` when the file holds none or the state is not `signed_in` |
+| `scopes` | array of strings or `null` | The scopes the state file records as granted, as it lists them: `[]` for an empty list. `null` when the file holds no list of strings under `scopes` or the state is not `signed_in`. The configured scopes are not filled in |
+
+Treat a `state` or `access` value you do not know as not usable.
 
 ### `mur auth logout` { #mur-auth-logout }
 
