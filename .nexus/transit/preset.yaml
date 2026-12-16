@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.9.11. Design: DESIGN.md. Settings and adapting to another stack: README.md.
+# runtime-rust-sdlc 0.11.0. Design: DESIGN.md. Settings and adapting to another stack: README.md.
 version: 2
 name: "Rust SDLC: plan, build, review, verify, ship"
 description: "A person approves a card; Plan writes outcome criteria; Route picks the track; Build writes code; Review reads the diff; Guard checks nothing broke; Verify tests the outcome without seeing the diff; Ship merges; Observe checks main."
@@ -23,6 +23,7 @@ board_files:
   - { from: scripts/regress.sh, to: .transit/regress.sh }
   - { from: scripts/variations.sh, to: .transit/variations.sh }
   - { from: scripts/board.conf, to: .transit/board.conf }
+  - { from: scripts/machine.conf, to: .transit/machine.conf }
   - { from: scripts/route.sh,   to: .transit/route.sh }
   - { from: scripts/guard.sh,  to: .transit/guard.sh }
   - { from: scripts/ship.sh,   to: .transit/ship.sh }
@@ -100,6 +101,8 @@ stages:
       roster: { manifest: "capsules/set2-http/planner/murmur.yaml" }
       template: templates/briefing.md
       model: claude-sonnet-5-5
+      effort: high
+      thinking: enabled
       stage_intent: |
         Turn the request into a contract and the proofs that judge it, red first. Light design only.
         A claim is not a test: keep it as a one-time check in .transit/checks.sh unless a case in an existing test
@@ -160,6 +163,8 @@ stages:
       roster: { manifest: "capsules/set2-http/builder/murmur.yaml" }
       template: templates/briefing.md
       model: claude-sonnet-5-5
+      effort: medium
+      thinking: enabled
       stage_intent: |
         Make the contract true with the smallest change. Never touch the contract or anything under tests/, and
         write no test plan.md does not ask for. If .transit/ci-failure.log exists, fix that failure. Run .transit/gate.sh capsule until it passes, commit, and write
@@ -194,6 +199,8 @@ stages:
           roster: { manifest: "capsules/set2-http/reviewer/murmur.yaml" }
           template: templates/briefing.md
           model: claude-sonnet-5-5
+          effort: high
+          thinking: enabled
           stage_intent: &review_intent |
             Review the diff. Run .transit/gate.sh review, then read the whole diff against trunk and go through every
             review point in your instructions. Do not judge whether the contract's criteria hold: a later stage tests
@@ -210,6 +217,8 @@ stages:
           roster: { manifest: "capsules/set2-http/reviewer/murmur.yaml" }
           template: templates/briefing.md
           model: claude-opus-5-5
+          effort: xhigh
+          thinking: enabled
           stage_intent: *review_intent
           timeout_secs: 14400
     advance_on: executor_success
@@ -255,15 +264,17 @@ stages:
 
   # Verify never sees the diff: it works from the bundle Guard prepares.
   - name: Verify
-    workspace_provider: { type: tmpdir, config: { root: "/var/tmp/rsdlc/verify/work" } }
+    workspace_provider: { type: tmpdir, config: { root: "{{ param.verify_dir }}/work" } }
     executor:
       type: roster
       roster: { manifest: "capsules/set2-http/verifier/murmur.yaml" }
       template: templates/verify-briefing.md
       model: claude-sonnet-5-5
+      effort: high
+      thinking: enabled
       stage_intent: |
         Test whether the built result meets each criterion, and prove what you saw. Everything you get is in
-        /var/tmp/rsdlc/verify/bundles/<the last part of your workspace path>/ : main/ and result/ (source of each, no
+        {{ param.verify_dir }}/bundles/<the last part of your workspace path>/ : main/ and result/ (source of each, no
         history), bin/main/ and bin/result/ (their programs), criteria/ (the contract). Copy it into your workspace
         first. For each criterion write your own check, run it on main and on the result, and keep the output. A new
         criterion must differ between the two; a keep criterion must pass on both. Do not compare the two source trees
@@ -305,7 +316,9 @@ stages:
           type: roster
           roster: { manifest: "capsules/set2-http/shipper/murmur.yaml" }
           template: templates/briefing.md
-          model: claude-haiku-5-5   # a mechanical step: the smallest model does it
+          model: claude-haiku-5-5   # a mechanical step: the smallest model, at low effort
+          effort: low
+          thinking: enabled
           stage_intent: |
             The host could not publish or merge this card's pull request. Through the github tool: make sure the branch
             holds the commit a log note names (or your HEAD) and that one pull request is open for it (pr_create with

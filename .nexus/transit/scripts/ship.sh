@@ -38,8 +38,9 @@ ship_check() (
 
   remote_tip="$(git ls-remote origin "refs/heads/$branch" 2>/dev/null | cut -f1)"
   behind="$(git rev-list HEAD..origin/$STACK_TRUNK | head -n 1)"
-  # Leave the pull request alone when trunk moved in other files: a rebase only costs a CI run.
-  [ -z "$behind" ] || [ "$(git rev-parse HEAD)" != "$remote_tip" ] || rs_trunk_overlap || behind=""
+  # Leave the pull request alone when trunk moved in other files, where a rebase only costs a CI run, unless the
+  # repository requires an up-to-date branch: then GitHub refuses the merge until it is rebased.
+  [ -z "$behind" ] || [ "$(git rev-parse HEAD)" != "$remote_tip" ] || rs_rebase_wanted "$num" || behind=""
   if [ -n "$behind" ] || [ "$(git rev-parse HEAD)" != "$remote_tip" ]; then
     before="$(git rev-parse HEAD)"
     if [ -n "$behind" ] && ! git rebase -q origin/$STACK_TRUNK >/dev/null 2>&1; then

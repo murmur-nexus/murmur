@@ -1,12 +1,12 @@
 lock_version: 3
 artifacts:
 - name: murmur/driver-claude-code
-  resolved_version: 0.13.0
+  resolved_version: 0.15.0
   sha256:
-    any: b937b5ceeae3da0cc938221256156c92e8aa29231deb2e4d8f699a7e69e2408f
+    any: 86c062acb919b6501921dc2603f5c0921f43f413dc6fac66fef30475e8dbd1e1
   origin: operator
   owner_id: 190196424
-  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
+  signer: https://github.com/murmur-nexus/murmur-artifacts/.github/workflows/build.yml
 - name: murmur/tool-read
   resolved_version: 0.6.0
   sha256:

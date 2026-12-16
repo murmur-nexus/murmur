@@ -2,6 +2,7 @@
 /scripts/crd_*/
 murmur.nexus-launch.yaml
 murmur.nexus-chat.yaml
+*.nexus-model-*.yaml
 
 seals/
 evidence/

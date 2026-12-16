@@ -1,12 +1,12 @@
 lock_version: 3
 artifacts:
 - name: murmur/driver-anthropic
-  resolved_version: 0.22.0
+  resolved_version: 0.26.0
   sha256:
-    any: 406b37b3ba0098b477b556e7faa6202fea2185dfa666891127ff6ffee843ae4f
+    any: b85914758985b4e744556559379f5d1170fc8b24a2066d973ac6889d973cd997
   origin: operator
   owner_id: 190196424
-  signer: https://github.com/murmur-nexus/default-artifacts/.github/workflows/build.yml
+  signer: https://github.com/murmur-nexus/murmur-artifacts/.github/workflows/build.yml
 - name: murmur/tool-read
   resolved_version: 0.6.0
   sha256:

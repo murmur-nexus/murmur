@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.9.11
+# runtime-rust-sdlc 0.11.0
 
 A Nexus Transit board that takes one unit of work on a Rust command line project from intake to merged code. It spends most of its effort checking that the outcome is real, not designing it. The main check is a stage that runs the program built from main and from the change, and looks for the difference the card asked for.
 
@@ -25,7 +25,7 @@ Intake ─▶ Plan ─▶ Route ─▶ Build ─▶ Review ─▶ (Host) ─▶ 
 - **Host** is a resting place for a card with a criterion that needs a token or the host. It holds the exact command. The person runs it, writes the commands and their output to `.transit/host-result.md` in the card's clone, first line `Commit: <sha of the reviewed commit>`, and moves the card to Guard. Verify judges that output; without it, or when it names another commit, a host criterion cannot pass and the card stalls at Verify.
 - **Guard** (host script, no tokens) asks two things no model is asked: are the files Route hashed unchanged, and does a test that passes on main fail with this change, in the situation the card names or in one next to it (see [Variations](#variations))? Either sends the card back to Build (twice at most), and so does a merge conflict. Then it prepares what Verify gets, and writes the pull request body.
 - **Verify** (capsule) gets the built result, the card and the criteria, and not the diff, the build record or the review. It writes its own check for each criterion, runs it on main and on the result, and records the output. A new behaviour must differ between the two; a kept one must hold on both. It passes the card, sends it back to Build or Plan, or stalls it because it cannot tell. It can read both source trees, so its blindness to the diff rests partly on its instructions: it has no `git` and no `diff`.
-- **Ship** is a branch stage with two tracks. The **script track** (default, no tokens) pushes the branch, opens the pull request from the exact body file, and, when `RSDLC_MERGE=auto`, merges it (squash, with the `Co-authored-by` line Nexus hands every script). The **rescue track** is a capsule with `murmur/tool-github` (model `haiku`): the check script moves the card there when the host's own route to GitHub fails twice, and it pushes and opens through the tool. It cannot merge: `ship.sh check` merges, after CI has passed. If the host cannot merge at all, the pull request waits for a person. While a PR waits, `ship.sh check` keeps it on current trunk, re-proves after each rebase and sees the merge.
+- **Ship** is a branch stage with two tracks. The **script track** (default, no tokens) pushes the branch, opens the pull request from the exact body file, and, when `RSDLC_MERGE=auto`, merges it (squash, with the `Co-authored-by` line Nexus hands every script). The **rescue track** is a capsule with `murmur/tool-github` (model `claude-haiku-5-5` at effort `low`): the check script moves the card there when the host's own route to GitHub fails twice, and it pushes and opens through the tool. It cannot merge: `ship.sh check` merges, after CI has passed. If the host cannot merge at all, the pull request waits for a person. While a PR waits, `ship.sh check` keeps it on current trunk, re-proves after each rebase and sees the merge. It rebases when the trunk changed a file the card also changes; on a repository that requires up-to-date branches, where GitHub reports the pull request as `BEHIND`, it also rebases when the trunk moved only in other files.
 - **Observe** (host script) checks a fresh clone of the trunk branch: with `full_suite: local` it runs the whole suite there (not the timing proofs: trunk has no diff against itself, so `gate.sh host` skips `perf_`), with `ci` it runs no tests. It proposes cards for what it finds. Nexus gives the merged card's clone back (`release_workspace`). A card that states an expected effect (card fields `effect_claim`, `effect_expected`, `effect_measure`) has it measured here after the merge (`scripts/measure-effect.sh`).
 - **The operator** (a standing capsule, `board.sh operator`) is woken when a card needs a person. It reads the board, repairs what it can in a card's clone, and when cards or pull requests conflict it compares what each changed, chooses an order, records why on each card, parks the one that must wait, and tells the person what to merge and which card to re-plan. It can create cards and link them, never merge, push or move a card. It also records `BOARD IMPROVEMENT:` notes when it sees a cause repeat.
 
@@ -58,11 +58,15 @@ The target's `presets` folder (in `targets.yaml`) must hold this package. A seco
 
 `nexus transit preset install` copies the package to `<project>/.nexus/transit/`, fills in every parameter (below), pins each capsule's artifacts (`mur install --frozen`, so the package's `murmur.lock` files must match the manifests: after a pin changes, run `mur install` in each capsule folder of an installed board and copy the locks back), checks the board loads and prints the readiness report `nexus transit doctor` prints. It refuses a missing or wrong value before writing anything. Run it again with `--set <name>=<value>` when your toolchain moves or a setting changes: it keeps the other values, refreshes the files it wrote and keeps any file you changed, writing the fresh copy beside it as `<file>.new`.
 
+Both manifest sets are placed by default: `capsules/set1-process/` and `capsules/set2-http/`. `transport` picks the one that runs, so switching it with `--set transport=<set>` adds and removes no file: on a board that commits `.nexus/transit/`, `git status` shows only modified files. Only the active set's capsules are pinned and checked by `preset install` and `nexus transit doctor`, so the other set's login, key and harness are never needed. `--set install_set1_process=false` or `--set install_set2_http=false` leaves a set out; a `transport` naming a set left out is refused before anything is written, with a line naming the `--set` that places it. Leaving a set out on a reinstall deletes its files that are exactly as the last install wrote them; one you changed stays on disk and is reported. `proving/` is placed only with `proving: true`. The install prints a `not placed` line for each folder it leaves out. A board that commits `.nexus/transit/` holds exactly these files, so `nexus transit preset verify` on a clone of the project reports `matches` with no reinstall.
+
 ### Parameters
 
 | Parameter | Type | Default | What it decides |
 |---|---|---|---|
-| `transport` | `set1-process` or `set2-http` | `set1-process` | The manifest set: `capsules/<transport>/<role>/`. `set1-process` uses `murmur/driver-claude-code` (the claude CLI); `set2-http` uses `murmur/driver-anthropic` and needs `ANTHROPIC_API_KEY` in mur's credentials |
+| `transport` | `set1-process` or `set2-http`, an installed set | `set1-process` | The manifest set that runs: `capsules/<transport>/<role>/`. `set1-process` uses `murmur/driver-claude-code` (the claude CLI); `set2-http` uses `murmur/driver-anthropic` and needs `ANTHROPIC_API_KEY` in mur's credentials |
+| `install_set1_process` | boolean | `true` | Places `capsules/set1-process/`. `false` leaves it out (and removes it on a reinstall); `transport` may not then be `set1-process` |
+| `install_set2_http` | boolean | `true` | Places `capsules/set2-http/`, the same way |
 | `plan_cpu_percent`, `build_cpu_percent`, `review_cpu_percent`, `ship_cpu_percent` | integer, 100 = one core | 200, 400, 400, 100 | Each capsule's CPU limit. Murmur needs 600 for Build and Review |
 | `plan_memory_bytes`, `build_memory_bytes`, `review_memory_bytes`, `ship_memory_bytes` | integer | 2 GiB each | Each capsule's memory limit. Murmur needs 10737418240 for Plan, Build and Review |
 | `route_timeout_secs` | integer | 900 | Route's deadline. A cold Murmur build wants 3600 |
@@ -79,14 +83,56 @@ The target's `presets` folder (in `targets.yaml`) must hold this package. A seco
 | `signoff` | boolean | `false` | Adds `Signed-off-by` for each commit's author before a push, for a project that requires the DCO |
 | `release_note` | boolean | `false` | Adds a `release-note` block to the pull request body: the card title for `feat` and `fix`, else `NONE` |
 | `propose_proof_gaps` | boolean | `false` | Observe proposes cards that add missing tests |
+| `proving` | boolean | `false` | Places `proving/` (canary cards, fixtures, the manifest drift check) on the board, so `nexus transit prove .nexus/transit` runs there. `nexus transit prove` on the package folder needs no setting |
+
+The four folders (`rustup_home`, `cargo_home`, `vendor_dir`, `verify_dir`) are path parameters, and a path parameter's value belongs to one machine: it never reaches a file the project tracks. See "Machine files" below.
+
+### Machine files
+
+The board's process in `.nexus/transit/` is meant to be committed (its card files and `board/` are not), and every file `preset install` places is the same on every machine except these, which `preset install` writes fully filled in on each machine and keeps out of git by adding them to the repository's `.git/info/exclude` (never to a tracked `.gitignore`):
+
+| File | Why it is per machine |
+|---|---|
+| `capsules/{set1-process,set2-http}/{planner,builder,reviewer,verifier}/murmur.yaml` (each installed set) | `mur` reads only `murmur.yaml` and needs each `interpreter_runtime` folder as an absolute path |
+| `scripts/machine.conf` (copied to `.transit/machine.conf` in each card's clone) | `RSDLC_RUSTUP_HOME`, `RSDLC_CARGO_HOME`, `RSDLC_VENDOR_DIR`, `RSDLC_VERIFY_DIR` |
+| `.preset-install.local.json` | This machine's folders, the package folder it installed from, and the hashes of the files above |
+
+`preset.yaml` stays tracked with its `verify_dir` placeholder as written; Transit fills it in from this machine's record each time it reads the preset. The shipper manifests and every `murmur.lock` are tracked.
+
+A second person who clones the project runs the install once, with the same command; it reuses the project's recorded values, resolves the four folders for that machine (`--set`, `$RUSTUP_HOME`/`$CARGO_HOME`, the defaults) and leaves `git status` clean:
+
+```sh
+nexus transit preset install runtime-rust-sdlc --project /path/to/clone
+```
+
+Until then `nexus transit doctor`, `tick`, the daemon and `add` refuse with "this machine has no value for …", and `nexus transit preset verify` lists the machine files as missing. A board installed before 0.10.1 moves over by installing again: the install prints the `git rm --cached` line for the manifests git already tracks; run it once and commit.
 
 The project needs:
 
-1. A git repo whose `origin` is a github.com repository, with the trunk branch pushed. The install pins the shipper's `tool-github` to that repository (`github_repo`). Clones start from origin's trunk, so anything uncommitted never reaches a capsule. `.nexus/`, `.transit/` and `target/` belong in `.gitignore`.
+1. A git repo whose `origin` is a github.com repository, with the trunk branch pushed. The install pins the shipper's `tool-github` to that repository (`github_repo`). Clones start from origin's trunk, so anything uncommitted never reaches a capsule. `.transit/` and `target/` belong in `.gitignore`. `.nexus/transit/` is committed, except its card files and the board's state: the lines `.gitignore` needs for it and for `.nexus/transit-run/` are in Nexus's docs, "Set up Transit in a repository" (`docs/content/how-to/set-up-transit-in-a-repository.md`).
 2. `AGENTS.md` with the ownership rules: which paths Plan owns and which Build owns.
 3. `tests/common/mod.rs` (or the same in a workspace member's `tests/`): a helper that runs the real binary and passes `LLVM_PROFILE_FILE` through to it. Proofs never call a live model or the network. `Cargo.lock` is committed.
 4. `tests/golden/` for outputs other tools read (version output, report files).
 5. With `full_suite: ci`: GitHub Actions that runs the whole suite on every pull request into the trunk, and, where some test pins output produced far from it, `.config/rsdlc-cross-tests`.
+
+## Model, effort and thinking per stage
+
+`preset.yaml` sets the model, the effort and the thinking on each executor that names a model. A stage that names its model takes neither effort nor thinking from its manifest, and the capsule manifests set neither.
+
+| Stage | Model | Effort | Thinking | Why |
+|---|---|---|---|---|
+| Plan | `claude-sonnet-5-5` | `high` | `enabled` | It writes the contract and proofs every later stage is judged by |
+| Build | `claude-sonnet-5-5` | `medium` | `enabled` | It works inside a contract it cannot edit and a gate it must pass, and Review, Guard and Verify check it |
+| Review.standard | `claude-sonnet-5-5` | `high` | `enabled` | A review stage |
+| Review.careful | `claude-opus-5-5` | `xhigh` | `enabled` | The track exists to catch what the standard review misses |
+| Verify | `claude-sonnet-5-5` | `high` | `enabled` | It judges the outcome without seeing the diff |
+| Ship.rescue | `claude-haiku-5-5` | `low` | `enabled` | A mechanical step: push, open a pull request, attach its URL |
+
+Thinking is `enabled` on every row because `murmur/driver-claude-code` does not list these three model ids, so its own default settings decide, and they take `enabled` only. One `preset.yaml` serves both manifest sets, so each value must be one both drivers take.
+
+The pinned drivers, `murmur/driver-claude-code` 0.15.0 (`set1-process`) and `murmur/driver-anthropic` 0.26.0 (`set2-http`), are the first releases that declare these values. They need a `mur` whose `mur version --json` lists `murmur:driver` 0.7.0 or later; a `mur` without it refuses the board's capsules.
+
+To change a value, edit the executor's `effort` or `thinking` in `preset.yaml`. A value the driver does not declare for the model is refused when the stage starts (`E-RUN-070`), and the card stalls.
 
 ## Tests
 
@@ -141,16 +187,16 @@ Everything Rust specific is in these places. A fork for another stack changes on
 | Where | What is Rust | Change it to |
 |---|---|---|
 | `scripts/stack.sh` | Every command: `cargo fmt`, `clippy -D warnings`, `cargo test`, `cargo test --test <file> -- --exact <fn>`, `cargo run -- --help`. The protected path patterns. The test binary layout, the affected-test selection and what a code failure looks like in a CI log. The name prefixes (`perf_`, `host_`, `ns_`). The shared `CARGO_TARGET_DIR` for host scripts | Your stack's formatter, linter, test runner, one-proof runner, flag lister and path patterns. Keep each function's contract (it runs in the repo root and returns 0 for yes) |
-| `capsules/<transport>/*/murmur.yaml` | The toolchain recipe: `workdir_exec`, the linker chain in `shell.allow`, `baseline_env` and `interpreter_runtime` for `~/.rustup` and `~/.cargo`, no network | The grants your toolchain needs. The host folders are the parameters `rustup_home`, `cargo_home` and `vendor_dir` |
+| `capsules/<set>/*/murmur.yaml` | The toolchain recipe: `workdir_exec`, the linker chain in `shell.allow`, `baseline_env` and `interpreter_runtime` for `~/.rustup` and `~/.cargo`, no network | The grants your toolchain needs. The host folders are the parameters `rustup_home`, `cargo_home` and `vendor_dir`, so a manifest that names one is a machine file (see "Machine files") |
 | `capsules/instructions/*.md` | `cargo` examples, the test layout, `tests/regress_*.rs`, `#[ignore]`, the `tests/common` helper | The same rules with your stack's file names |
-| `capsules/<transport>/shipper/` | Not Rust: GitHub only. Its `repo:` is the parameter `github_repo`. The token needs Contents and Pull requests read/write; `pr_view` also needs Checks and Commit statuses read, which the board does not use | Another forge: a different tool, and `ship.sh`'s and `ship.sh reverse`'s `gh` calls |
+| `capsules/<set>/shipper/` | Not Rust: GitHub only. Its `repo:` is the parameter `github_repo`. The token needs Contents and Pull requests read/write; `pr_view` also needs Checks and Commit statuses read, which the board does not use | Another forge: a different tool, and `ship.sh`'s and `ship.sh reverse`'s `gh` calls |
 | `scripts/board.sh start` | `RUSTUP_TOOLCHAIN`, `RUSTUP_HOME`, `CARGO_HOME` exported before the daemon starts | Your toolchain selectors |
 
 Not Rust, keep as is: `preset.yaml`'s shape, `lib.sh`, `route.sh`, `verify.sh`, `ship.sh`, `observe.sh`, `gate.sh`, `mutate.sh`, `board.sh`, and the shipper capsule. They call `stack.sh` and know nothing else. `preset.yaml` itself names `capsules/`, `templates/` and `scripts/` and nothing about Rust except the stage intents' mention of `.transit/gate.sh`.
 
-## Settings: `scripts/board.conf`
+## Settings: `scripts/board.conf` and `scripts/machine.conf`
 
-`scripts/board.conf` holds the settings the host scripts read, each filled in from a parameter at install: `RSDLC_MERGE` (`auto` when `allow_merge` is true, else `owner`), `RSDLC_COVERAGE` (`on` or `off`, from `coverage`), `RSDLC_FULL_SUITE` (`full_suite`), `RSDLC_PROPOSE_GAPS` (`propose_proof_gaps`), the toolchain and vendor folders, and `RSDLC_TRUNK_BRANCH` (`trunk`). Change one by installing again with `--set`, not by editing the file: an edited file is kept, and later installs write their copy beside it as `board.conf.new`.
+`scripts/board.conf` holds the settings the host scripts read, each filled in from a parameter at install: `RSDLC_MERGE` (`auto` when `allow_merge` is true, else `owner`), `RSDLC_COVERAGE` (`on` or `off`, from `coverage`), `RSDLC_FULL_SUITE` (`full_suite`), `RSDLC_PROPOSE_GAPS` (`propose_proof_gaps`) and `RSDLC_TRUNK_BRANCH` (`trunk`). It is tracked. Its last lines source `scripts/machine.conf` beside it, which holds this machine's folders: `RSDLC_RUSTUP_HOME`, `RSDLC_CARGO_HOME`, `RSDLC_VENDOR_DIR` and `RSDLC_VERIFY_DIR`. `machine.conf` is a machine file: never committed, written by each machine's install. When it is missing, sourcing `board.conf` prints one line naming `preset install` and fails. Change a value by installing again with `--set`, not by editing either file: an edited file is kept, and later installs write their copy beside it as `<file>.new`.
 
 The proof helper in the project must pass `LLVM_PROFILE_FILE` through to the program it runs, or the coverage ratchet measures nothing.
 
@@ -207,8 +253,8 @@ Test names still carry what they need: `perf_` is a measured number run alone, `
 
 ```
 package.yaml       the package: parameters, version, what is left to do after install
-preset.yaml        the board          capsules/          set1-process/ and set2-http/ manifests, shared instructions/
+preset.yaml        the board          capsules/          set1-process/ and set2-http/ manifests (both placed; transport picks the one that runs), shared instructions/
 templates/         one briefing       scripts/           stack.sh is the Rust file
-proving/           canary cards, fixtures, the manifest drift check
+proving/           canary cards, fixtures, the manifest drift check (placed only with proving: true)
 VERSION  DESIGN.md  README.md  CHANGELOG.md  .gitignore
 ```

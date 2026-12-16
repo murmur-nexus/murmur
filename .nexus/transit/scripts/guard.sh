@@ -84,10 +84,7 @@ host="$(rs_host_record "$reviewed" "$bundle")"; [ -z "$host" ] || rs_note "Guard
     echo '```'; printf '%s\n%s\n' "$changed" "$changed_files" | grep . | head -n 60; echo '```'; echo
   fi
   if grep -q '^## Findings' .transit/verdict.md 2>/dev/null; then awk '/^## Findings/{p=1} p' .transit/verdict.md | grep -v '^Track:'; fi
-  if [ "${RSDLC_RELEASE_NOTE:-off}" = on ]; then
-    case "${commit_type:-chore}" in feat|fix) note="$title" ;; *) note=NONE ;; esac
-    printf '\n```release-note\n%s\n```\n' "$note"
-  fi
+  rs_release_note_block
   printf '\n---\n`transit/%s`\n' "$card_id"
 } > .transit/pr-body.md
 cp .transit/*.md "$D/evidence/$number/" 2>/dev/null || true

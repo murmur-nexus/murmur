@@ -4,7 +4,7 @@ version: "0.1.0"
 runtime: capsule
 
 artifacts:
-  - { name: murmur/driver-claude-code, runtime: driver, version: "0.13.0" }
+  - { name: murmur/driver-claude-code, runtime: driver, version: "0.15.0" }
   - { name: murmur/tool-read, runtime: tool, version: "0.6.0" }
   - { name: murmur/tool-find, runtime: tool, version: "0.6.0" }
   - { name: murmur/tool-write, runtime: tool, version: "0.6.0" }
