@@ -6,7 +6,7 @@ runtime: capsule
 artifacts:
   - name: murmur/driver-anthropic
     runtime: driver
-    version: "0.22.0"
+    version: "0.26.0"
     gateway:
       endpoint: https://api.anthropic.com
       api_key: ${ANTHROPIC_API_KEY}

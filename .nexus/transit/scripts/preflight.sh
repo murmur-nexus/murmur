@@ -3,7 +3,7 @@
 # The push checks create a rsdlc-preflight-* branch and delete it. Exit 0 ready, 1 missing, 2 usage.
 here="$(cd "$(dirname "$0")/.." && pwd)"   # .nexus/transit when installed
 cd "$here/../.." || exit 2                    # the project
-[ -f "$here/scripts/board.conf" ] && . "$here/scripts/board.conf"
+if [ -f "$here/scripts/board.conf" ]; then . "$here/scripts/board.conf" || exit 1; fi
 missing=0
 need() { echo "MISSING  $1"; missing=1; }
 ok() { echo "ok       $1"; }

@@ -11,7 +11,7 @@ cmd_start() (
   here="$(cd "$(dirname "$0")/.." && pwd)"
   project="$(cd "$here/../.." && pwd)"
   # shellcheck source=board.conf
-  [ -f "$here/scripts/board.conf" ] && . "$here/scripts/board.conf"
+  if [ -f "$here/scripts/board.conf" ]; then . "$here/scripts/board.conf" || exit 1; fi
   export RUSTUP_HOME="${RSDLC_RUSTUP_HOME:-${RUSTUP_HOME:-$HOME/.rustup}}"
   export CARGO_HOME="${RSDLC_CARGO_HOME:-${CARGO_HOME:-$HOME/.cargo}}"
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(rustup show active-toolchain 2>/dev/null | cut -d' ' -f1)}"

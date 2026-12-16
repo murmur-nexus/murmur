@@ -5,7 +5,7 @@ RS_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=stack.sh
 . "$RS_HERE/stack.sh"
 # shellcheck source=board.conf
-[ -f "$RS_HERE/board.conf" ] && . "$RS_HERE/board.conf"
+if [ -f "$RS_HERE/board.conf" ]; then . "$RS_HERE/board.conf" || return 1; fi
 RSDLC_MERGE="${RSDLC_MERGE:-owner}"
 RSDLC_COVERAGE="${RSDLC_COVERAGE:-off}"
 [ -z "${RSDLC_TRUNK:-}" ] && [ -n "${RSDLC_TRUNK_BRANCH:-}" ] && STACK_TRUNK="$RSDLC_TRUNK_BRANCH"
@@ -146,6 +146,24 @@ rs_trunk_overlap() {
   [ -n "$(comm -12 <(printf '%s\n' "$mine") <(printf '%s\n' "$theirs"))" ]
 }
 
+# True when GitHub reports pull request <pr> as BEHIND its base. GitHub reports BEHIND only when branch protection
+# requires branches to be up to date before merging, so a repository without that rule never sees it.
+rs_pr_behind() {
+  [ "$(gh pr view "$1" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null)" = BEHIND ]
+}
+
+# True when a trunk move must be rebased under pull request <pr>: trunk changed a file this branch changes,
+# or the repository requires an up-to-date branch.
+rs_rebase_wanted() { rs_trunk_overlap || rs_pr_behind "$1"; }
+
+# The `release-note` block of a pull request body, when RSDLC_RELEASE_NOTE=on: the title for feat and fix, else NONE.
+rs_release_note_block() {
+  local note
+  [ "${RSDLC_RELEASE_NOTE:-off}" = on ] || return 0
+  case "${commit_type:-chore}" in feat|fix) note="$title" ;; *) note=NONE ;; esac
+  printf '\n```release-note\n%s\n```\n' "$note"
+}
+
 # The merged pull request that holds this clone's work. Exit 1: none; 2: gh failed.
 # The branch name alone is not enough.
 rs_merged_pr() {
@@ -180,10 +198,16 @@ rs_ci_state() {
   fi
   echo "$s"
 }
+# A job's log without its colour codes. A gh that knows --allow-escape-sequences prints nothing for a body holding them
+# unless given it, and an older gh refuses the flag.
+rs_job_log() { # rs_job_log <job id>
+  { gh api --allow-escape-sequences "repos/{owner}/{repo}/actions/jobs/$1/logs" 2>/dev/null || gh api "repos/{owner}/{repo}/actions/jobs/$1/logs" 2>/dev/null; } |
+    sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g"
+}
 rs_ci_log() { # rs_ci_log <run id>
   local j raw
   for j in $(gh run view "$1" --json jobs --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .databaseId' 2>/dev/null); do
-    raw="$(gh api "repos/{owner}/{repo}/actions/jobs/$j/logs" 2>/dev/null)"
+    raw="$(rs_job_log "$j")"
     echo "== job $j"
     printf '%s\n' "$raw" | grep -E -A6 "$STACK_CI_CODE_FAILURE" | head -n 120 | cut -c1-300
     echo "-- end of the job's log:"; printf '%s\n' "$raw" | tail -n 40 | cut -c1-300
@@ -226,6 +250,7 @@ rs_merge_pr() {
   # Merge only on top of the trunk this commit was verified against.
   rs_fetch_trunk 2>/dev/null || { echo "trunk moved or could not be read: cannot fetch $STACK_TRUNK"; return 1; }
   [ "$(git merge-base HEAD "origin/$STACK_TRUNK")" = "$(git rev-parse "origin/$STACK_TRUNK")" ] || ! rs_trunk_overlap || { echo "trunk moved in files this change also touches: it is re-proved on the new trunk first"; return 1; }
+  [ "$(git merge-base HEAD "origin/$STACK_TRUNK")" = "$(git rev-parse "origin/$STACK_TRUNK")" ] || ! rs_pr_behind "$n" || { echo "trunk moved and $STACK_TRUNK requires an up-to-date branch: it is rebased and re-proved first"; return 1; }
   ! stack_scoped || [ "$(rs_ci_state "$n")" = success ] || { echo "CI has not passed on pull request #$n"; return 1; }
   { cat .transit/pr-body.md; printf '\n\n%s\n' "${TRANSIT_CO_AUTHOR:-}"; } > .transit/merge-body.md
   out="$(gh pr merge "$n" --squash --subject "${commit_type:-chore}(#$number): $title (#$n)" --body-file .transit/merge-body.md 2>&1)" && return 0
