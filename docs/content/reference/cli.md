@@ -3436,7 +3436,7 @@ Every credential object has all eight keys:
 | Key | Type | Holds |
 |---|---|---|
 | `name` | string | The `oauth.NAME` entry's name |
-| `state` | string | `signed_in`, `needs_sign_in`, `not_signed_in` or `not_usable`, as in the table above |
+| `state` | string | `not_signed_in` (no state file), `not_usable` (a state file the runtime does not use), `needs_sign_in` (marked `needs_sign_in`) or `signed_in` (any other state file) |
 | `reason` | string or `null` | For `not_usable`, why the state file is not used, in the words the text form prints. Written for people, not for parsing. `null` for every other state |
 | `access` | string or `null` | For `signed_in`: `none` (no access token yet), `fresh`, `expiring` (expired, or expiring within 60 seconds) or `expiry_unknown`. `null` for every other state |
 | `fresh` | boolean | `true` only when an access token is held whose `expires_at` is more than 60 seconds from now |
