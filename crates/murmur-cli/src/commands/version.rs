@@ -18,6 +18,7 @@ use crate::wit_level::package_table;
 /// key does not move it. Removing a command removes its entry.
 pub(crate) const MACHINE_COMMANDS: &[(&str, u32)] = &[
     ("auth import", 1),
+    ("auth status --json", 1),
     ("control show --json", 1),
     ("conversation ls --json", 1),
     ("conversation show --json", 1),

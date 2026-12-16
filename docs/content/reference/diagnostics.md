@@ -761,8 +761,8 @@ error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/cale
   hint: check that oauth2.googleapis.com answers and that oauth.GOOGLE_CALENDAR_TOKEN in ~/.murmur/config.yaml names the right token_url, client_id and client_secret; a running capsule retries after the backoff, or at once when ~/.murmur/oauth/GOOGLE_CALENDAR_TOKEN.json changes — see https://docs.murmur.nexus/reference/diagnostics/#e-run-069
 ```
 
-`mur auth` is unimplemented: running either command fails. Write the state file by hand, as
-[State file](config.md#oauth-state-file) describes.
+Sign in with `mur auth login NAME`, or pipe a refresh token into `mur auth import NAME`.
+`mur auth status NAME` shows the state file's state. See [`mur auth`](cli.md#mur-auth).
 
 | Artifact | What happens |
 |---|---|

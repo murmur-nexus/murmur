@@ -38,6 +38,7 @@ use murmur_artifact::{
     LocalRegistry, OAuthSignIn, Registry as _, RegistryError,
 };
 use ring::rand::SecureRandom as _;
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -115,6 +116,10 @@ pub enum AuthCommand {
     Status {
         /// Credential name (default: every oauth: entry)
         name: Option<String>,
+        /// Print one JSON object, {"credentials": [...]}: per credential its name, state, reason,
+        /// access, fresh, expires_at, refreshed_at and scopes
+        #[arg(long)]
+        json: bool,
     },
     /// Delete ~/.murmur/oauth/NAME.json. Leaves the config as it is and does not revoke the grant
     /// at the provider
@@ -141,7 +146,7 @@ pub fn run_auth(command: &AuthCommand) -> Result<(), CliError> {
             }
             run_login(name, *no_browser, *port, *timeout)
         }
-        AuthCommand::Status { name } => run_status(name.as_deref()),
+        AuthCommand::Status { name, json } => run_status(name.as_deref(), *json),
         AuthCommand::Logout { name } => run_logout(name),
     }
 }
@@ -1098,7 +1103,7 @@ fn html_escape(text: &str) -> String {
 
 // ── status ───────────────────────────────────────────────────────────────────
 
-fn run_status(name: Option<&str>) -> Result<(), CliError> {
+fn run_status(name: Option<&str>, json: bool) -> Result<(), CliError> {
     let name = name.map(checked_name).transpose()?;
     let (config, entries) = load_oauth()?;
     let home = murmur_home()?;
@@ -1116,6 +1121,23 @@ fn run_status(name: Option<&str>) -> Result<(), CliError> {
             .filter(|name| entries.contains_key(*name))
             .collect(),
     };
+    if json {
+        let states: Vec<SignInState> = names
+            .iter()
+            .map(|name| oauth_state::read(&home, name, now))
+            .collect();
+        let report = StatusReport {
+            credentials: names
+                .iter()
+                .zip(&states)
+                .map(|(name, state)| CredentialStatus::new(name, state))
+                .collect(),
+        };
+        let text =
+            serde_json::to_string_pretty(&report).expect("a status report always serializes");
+        capsule_runtime::report_println!("{text}");
+        return Ok(());
+    }
     if names.is_empty() {
         capsule_runtime::report_println!(
             "No OAuth credential is configured: ~/.murmur/config.yaml has no oauth: entry"
@@ -1131,6 +1153,62 @@ fn run_status(name: Option<&str>) -> Result<(), CliError> {
         .collect();
     capsule_runtime::report_println!("{}", blocks.join("\n\n"));
     Ok(())
+}
+
+/// The `mur auth status --json` object.
+#[derive(Serialize)]
+struct StatusReport<'a> {
+    credentials: Vec<CredentialStatus<'a>>,
+}
+
+/// One credential in `mur auth status --json`: every key is written for every state, `null` when
+/// it does not apply. Built from the entry name and [`SignInState`] only, which hold no token.
+#[derive(Serialize)]
+struct CredentialStatus<'a> {
+    name: &'a str,
+    state: &'static str,
+    reason: Option<&'a str>,
+    access: Option<&'static str>,
+    fresh: bool,
+    expires_at: Option<i64>,
+    refreshed_at: Option<i64>,
+    scopes: Option<&'a [String]>,
+}
+
+impl<'a> CredentialStatus<'a> {
+    fn new(name: &'a str, state: &'a SignInState) -> Self {
+        let bare = |label: &'static str| Self {
+            name,
+            state: label,
+            reason: None,
+            access: None,
+            fresh: false,
+            expires_at: None,
+            refreshed_at: None,
+            scopes: None,
+        };
+        match state {
+            SignInState::NotSignedIn => bare("not_signed_in"),
+            SignInState::NotUsable(reason) => Self {
+                reason: Some(reason.as_str()),
+                ..bare("not_usable")
+            },
+            SignInState::NeedsSignIn => bare("needs_sign_in"),
+            SignInState::SignedIn(signed_in) => Self {
+                access: Some(match signed_in.access {
+                    AccessToken::None => "none",
+                    AccessToken::Fresh => "fresh",
+                    AccessToken::Expiring => "expiring",
+                    AccessToken::ExpiryUnknown => "expiry_unknown",
+                }),
+                fresh: matches!(signed_in.access, AccessToken::Fresh),
+                expires_at: signed_in.expires_at,
+                refreshed_at: signed_in.refreshed_at,
+                scopes: signed_in.scopes.as_deref(),
+                ..bare("signed_in")
+            },
+        }
+    }
 }
 
 /// One credential's status block: the name and its state, then indented detail lines.

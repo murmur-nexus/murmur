@@ -752,6 +752,190 @@ fn status_and_logout_report_each_credential_without_a_value() {
     );
 }
 
+/// `mur auth status --json` reports every state and access token variant as data, in config
+/// order, with the same eight keys each time; refuses as the text form does; and prints no token,
+/// prefix, length or hash in either form.
+#[test]
+fn status_json_reports_each_state_and_the_access_token_as_data() {
+    const KEYS: [&str; 8] = [
+        "name",
+        "state",
+        "reason",
+        "access",
+        "fresh",
+        "expires_at",
+        "refreshed_at",
+        "scopes",
+    ];
+    let names = [
+        "Z_NONE",
+        "A_FRESH",
+        "M_NEEDS",
+        "B_MODE",
+        "K_NOACCESS",
+        "C_EXPIRING",
+        "D_UNKNOWN",
+    ];
+    let mut config = "oauth:\n".to_string();
+    for name in names {
+        config.push_str(&format!(
+            "  {name}:\n    token_url: http://127.0.0.1:9/token\n    client_id: {CLIENT_ID}\n"
+        ));
+        // Configured scopes are not reported as granted ones.
+        if name == "K_NOACCESS" {
+            config.push_str("    scopes: [configured.scope]\n");
+        }
+    }
+    let home = Home::new(&config);
+    // Unique 8-character heads, and lengths no date or number in the output holds.
+    let token = |head: &str, len: usize| format!("{head}{}", "q".repeat(len - head.len()));
+    let (access, refresh) = (token("Qx7aCcEs", 1531), token("Qx7rEfRs", 1543));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let both = |extra: Value| {
+        let mut state = json!({"refresh_token": refresh, "access_token": access});
+        state
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        state
+    };
+    home.write_state(
+        "A_FRESH",
+        &both(json!({"expires_at": now + 3600, "refreshed_at": now, "scopes": ["read"]})),
+        0o600,
+    );
+    home.write_state(
+        "M_NEEDS",
+        &json!({"refresh_token": refresh, "needs_sign_in": true}),
+        0o600,
+    );
+    home.write_state("B_MODE", &both(json!({"expires_at": now + 3600})), 0o644);
+    home.write_state("K_NOACCESS", &json!({"refresh_token": refresh}), 0o600);
+    home.write_state(
+        "C_EXPIRING",
+        &both(json!({"expires_at": now + 30, "refreshed_at": now - 10,
+                     "scopes": ["read", "write"]})),
+        0o600,
+    );
+    home.write_state("D_UNKNOWN", &both(json!({})), 0o600);
+
+    let detail = |name: &str, state: &str| {
+        json!({"name": name, "state": state, "reason": null, "access": null, "fresh": false,
+               "expires_at": null, "refreshed_at": null, "scopes": null})
+    };
+    let signed_in = |name: &str, access: &str, extra: Value| {
+        let mut credential = detail(name, "signed_in");
+        credential["access"] = json!(access);
+        credential["fresh"] = json!(access == "fresh");
+        credential
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        credential
+    };
+    let mut expected = vec![
+        detail("Z_NONE", "not_signed_in"),
+        signed_in(
+            "A_FRESH",
+            "fresh",
+            json!({"expires_at": now + 3600, "refreshed_at": now, "scopes": ["read"]}),
+        ),
+        detail("M_NEEDS", "needs_sign_in"),
+        detail("B_MODE", "not_usable"),
+        signed_in("K_NOACCESS", "none", json!({})),
+        signed_in(
+            "C_EXPIRING",
+            "expiring",
+            json!({"expires_at": now + 30, "refreshed_at": now - 10, "scopes": ["read", "write"]}),
+        ),
+        signed_in("D_UNKNOWN", "expiry_unknown", json!({})),
+    ];
+
+    let hash = |value: &str| {
+        Sha256::digest(value.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let forbidden: Vec<String> = [&access, &refresh]
+        .iter()
+        .flat_map(|value| [value[..8].to_string(), hash(value)])
+        .collect();
+    let lengths = [access.len().to_string(), refresh.len().to_string()];
+    let assert_no_value = |output: &Output| {
+        for line in text(&output.stdout)
+            .lines()
+            .chain(text(&output.stderr).lines())
+        {
+            for value in &forbidden {
+                assert!(!line.contains(value.as_str()), "{line}");
+            }
+            assert!(
+                !line
+                    .split(|ch: char| !ch.is_ascii_digit())
+                    .any(|n| lengths.iter().any(|length| n == length)),
+                "{line}"
+            );
+        }
+    };
+    // Each credential's keys as the output lists them, which a parsed `Value` does not keep.
+    let keys_in_order = |stdout: &str| -> Vec<Vec<String>> {
+        let keys: Vec<String> = stdout
+            .lines()
+            .filter_map(|line| {
+                let (key, _) = line.trim_start().strip_prefix('"')?.split_once("\": ")?;
+                (key != "credentials").then(|| key.to_string())
+            })
+            .collect();
+        keys.chunks(KEYS.len()).map(<[String]>::to_vec).collect()
+    };
+    let credentials = |output: &Output| -> Vec<Value> {
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_no_value(output);
+        let stdout = text(&output.stdout);
+        let object: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(object.as_object().unwrap().len(), 1, "{stdout}");
+        let credentials = object["credentials"].as_array().unwrap().clone();
+        let keys = keys_in_order(&stdout);
+        assert_eq!(keys.len(), credentials.len(), "{stdout}");
+        for keys in keys {
+            assert_eq!(keys, KEYS, "{stdout}");
+        }
+        credentials
+    };
+
+    let all = credentials(&home.run(&["auth", "status", "--json"]));
+    let reason = &all[3]["reason"];
+    assert!(
+        reason.as_str().is_some_and(|reason| !reason.is_empty()),
+        "{reason}"
+    );
+    expected[3]["reason"] = reason.clone();
+    assert_eq!(all, expected);
+    for (name, credential) in names.iter().zip(&expected) {
+        let one = credentials(&home.run(&["auth", "status", name, "--json"]));
+        assert_eq!(one, std::slice::from_ref(credential), "{name}");
+        let text_form = home.run(&["auth", "status", name]);
+        assert!(text_form.status.success());
+        assert_no_value(&text_form);
+    }
+    assert_no_value(&home.run(&["auth", "status"]));
+
+    let unknown = home.run(&["auth", "status", "NOT_CONFIGURED", "--json"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert_eq!(error_code(&unknown).as_deref(), Some("E-AUTH-001"));
+    assert!(unknown.stdout.is_empty(), "{}", text(&unknown.stdout));
+
+    let empty = Home::new("credentials:\n  OTHER: value-one\n");
+    let none = empty.run(&["auth", "status", "--json"]);
+    assert!(none.status.success(), "{}", text(&none.stderr));
+    let object: Value = serde_json::from_str(&text(&none.stdout)).unwrap();
+    assert_eq!(object, json!({"credentials": []}));
+}
+
 // ── login --artifact ─────────────────────────────────────────────────────────
 
 const GATEWAY_NAME: &str = "GOOGLE_CALENDAR_TOKEN";
