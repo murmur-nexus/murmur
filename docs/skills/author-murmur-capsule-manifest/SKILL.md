@@ -409,6 +409,8 @@ Use `capabilities.spawn.allow` only when this capsule may create named sub-capsu
 
 A child starts in an empty work folder. When a child must read or run this capsule's files — a reviewer running the tests, for example — also list it under `capabilities.spawn.workdir_snapshot`: each delegation to it then starts in a copy of this capsule's work folder, and nothing the child writes reaches the original. Every entry must also be in `spawn.allow`, and the copy counts against the child's `capabilities.resources.workdir_max_bytes`.
 
+Set `capabilities.spawn.dispatch: true` only when this capsule must keep answering while a sub-capsule works. It adds `dispatch-task`, whose sub-capsule outlives the task that started it and reports back as a new task. It needs a non-empty `spawn.allow`, `lifecycle.task_acceptance: queue` and `lifecycle.after_task: sleep`; any other lifecycle is refused with [`E-RUN-074`](https://docs.murmur.nexus/reference/diagnostics/#e-run-074).
+
 #### Peer file ingestion
 
 Use `capabilities.peer_fetch.allow` only when the capsule must redeem file handles from specific peers. This is separate from general network access and its `allow` list must be non-empty when present.

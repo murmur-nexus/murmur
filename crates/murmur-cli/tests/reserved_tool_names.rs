@@ -15,10 +15,11 @@ use predicates::prelude::*;
 use tempfile::TempDir;
 
 const CAPSULE_NAME: &str = "reserved-name-capsule";
-const RESERVED: [&str; 7] = [
+const RESERVED: [&str; 8] = [
     "share-file",
     "fetch-peer-file",
     "delegate-task",
+    "dispatch-task",
     "submit-plan",
     "end-without-answer",
     "session-status",
@@ -116,6 +117,11 @@ fn the_refusal_does_not_depend_on_the_grant_that_provides_the_tool() {
             "delegate-task",
             "capabilities:\n  spawn:\n    allow:\n      - local/worker\n",
         ),
+        (
+            "dispatch-task",
+            "capabilities:\n  spawn:\n    allow:\n      - local/worker\n    dispatch: true\n\
+             lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n",
+        ),
         ("submit-plan", "capabilities:\n  plan:\n    submit: true\n"),
         (
             "session-status",
@@ -137,10 +143,11 @@ fn the_refusal_does_not_depend_on_the_grant_that_provides_the_tool() {
 }
 
 /// Every name the runtime answers itself, in the order `E-CAP-013` lists them.
-const ALL_RESERVED: [&str; 11] = [
+const ALL_RESERVED: [&str; 12] = [
     "share-file",
     "fetch-peer-file",
     "delegate-task",
+    "dispatch-task",
     "submit-plan",
     "switch-driver",
     "call-member",
@@ -177,7 +184,7 @@ fn the_artifact_tools_are_reserved_under_any_scope() {
         let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
         assert!(
             stderr.contains(&ALL_RESERVED.join(", ")),
-            "the refusal lists all eleven names: {stderr}"
+            "the refusal lists all twelve names: {stderr}"
         );
         assert!(!stderr.contains("E-REG-001"), "{stderr}");
     }

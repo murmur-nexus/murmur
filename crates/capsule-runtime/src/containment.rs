@@ -1226,6 +1226,9 @@ pub struct ScopeReport {
     /// every delegation starts in a copy of this session's work folder. Always serialized, `[]`
     /// when undeclared.
     pub spawn_workdir_snapshot: Vec<String>,
+    /// `capabilities.spawn.dispatch`: whether the session is offered `dispatch-task`. Always
+    /// serialized; the human report names it only when it is granted.
+    pub spawn_dispatch: bool,
     /// What this session's work folder started with, when a delegating parent copied its own
     /// into it, and what keeps this session's commands off the parent's real folder on its tier:
     /// `null` for every session but such a child. Always serialized.
@@ -1711,6 +1714,9 @@ impl ScopeReport {
             "spawn workdir snapshot",
             &self.spawn_workdir_snapshot,
         );
+        if self.spawn_dispatch {
+            out.push_str("  spawn dispatch:   yes\n");
+        }
         push_list(&mut out, "env allow", &self.env_allow);
         out.push_str(&format!("  plan submit:      {}\n", self.plan_submit));
         out.push_str(&render_install(
@@ -2402,6 +2408,7 @@ pub(crate) fn scope_report_for_tier(
         shell_allow: policy.shell_allow.clone(),
         spawn_allow: policy.spawn_allow.clone(),
         spawn_workdir_snapshot: policy.spawn_workdir_snapshot.clone(),
+        spawn_dispatch: policy.spawn_dispatch,
         // Set by the caller that knows it, through `with_parent_workdir`: the snapshot is what
         // the launching parent did, not something the policy declares.
         parent_workdir: None,
@@ -5360,6 +5367,7 @@ mod tests {
             ("shell_allow", "shell_allow"),
             ("spawn_allow", "spawn_allow"),
             ("spawn_workdir_snapshot", "spawn_workdir_snapshot"),
+            ("spawn_dispatch", "spawn_dispatch"),
             ("shell_interpreter_runtime", "interpreter_runtime_grants"),
             (
                 "shell_derived_interpreter_runtime",
@@ -5488,6 +5496,7 @@ mod tests {
         let report = boundary_report(ContainmentClass::Scoped, EnforcementTier::KernelFull);
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["spawn_workdir_snapshot"], serde_json::json!([]));
+        assert_eq!(json["spawn_dispatch"], serde_json::json!(false));
         assert!(json.as_object().unwrap().contains_key("parent_workdir"));
         assert_eq!(json["parent_workdir"], serde_json::Value::Null);
         let rendered = report.render();
@@ -5500,10 +5509,12 @@ mod tests {
         );
 
         assert!(!rendered.contains("Parent work folder"), "{rendered}");
+        assert!(!rendered.contains("spawn dispatch"), "{rendered}");
 
         let mut policy = sample_policy();
         policy.spawn_allow = vec!["local/reviewer".to_string(), "local/worker".to_string()];
         policy.spawn_workdir_snapshot = vec!["local/reviewer".to_string()];
+        policy.spawn_dispatch = true;
         let report = report_for(
             &policy,
             ContainmentClass::Scoped,
@@ -5531,6 +5542,15 @@ mod tests {
             report
                 .render()
                 .contains("  spawn workdir snapshot:\n    - local/reviewer\n"),
+            "{}",
+            report.render()
+        );
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["spawn_dispatch"],
+            serde_json::json!(true)
+        );
+        assert!(
+            report.render().contains("\n  spawn dispatch:   yes\n"),
             "{}",
             report.render()
         );

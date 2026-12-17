@@ -1234,6 +1234,10 @@ impl LostReport {
 pub(crate) enum DetachedReport {
     Completed(DetachedCompletion),
     Lost(LostReport),
+    /// The door received the outcome of the `dispatch-task` delegation this names. The entry
+    /// stays in the session's [`crate::cancel::DispatchedDelegations`] until the task loop takes
+    /// it, closes it and enqueues its outcome.
+    Delegated(String),
 }
 
 #[cfg(test)]
@@ -1422,9 +1426,19 @@ mod tests {
             error: None,
             stalled_after_secs: None,
         };
+        let notice =
+            crate::delegation::OutcomeNotice::recorded(&outcome, "worker", "0.1.0", "result: none");
         let texts = [
             ("delegation outcome", outcome.message_text()),
             ("detached shell completion", completion.message_text()),
+            (
+                "delegate-task continuation",
+                crate::delegation::outcomes_message(std::slice::from_ref(&notice)),
+            ),
+            (
+                "dispatch-task outcome task",
+                crate::delegation::dispatched_outcome_message(&notice),
+            ),
         ];
         for (index, (name, text)) in texts.iter().enumerate() {
             let opening = text.lines().next().unwrap_or_default();

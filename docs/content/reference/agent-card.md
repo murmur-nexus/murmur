@@ -199,7 +199,7 @@ the session:
 | Task | On the door |
 |---|---|
 | The launch's own task: `mur run --task`, or a `task.md` or `input.txt` in the workdir | From the moment the door is announced, so the first `ListTasks` lists it. `SubscribeToTask` follows it and `CancelTask` reaches it like any task a client sent |
-| A detached command's result, or a resumed launch's report of commands it lost | From the moment the command's result arrives, or the launch starts |
+| A detached command's result, a resumed launch's report of commands it lost, or a [`dispatch-task`](roost-api.md#dispatch-task) delegation's outcome | From the moment the command's result or the outcome arrives, or the launch starts |
 
 `murmur.WatchSession` and `murmur.StopSession` are the session's own methods. A credential holding either
 reaches every task through it, whatever that credential started: `murmur.WatchSession` carries every

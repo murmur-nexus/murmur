@@ -2016,6 +2016,10 @@ pub struct SpawnCapabilities {
     /// was made, rather than in an empty one. Full names, each also in `allow`; empty when the
     /// key is absent.
     pub workdir_snapshot: Vec<String>,
+    /// `capabilities.spawn.dispatch`: whether this capsule is offered `dispatch-task`, which hands
+    /// a task to a sub-capsule that outlives the task that started it. `true` only beside a
+    /// non-empty [`Self::allow`]; `false` when the key is absent.
+    pub dispatch: bool,
 }
 
 /// Host environment variables a WASM guest may observe, from `capabilities.env`.
@@ -2964,6 +2968,10 @@ struct RawSpawnCapabilities {
     allow: Vec<String>,
     #[serde(default)]
     workdir_snapshot: Vec<String>,
+    // Read as any value so a non-boolean is refused as this field's own `E-MAN-003` rather than
+    // as a YAML syntax error naming the whole document.
+    #[serde(default)]
+    dispatch: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3806,7 +3814,7 @@ impl RawBlock for RawHarnessPathEntry {
 }
 
 impl RawBlock for RawSpawnCapabilities {
-    const KNOWN_KEYS: &'static [&'static str] = &["allow", "workdir_snapshot"];
+    const KNOWN_KEYS: &'static [&'static str] = &["allow", "workdir_snapshot", "dispatch"];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
     }
@@ -5724,7 +5732,13 @@ fn parse_capabilities(
 
     let spawn = raw_caps
         .spawn
-        .map(|raw_spawn| parse_spawn_allow(raw_spawn.allow, raw_spawn.workdir_snapshot))
+        .map(|raw_spawn| {
+            parse_spawn_allow(
+                raw_spawn.allow,
+                raw_spawn.workdir_snapshot,
+                raw_spawn.dispatch,
+            )
+        })
         .transpose()?;
 
     let env = raw_caps.env.map(|raw_env| EnvCapabilities {
@@ -5919,11 +5933,31 @@ pub fn harness_path_shape_error(path: &str) -> Option<&'static str> {
 
 /// Lower `capabilities.spawn.allow`: every entry a full name, no two sharing a bare part —
 /// `delegate-task` offers the model the bare parts, so each must pick out one capsule — and
-/// `capabilities.spawn.workdir_snapshot`: every entry a full name, listed once and also in `allow`.
+/// `capabilities.spawn.workdir_snapshot`: every entry a full name, listed once and also in `allow`
+/// — and `capabilities.spawn.dispatch`: a boolean, `true` only beside a non-empty `allow`.
 fn parse_spawn_allow(
     allow: Vec<String>,
     workdir_snapshot: Vec<String>,
+    dispatch: Option<serde_norway::Value>,
 ) -> Result<SpawnCapabilities, RuntimeManifestError> {
+    let dispatch = match dispatch {
+        None | Some(serde_norway::Value::Null) => false,
+        Some(serde_norway::Value::Bool(dispatch)) => dispatch,
+        Some(_) => {
+            return Err(RuntimeManifestError::InvalidCapabilities {
+                field: "capabilities.spawn.dispatch".to_string(),
+                message: "must be true or false".to_string(),
+            })
+        }
+    };
+    if dispatch && allow.is_empty() {
+        return Err(RuntimeManifestError::InvalidCapabilities {
+            field: "capabilities.spawn.dispatch".to_string(),
+            message: "is true, but capabilities.spawn.allow names no capsule to dispatch to; \
+                      list at least one in capabilities.spawn.allow"
+                .to_string(),
+        });
+    }
     let mut parsed: Vec<ArtifactName> = Vec::with_capacity(allow.len());
     for (index, entry) in allow.iter().enumerate() {
         let name = ArtifactName::parse(entry).map_err(|error| {
@@ -5993,6 +6027,7 @@ fn parse_spawn_allow(
     Ok(SpawnCapabilities {
         allow,
         workdir_snapshot,
+        dispatch,
     })
 }
 
@@ -16313,7 +16348,7 @@ capabilities:
     fn spawn_workdir_snapshot_is_a_known_key_beside_a_sibling_probe() {
         let keys = raw_unknown_keys(
             "name: cap\nversion: 0.1.0\ncapabilities:\n  spawn:\n    allow: [local/r]\n    \
-             workdir_snapshot: [local/r]\n    probe_spawn: 1\n",
+             workdir_snapshot: [local/r]\n    dispatch: true\n    probe_spawn: 1\n",
         );
         assert_eq!(
             keys,
@@ -17528,8 +17563,19 @@ mod scoped_name_tests {
             SpawnCapabilities {
                 allow: vec!["local/reviewer".to_string(), "local/worker".to_string()],
                 workdir_snapshot: vec!["local/reviewer".to_string()],
+                dispatch: false,
             }
         );
+
+        let dispatching = "name: cap\nversion: 0.0.1\ncapabilities:\n  spawn:\n    \
+                           allow: [local/reviewer]\n    dispatch: true\n";
+        let spawn = RuntimeManifest::from_yaml_str(dispatching)
+            .expect("dispatch: true beside an allow list parses")
+            .capabilities
+            .unwrap()
+            .spawn
+            .unwrap();
+        assert!(spawn.dispatch);
 
         let absent = "name: cap\nversion: 0.0.1\ncapabilities:\n  spawn:\n    \
                       allow: [local/reviewer]\n";
@@ -17540,6 +17586,7 @@ mod scoped_name_tests {
             .spawn
             .unwrap();
         assert!(spawn.workdir_snapshot.is_empty());
+        assert!(!spawn.dispatch);
     }
 
     #[test]
@@ -17578,6 +17625,27 @@ mod scoped_name_tests {
             hint.as_deref(),
             Some("keep one 'local/reviewer' in capabilities.spawn.workdir_snapshot")
         );
+
+        // `capabilities.spawn.dispatch`: a non-boolean, and `true` with nothing to dispatch to.
+        for (spawn, names_allow) in [
+            ("allow: [local/reviewer]\n    dispatch: \"yes\"", false),
+            ("allow: [local/reviewer]\n    dispatch: 1", false),
+            ("dispatch: true", true),
+            ("allow: []\n    dispatch: true", true),
+        ] {
+            let yaml = format!("name: cap\nversion: 0.0.1\ncapabilities:\n  spawn:\n    {spawn}\n");
+            match RuntimeManifest::from_yaml_str(&yaml) {
+                Err(RuntimeManifestError::InvalidCapabilities { field, message }) => {
+                    assert_eq!(field, "capabilities.spawn.dispatch", "{spawn}");
+                    assert_eq!(
+                        message.contains("capabilities.spawn.allow"),
+                        names_allow,
+                        "{spawn}: {message}"
+                    );
+                }
+                other => panic!("{spawn}: expected an invalid capability, got {other:?}"),
+            }
+        }
     }
 
     #[test]

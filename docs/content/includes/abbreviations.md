@@ -58,6 +58,12 @@
 
 *[mur_version]: the deploy.mur_version pin — the mur release mur deploy installs on the target · omit to use the running version
 
+*[capabilities.spawn.allow]: full names of capsules this capsule may delegate to · non-empty adds delegate-task
+
+*[capabilities.spawn.dispatch]: true: adds dispatch-task · outcome arrives as new task · needs queue + sleep | false: default
+
+*[lifecycle.delegation_deadline_secs]: seconds a started sub-capsule may run · default 600 · then ended as terminated
+
 *[lifecycle.conversation]: absent: each task independent, record kept | stateless: each task independent, no record kept | threaded: tasks share history per contextId
 
 *[observability.otel_endpoint]: OTLP/HTTP endpoint for span export · absent = no external telemetry

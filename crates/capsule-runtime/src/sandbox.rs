@@ -12689,7 +12689,7 @@ export UV_CACHE_DIR="$PWD/.uv-cache" UV_PYTHON_DOWNLOADS=never
         let completion = loop {
             match reports.try_recv() {
                 Ok(DetachedReport::Completed(completion)) => break completion,
-                Ok(DetachedReport::Lost(_)) => {}
+                Ok(DetachedReport::Lost(_) | DetachedReport::Delegated(_)) => {}
                 Err(_) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }

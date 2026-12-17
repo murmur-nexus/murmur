@@ -2872,6 +2872,10 @@ struct DelegationStartEvent {
     /// `murmur:bus`. Absent for the model's own delegation and a plan step's.
     #[serde(skip_serializing_if = "Option::is_none")]
     repl_call_id: Option<String>,
+    /// `true` for a `dispatch-task` delegation, whose sub-capsule outlives the task that made it
+    /// and whose outcome arrives as a new task. Absent on every other delegation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dispatched: bool,
 }
 
 impl DelegationStartEvent {
@@ -2903,6 +2907,7 @@ impl DelegationStartEvent {
             child_records_dir: child_records_dir.to_string(),
             workdir_snapshot: workdir_snapshot.cloned(),
             repl_call_id: None,
+            dispatched: false,
         }
     }
 }
@@ -3040,6 +3045,11 @@ struct DelegationEvent {
     /// As on `delegation_start`: absent unless a code mode program made the delegation.
     #[serde(skip_serializing_if = "Option::is_none")]
     repl_call_id: Option<String>,
+    /// The id of the task a `dispatch-task` delegation's outcome was handed to this session as.
+    /// Absent on every other line, including a dispatched delegation that ended with no task to
+    /// carry its outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome_task_id: Option<String>,
 }
 
 impl DelegationEvent {
@@ -3071,6 +3081,7 @@ impl DelegationEvent {
             outcome: outcome.to_string(),
             reason,
             repl_call_id: None,
+            outcome_task_id: None,
         }
     }
 }
@@ -6483,6 +6494,7 @@ impl ResourceTraceAppender {
         child_records_dir: &str,
         workdir_snapshot: Option<&crate::workdir_snapshot::WorkdirSnapshot>,
         repl_call_id: Option<&str>,
+        dispatched: bool,
     ) {
         let mut event = DelegationStartEvent::new(
             &self.session_id,
@@ -6496,6 +6508,7 @@ impl ResourceTraceAppender {
             workdir_snapshot,
         );
         event.repl_call_id = repl_call_id.map(str::to_string);
+        event.dispatched = dispatched;
         self.append(&event).await;
     }
 
@@ -6513,6 +6526,7 @@ impl ResourceTraceAppender {
         outcome: &str,
         reason: Option<String>,
         repl_call_id: Option<&str>,
+        outcome_task_id: Option<&str>,
     ) {
         let mut event = DelegationEvent::new(
             &self.session_id,
@@ -6526,6 +6540,7 @@ impl ResourceTraceAppender {
             reason,
         );
         event.repl_call_id = repl_call_id.map(str::to_string);
+        event.outcome_task_id = outcome_task_id.map(str::to_string);
         self.append(&event).await;
     }
 
@@ -12643,6 +12658,7 @@ mod tests {
             "/r/ses_child",
             Some(&snapshot),
             None,
+            false,
         )
         .await;
         plan.write_delegation(
@@ -12661,6 +12677,7 @@ mod tests {
             Some("ses_child".to_string()),
             42,
             "completed",
+            None,
             None,
             None,
         )

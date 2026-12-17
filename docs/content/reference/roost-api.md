@@ -450,7 +450,7 @@ does not hold is absent from the child even where both manifests declare it, and
 
 ### A child ends with its parent { #spawner-lifeline }
 
-Every delegated child — from `delegate-task` or a plan `capsule` step, in a formation or not — is
+Every delegated child — from `delegate-task`, `dispatch-task` or a plan `capsule` step, in a formation or not — is
 handed a **spawner lifeline**: the read end of a pipe of its own, named by
 `MURMUR_SPAWNER_LIFELINE`. The only write end is held by the runtime of the process that launched
 it, which never writes to it. When that process ends by any means — a clean exit, `SIGTERM`,
@@ -472,15 +472,16 @@ the top down: a descendant `d` levels below the process that ended exits within 
 and usually well under a second per level. With the default [`--max-depth`](#the-depth-budget) of
 3, every descendant of a killed top-level capsule is gone within 60 seconds.
 
-| Ending | Effect on a `delegate-task` child |
-|---|---|
-| The parent's process is killed | The child winds down |
-| The delegating task is cancelled — `CancelTask`, [`murmur.StopSession`](agent-card.md#stop-session), or the parent's own wind-down on `SIGTERM` or lifeline EOF | The task ends the child before it ends, and records it `terminated` |
-| The delegating task ends any other way while the child is still running | The task ends the child, and records it `terminated` |
-| The [delegation deadline](#bounds) passes | The child is ended, and the task continues with a `terminated` outcome |
+| Ending | Effect on a `delegate-task` child | Effect on a [`dispatch-task`](#dispatch-task) child |
+|---|---|---|
+| The parent's process is killed | The child winds down | The child winds down |
+| The delegating task is cancelled — `CancelTask`, or [`murmur.StopSession`](agent-card.md#stop-session) without `exit` | The task ends the child before it ends, and records it `terminated` | None: the child runs on |
+| The session ends — `murmur.StopSession` with `exit: true`, `SIGTERM` or lifeline EOF | The task ends the child before it ends, and records it `terminated` | The session ends the child before `session_end`, and records it `terminated` |
+| The delegating task ends any other way while the child is still running | The task ends the child, and records it `terminated` | None: the child runs on |
+| The [delegation deadline](#bounds) passes | The child is ended, and the task continues with a `terminated` outcome | The child is ended, and its `terminated` outcome arrives as a new task |
 
 Ending a child sends it `SIGTERM` and gives it 5 seconds to wind down before `SIGKILL`. A task
-that ends several children signals them all at once, so the whole ending waits one 5-second grace.
+or session that ends several children signals them all at once, so the whole ending waits one 5-second grace.
 What the child's own trace records depends on how it went down:
 
 | The child | Its trace |
@@ -656,8 +657,62 @@ the two want opposite things:
 
 | Delegated to by | [`lifecycle.after_task`](manifest.md#lifecycle-after-task) | Why |
 |---|---|---|
-| `delegate-task` | `exit` | A sub-capsule reports its outcome when its session ends. One that sleeps between tasks never ends, so its parent hears from it only when the child-watch bound stops it |
+| `delegate-task` or `dispatch-task` | `exit` | A sub-capsule reports its outcome when its session ends. One that sleeps between tasks never ends, so its parent hears from it only when the child-watch bound stops it |
 | A plan's `capsule` step | `sleep` | The step reads the answer with an A2A `GetTask` after the task completes, so the sub-capsule has to still be listening |
+
+
+### Dispatching a task { #dispatch-task }
+
+A capsule that also declares [`capabilities.spawn.dispatch: true`](manifest.md#field-capabilities)
+gains a second tool, `dispatch-task`, beside `delegate-task`. It hands one task to one sub-capsule
+that works on after the task that dispatched it has ended, so the conversation goes on while the
+sub-capsule works.
+
+`dispatch-task` takes the same three arguments, is checked by the same rules and refused with the
+same sentences, and returns the same object as `delegate-task` — see
+[What the call returns](#what-the-call-returns). What differs is everything after the call:
+
+| | `delegate-task` | `dispatch-task` |
+|---|---|---|
+| The task that made the call | Waits for the outcome and continues with it | Ends as usual when the model ends its turn, without waiting |
+| The outcome | Joins the same task's continuation | Arrives as a new task in the same conversation |
+| `CancelTask` on the task that made the call | Ends the sub-capsule | Leaves the sub-capsule running |
+| The end of the session | Ends the sub-capsule | Ends the sub-capsule |
+| `delegation_start` in `trace.jsonl` | No `dispatched` field | `dispatched: true` |
+
+**The capsule must run `lifecycle.task_acceptance: queue` with `lifecycle.after_task: sleep`**, the
+one lifecycle that takes a task after the one that dispatched has ended. A launch with any other
+pair, from `murmur.yaml` or from a `--lifecycle-*` flag, is refused with
+[`E-RUN-074`](diagnostics.md#e-run-074) before any model request.
+
+When the sub-capsule finishes, its outcome arrives as a task the runtime enqueues for itself:
+
+| Aspect | Value |
+|---|---|
+| Context | The conversation the dispatching task ran in |
+| Origin and trust | `completion`, with the dispatching task's trust class |
+| Lane | `bg`, after every task already waiting in it — see [Queue lanes](../concepts/session-loop.md#queue-lanes) |
+| `task_start.source` | `detached_delegation` |
+| First stream status | `delegation <delegation_id> to <capsule>@<version> ended <status>`, a `TASK_STATE_WORKING` status sent before the task's first turn |
+| Message | The outcome block as [How the outcome arrives](#how-the-outcome-arrives) gives it, opening `[dispatch-task] delegation …` in place of `[delegate-task] delegation …`. It reaches the model as written, with the answer fenced under `delegation:<capsule>`, whatever the task's trust class |
+
+The terminal `delegation` line is written before that task starts, and its `outcome_task_id` names
+the task. While the sub-capsule runs, no tool reports on it.
+
+A dispatched sub-capsule that has not reported is ended, and its `delegation` line records
+`terminated` with one of these reasons:
+
+| Why it was ended | `reason` | The outcome |
+|---|---|---|
+| The dispatching task was cancelled while the sub-capsule was starting | `the delegating task was cancelled` | The call fails; no task arrives |
+| No outcome arrived within the backstop, the child watch plus 30s from the launch | `no outcome reached this session within <N>s of this sub-capsule starting` | Arrives as a new task |
+| The session ended first | `the session ended before this sub-capsule finished` | None: the session is over |
+
+A sub-capsule still running at the child-watch bound is ended by its launcher, and that
+`terminated` outcome arrives as a new task like any other.
+
+No [residue item](agent-card.md#residue-items) names a dispatched delegation, in a `CancelTask`
+answer or in a `murmur.StopSession` one.
 
 ---
 
@@ -665,8 +720,14 @@ the two want opposite things:
 
 A delegated child tells its parent that it finished. The parent's runtime injects one variable at
 launch, the child posts one message back at the end of its session, and the parent's door hands the
-outcome to the task that made the delegation — see [How the outcome arrives](#how-the-outcome-arrives).
-A completion never becomes a task of its own.
+outcome on:
+
+| Delegation | The outcome goes to |
+|---|---|
+| `delegate-task` or a plan `capsule` step | The task that made the delegation — see [How the outcome arrives](#how-the-outcome-arrives) |
+| `dispatch-task` | A new task the runtime enqueues in the dispatching task's conversation — see [Dispatching a task](#dispatch-task) |
+
+The completion message itself is never run as a task.
 
 ### What is injected
 
@@ -729,7 +790,7 @@ outcome from the child's `completion.json`, not from the message.
 | Completion | Door's answer |
 |---|---|
 | `x-murmur-completion-session` is not the session running there — a parent that restarted onto the same address | JSON-RPC error `-31001` `COMPLETION_MISADDRESSED`: `completion is addressed to session <id>, which is not the session running here` |
-| Names a delegation the running task is waiting for, or one already received | A JSON-RPC result, `{"delegation_id": "dlg_…", "received": true}` |
+| Names a delegation the running task is waiting for, a `dispatch-task` delegation this session is running, or one already received | A JSON-RPC result, `{"delegation_id": "dlg_…", "received": true}` |
 | Names no delegation | JSON-RPC error `-31002` `COMPLETION_NOT_AWAITED`: `completion names no delegation in x-murmur-delegation-id, so no task in this session is waiting for it` |
 | Names a delegation this session is ending | JSON-RPC error `-31002` `COMPLETION_NOT_AWAITED`: `delegation dlg_… is being ended by this session; its launcher records the outcome` |
 | Names any other delegation, including one its task has already ended | JSON-RPC error `-31002` `COMPLETION_NOT_AWAITED`: `no task in this session is waiting for delegation dlg_…` |

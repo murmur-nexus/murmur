@@ -1284,7 +1284,7 @@ pub(crate) async fn run_agent_loop(
                 messages.push(fact);
             }
             let mut task = task_user_message(
-                store_state.current_task_provenance,
+                store_state.task_message_provenance(),
                 fresh_task_text(&store_state.runtime_root),
             );
             if !store_state.current_task_images.is_empty() {

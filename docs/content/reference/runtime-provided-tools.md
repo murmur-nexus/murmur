@@ -9,7 +9,7 @@ The model sees no difference. A runtime-provided tool has the same manifest shap
 same inventory, and is called the same way as a tool artifact. What differs is where it comes from
 and what decides whether it may run.
 
-## The twelve
+## The thirteen
 
 Each one appears only when the declaration in the second column is present.
 
@@ -19,6 +19,7 @@ Each one appears only when the declaration in the second column is present.
 | `share-file` | [`exports.peer_files`](manifest.md#field-exports-peer-files) | Mints a [peer-file handle](resource-plane.md#peer-plane) for one file under the declared export root |
 | `fetch-peer-file` | [`capabilities.peer_fetch`](manifest.md#field-peer-fetch) | Redeems a handle a peer sent and stores the file in this capsule's workdir |
 | `delegate-task` | [`capabilities.spawn.allow`](manifest.md#field-capabilities) | Hands one task to one sub-capsule, named by the bare part of its `spawn.allow` entry, and returns as soon as it is running and holding it; once the turn ends, the task waits and continues with the outcome — see [The delegation tool](roost-api.md#the-delegation-tool) |
+| `dispatch-task` | [`capabilities.spawn.dispatch: true`](manifest.md#field-capabilities) with a non-empty `capabilities.spawn.allow`, on `lifecycle.task_acceptance: queue` with `lifecycle.after_task: sleep` | Hands one task to one sub-capsule that works on after the task ends; its outcome arrives later as a new task in the same conversation — see [`dispatch-task`](#dispatch-task) |
 | `submit-plan` | [`capabilities.plan.submit`](manifest.md#field-capabilities) | Runs one plan of steps against this session's own tools and returns every step's result — see [Plans](plans.md) |
 | `switch-driver` | [`control.agent_settings: [inference.driver]`](manifest.md#field-control) | Selects the [driver choice](manifest.md#inference-alternates) the agent's next inference call is served by — see [`switch-driver`](#switch-driver) |
 | `call-member` | A [`reachability`](roster.md#reachability) rule in the formation's `roster.yaml` that lets this member call another | Hands one task to another formation member and returns at once, started or busy; the answer arrives later in the same task — see [`call-member`](#call-member) |
@@ -33,10 +34,10 @@ artifacts: none appears in `murmur.lock` or in `mur list`.
 
 ## The grant is the tool's existence
 
-`share-file`, `fetch-peer-file`, `delegate-task`, `submit-plan`, `switch-driver`, `call-member`,
-`end-without-answer`, `pull-artifact`, `remove-artifact`, `session-status` and `background-command`
-are answered before the tool allowlist is consulted. The allowlist governs which tool *artifacts*
-may run; it has no say over these eleven.
+`share-file`, `fetch-peer-file`, `delegate-task`, `dispatch-task`, `submit-plan`, `switch-driver`,
+`call-member`, `end-without-answer`, `pull-artifact`, `remove-artifact`, `session-status` and
+`background-command` are answered before the tool allowlist is consulted. The allowlist governs which tool *artifacts*
+may run; it has no say over these twelve.
 
 **The gate is whether the manifest file was written at all.** With the grant absent, staging writes
 nothing under `tools/<name>/`, so:
@@ -45,9 +46,9 @@ nothing under `tools/<name>/`, so:
 - It is absent from `session_start`'s `tools_declared` in [`trace.jsonl`](observability-schemas.md).
 - A call naming it anyway is refused with a message naming the declaration that is missing.
 
-So each declaration in [the table](#the-twelve) decides whether its tool exists, rather than
+So each declaration in [the table](#the-thirteen) decides whether its tool exists, rather than
 whether a call to it succeeds: `capabilities.spawn.allow` decides whether `delegate-task` exists,
-and `capabilities.session_status.read` whether `session-status` does.
+`capabilities.spawn.dispatch` whether `dispatch-task` does, and `capabilities.session_status.read` whether `session-status` does.
 
 An agent capsule that declares no tool artifact, no shell binary and none of these grants has an
 empty tool inventory: the model is sent no tool, and a `transport: process` harness is given no
@@ -61,8 +62,8 @@ are additionally checked against that list again at dispatch.
 
 ## Reserved names
 
-`share-file`, `fetch-peer-file`, `delegate-task`, `submit-plan`, `switch-driver`, `call-member`,
-`end-without-answer`, `pull-artifact`, `remove-artifact`, `session-status` and
+`share-file`, `fetch-peer-file`, `delegate-task`, `dispatch-task`, `submit-plan`, `switch-driver`,
+`call-member`, `end-without-answer`, `pull-artifact`, `remove-artifact`, `session-status` and
 `background-command` are reserved.
 The check is made on an artifact's tool name, the part of its full name after the `/`, so a
 capsule declaring `murmur/delegate-task` or `ana/pull-artifact` is refused at staging, before any
@@ -432,6 +433,24 @@ A pin of the same name at another version or digest is refused with
 | Policy | The same `on-tool-call` decision point as every tool call |
 | Plans | Not callable from a plan step |
 | Trace | No event of its own; `tools_refreshed` with `trigger: "agent"` and the name in `removed` before the next inference call |
+
+## `dispatch-task` { #dispatch-task }
+
+`dispatch-task` exists for a capsule that declares
+[`capabilities.spawn.dispatch: true`](manifest.md#field-capabilities) beside a non-empty
+`capabilities.spawn.allow`. It sits beside `delegate-task`, which the same capsule keeps.
+
+| Aspect | Behaviour |
+|---|---|
+| Input | `{"capsule": "<bare name>", "version": "<exact version>", "task": "<text>"}`, all three required, the same schema as `delegate-task`'s — see [The delegation tool](roost-api.md#the-delegation-tool) |
+| Description | Tells the model that the call returns as soon as the sub-capsule is running and holding its task, never waits for it and never returns its answer; that this task ends as usual when the turn ends and the conversation goes on; that the outcome arrives later as a new message from the runtime, with the answer under `result:` cut at 64 KiB; that cancelling or ending this task does not end the sub-capsule and the end of the session does; and to use `delegate-task` when this task needs the answer before it can finish. A capsule listed under `capabilities.spawn.workdir_snapshot` is named in one more sentence, as for `delegate-task` |
+| Result | The same object as `delegate-task`'s: `status` `started` with `delegation_id`, `session_id`, `capsule`, `version` and `child_workdir`, or `failed` with an `output`. A refused call is a tool error carrying the same sentence `delegate-task` would return — see [What the call returns](roost-api.md#what-the-call-returns) |
+| Launch | `lifecycle.task_acceptance: queue` with `lifecycle.after_task: sleep`; any other pair is refused at staging with [`E-RUN-074`](diagnostics.md#e-run-074) |
+| Outcome | A new `completion` task in the same conversation, its first stream status `delegation <delegation_id> to <capsule>@<version> ended <status>`, its message opening `[dispatch-task] delegation …` — see [Dispatching a task](roost-api.md#dispatch-task) |
+| Trace | [`delegation_start`](observability-schemas.md) with `dispatched: true` when the child is up; the terminal `delegation` line, with `outcome_task_id` naming the outcome's task, when it ends |
+
+A call made while the task is being cancelled, before the sub-capsule holds its task, fails with
+`'dispatch-task' was canceled while the sub-capsule was starting; any child that came up is ended`.
 
 ## `call-member` { #call-member }
 

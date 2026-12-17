@@ -126,6 +126,7 @@ pub const E_RUN_067: &str = "E-RUN-067"; // context.capsule_block.omit names a t
 pub const E_RUN_068: &str = "E-RUN-068"; // inference.model, an inference.alternates model or inference.compaction.model names a model its driver's models: table does not list, on a driver that does not declare serves_only_listed_models: false
 pub const E_RUN_070: &str = "E-RUN-070"; // inference.effort, inference.thinking, an inference.alternates entry's or inference.compaction's sets a value its driver's murmur.yaml does not declare for the model
 pub const E_RUN_073: &str = "E-RUN-073"; // mur run --parent-pid names no process that can be watched: nothing holds the pid, it is a zombie, or its start time cannot be read
+pub const E_RUN_074: &str = "E-RUN-074"; // capabilities.spawn.dispatch: true on a launch whose lifecycle, after --lifecycle-* overrides, is not task_acceptance: queue with after_task: sleep
 
 // Capability enforcement
 pub const E_CAP_001: &str = "E-CAP-001"; // capabilities.network.allow entry could not be parsed
@@ -1236,6 +1237,16 @@ impl From<RuntimeError> for CliError {
                 E_RUN_032,
                 error.to_string(),
                 format!("the driver must export {PROCESS_DRIVER_IFACE} and import nothing but WASI"),
+            ),
+            error @ RuntimeError::DispatchNeedsQueueAndSleep { .. } => CliError::with_hint(
+                E_RUN_074,
+                error.to_string(),
+                format!(
+                    "set lifecycle.task_acceptance: queue and lifecycle.after_task: sleep in \
+                     murmur.yaml and launch without a --lifecycle-* flag that changes them, or \
+                     remove capabilities.spawn.dispatch — see {}",
+                    murmur_artifact::diagnostic_link(E_RUN_074)
+                ),
             ),
             error @ RuntimeError::QueueWithoutRoom => CliError::with_hint(
                 E_MAN_003,
