@@ -3272,7 +3272,7 @@ state file as it was.
 No token, authorization code, PKCE verifier or `state` value is printed, put in an error or written
 to any file but the state file. The one exception is the authorize URL `mur auth login` prints:
 the browser must carry its `state`, which is single use and ends with the login. `mur auth` writes
-no trace. The values it reads or receives are added to the [masked values](credential-masking.md#known-values).
+no trace. The token and secret values it reads or receives are added to the [masked values](credential-masking.md#known-values).
 
 ### `mur auth configure` { #mur-auth-configure }
 
@@ -3325,8 +3325,7 @@ printf '%s' '{"token_url":"https://oauth2.googleapis.com/token","client_id":"123
 | The config file cannot be read or parsed | `E-IO-003` |
 | `--stdin` with a field flag | A usage error, exit status `2` |
 
-A refused run leaves the config file as it was, or absent when there was none. The client secret
-given is added to the [masked values](credential-masking.md#known-values) before it is checked.
+A refused run leaves the config file as it was, or absent when there was none.
 
 | Output | Standard output |
 |---|---|

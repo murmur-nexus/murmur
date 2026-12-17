@@ -92,17 +92,9 @@ impl Home {
     }
 
     fn import(&self, name: &str, stdin: &[u8]) -> Output {
-        let mut child = self
-            .mur()
-            .args(["auth", "import", name])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // A refused name exits before reading, which closes the pipe.
-        let _ = child.stdin.take().unwrap().write_all(stdin);
-        child.wait_with_output().unwrap()
+        let mut command = self.mur();
+        command.args(["auth", "import", name]);
+        piped(command, stdin)
     }
 
     fn login(&self, provider: &RecordingUpstream, timeout: &str) -> Login {
@@ -115,6 +107,19 @@ impl Home {
             .env_remove("no_proxy");
         Login::start(command, &format!("{}/authorize", provider.endpoint))
     }
+}
+
+/// `command`'s output with `stdin` piped in.
+fn piped(mut command: Command, stdin: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A refusal before stdin is read closes the pipe.
+    let _ = child.stdin.take().unwrap().write_all(stdin);
+    child.wait_with_output().unwrap()
 }
 
 /// `oauth.GW_PROBE_KEY` refreshed and authorized at `provider`, with `extra` lines spliced into
@@ -1428,15 +1433,7 @@ impl Home {
         let Some(stdin) = stdin else {
             return command.stdin(Stdio::null()).output().unwrap();
         };
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // A refusal before stdin is read closes the pipe.
-        let _ = child.stdin.take().unwrap().write_all(stdin);
-        child.wait_with_output().unwrap()
+        piped(command, stdin)
     }
 
     fn config_yaml(&self) -> serde_norway::Value {
@@ -1469,7 +1466,7 @@ fn configure_writes_one_whole_entry_and_replaces_one_only_with_force() {
             "--client-id",
             CLIENT_ID,
             "--client-secret-ref",
-            SECRET_NAME,
+            &format!("${{{SECRET_NAME}}}"),
             "--scope",
             "a",
             "--scope",
@@ -1517,16 +1514,18 @@ fn configure_writes_one_whole_entry_and_replaces_one_only_with_force() {
     let beta = home.run(&["beta", "list"]);
     assert!(beta.status.success(), "{}", text(&beta.stderr));
 
-    // `${NAME}` on the flag writes the same value; --json names the entry and the file.
+    // A bare NAME on the flag writes the same value as `${NAME}`; --json names the entry and the
+    // file, whole even when the entry's name holds the referenced one.
+    let holding_name = &format!("{SECRET_NAME}_TOKEN");
     let wrote = home.configure(
         &[
-            "SECOND_KEY",
+            holding_name,
             "--token-url",
             TOKEN_URL,
             "--client-id",
             CLIENT_ID,
             "--client-secret-ref",
-            &format!("${{{SECRET_NAME}}}"),
+            SECRET_NAME,
             "--json",
         ],
         None,
@@ -1535,10 +1534,10 @@ fn configure_writes_one_whole_entry_and_replaces_one_only_with_force() {
     let report: Value = serde_json::from_slice(&wrote.stdout).unwrap();
     assert_eq!(
         report,
-        json!({"name": "SECOND_KEY", "replaced": false, "config": config_path.to_str().unwrap()})
+        json!({"name": holding_name, "replaced": false, "config": config_path.to_str().unwrap()})
     );
     assert_eq!(
-        oauth_entry(&home.config_yaml(), "SECOND_KEY"),
+        oauth_entry(&home.config_yaml(), holding_name),
         yaml(&format!(
             "token_url: {TOKEN_URL}\nclient_id: {CLIENT_ID}\nclient_secret: ${{{SECRET_NAME}}}\n"
         ))

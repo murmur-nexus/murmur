@@ -513,14 +513,18 @@ fn oauth_field_value(key: &str, field: OAuthField<'_>, value: &str) -> Result<Va
 }
 
 /// `E-CFG-007` for a part of the `oauth:` section a field cannot be written into, because the
-/// file holds something other than a map there.
-fn oauth_not_a_map(name: Option<&str>, field: Option<&str>) -> Result<CliError, CliError> {
+/// file holds something other than a map there. `cannot` says which command cannot write what.
+pub(crate) fn oauth_not_a_map(
+    cannot: &str,
+    name: Option<&str>,
+    field: Option<&str>,
+) -> Result<CliError, CliError> {
     Ok(oauth_refusal_to_cli(
         &mur_config_path()?,
         &oauth_config::OAuthRefusal {
             name: name.map(str::to_string),
             field: field.map(str::to_string),
-            reason: "is not a map, so mur config set cannot write a field into it".to_string(),
+            reason: format!("is not a map, so {cannot} into it"),
         },
     ))
 }
@@ -550,6 +554,8 @@ pub(crate) fn oauth_section(config: &mut MurConfig) -> Option<&mut Mapping> {
     section.as_mapping_mut()
 }
 
+const SET_CANNOT: &str = "mur config set cannot write a field";
+
 /// Writes one field of `oauth.<name>` into the raw `oauth:` section, keeping every other entry
 /// and field as written. The entry may stay incomplete: [`oauth_still_needs`] says what it lacks.
 fn set_oauth_field(
@@ -568,10 +574,10 @@ fn set_oauth_field(
     }
     let new = oauth_field_value(key, field, value)?;
     let Some(entries) = oauth_section(config) else {
-        return Err(oauth_not_a_map(None, None)?);
+        return Err(oauth_not_a_map(SET_CANNOT, None, None)?);
     };
     let Some(entry) = child_map(entries, name) else {
-        return Err(oauth_not_a_map(Some(name), None)?);
+        return Err(oauth_not_a_map(SET_CANNOT, Some(name), None)?);
     };
     match field {
         OAuthField::Field(field) => {
@@ -579,7 +585,11 @@ fn set_oauth_field(
         }
         OAuthField::Param(param) => {
             let Some(params) = child_map(entry, "authorize_params") else {
-                return Err(oauth_not_a_map(Some(name), Some("authorize_params"))?);
+                return Err(oauth_not_a_map(
+                    SET_CANNOT,
+                    Some(name),
+                    Some("authorize_params"),
+                )?);
             };
             params.insert(Value::String(param.to_string()), new);
         }

@@ -33,7 +33,7 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use capsule_runtime::{
-    oauth_config::{self, is_valid_oauth_name, OAuthCredential},
+    oauth_config::{self, is_valid_oauth_name, OAuthCredential, ENTRY_KEYS},
     oauth_state::{self, AccessToken, SignIn, SignInState},
 };
 use clap::Subcommand;
@@ -53,29 +53,22 @@ use crate::{
         save_mur_config, MurConfig,
     },
     error::{
-        oauth_refusal_to_cli, CliError, E_AUTH_001, E_AUTH_002, E_AUTH_003, E_AUTH_004, E_AUTH_005,
-        E_AUTH_006, E_AUTH_007, E_AUTH_008, E_IO_003,
+        CliError, E_AUTH_001, E_AUTH_002, E_AUTH_003, E_AUTH_004, E_AUTH_005, E_AUTH_006,
+        E_AUTH_007, E_AUTH_008, E_IO_003,
     },
     stores::FallbackRegistry,
 };
 
-use super::{config_cmd::oauth_section, search::terminal_text};
+use super::{
+    config_cmd::{oauth_not_a_map, oauth_section},
+    search::terminal_text,
+};
 
 /// The longest refresh token `import` takes, after one trailing line end is removed.
 const MAX_IMPORT: u64 = 16 * 1024;
 
 /// The most `configure --stdin` reads.
 const MAX_CONFIGURE_STDIN: u64 = 64 * 1024;
-
-/// The keys of an `oauth.NAME` entry, in the order `configure` writes them.
-const ENTRY_KEYS: [&str; 6] = [
-    "token_url",
-    "client_id",
-    "client_secret",
-    "scopes",
-    "authorize_url",
-    "authorize_params",
-];
 
 /// The path of the redirect URI on the loopback listener.
 const CALLBACK_PATH: &str = "/callback";
@@ -328,9 +321,10 @@ fn not_an_entry(name: &str, what: &str) -> CliError {
 }
 
 /// The entry the field flags describe, keys in [`ENTRY_KEYS`] order, absent ones left out.
-/// `--client-secret-ref` is registered with the mask before anything looks at it; a credential
-/// name becomes `${NAME}` and anything else is kept as given for [`run_configure`]'s check to
-/// refuse. `--authorize-param` splits at its first `=`; one without `=`, or a key given twice, is
+/// A `--client-secret-ref` that is a credential name becomes `${NAME}`. Anything else may be the
+/// secret itself: it is registered with the mask and kept as given for [`run_configure`]'s check
+/// to refuse. A credential name is never registered, since masking it would rewrite the output
+/// wherever it occurs. `--authorize-param` splits at its first `=`; one without `=`, or a key given twice, is
 /// `E-AUTH-007`.
 fn flag_entry(name: &str, flags: EntryFlags<'_>) -> Result<serde_norway::Mapping, CliError> {
     use serde_norway::Value as Yaml;
@@ -343,10 +337,10 @@ fn flag_entry(name: &str, flags: EntryFlags<'_>) -> Result<serde_norway::Mapping
         entry.insert(text("client_id"), text(client_id));
     }
     if let Some(reference) = flags.client_secret_ref {
-        capsule_runtime::secret_mask::register(reference);
         let value = if is_valid_credential_name(reference) {
             format!("${{{reference}}}")
         } else {
+            capsule_runtime::secret_mask::register(reference);
             reference.to_string()
         };
         entry.insert(text("client_secret"), Yaml::String(value));
@@ -429,15 +423,7 @@ fn stdin_entry(name: &str) -> Result<serde_norway::Mapping, CliError> {
         .collect();
     ordered.extend(object);
     for (key, value) in ordered {
-        let value = serde_norway::to_value(&value).map_err(|_| {
-            not_an_entry(
-                name,
-                &format!(
-                    "oauth.{name}.{}: standard input holds a value YAML cannot hold",
-                    key.escape_debug()
-                ),
-            )
-        })?;
+        let value = serde_norway::to_value(&value).expect("a JSON value always converts to YAML");
         entry.insert(serde_norway::Value::String(key), value);
     }
     Ok(entry)
@@ -477,15 +463,11 @@ fn run_configure(
     let mut config = load_mur_config_if_exists()?.unwrap_or_default();
     let path = mur_config_path()?;
     let Some(section) = oauth_section(&mut config) else {
-        return Err(oauth_refusal_to_cli(
-            &path,
-            &oauth_config::OAuthRefusal {
-                name: None,
-                field: None,
-                reason: "is not a map, so mur auth configure cannot write an entry into it"
-                    .to_string(),
-            },
-        ));
+        return Err(oauth_not_a_map(
+            "mur auth configure cannot write an entry",
+            None,
+            None,
+        )?);
     };
     let replaced = section.contains_key(&key);
     if replaced && !force {
