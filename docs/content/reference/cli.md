@@ -105,6 +105,7 @@ loses its key.
 | `doctor --json` | 1 | [`mur doctor --json`](#mur-doctor-json) |
 | `eval diff --run --json` | 1 | [`mur eval diff --run`](#mur-eval-diff-run) |
 | `eval show --json` | 1 | [`mur eval show`](#mur-eval-show) |
+| `install --json` | 1 | [`mur install --json`](#mur-install-json): one object naming what was installed and each failure; exit 0 when everything installed, 1 when anything failed |
 | `precompile --json` | 1 | [`mur precompile`](#mur-precompile) |
 | `ps --json` | 1 | [`mur ps --json`](#mur-ps-json) |
 | `run --explain-scope --json` | 3 | The `--explain-scope` row of [`mur run`](#mur-run). Schema 3 carries `inference`. A `mur` reporting 3 or higher honours the [`effort` and `thinking`](manifest.md#inference-effort-thinking) keys; one reporting a lower number warns [`W-SEC-019`](diagnostics.md#w-sec-019) and runs without them |
@@ -785,6 +786,9 @@ mur install <ref>...
 # Install into the global store (~/.murmur/artifacts/) instead of the project store
 mur install -g <ref>
 
+# Any form above, reporting what was installed and each failure as one JSON object
+mur install --json [<ref>...]
+
 ```
 
 | Form | Behavior |
@@ -797,6 +801,7 @@ mur install -g <ref>
 | `mur install <path>` | Installs a `.mur.zip` file as `local/<name>`, `<name>` being the name its `murmur.yaml` declares |
 | `mur install <ref> <ref>...` | Installs each reference in the order given, then compiles them together; see [Several references](#mur-install-several) |
 | `mur install -g <ref>` | Fetches into the global store (`~/.murmur/artifacts/`) |
+| `mur install --json` | Prints one JSON object on standard output, and every other line on standard error; see [JSON output](#mur-install-json). Combines with every form above |
 | `mur install --no-precompile` | Installs without compiling and without keeping host facts; a project install then writes nothing under `~/.murmur`. Without the flag, `mur install` compiles each WASM tool, driver and hook it installs into [`~/.murmur/compiled/`](config.md#murmur-home-permissions), for this machine and this `mur` build, so the first `mur run` loads it instead of compiling it. With no arguments that includes each manifest artifact already in the store, and one whose compiled form is already there is not compiled again. A compile that fails does not fail the install or change its output; that artifact compiles on its first launch. In a project it also keeps the [host facts](containment.md#host-facts) of the manifest's `capabilities.shell.allow` binaries, Behavior step 6 below |
 
 `mur install` (no args) is the standard pre-run step. It reads `murmur.yaml`, resolves every artifact listed in it, and if an artifact is not in the global store it fetches it from the [source of its scope](installing-artifacts.md#sources-and-scopes). A pinned version that does not fit this `mur` refuses the whole install before anything is fetched or written. An install refused for any reason before its first write leaves the project as it was, with no `.murmur/artifacts/` created. See [Resolution order](config.md#resolution-order). `--registry` is refused with exit status 2 and a hint naming that order.
@@ -864,8 +869,8 @@ Behavior:
     | `  <program> for <platform> (<artifact>): the stored copy failed its checksum; fetched again` | A stored file changed since install; the copy is replaced |
     | `  <program> (<artifact>): no pinned download for <platform>; a host program of that name is used if the capsule grants it` | The tool pins downloads for other platforms only |
 
-    A download that cannot be fetched ([`E-REG-013`](diagnostics.md#e-reg-013)), does not match its sha256 ([`E-REG-014`](diagnostics.md#e-reg-014)) or cannot be unpacked ([`E-REG-015`](diagnostics.md#e-reg-015)) is reported under its artifact and makes `mur install` exit 1; nothing of it is stored, and the artifact stays installed and pinned, so the next `mur install` retries it
-8. For each artifact it installed whose own packed `murmur.yaml` declares an [`auth:` block](manifest.md#artifact-auth) that needs a credential, print a block naming the credential and how to provide it. The blocks are the last lines on standard output, after every line above and after a failure report, one per artifact in install order: argument order for references, release order within a `github:` release, manifest order with no arguments (artifacts already in the store included). Each block follows one empty line:
+    A download that cannot be fetched ([`E-REG-013`](diagnostics.md#e-reg-013)), does not match its sha256 ([`E-REG-014`](diagnostics.md#e-reg-014)) or cannot be unpacked ([`E-REG-015`](diagnostics.md#e-reg-015)) is reported under its artifact on standard error and makes `mur install` exit 1; nothing of it is stored, and the artifact stays installed and pinned, so the next `mur install` retries it
+8. For each artifact it installed whose own packed `murmur.yaml` declares an [`auth:` block](manifest.md#artifact-auth) that needs a credential, print a block naming the credential and how to provide it. The blocks are the last lines on standard output, after every line above, one per artifact in install order: argument order for references, release order within a `github:` release, manifest order with no arguments (artifacts already in the store included). Each block follows one empty line:
 
     ```text
     murmur/tool-tavily@1.0.0 needs a credential (required)
@@ -905,19 +910,52 @@ With more than one reference, `mur install`:
 2. Installs each reference in the order given, printing its `Installed` lines before the next reference starts
 3. Compiles every WASM artifact the command installed, as many at a time as there are CPUs available to `mur`
 4. Keeps host facts once, as in Behavior step 6, when at least one reference was installed
-5. When any reference failed, prints a report naming each failed reference with its error, in the order given, and exits 1. A reference that fails does not stop the ones after it:
+5. When any reference failed, prints a report on standard error naming each failed reference with its error, in the order given, and exits 1. A reference that fails does not stop the ones after it. Standard output:
 
     ```text
     Installed local/tool-read@0.2.0 from ./tool-read-0.2.0.mur.zip
     Installed local/tool-write@0.2.0 from ./tool-write-0.2.0.mur.zip
+    ```
 
+    Standard error:
+
+    ```text
     1 of 3 references failed to install:
 
       ./missing.mur.zip
         error[E-IO-003]: failed to read ./missing.mur.zip: No such file or directory (os error 2)
     ```
 
-6. Prints the credential block of each installed artifact that declares one, as in Behavior step 8, after the report
+6. Prints the credential block of each installed artifact that declares one, as in Behavior step 8
+
+### Output streams and JSON output { #mur-install-json }
+
+Every failure report and `error[…]` line goes to standard error, whatever standard output is connected to:
+
+| Lines | Without `--json` | With `--json` |
+|---|---|---|
+| `Installed …`, `Updated murmur.lock: …`, `Adopted …`, pinned-download lines, `Kept host facts …`, the `installed <N> artifacts` line after a failure, credential blocks | Standard output | Standard error |
+| `<K> of <N> artifacts failed to install:`, `<K> of <N> references failed to install:`, `<K> of <N> assets of github:<owner>/<repo>@<tag> failed to install:` and `<K> pinned downloads failed:` reports, each `error[…]` line and its hint, warnings, progress | Standard error | Standard error |
+| The JSON object | — | Standard output |
+
+**JSON output** (`--json`) — exactly one line on standard output, printed on exit 0 and exit 1 alike. A usage error (exit 2) prints none:
+
+```json
+{"installed":[{"name":"murmur/tool-git","version":"1.2.0"}],"failed":[{"subject":"local/x@1.0.0","stage":"install","code":"E-REG-001","message":"artifact local/x@1.0.0 is not in the store, and no source serves the 'local' scope","hint":"a local/ artifact is installed from its .mur.zip file: mur install ./x-1.0.0.mur.zip"}]}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `installed[]` | array | One entry per artifact the command stored, in install order: manifest order with no arguments, argument order for references, release order within a `github:` release |
+| `installed[].name`, `installed[].version` | string | The full name and the version as stored |
+| `failed[]` | array | One entry per failure, in the order the text report names them; with references, the pinned-download failures follow |
+| `failed[].subject` | string or `null` | `name@version` with no arguments and for a pinned download; the reference as given; the asset's file name for a failed asset of a `github:` release, which has one entry per failed asset; `null` when the whole command is refused before any artifact, such as a reference that does not parse, no `murmur.yaml` or a `--frozen` refusal |
+| `failed[].stage` | string | `pinned_download` for a program download Behavior step 7 fetches, else `install` |
+| `failed[].code` | string | The error code, as in `error[<code>]` |
+| `failed[].message` | string | The error's message, without `error[<code>]: ` and without the hint |
+| `failed[].hint` | string or `null` | The hint, without `hint: `; `null` when the error has none |
+
+**Exit status:** `0` when `failed` is empty; `1` otherwise.
 
 ---
 

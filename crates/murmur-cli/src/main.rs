@@ -261,6 +261,11 @@ enum Commands {
         /// lock has no entry for or at another version than the lock pins
         #[arg(long, conflicts_with_all = ["artifact", "global"])]
         frozen: bool,
+
+        /// Print one JSON object on stdout naming what was installed and each failure's code,
+        /// message and hint; every other line goes to stderr
+        #[arg(long)]
+        json: bool,
     },
     /// Compile WASM artifacts (.mur.zip files) for this machine, so their first launch loads them instead of compiling
     Precompile {
@@ -930,7 +935,8 @@ fn main() {
             global,
             no_precompile,
             frozen,
-        } => run_install(&artifact, global, no_precompile, frozen),
+            json,
+        } => run_install(&artifact, global, no_precompile, frozen, json),
         Commands::Precompile {
             files,
             workdir,

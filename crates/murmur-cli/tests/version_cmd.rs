@@ -103,6 +103,7 @@ fn version_json_is_one_object_naming_the_same_level_and_packages() {
         "    \"doctor --json\": 1,\n",
         "    \"eval diff --run --json\": 1,\n",
         "    \"eval show --json\": 1,\n",
+        "    \"install --json\": 1,\n",
         "    \"precompile --json\": 1,\n",
         "    \"ps --json\": 1,\n",
         "    \"run --explain-scope --json\": 3,\n",

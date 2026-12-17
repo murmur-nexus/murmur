@@ -1473,7 +1473,7 @@ fn a_source_served_version_change_re_pins_but_new_bytes_for_the_pinned_version_a
         .failure();
     let stdout = stdout_of(&assert);
     assert_contains(
-        &stdout,
+        &stderr_of(&assert),
         &[
             "error[E-REG-005]:",
             "murmur.lock conflict for 'ana/tool-x'",

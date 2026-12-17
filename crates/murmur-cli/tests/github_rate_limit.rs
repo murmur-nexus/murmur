@@ -431,15 +431,16 @@ fn a_manifest_install_reports_every_rate_limited_artifact_as_unanswered() {
     let stderr = stderr_of(&assert);
 
     assert!(
-        stdout.contains(&format!("acme/tool-git@{VERSION}")),
-        "{stdout}"
+        stderr.contains(&format!("acme/tool-git@{VERSION}")),
+        "{stderr}"
     );
     assert!(
-        stdout.contains(&format!("acme/tool-fs@{VERSION}")),
-        "{stdout}"
+        stderr.contains(&format!("acme/tool-fs@{VERSION}")),
+        "{stderr}"
     );
-    assert_eq!(stdout.matches("error[E-REG-006]:").count(), 2, "{stdout}");
-    assert_eq!(stdout.matches("error[E-REG-001]:").count(), 0, "{stdout}");
+    assert_eq!(stderr.matches("error[E-REG-006]:").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("error[E-REG-001]:").count(), 0, "{stderr}");
+    assert!(!stdout.contains("error["), "{stdout}");
     assert!(!stdout.contains("mur doctor"), "{stdout}");
     assert!(!stderr.contains("mur doctor"), "{stderr}");
 }
