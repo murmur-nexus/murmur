@@ -96,6 +96,8 @@ pub(crate) mod interpreter_runtime;
 pub(crate) mod keep_working;
 pub mod lanes;
 pub mod launch_timeline;
+#[cfg(unix)]
+pub mod launcher_watch;
 pub mod lifeline;
 pub mod limits;
 pub mod mac_token;
@@ -316,6 +318,8 @@ pub use host_warnings::{
 };
 pub use lanes::TaskLane;
 #[cfg(unix)]
+#[cfg(unix)]
+pub use launcher_watch::LauncherWatch;
 pub use lifeline::{ChildLifeline, FormationLifeline, MemberLifeline, SpawnerLifeline};
 pub use lifeline::{FORMATION_LIFELINE_ENV, SPAWNER_LIFELINE_ENV};
 pub use limits::ExecutionLimits;

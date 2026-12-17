@@ -125,6 +125,7 @@ pub const E_RUN_066: &str = "E-RUN-066"; // a guest worker could not be started,
 pub const E_RUN_067: &str = "E-RUN-067"; // context.capsule_block.omit names a trust notice the capsule still needs: it has an input path that can carry untrusted content
 pub const E_RUN_068: &str = "E-RUN-068"; // inference.model, an inference.alternates model or inference.compaction.model names a model its driver's models: table does not list, on a driver that does not declare serves_only_listed_models: false
 pub const E_RUN_070: &str = "E-RUN-070"; // inference.effort, inference.thinking, an inference.alternates entry's or inference.compaction's sets a value its driver's murmur.yaml does not declare for the model
+pub const E_RUN_073: &str = "E-RUN-073"; // mur run --parent-pid names no process that can be watched: nothing holds the pid, it is a zombie, or its start time cannot be read
 
 // Capability enforcement
 pub const E_CAP_001: &str = "E-CAP-001"; // capabilities.network.allow entry could not be parsed
@@ -1341,6 +1342,15 @@ impl From<RuntimeError> for CliError {
                 "MURMUR_SPAWNER_LIFELINE is set by a parent capsule's runtime for each child it \
                  launches, beside MURMUR_SPAWNER, and is not for operators; unset it to run this \
                  capsule directly",
+            ),
+            error @ RuntimeError::LauncherUnwatchable { .. } => CliError::with_hint(
+                E_RUN_073,
+                error.to_string(),
+                format!(
+                    "pass the pid of a running process, normally the app that launches mur run, or \
+                     drop --parent-pid ({})",
+                    murmur_artifact::diagnostic_link(E_RUN_073)
+                ),
             ),
             error @ RuntimeError::SessionDeadlineUnenforceable { .. } => CliError::with_hint(
                 E_RUN_053,

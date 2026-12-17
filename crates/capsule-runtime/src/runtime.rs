@@ -4415,6 +4415,8 @@ pub fn stage_session(
         formation_lifeline: None,
         #[cfg(unix)]
         spawner_lifeline: None,
+        #[cfg(unix)]
+        launcher_watch: None,
         session_deadline: request.session_deadline,
     })
 }
@@ -4458,6 +4460,12 @@ pub fn launch_session(
 ///
 /// Whichever lifeline closes first while nothing else has begun the termination is the one whose
 /// record is written.
+///
+/// It is also the one launch that honours a launcher watch
+/// ([`StagedSession::attach_launcher_watch`]): on an agent capsule, the launcher's end begins the
+/// termination exactly as a first `SIGTERM` does, writing no record of its own and never counting
+/// as a `SIGTERM`; on a script capsule, the process exits with status 143. Every other launch of a
+/// session holding one is refused with [`RuntimeError::LauncherUnwatchable`].
 ///
 /// A session that ends and returns `Ok` while this process writes the shared token table
 /// ([`crate::token_table::write_shared_table_once`]) returns once that write is done, or after
@@ -4567,6 +4575,25 @@ fn launch(
                      lifeline ends the process"
                 .to_string(),
         });
+    }
+    // A launcher watch ends the process, so only a launch that owns its process may hold one; a
+    // script capsule honours it by exiting, as it honours a spawner lifeline.
+    #[cfg(unix)]
+    let launcher_watch = staged.launcher_watch.take();
+    #[cfg(unix)]
+    let holds_launcher_watch = launcher_watch.is_some();
+    #[cfg(not(unix))]
+    let holds_launcher_watch = false;
+    #[cfg(unix)]
+    if let Some(watch) = &launcher_watch {
+        if !handle_sigterm {
+            return Err(RuntimeError::LauncherUnwatchable {
+                pid: watch.identity().pid,
+                reason: "this session was launched by a caller that does not own its process, and \
+                         the launcher's end ends the process"
+                    .to_string(),
+            });
+        }
     }
     // A deadline is enforced by the termination routine, on the terms a lifeline is: only a launch
     // that owns its process, and only an agent session, has one.
@@ -4830,6 +4857,7 @@ fn launch(
             &session_id,
             Some(&capsule_url),
             holds_formation_lifeline,
+            holds_launcher_watch,
         );
 
         // The control token is minted here, from a key generated for this session alone, and
@@ -4926,6 +4954,23 @@ fn launch(
         let door_exit = handle_sigterm.then(crate::cancel::CancelSignal::new);
         #[cfg(not(unix))]
         let door_exit: Option<crate::cancel::CancelSignal> = None;
+        #[cfg(unix)]
+        let (launcher_pid, launcher_ended) = match launcher_watch {
+            None => (0, None),
+            Some(watch) => {
+                let pid = watch.identity().pid;
+                let (ended, on_ended) = tokio::sync::oneshot::channel::<()>();
+                watch
+                    .watch(move || {
+                        let _ = ended.send(());
+                    })
+                    .map_err(|error| RuntimeError::LauncherUnwatchable {
+                        pid,
+                        reason: format!("its watcher thread could not be started: {error}"),
+                    })?;
+                (pid, Some(on_ended))
+            }
+        };
 
         let capsule_identity = CapsuleIdentity {
             capsule_name: staged.capsule_name.clone(),
@@ -5904,6 +5949,8 @@ fn launch(
                             door_exit,
                             formation_closed,
                             spawner_closed,
+                            launcher_ended,
+                            launcher_pid,
                             deadline: session_deadline,
                         };
                         let ends = EndTraces {
@@ -6532,7 +6579,8 @@ fn launch(
     }
 
     // A script capsule takes no `SIGTERM` handler, so a `SIGTERM` ends its process at once; the
-    // spawner lifeline's EOF does the same, before the run starts and for as long as it lasts.
+    // spawner lifeline's EOF and the launcher's end do the same, before the run starts and for as
+    // long as it lasts.
     #[cfg(unix)]
     if let Some(lifeline) = spawner_lifeline {
         let ending = shell_enforcement.clone();
@@ -6548,9 +6596,32 @@ fn launch(
                 reason: format!("its watcher thread could not be started: {error}"),
             })?;
     }
+    #[cfg(unix)]
+    if let Some(watch) = launcher_watch {
+        let pid = watch.identity().pid;
+        let ending = shell_enforcement.clone();
+        watch
+            .watch(move || {
+                crate::runtime_err!("{} — ending the run", launcher_ended_line(pid));
+                ending.end_session();
+                ending.remove_runtime_dir();
+                crate::bootstrap_log::write_every_held();
+                std::process::exit(143);
+            })
+            .map_err(|error| RuntimeError::LauncherUnwatchable {
+                pid,
+                reason: format!("its watcher thread could not be started: {error}"),
+            })?;
+    }
 
     // Built while `staged` is still whole; written once `session_start` is.
-    let running_record = running_record_for(&staged, &staged.session_id, None, false);
+    let running_record = running_record_for(
+        &staged,
+        &staged.session_id,
+        None,
+        false,
+        holds_launcher_watch,
+    );
     // Read while `staged` is still whole; the runtime is built further down.
     let supervisor_workers = crate::supervisor_workers::supervisor_worker_threads(&staged);
 
@@ -7422,7 +7493,9 @@ fn block_on_host<F: std::future::Future>(future: F) -> F::Output {
 ///
 /// `outlives_launcher` is derived from whether the launching process has a controlling terminal.
 /// A capsule started in a terminal dies with that window; one started without a terminal —
-/// `nohup … </dev/null &`, a `setsid`, a service manager — survives whoever started it.
+/// `nohup … </dev/null &`, a `setsid`, a service manager — survives whoever started it. A session
+/// holding a launcher watch (`holds_launcher_watch`) ends with the process it names, so it never
+/// outlives its launcher.
 ///
 /// `door_token` is the operator token of a session declaring `network.authentication`: it is how
 /// `mur ps`, `mur stop`, `mur cancel` and `mur watch` call an authenticated door. `credentials`
@@ -7441,6 +7514,7 @@ fn running_record_for(
     session_id: &str,
     capsule_url: Option<&str>,
     holds_formation_lifeline: bool,
+    holds_launcher_watch: bool,
 ) -> running::RunningRecord {
     let pid = std::process::id();
     running::RunningRecord {
@@ -7454,7 +7528,7 @@ fn running_record_for(
         capsule_version: staged.capsule_version.clone(),
         workdir: staged.accessible_workdir.clone(),
         records_dir: staged.records_dir.clone(),
-        outlives_launcher: !running::has_controlling_terminal(),
+        outlives_launcher: !holds_launcher_watch && !running::has_controlling_terminal(),
         started_at: chrono::Utc::now().to_rfc3339(),
         door_token: staged
             .door_auth
@@ -15790,6 +15864,13 @@ const CANCELED_BEFORE_START_MESSAGE: &str = "task canceled before it started";
 const SPAWNER_LIFELINE_CLOSED: &str =
     "[capsule-runtime] spawner lifeline closed — the session that delegated to this one has ended";
 
+/// What a session says, on standard error, when the process `mur run --parent-pid` named has
+/// ended. An agent session adds that it is winding down, a script capsule that its run is ending.
+#[cfg(unix)]
+fn launcher_ended_line(pid: u32) -> String {
+    format!("[capsule-runtime] launcher {pid} has ended")
+}
+
 /// What can begin an agent session's termination from outside it.
 #[cfg(unix)]
 struct TerminationSources {
@@ -15802,6 +15883,11 @@ struct TerminationSources {
     formation_closed: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Fired once by the spawner lifeline's watcher thread, at EOF, for a delegated child.
     spawner_closed: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Fired once by the launcher watch's thread, when the process `mur run --parent-pid` named
+    /// has ended.
+    launcher_ended: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The pid the launcher watch was pinned to; read only when `launcher_ended` fires.
+    launcher_pid: u32,
     /// The deadline the session ends at: the earliest of its own and the one it inherited.
     deadline: Option<crate::session_status::SessionDeadline>,
 }
@@ -15814,6 +15900,7 @@ impl TerminationSources {
             || self.door_exit.is_some()
             || self.formation_closed.is_some()
             || self.spawner_closed.is_some()
+            || self.launcher_ended.is_some()
             || self.deadline.is_some()
     }
 }
@@ -15904,6 +15991,9 @@ enum TerminationCause {
     FormationEnded,
     /// EOF on the spawner lifeline: the process that spawned this session has ended.
     SpawnerEnded,
+    /// The process `mur run --parent-pid` named, by this pid, has ended. Ends the session as
+    /// [`Self::Sigterm`] does, and writes no record.
+    LauncherEnded(u32),
     /// The session's deadline fell.
     Deadline,
 }
@@ -15962,10 +16052,12 @@ async fn lifeline_closed(closed: &mut Option<tokio::sync::oneshot::Receiver<()>>
 /// Listen for every source until the session's termination has begun, begin it at most once, and
 /// keep listening for the second `SIGTERM` that exits at once.
 ///
-/// * The first `SIGTERM` begins it. A second exits with status 143 at once; lifeline EOF and the
-///   door's exit never count toward that, so a `SIGTERM` after either is a first `SIGTERM`, and
-///   changes nothing.
+/// * The first `SIGTERM` begins it. A second exits with status 143 at once; lifeline EOF, the
+///   door's exit and the launcher's end never count toward that, so a `SIGTERM` after any of them
+///   is a first `SIGTERM`, and changes nothing.
 /// * The door's exit begins it as a `SIGTERM` does, writing no record of its own.
+/// * The launcher's end begins it only when nothing has yet, and writes no record, as a first
+///   `SIGTERM` writes none.
 /// * A cause taken once the deadline has passed is the deadline: [`settle_termination_cause`].
 /// * EOF on either lifeline, and the deadline, begin it only when nothing has yet:
 ///   `formation_ended`, `spawner_ended` or `deadline_reached` is then appended before any live
@@ -16018,6 +16110,10 @@ async fn run_termination(
                 sources.spawner_closed = None;
                 TerminationCause::SpawnerEnded
             }
+            () = lifeline_closed(&mut sources.launcher_ended) => {
+                sources.launcher_ended = None;
+                TerminationCause::LauncherEnded(sources.launcher_pid)
+            }
             () = deadline_reached(sources.deadline) => {
                 sources.deadline = None;
                 TerminationCause::Deadline
@@ -16054,7 +16150,9 @@ async fn start_termination(
     // finish, and a session that finishes after the cause arrived has ended by that cause.
     set_termination_ending(termination_ending, cause);
     match cause {
-        TerminationCause::Sigterm | TerminationCause::StopSession => {}
+        TerminationCause::Sigterm
+        | TerminationCause::StopSession
+        | TerminationCause::LauncherEnded(_) => {}
         TerminationCause::FormationEnded => {
             if let Some(trace) = &ends.formation {
                 trace
@@ -16097,7 +16195,8 @@ fn set_termination_ending(termination_ending: &TerminationEnding, cause: Termina
         TerminationCause::Deadline => termination_ending.set(LaunchEnding::DeadlineReached),
         TerminationCause::Sigterm
         | TerminationCause::StopSession
-        | TerminationCause::SpawnerEnded => {}
+        | TerminationCause::SpawnerEnded
+        | TerminationCause::LauncherEnded(_) => {}
     }
 }
 
@@ -16146,6 +16245,10 @@ fn begin_termination(
         ),
         TerminationCause::SpawnerEnded => crate::runtime_err!(
             "{SPAWNER_LIFELINE_CLOSED}; cancelling live tasks and ending the session"
+        ),
+        TerminationCause::LauncherEnded(pid) => crate::runtime_err!(
+            "{} — cancelling live tasks and ending the session",
+            launcher_ended_line(pid)
         ),
         TerminationCause::Deadline => crate::runtime_err!(
             "[capsule-runtime] session deadline reached — cancelling live tasks and ending the \
@@ -28393,6 +28496,7 @@ inference:
         for cause in [
             TerminationCause::FormationEnded,
             TerminationCause::SpawnerEnded,
+            TerminationCause::LauncherEnded(42),
             TerminationCause::Sigterm,
             TerminationCause::StopSession,
         ] {

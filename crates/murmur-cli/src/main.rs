@@ -372,6 +372,7 @@ enum Commands {
                 "workdir_identity",
                 "parent_workdir_snapshot",
                 "inherited_deadline",
+                "parent_pid",
             ]
         )]
         roster: Option<PathBuf>,
@@ -434,6 +435,17 @@ enum Commands {
         /// launches; the session runs under the earlier of it and --deadline.
         #[arg(long = "inherited-deadline", value_name = "UNIX_MILLIS", hide = true)]
         inherited_deadline: Option<u64>,
+
+        /// End the session when the process with this pid ends — normally the app that launched
+        /// `mur run`, though any process may be named. The process is pinned by its pid and its
+        /// start time when `mur run` starts and checked every 500 ms, so a pid the system hands to
+        /// another process does not keep the session alive. When it ends, by exiting, crashing or
+        /// being killed, the session ends as a first SIGTERM ends it: live tasks are cancelled and
+        /// the session exits with status canceled, or ok when it was idle. A script capsule exits
+        /// with status 143. A pid no running process holds is refused with E-RUN-073 before
+        /// anything is staged. Not with --roster.
+        #[arg(long, value_name = "PID", value_parser = clap::value_parser!(u32).range(1..))]
+        parent_pid: Option<u32>,
 
         /// Context id for this run's task, making its conversation record reachable by name.
         /// Two runs given the same id share one record, and a hook granted
@@ -990,6 +1002,7 @@ fn main() {
             system_prompt,
             deadline,
             inherited_deadline,
+            parent_pid,
             context,
             resume,
             resume_mode,
@@ -1022,6 +1035,7 @@ fn main() {
             system_prompt.as_deref(),
             deadline,
             inherited_deadline,
+            parent_pid,
             context.as_deref(),
             resume.as_deref(),
             resume_mode.unwrap_or_default().into(),

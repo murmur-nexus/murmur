@@ -137,6 +137,7 @@ pub(crate) fn run_run(
     system_prompt_arg: Option<&str>,
     deadline_arg: Option<u64>,
     inherited_deadline_arg: Option<u64>,
+    parent_pid_arg: Option<u32>,
     context_id_arg: Option<&str>,
     resume_arg: Option<&str>,
     resume_mode: capsule_runtime::ResumeMode,
@@ -318,6 +319,13 @@ pub(crate) fn run_run(
     // process that started this one has ended, whoever that was.
     #[cfg(unix)]
     let spawner_lifeline = capsule_runtime::SpawnerLifeline::from_env()
+        .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
+    // The process `--parent-pid` names, pinned by its start time now: a launcher that has already
+    // gone, or one whose start time cannot be read, refuses before anything is staged.
+    #[cfg(unix)]
+    let launcher_watch = parent_pid_arg
+        .map(capsule_runtime::LauncherWatch::pin)
+        .transpose()
         .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
     #[cfg(unix)]
     let has_lifeline = formation_lifeline.is_some();
@@ -1101,6 +1109,10 @@ pub(crate) fn run_run(
     #[cfg(unix)]
     if let Some(lifeline) = spawner_lifeline {
         staged.attach_spawner_lifeline(lifeline);
+    }
+    #[cfg(unix)]
+    if let Some(watch) = launcher_watch {
+        staged.attach_launcher_watch(watch);
     }
 
     session_id = staged.session_id.clone();
