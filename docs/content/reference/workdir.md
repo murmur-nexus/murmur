@@ -758,7 +758,7 @@ nothing here.
 | [`murmur:conversation/read`](wit-interfaces.md#murmurconversationread) | Reads an empty page, however the hook is granted |
 | An `on-task-start` `seed-context` | Rejected, recorded as a [`context_seed`](observability-schemas.md#context-seed) with reason `unsupported_transport` |
 | [`context.retain`](manifest.md#context-retain) | Prunes nothing — it is wired to the conversation record, which this transport keeps none of, and a deleted session id is a person's conversation lost with no way back |
-| [`mur conversation ls`](cli.md#mur-conversation) and `rm` | Neither lists nor removes these contexts: both work on conversation records, and `rm` answers [`E-CNV-001`](diagnostics.md#e-cnv-001). [`mur run --forget-session`](cli.md#run-forget-session) is what drops a context's session |
+| [`mur conversation ls`](cli.md#mur-conversation) and `rm <id>` | Neither lists nor removes these contexts: both work on conversation records, and `rm <id>` answers [`E-CNV-001`](diagnostics.md#e-cnv-001). [`mur run --forget-session`](cli.md#run-forget-session) drops one context's session, and [`mur conversation rm --all`](cli.md#mur-conversation-rm-all) removes these contexts with the capsule's others |
 
 The session id is the whole of what murmur keeps for such a capsule. To read or export the
 conversation itself, use whatever the harness offers for its own sessions.

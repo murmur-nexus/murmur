@@ -241,7 +241,7 @@ pub struct PlannedContext {
     pub context_id: String,
     /// The context directory.
     pub path: PathBuf,
-    /// Bytes of every regular file beneath [`Self::path`], no link followed.
+    /// Bytes [`Self::path`] holds, no link followed.
     pub bytes: u64,
     /// The capsule `conversation.jsonl`'s header names, when it has one.
     pub capsule: Option<String>,
@@ -953,8 +953,7 @@ pub fn remove_record(record: &str, context_id: &str) -> Result<RemovedRecord, St
 
 /// Plan the removal of every context in the record store `record` that `owner` owns.
 ///
-/// A context is a directory directly under the store holding `conversation.jsonl`,
-/// `harness-session.json` or both, as [`find_context_dirs`] counts one. It is kept only when its
+/// A context is a directory directly under the store, as [`find_context_dirs`] counts one. It is kept only when its
 /// `conversation.jsonl` header names a capsule other than `owner`; a headerless record has no
 /// owner to defer to, and automatic retention never reclaims it. Reads only. A store that does
 /// not exist is an empty plan; the `Err` is `record` not being one path segment, or `HOME` being
@@ -969,15 +968,20 @@ pub fn plan_store_removal(record: &str, owner: &str) -> Result<StorePlan, String
         keep: Vec::new(),
     };
     for (context_id, dir) in context_dirs(&path) {
-        let record_file = dir.join(RECORD_FILE_NAME);
-        if !record_file.exists() && !dir.join(HARNESS_SESSION_FILE_NAME).exists() {
+        if !holds_context(&dir) {
             continue;
         }
+        let record_file = dir.join(RECORD_FILE_NAME);
         let capsule = read_header(&record_file).map(|header| header.capsule);
         let kept = capsule.as_deref().is_some_and(|capsule| capsule != owner);
         let context = PlannedContext {
             context_id,
-            bytes: tree_bytes(&dir),
+            // A linked context is removed as the link, so nothing behind it is counted.
+            bytes: if dir.is_symlink() {
+                0
+            } else {
+                crate::resources::directory_size_bytes(&dir)
+            },
             path: dir,
             capsule,
         };
@@ -1013,28 +1017,6 @@ pub fn remove_planned(plan: &StorePlan) -> StoreRemoval {
     }
     removal.store_removed = std::fs::remove_dir(&plan.path).is_ok();
     removal
-}
-
-/// Bytes of every regular file beneath `path`, `path` included; a link counts nothing and is not
-/// followed.
-fn tree_bytes(path: &Path) -> u64 {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if metadata.is_file() {
-        return metadata.len();
-    }
-    if !metadata.is_dir() {
-        return 0;
-    }
-    std::fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| tree_bytes(&entry.path()))
-                .sum()
-        })
-        .unwrap_or(0)
 }
 
 /// Every record that has something to say about `message_id`.
@@ -1103,6 +1085,11 @@ pub fn find_context_dirs(context_id: &str) -> Result<Vec<ContextDir>, String> {
     Ok(find_context_dirs_in(&conversations_root()?, context_id))
 }
 
+/// Whether `dir` is a context: it holds `conversation.jsonl`, `harness-session.json` or both.
+fn holds_context(dir: &Path) -> bool {
+    dir.join(RECORD_FILE_NAME).exists() || dir.join(HARNESS_SESSION_FILE_NAME).exists()
+}
+
 fn find_context_dirs_in(root: &Path, context_id: &str) -> Vec<ContextDir> {
     let mut found = Vec::new();
     for record in child_dirs(root) {
@@ -1110,8 +1097,7 @@ fn find_context_dirs_in(root: &Path, context_id: &str) -> Vec<ContextDir> {
             if name != context_id {
                 continue;
             }
-            if path.join(RECORD_FILE_NAME).exists() || path.join(HARNESS_SESSION_FILE_NAME).exists()
-            {
+            if holds_context(&path) {
                 found.push(ContextDir {
                     record: record.clone(),
                     context_id: name,

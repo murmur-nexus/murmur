@@ -62,7 +62,9 @@ pub(crate) enum ConversationCommand {
         #[arg(long)]
         all: bool,
         /// Remove without asking
-        #[arg(long, requires = "all")]
+        // The conflict is stated too: clap waives a `requires` whose target conflicts with a
+        // present argument.
+        #[arg(long, requires = "all", conflicts_with = "context_id")]
         yes: bool,
         /// The record store to act on. Overrides the one the capsule's manifest names
         #[arg(long, value_name = "NAME")]
@@ -114,7 +116,8 @@ fn resolve_scope(
         Some(given) => Some(given),
         None => {
             let here = PathBuf::from(MANIFEST_FILENAME);
-            here.exists().then_some(here)
+            // A link to nothing is still a manifest here: it is refused by the read below.
+            here.symlink_metadata().is_ok().then_some(here)
         }
     };
     let scope = match manifest {
@@ -475,17 +478,21 @@ fn remove_all(scope: Option<Scope>, yes: bool) -> Result<(), CliError> {
     );
     kept(&plan);
 
-    if !yes && !confirmed(plan.remove.len())? {
-        return Err(CliError::with_hint(
-            E_CNV_007,
-            format!(
-                "removing {} conversations from record store '{}' was not confirmed; nothing was \
-                 removed",
-                plan.remove.len(),
-                plan.record
-            ),
-            "--yes skips the question",
-        ));
+    if !yes {
+        if !confirmed(plan.remove.len())? {
+            return Err(CliError::with_hint(
+                E_CNV_007,
+                format!(
+                    "removing {} conversations from record store '{}' was not confirmed; nothing \
+                     was removed",
+                    plan.remove.len(),
+                    plan.record
+                ),
+                "--yes skips the question",
+            ));
+        }
+        // The question waits for as long as the operator does; a session may have started.
+        refuse_while_running(&scope)?;
     }
 
     let removal = remove_planned(&plan);

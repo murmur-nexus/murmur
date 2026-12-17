@@ -1164,7 +1164,7 @@ mod tests {
         ),
         (
             "retention.rs",
-            "plan_store_removal",
+            "holds_context",
             "Context directories beneath the conversation record root, on `prune_records`'s terms.",
         ),
         (
@@ -1187,11 +1187,6 @@ mod tests {
             "retention.rs",
             "locate_message",
             "A conversation record file, on `prune_records`'s terms.",
-        ),
-        (
-            "retention.rs",
-            "find_context_dirs_in",
-            "Context directories beneath the conversation record root, on `prune_records`'s terms.",
         ),
         (
             "retention.rs",

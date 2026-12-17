@@ -12,7 +12,9 @@ use crate::common;
 use std::{
     collections::BTreeMap,
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 
@@ -1158,6 +1160,43 @@ fn rm_all_refuses_without_a_capsule_while_it_runs_and_unconfirmed() {
             Then::Nothing => {}
         }
     }
+
+    // A session that starts while the question is open is refused after the answer.
+    let stores = CapsuleFolders::new();
+    let before = stores.files("cap-a");
+    let mut mur = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["conversation", "rm", "--all"])
+        .env("HOME", stores.home.path())
+        .current_dir(stores.folder("A"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = mur.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"[y/N] ") {
+        let mut byte = [0];
+        stderr.read_exact(&mut byte).unwrap();
+        seen.push(byte[0]);
+    }
+    let mut child = std::process::Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .expect("sleep should start");
+    let token = wait_for_start_token(child.id());
+    write_running_record(stores.home.path(), "ses_late", child.id(), &token, "cap-a");
+    mur.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    let status = mur.wait().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        !status.success() && rest.contains("error[E-CNV-006]"),
+        "{rest}"
+    );
+    assert_eq!(stores.files("cap-a"), before);
 }
 
 /// Inside a capsule folder, `rm <id>` and `truncate <id>` look in that capsule's store only, so an
@@ -1194,6 +1233,13 @@ fn rm_and_truncate_in_a_capsule_folder_act_on_its_store() {
         .success();
     assert!(!stores.dir("cap-b", "ctx_b1").exists());
 
+    let before = stores.files("cap-a");
+    stores
+        .run("A", &["rm", "ctx_a1", "--yes"], "")
+        .failure()
+        .code(2);
+    assert_eq!(stores.files("cap-a"), before, "--yes is for --all alone");
+
     let manifest = stores.folder("A");
     stores
         .run(
@@ -1203,6 +1249,23 @@ fn rm_and_truncate_in_a_capsule_folder_act_on_its_store() {
         )
         .success();
     assert!(!stores.dir("cap-a", "ctx_a1").exists());
+
+    // A ./murmur.yaml that cannot be read or parsed is refused, never passed over for a search
+    // of every store.
+    let broken = stores.folder("elsewhere").join("murmur.yaml");
+    let before = stores.files("cap-a");
+    for (code, write) in [("E-MAN-002", true), ("E-IO-001", false)] {
+        if write {
+            fs::write(&broken, "name: [unclosed\n").unwrap();
+        } else {
+            fs::remove_file(&broken).unwrap();
+            std::os::unix::fs::symlink("nowhere", &broken).unwrap();
+        }
+        let refused = stores.run("elsewhere", &["rm", "ctx_a2"], "").failure();
+        let (_, stderr) = output_text(&refused);
+        assert!(stderr.contains(&format!("error[{code}]")), "{stderr}");
+        assert_eq!(stores.files("cap-a"), before);
+    }
 }
 
 /// The start-time token of `pid`, waited for until the kernel publishes it.

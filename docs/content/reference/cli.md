@@ -4761,9 +4761,15 @@ count it held. This is how to reclaim a record whose capsule no longer runs: the
     | No header, or no `conversation.jsonl` | removed |
     | Header naming another capsule | kept |
 
+    A record has a [header](workdir.md#record-header) only when its capsule declares
+    [`context.retain`](manifest.md#retention) or it has been truncated. In a shared
+    [`context.record_store`](manifest.md#field-context), the other capsule's records without one
+    are removed too, and a running session of that capsule does not block the command.
+
 4. Print the plan. Without `--yes`, ask `remove <n> conversations? [y/N] ` on stderr and read one
    line of stdin, terminal or not. `y` or `yes`, in any case, confirms; anything else, an empty
-   line and end of input are [`E-CNV-007`](diagnostics.md#e-cnv-007).
+   line and end of input are [`E-CNV-007`](diagnostics.md#e-cnv-007). After a yes, the check in
+   step 2 runs again.
 5. Remove each planned conversation directory whole; a directory that is a link is removed as the
    link. Then remove the store directory when it is left empty; a store still holding anything
    stays.
@@ -4779,15 +4785,16 @@ kept 1 conversations owned by another capsule
 
 | Line | Printed |
 |---|---|
-| `record store '<store>' (<path>): <n> conversations, <size>` | when there is something to remove; size is every regular file under those directories, no link followed |
+| `record store '<store>' (<path>): <n> conversations, <size>` | when there is something to remove; size is what the files under those directories hold, no link followed |
 | `keeping <k> conversations owned by another capsule: <name>, …` | when any are kept |
 | `removed <n> conversations (<size>) from record store '<store>'` | after removing |
 | `kept <k> conversations owned by another capsule` | after removing, when any were kept |
 | `no conversations to remove in record store '<store>'` | instead of the plan when there is nothing to remove; exits 0 without asking |
 
 A conversation directory that cannot be removed is `E-IO-003` naming
-it, printed after the line reporting the ones already removed. `E-CNV-005` and `E-CNV-006` print
-nothing on stdout; `E-CNV-007` follows the plan.
+it, printed after the line reporting the ones already removed. `E-CNV-005` and an `E-CNV-006`
+from step 2 print nothing on stdout; `E-CNV-007`, and `E-CNV-006` after the answer, follow the
+plan.
 
 ### `mur conversation truncate` { #mur-conversation-truncate }
 
