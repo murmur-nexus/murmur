@@ -10,8 +10,11 @@
 use crate::common;
 
 use std::{
+    collections::BTreeMap,
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 
@@ -847,6 +850,466 @@ fn the_commands_refuse_ambiguity_and_absence_by_name() {
     assert!(stderr.contains("E-CNV-003"), "{stderr}");
     assert!(stderr.contains("conversation rm"), "{stderr}");
     drop(f.project);
+}
+
+// ── The commands in a capsule folder ───────────────────────────────────────
+
+/// Three capsule folders over two fabricated record stores, and a folder that is no capsule's.
+///
+/// `A` is `cap-a`, `B` is `cap-b`, and `C` is `cap-c` writing to `cap-a`'s store. Store `cap-a`
+/// holds `ctx_a1` (header naming `cap-a`), `ctx_a2` (no header), `ctx_p` (a harness session
+/// only), `ctx_c1` (header naming `cap-c`) and `ctx_same` (no header); store `cap-b` holds
+/// `ctx_b1` and `ctx_same`. Every message carries a marker no output may repeat.
+struct CapsuleFolders {
+    home: TempDir,
+    folders: TempDir,
+}
+
+const MARKER: &str = "marker-do-not-print";
+
+impl CapsuleFolders {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let folders = tempfile::tempdir().unwrap();
+        for (folder, name, context) in [
+            ("A", "cap-a", ""),
+            ("B", "cap-b", ""),
+            ("C", "cap-c", "context:\n  record_store: cap-a\n"),
+        ] {
+            let dir = folders.path().join(folder);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("murmur.yaml"),
+                format!("name: {name}\nversion: 0.1.0\nartifacts: []\n{context}"),
+            )
+            .unwrap();
+        }
+        fs::create_dir(folders.path().join("elsewhere")).unwrap();
+
+        let stores = Self { home, folders };
+        for (store, context_id, header) in [
+            ("cap-a", "ctx_a1", Some("cap-a")),
+            ("cap-a", "ctx_a2", None),
+            ("cap-a", "ctx_c1", Some("cap-c")),
+            ("cap-a", "ctx_same", None),
+            ("cap-b", "ctx_b1", None),
+            ("cap-b", "ctx_same", None),
+        ] {
+            let mut lines = header
+                .map(|capsule| {
+                    format!(
+                        "{}\n",
+                        json!({"type": "murmur.record", "capsule": capsule, "created_ms": 1})
+                    )
+                })
+                .unwrap_or_default();
+            for (i, role) in ["user", "assistant", "user"].iter().enumerate() {
+                let line = json!({
+                    "role": role,
+                    "content": format!("{MARKER} {store} {context_id} {i}"),
+                    "id": format!("msg_{context_id}_{i}"),
+                });
+                lines.push_str(&format!("{line}\n"));
+            }
+            let dir = stores.dir(store, context_id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("conversation.jsonl"), lines).unwrap();
+        }
+        let harness_only = stores.dir("cap-a", "ctx_p");
+        fs::create_dir_all(&harness_only).unwrap();
+        fs::write(
+            harness_only.join("harness-session.json"),
+            json!({"type": "murmur.harness_session", "session_id": MARKER, "harness": "h",
+                   "driver": "d", "created_ms": 1, "updated_ms": 2})
+            .to_string(),
+        )
+        .unwrap();
+        stores
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        self.folders.path().join(name)
+    }
+
+    fn dir(&self, store: &str, context_id: &str) -> PathBuf {
+        self.home
+            .path()
+            .join(".murmur/conversations")
+            .join(store)
+            .join(context_id)
+    }
+
+    /// `mur conversation <args>` run in `folder`, with `stdin` as its input.
+    fn run(&self, folder: &str, args: &[&str], stdin: &str) -> Assert {
+        let mut cmd = Command::cargo_bin("mur").unwrap();
+        cmd.env("HOME", self.home.path())
+            .current_dir(self.folder(folder))
+            .arg("conversation")
+            .args(args)
+            .write_stdin(stdin);
+        cmd.assert()
+    }
+
+    /// Every file under one record store, by path relative to it, with its bytes.
+    fn files(&self, store: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, into: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.map(Result::unwrap) {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, into);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                    into.insert(relative, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let root = self.home.path().join(".murmur/conversations").join(store);
+        let mut files = BTreeMap::new();
+        walk(&root, &root, &mut files);
+        files
+    }
+}
+
+fn output_text(assert: &Assert) -> (String, String) {
+    let output = assert.get_output();
+    (
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        String::from_utf8(output.stderr.clone()).unwrap(),
+    )
+}
+
+/// `rm --all` removes, from the one store the folder's capsule names, every context that capsule
+/// owns: a header naming it, no header, or a harness session alone. A context whose header names
+/// another capsule is kept byte for byte, the store directory that still holds it stays, and no
+/// other store is touched. Output is counts and names, never a message.
+#[test]
+fn rm_all_removes_one_capsules_conversations_from_its_one_store() {
+    for (folder, removed, kept) in [
+        ("A", ["ctx_a1", "ctx_a2", "ctx_p", "ctx_same"], "ctx_c1"),
+        ("C", ["ctx_c1", "ctx_a2", "ctx_p", "ctx_same"], "ctx_a1"),
+    ] {
+        let stores = CapsuleFolders::new();
+        let kept_before = fs::read(stores.dir("cap-a", kept).join("conversation.jsonl")).unwrap();
+        let cap_b_before = stores.files("cap-b");
+
+        let assert = stores.run(folder, &["rm", "--all", "--yes"], "").success();
+        let (stdout, stderr) = output_text(&assert);
+        println!("{folder}: mur conversation rm --all --yes\n{stdout}{stderr}");
+
+        for context_id in removed {
+            assert!(
+                !stores.dir("cap-a", context_id).exists(),
+                "{folder}: {context_id} is the capsule's own and goes"
+            );
+        }
+        assert_eq!(
+            fs::read(stores.dir("cap-a", kept).join("conversation.jsonl")).unwrap(),
+            kept_before,
+            "{folder}: another capsule's record is kept as it was"
+        );
+        assert_eq!(
+            stores.files("cap-a").len(),
+            1,
+            "{folder}: only {kept} is left"
+        );
+        assert_eq!(
+            stores.files("cap-b"),
+            cap_b_before,
+            "{folder}: another store is untouched"
+        );
+        assert!(
+            stdout.contains("removed 4 conversations"),
+            "{folder}: {stdout}"
+        );
+        assert!(
+            stdout.contains("kept 1 conversations"),
+            "{folder}: {stdout}"
+        );
+        assert!(
+            !stdout.contains(MARKER) && !stderr.contains(MARKER),
+            "{folder}: no message content is printed"
+        );
+    }
+}
+
+/// Each refusal of `rm --all` leaves every file as it was: no capsule named (`E-CNV-005`), the
+/// capsule or one named like its store running (`E-CNV-006`), and an answer other than yes
+/// (`E-CNV-007`). Once the cause is gone, the same store is emptied.
+#[test]
+fn rm_all_refuses_without_a_capsule_while_it_runs_and_unconfirmed() {
+    enum Then {
+        /// The same folder, these arguments and stdin, empty `cap-b` whole.
+        EmptiesCapB(&'static [&'static str]),
+        /// The same folder, these arguments and stdin, remove `cap-a`'s own contexts.
+        EmptiesCapA(&'static [&'static str], &'static str),
+        Nothing,
+    }
+    /// Folder, arguments, stdin, the capsule a live session runs as, the refusal, what follows.
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+        Then,
+    );
+    let rows: [Row; 6] = [
+        (
+            "elsewhere",
+            &["rm", "--all", "--yes"],
+            "",
+            None,
+            "E-CNV-005",
+            Then::EmptiesCapB(&["rm", "--all", "--yes", "--record", "cap-b"]),
+        ),
+        (
+            "A",
+            &["rm", "--all"],
+            "n\n",
+            None,
+            "E-CNV-007",
+            Then::EmptiesCapA(&["rm", "--all"], "y\n"),
+        ),
+        ("A", &["rm", "--all"], "", None, "E-CNV-007", Then::Nothing),
+        (
+            "A",
+            &["rm", "--all"],
+            "yess\n",
+            None,
+            "E-CNV-007",
+            Then::EmptiesCapA(&["rm", "--all"], "YES\n"),
+        ),
+        (
+            "A",
+            &["rm", "--all", "--yes"],
+            "",
+            Some("cap-a"),
+            "E-CNV-006",
+            Then::EmptiesCapA(&["rm", "--all", "--yes"], ""),
+        ),
+        (
+            "C",
+            &["rm", "--all", "--yes"],
+            "",
+            Some("cap-a"),
+            "E-CNV-006",
+            Then::Nothing,
+        ),
+    ];
+    for (folder, args, stdin, running, code, then) in rows {
+        let stores = CapsuleFolders::new();
+        let before = (stores.files("cap-a"), stores.files("cap-b"));
+        let mut live = running.map(|capsule| {
+            let child = std::process::Command::new("sleep")
+                .arg("300")
+                .spawn()
+                .expect("sleep should start");
+            let token = wait_for_start_token(child.id());
+            write_running_record(stores.home.path(), "ses_live", child.id(), &token, capsule);
+            child
+        });
+
+        let assert = stores.run(folder, args, stdin).failure();
+        let (stdout, stderr) = output_text(&assert);
+        println!("{folder} {args:?} <<{stdin:?}\n{stdout}{stderr}");
+        assert!(
+            stderr.contains(&format!("error[{code}]")),
+            "{folder} {args:?}: {stderr}"
+        );
+        assert_eq!(
+            (stores.files("cap-a"), stores.files("cap-b")),
+            before,
+            "{folder} {args:?}: a refusal removes nothing"
+        );
+        if code == "E-CNV-007" {
+            assert!(
+                stderr.contains("[y/N]"),
+                "the question is on stderr: {stderr}"
+            );
+            assert!(!stdout.contains("removed"), "{stdout}");
+        } else {
+            assert_eq!(
+                stdout, "",
+                "{folder} {args:?}: a refusal prints nothing on stdout"
+            );
+        }
+        if code == "E-CNV-006" {
+            assert!(stderr.contains("ses_live"), "{stderr}");
+        }
+
+        if let Some(mut child) = live.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        match then {
+            Then::EmptiesCapB(args) => {
+                stores.run(folder, args, "").success();
+                assert!(!stores.dir("cap-b", "ctx_b1").parent().unwrap().exists());
+                assert_eq!(stores.files("cap-a"), before.0);
+            }
+            Then::EmptiesCapA(args, stdin) => {
+                stores.run(folder, args, stdin).success();
+                assert!(!stores.dir("cap-a", "ctx_a1").exists());
+                assert!(!stores.dir("cap-a", "ctx_p").exists());
+                assert!(stores.dir("cap-a", "ctx_c1").exists());
+                assert_eq!(stores.files("cap-b"), before.1);
+            }
+            Then::Nothing => {}
+        }
+    }
+
+    // A session that starts while the question is open is refused after the answer.
+    let stores = CapsuleFolders::new();
+    let before = stores.files("cap-a");
+    let mut mur = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["conversation", "rm", "--all"])
+        .env("HOME", stores.home.path())
+        .current_dir(stores.folder("A"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = mur.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"[y/N] ") {
+        let mut byte = [0];
+        stderr.read_exact(&mut byte).unwrap();
+        seen.push(byte[0]);
+    }
+    let mut child = std::process::Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .expect("sleep should start");
+    let token = wait_for_start_token(child.id());
+    write_running_record(stores.home.path(), "ses_late", child.id(), &token, "cap-a");
+    mur.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    let status = mur.wait().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        !status.success() && rest.contains("error[E-CNV-006]"),
+        "{rest}"
+    );
+    assert_eq!(stores.files("cap-a"), before);
+}
+
+/// Inside a capsule folder, `rm <id>` and `truncate <id>` look in that capsule's store only, so an
+/// id another store also holds is not ambiguous and one only another store holds is absent;
+/// `truncate` adopts a headerless record under the capsule's name, not the store's. `--record`
+/// and `--manifest` name another store or capsule.
+#[test]
+fn rm_and_truncate_in_a_capsule_folder_act_on_its_store() {
+    let stores = CapsuleFolders::new();
+
+    stores.run("A", &["rm", "ctx_same"], "").success();
+    assert!(!stores.dir("cap-a", "ctx_same").exists());
+    assert!(stores.dir("cap-b", "ctx_same").exists());
+
+    for (folder, store, context_id, owner) in [
+        ("B", "cap-b", "ctx_same", "cap-b"),
+        ("C", "cap-a", "ctx_a2", "cap-c"),
+    ] {
+        stores
+            .run(folder, &["truncate", context_id, "--keep", "1"], "")
+            .success();
+        let lines = record_lines(&stores.dir(store, context_id).join("conversation.jsonl"));
+        assert_eq!(lines.len(), 2, "a header and one message: {lines:?}");
+        let header: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(header["capsule"], owner, "{folder}: {header}");
+    }
+
+    let refused = stores.run("A", &["rm", "ctx_b1"], "").failure();
+    let (_, stderr) = output_text(&refused);
+    assert!(stderr.contains("error[E-CNV-001]"), "{stderr}");
+    assert!(stores.dir("cap-b", "ctx_b1").exists());
+    stores
+        .run("A", &["rm", "ctx_b1", "--record", "cap-b"], "")
+        .success();
+    assert!(!stores.dir("cap-b", "ctx_b1").exists());
+
+    let before = stores.files("cap-a");
+    stores
+        .run("A", &["rm", "ctx_a1", "--yes"], "")
+        .failure()
+        .code(2);
+    assert_eq!(stores.files("cap-a"), before, "--yes is for --all alone");
+
+    let manifest = stores.folder("A");
+    stores
+        .run(
+            "elsewhere",
+            &["rm", "ctx_a1", "--manifest", manifest.to_str().unwrap()],
+            "",
+        )
+        .success();
+    assert!(!stores.dir("cap-a", "ctx_a1").exists());
+
+    // A ./murmur.yaml that cannot be read or parsed is refused, never passed over for a search
+    // of every store.
+    let broken = stores.folder("elsewhere").join("murmur.yaml");
+    let before = stores.files("cap-a");
+    for (code, write) in [("E-MAN-002", true), ("E-IO-001", false)] {
+        if write {
+            fs::write(&broken, "name: [unclosed\n").unwrap();
+        } else {
+            fs::remove_file(&broken).unwrap();
+            std::os::unix::fs::symlink("nowhere", &broken).unwrap();
+        }
+        let refused = stores.run("elsewhere", &["rm", "ctx_a2"], "").failure();
+        let (_, stderr) = output_text(&refused);
+        assert!(stderr.contains(&format!("error[{code}]")), "{stderr}");
+        assert_eq!(stores.files("cap-a"), before);
+    }
+}
+
+/// The start-time token of `pid`, waited for until the kernel publishes it.
+fn wait_for_start_token(pid: u32) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(token) = capsule_runtime::running::process_start_token(pid) {
+            return token;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pid {pid} published no start time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A running record for `pid` naming `capsule`, as a live session writes one.
+fn write_running_record(
+    home: &Path,
+    session_id: &str,
+    pid: u32,
+    process_start: &str,
+    capsule: &str,
+) {
+    let dir = home.join(".murmur/running");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{session_id}.json")),
+        serde_json::to_vec_pretty(&json!({
+            "session_id": session_id,
+            "url": "127.0.0.1:1",
+            "pid": pid,
+            "process_start": process_start,
+            "capsule_name": capsule,
+            "capsule_version": "0.1.0",
+            "workdir": "/tmp/fabricated",
+            "records_dir": "/tmp/fabricated/records",
+            "outlives_launcher": true,
+            "started_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }
 
 // ── A pruned session does not cost the conversation ────────────────────────

@@ -1056,14 +1056,19 @@ fn main() {
                 record,
                 json,
             } => run_conversation_show(&context_id, record, json),
-            ConversationCommand::Rm { context_id, record } => {
-                run_conversation_rm(&context_id, record)
-            }
+            ConversationCommand::Rm {
+                context_id,
+                all,
+                yes,
+                record,
+                manifest,
+            } => run_conversation_rm(context_id, all, yes, record, manifest),
             ConversationCommand::Truncate {
                 context_id,
                 keep,
                 record,
-            } => run_conversation_truncate(&context_id, keep, record),
+                manifest,
+            } => run_conversation_truncate(&context_id, keep, record, manifest),
         },
         Commands::Trace { command } => match command {
             TraceCommand::Show {

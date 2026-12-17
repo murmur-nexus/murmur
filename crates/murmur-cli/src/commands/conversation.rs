@@ -7,15 +7,24 @@
 //! owns: automatic retention skips a record whose header line names no capsule, so an abandoned
 //! conversation is reachable here and nowhere else.
 
+use std::path::PathBuf;
+
 use capsule_runtime::{
-    find_context_dirs, list_records, locate_message, read_context_dir, remove_record,
-    truncate_record, ContextContents, MessageStatus, RecordFault, RecordSummary, TruncationError,
-    TruncationMarker,
+    find_context_dirs, list_records, locate_message, manifest_record_store, plan_store_removal,
+    read_context_dir, remove_planned, remove_record, running, truncate_record,
+    validate_record_store, ContextContents, MessageStatus, RecordFault, RecordSummary, StorePlan,
+    TruncationError, TruncationMarker,
 };
 use clap::Subcommand;
+use murmur_artifact::{
+    read_runtime_manifest_text, resolve_manifest_path, RuntimeManifest, MANIFEST_FILENAME,
+};
 use serde_json::{json, Value};
 
-use crate::error::{CliError, E_CNV_001, E_CNV_002, E_CNV_003, E_CNV_004, E_IO_003};
+use crate::commands::runtime_manifest_error_to_cli;
+use crate::error::{
+    CliError, E_CNV_001, E_CNV_002, E_CNV_003, E_CNV_004, E_CNV_005, E_CNV_006, E_CNV_007, E_IO_003,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConversationCommand {
@@ -42,13 +51,27 @@ pub(crate) enum ConversationCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove one context's record directory, whole
+    /// Remove one context's record directory, whole, or with --all every conversation of one
+    /// capsule
     Rm {
         /// Context id: the directory under a record store
-        context_id: String,
-        /// The record store to act on, when the context id appears under more than one
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        context_id: Option<String>,
+        /// Remove every conversation of the capsule this folder, --manifest or --record names,
+        /// keeping those another capsule's header claims
+        #[arg(long)]
+        all: bool,
+        /// Remove without asking
+        // The conflict is stated too: clap waives a `requires` whose target conflicts with a
+        // present argument.
+        #[arg(long, requires = "all", conflicts_with = "context_id")]
+        yes: bool,
+        /// The record store to act on. Overrides the one the capsule's manifest names
         #[arg(long, value_name = "NAME")]
         record: Option<String>,
+        /// The capsule's murmur.yaml, or a folder holding one; ./murmur.yaml when omitted
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
     },
     /// Drop the oldest messages from a record, keeping the newest N
     Truncate {
@@ -57,10 +80,73 @@ pub(crate) enum ConversationCommand {
         /// Messages to keep. Must be at least 1 — truncating to nothing is `rm`.
         #[arg(long, value_name = "N")]
         keep: u32,
-        /// The record store to act on, when the context id appears under more than one
+        /// The record store to act on. Overrides the one the capsule's manifest names
         #[arg(long, value_name = "NAME")]
         record: Option<String>,
+        /// The capsule's murmur.yaml, or a folder holding one; ./murmur.yaml when omitted
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
     },
+}
+
+/// The capsule a `rm` or `truncate` acts for, and the one record store it acts on.
+#[derive(Debug)]
+struct Scope {
+    /// The manifest's `name:`; the store name when no manifest is in effect.
+    owner: String,
+    store: String,
+    /// The manifest in effect, when there is one.
+    manifest: Option<PathBuf>,
+    /// Whether `--record` named the store.
+    store_from_flag: bool,
+}
+
+/// The capsule and store `manifest` (else `./murmur.yaml`, never a parent's) and `record` name,
+/// or `None` when neither a manifest nor `--record` is in effect.
+///
+/// Decided before anything under `~/.murmur/conversations/` is read. A manifest that cannot be
+/// read or parsed is refused as `mur run` refuses it, never passed over for a search of every
+/// store; its `${VAR}` references are not resolved, so pruning needs no provider key.
+fn resolve_scope(
+    manifest: Option<PathBuf>,
+    record: Option<String>,
+) -> Result<Option<Scope>, CliError> {
+    let manifest = match manifest {
+        Some(given) if given.is_dir() => Some(resolve_manifest_path(&given)),
+        Some(given) => Some(given),
+        None => {
+            let here = PathBuf::from(MANIFEST_FILENAME);
+            // A link to nothing is still a manifest here: it is refused by the read below.
+            here.symlink_metadata().is_ok().then_some(here)
+        }
+    };
+    let scope = match manifest {
+        Some(path) => {
+            let text = read_runtime_manifest_text(&path).map_err(runtime_manifest_error_to_cli)?;
+            let parsed = RuntimeManifest::from_yaml_str_without_secrets(&text)
+                .map_err(runtime_manifest_error_to_cli)?;
+            let store_from_flag = record.is_some();
+            let store = record
+                .unwrap_or_else(|| manifest_record_store(parsed.context.as_ref(), &parsed.name));
+            Scope {
+                owner: parsed.name,
+                store,
+                manifest: Some(std::path::absolute(&path).unwrap_or(path)),
+                store_from_flag,
+            }
+        }
+        None => match record {
+            Some(store) => Scope {
+                owner: store.clone(),
+                store,
+                manifest: None,
+                store_from_flag: true,
+            },
+            None => return Ok(None),
+        },
+    };
+    validate_record_store(&scope.store)?;
+    Ok(Some(scope))
 }
 
 // ── ls ────────────────────────────────────────────────────────────────────────
@@ -325,10 +411,20 @@ fn first_line(message: &Value) -> String {
 // ── rm ────────────────────────────────────────────────────────────────────────
 
 pub(crate) fn run_conversation_rm(
-    context_id: &str,
+    context_id: Option<String>,
+    all: bool,
+    yes: bool,
     record: Option<String>,
+    manifest: Option<PathBuf>,
 ) -> Result<(), CliError> {
-    let target = resolve_context(context_id, record.as_deref())?;
+    let scope = resolve_scope(manifest, record)?;
+    let Some(context_id) = context_id.filter(|_| !all) else {
+        return remove_all(scope, yes);
+    };
+    let target = match &scope {
+        Some(scope) => context_in_scope(&context_id, scope)?,
+        None => resolve_context(&context_id, None)?,
+    };
     let removed = remove_record(&target.record, &target.context_id)
         .map_err(|reason| CliError::new(E_IO_003, reason))?;
     capsule_runtime::report_println!(
@@ -337,6 +433,130 @@ pub(crate) fn run_conversation_rm(
         removed.messages
     );
     Ok(())
+}
+
+/// `rm --all`: every conversation of one capsule, from the one store its scope names.
+///
+/// Nothing is removed before the running check and the confirmation pass, and nothing but
+/// counts, sizes and names is printed: a conversation's content never reaches the terminal.
+fn remove_all(scope: Option<Scope>, yes: bool) -> Result<(), CliError> {
+    let Some(scope) = scope else {
+        return Err(CliError::with_hint(
+            E_CNV_005,
+            "mur conversation rm --all names no capsule: there is no murmur.yaml in the current \
+             directory and neither --manifest nor --record was given",
+            "run it in the capsule's folder, or pass --manifest <PATH> or --record <NAME>",
+        ));
+    };
+    refuse_while_running(&scope)?;
+
+    let plan = plan_store_removal(&scope.store, &scope.owner)
+        .map_err(|reason| CliError::new(E_IO_003, reason))?;
+    let kept = |plan: &StorePlan| {
+        if !plan.keep.is_empty() {
+            capsule_runtime::report_println!(
+                "keeping {} conversations owned by another capsule: {}",
+                plan.keep.len(),
+                plan.kept_owners().join(", ")
+            );
+        }
+    };
+    if plan.remove.is_empty() {
+        capsule_runtime::report_println!(
+            "no conversations to remove in record store '{}'",
+            plan.record
+        );
+        kept(&plan);
+        return Ok(());
+    }
+    capsule_runtime::report_println!(
+        "record store '{}' ({}): {} conversations, {}",
+        plan.record,
+        plan.path.display(),
+        plan.remove.len(),
+        fmt_bytes(plan.remove_bytes())
+    );
+    kept(&plan);
+
+    if !yes {
+        if !confirmed(plan.remove.len())? {
+            return Err(CliError::with_hint(
+                E_CNV_007,
+                format!(
+                    "removing {} conversations from record store '{}' was not confirmed; nothing \
+                     was removed",
+                    plan.remove.len(),
+                    plan.record
+                ),
+                "--yes skips the question",
+            ));
+        }
+        // The question waits for as long as the operator does; a session may have started.
+        refuse_while_running(&scope)?;
+    }
+
+    let removal = remove_planned(&plan);
+    capsule_runtime::report_println!(
+        "removed {} conversations ({}) from record store '{}'",
+        removal.removed,
+        fmt_bytes(removal.bytes),
+        plan.record
+    );
+    if !plan.keep.is_empty() {
+        capsule_runtime::report_println!(
+            "kept {} conversations owned by another capsule",
+            plan.keep.len()
+        );
+    }
+    match removal.failure {
+        Some(reason) => Err(CliError::new(
+            E_IO_003,
+            format!("could not remove a context directory: {reason}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `E-CNV-006` when a live session belongs to the scope's capsule, or to a capsule named like its
+/// store: either may be appending to a record about to go.
+fn refuse_while_running(scope: &Scope) -> Result<(), CliError> {
+    let scan = running::running_dir_location()
+        .and_then(|dir| running::scan(&dir))
+        .map_err(|reason| crate::live_address::records_unreadable(&reason))?;
+    let live = scan.records.iter().find(|record| {
+        (record.capsule_name == scope.owner || record.capsule_name == scope.store)
+            && running::process_state(record).is_running()
+    });
+    match live {
+        Some(record) => Err(CliError::with_hint(
+            E_CNV_006,
+            format!(
+                "capsule '{}' is running as session {} (pid {}) and may write to record store \
+                 '{}'; nothing was removed",
+                record.capsule_name, record.session_id, record.pid, scope.store
+            ),
+            format!("`mur stop {}` first", record.session_id),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Ask on stderr and read one line of stdin, terminal or not: `y` or `yes` in any case confirms;
+/// anything else, an empty line and end of input decline.
+fn confirmed(count: usize) -> Result<bool, CliError> {
+    use std::io::IsTerminal;
+    capsule_runtime::report_eprint!("remove {count} conversations? [y/N] ");
+    let mut answer = String::new();
+    let stdin = std::io::stdin();
+    stdin
+        .read_line(&mut answer)
+        .map_err(|error| CliError::new(E_IO_003, format!("could not read the answer: {error}")))?;
+    // A terminal echoes the answer and its newline; piped input echoes nothing.
+    if !stdin.is_terminal() {
+        capsule_runtime::report_eprintln!();
+    }
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
 }
 
 // ── truncate ──────────────────────────────────────────────────────────────────
@@ -365,6 +585,7 @@ pub(crate) fn run_conversation_truncate(
     context_id: &str,
     keep: u32,
     record: Option<String>,
+    manifest: Option<PathBuf>,
 ) -> Result<(), CliError> {
     if keep == 0 {
         return Err(CliError::with_hint(
@@ -373,12 +594,20 @@ pub(crate) fn run_conversation_truncate(
             format!("truncating a record to nothing is `mur conversation rm {context_id}`"),
         ));
     }
-    let target = resolve_context(context_id, record.as_deref())?;
-    let outcome =
-        truncate_record(&target.path, keep, &target.record).map_err(|error| match error {
-            TruncationError::RecordCheck { faults, .. } => truncation_refusal(keep, &faults),
-            TruncationError::Io(reason) => CliError::new(E_IO_003, reason),
-        })?;
+    let scope = resolve_scope(manifest, record)?;
+    let target = match &scope {
+        Some(scope) => context_in_scope(context_id, scope)?,
+        None => resolve_context(context_id, None)?,
+    };
+    // A header names the capsule, never the store: a manifest in effect adopts a headerless
+    // record under its `name:`, and without one the store's name is all there is.
+    let owner = scope
+        .as_ref()
+        .map_or(target.record.as_str(), |scope| scope.owner.as_str());
+    let outcome = truncate_record(&target.path, keep, owner).map_err(|error| match error {
+        TruncationError::RecordCheck { faults, .. } => truncation_refusal(keep, &faults),
+        TruncationError::Io(reason) => CliError::new(E_IO_003, reason),
+    })?;
     if outcome.dropped == 0 {
         capsule_runtime::report_println!(
             "{} already holds {} messages; nothing dropped",
@@ -404,6 +633,26 @@ pub(crate) fn run_conversation_truncate(
 }
 
 // ── Resolution ────────────────────────────────────────────────────────────────
+
+/// The record `context_id` names in the scope's one store, `E-CNV-001` naming that store when it
+/// holds none. `E-CNV-002` cannot occur: no other store is looked in.
+fn context_in_scope(context_id: &str, scope: &Scope) -> Result<RecordSummary, CliError> {
+    let found = resolve_context(context_id, Some(&scope.store));
+    match (found, &scope.manifest) {
+        (Err(error), Some(manifest)) if error.code == E_CNV_001 && !scope.store_from_flag => {
+            Err(CliError::with_hint(
+                E_CNV_001,
+                error.message,
+                format!(
+                    "record store '{}' is the one {} names; --record <NAME> acts on another",
+                    scope.store,
+                    manifest.display()
+                ),
+            ))
+        }
+        (found, _) => found,
+    }
+}
 
 /// The one record a `<context-id>` names, refusing ambiguity and absence by name.
 fn resolve_context(context_id: &str, record: Option<&str>) -> Result<RecordSummary, CliError> {

@@ -345,11 +345,14 @@ pub use resources::HostResourceLimits;
 // consumes six of its entry points and four of its types, and a facade that wide is a second
 // place for the names to drift.
 pub use retention::{
-    find_context_dirs, list_records, locate_message, prune_records, prune_sessions,
-    read_context_dir, remove_record, truncate_record, ContextContents, ContextDir,
-    HarnessSessionEntry, MessageLocation, MessageStatus, PrunedRecord, PrunedSession, RecordHeader,
-    RecordSummary, RemovedRecord, TruncationError, TruncationMarker, TruncationOutcome,
+    find_context_dirs, list_records, locate_message, plan_store_removal, prune_records,
+    prune_sessions, read_context_dir, remove_planned, remove_record, truncate_record,
+    ContextContents, ContextDir, HarnessSessionEntry, MessageLocation, MessageStatus,
+    PlannedContext, PrunedRecord, PrunedSession, RecordHeader, RecordSummary, RemovedRecord,
+    StorePlan, StoreRemoval, TruncationError, TruncationMarker, TruncationOutcome,
 };
+// The store a manifest names, so `mur conversation` and a launch resolve it by one rule.
+pub use conversation::{manifest_record_store, validate_record_store};
 // The fault a refused truncation reports, so `mur conversation truncate` can name the rule, the
 // position and the tool call in its refusal.
 pub use record_check::{RecordCheck, RecordFault};
