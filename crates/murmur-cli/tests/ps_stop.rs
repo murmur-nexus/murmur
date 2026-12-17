@@ -1430,6 +1430,48 @@ fn a_capsule_ends_when_its_launcher_dies() {
     }
 }
 
+/// A launcher that ends while `mur run` is still launching ends it there, however long the launch
+/// would have taken. The manifest is a FIFO nothing is written to, so the launch cannot finish.
+#[test]
+fn a_launcher_that_dies_during_the_launch_ends_it() {
+    let project = tempfile::tempdir().unwrap();
+    let manifest = project.path().join("murmur.yaml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&manifest)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let home = tempfile::tempdir().unwrap();
+    let mut launcher = Launcher::start();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["run", "--manifest"])
+        .arg(&manifest)
+        .args(["--parent-pid", &launcher.pid().to_string(), "--json"])
+        .current_dir(project.path())
+        .env("HOME", home.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Opening for writing returns once `mur run` has opened the manifest, which is after it has
+    // pinned the launcher.
+    let (opened, on_opened) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = opened.send(fs::OpenOptions::new().write(true).open(manifest));
+    });
+    let held = on_opened.recv_timeout(Duration::from_secs(60));
+    launcher.child.kill().unwrap();
+    launcher.child.wait().unwrap();
+
+    exited_within_secs(&mut child, 10);
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(held.is_ok(), "mur run never opened the manifest: {stderr}");
+    assert_eq!(output.status.code(), Some(143), "{stderr}");
+}
+
 /// A `--parent-pid` no running process holds is refused before anything is staged.
 #[test]
 fn a_launch_whose_launcher_is_already_gone_is_refused() {
@@ -3825,6 +3867,11 @@ fn ps_json_on_an_empty_machine_an_unreadable_one_and_with_verbose() {
 /// A `capsule-sleep-long` script capsule, `mur run` in the background under `home`: a capsule with
 /// no door, which sleeps 8 s and returns.
 fn start_sleeping_script(home: &Path, project: &Path) -> Child {
+    start_sleeping_script_with(home, project, &[])
+}
+
+/// [`start_sleeping_script`], with `args` added to the `mur run` command line.
+fn start_sleeping_script_with(home: &Path, project: &Path, args: &[&str]) -> Child {
     fs::write(
         project.join("murmur.yaml"),
         "name: capsule\nversion: 0.0.1\nartifacts: []\n",
@@ -3840,6 +3887,7 @@ fn start_sleeping_script(home: &Path, project: &Path) -> Child {
         .env("HOME", home)
         .args(["run", "--manifest"])
         .arg(project.join("murmur.yaml"))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3900,6 +3948,29 @@ fn ps_lists_a_running_script_capsule_with_no_url() {
     let trace = read_trace(&records_dir.join("trace.jsonl"));
     assert_eq!(trace[0]["event_type"], "session_start");
     assert_eq!(trace.last().unwrap()["exit_status"], "ok");
+}
+
+/// A script capsule ends with the process `--parent-pid` names, as a `SIGTERM` ends it: status 143.
+#[test]
+fn a_script_capsule_ends_when_its_launcher_dies() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let mut launcher = Launcher::start();
+    let pid = launcher.pid().to_string();
+    let mut child =
+        start_sleeping_script_with(home.path(), project.path(), &["--parent-pid", &pid]);
+    let listed = wait_for_listed_capsule(home.path());
+    assert_eq!(listed["outlives_launcher"], false, "{listed}");
+
+    launcher.child.kill().unwrap();
+    launcher.child.wait().unwrap();
+
+    assert!(
+        exited_within_secs(&mut child, 5),
+        "the script capsule is still running"
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert_eq!(ps_stdout(home.path()), "no running capsules\n");
 }
 
 /// `mur watch` and `mur cancel` have no door to connect to on a script capsule, and say so;

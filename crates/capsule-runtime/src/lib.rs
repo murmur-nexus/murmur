@@ -318,8 +318,8 @@ pub use host_warnings::{
 };
 pub use lanes::TaskLane;
 #[cfg(unix)]
-#[cfg(unix)]
 pub use launcher_watch::LauncherWatch;
+#[cfg(unix)]
 pub use lifeline::{ChildLifeline, FormationLifeline, MemberLifeline, SpawnerLifeline};
 pub use lifeline::{FORMATION_LIFELINE_ENV, SPAWNER_LIFELINE_ENV};
 pub use limits::ExecutionLimits;

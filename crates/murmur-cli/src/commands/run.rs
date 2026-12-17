@@ -321,7 +321,8 @@ pub(crate) fn run_run(
     let spawner_lifeline = capsule_runtime::SpawnerLifeline::from_env()
         .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
     // The process `--parent-pid` names, pinned by its start time now: a launcher that has already
-    // gone, or one whose start time cannot be read, refuses before anything is staged.
+    // gone, or one whose start time cannot be read, refuses before anything is staged. From this
+    // pin until the launch takes the watch over, the launcher's end exits this process.
     #[cfg(unix)]
     let launcher_watch = parent_pid_arg
         .map(capsule_runtime::LauncherWatch::pin)

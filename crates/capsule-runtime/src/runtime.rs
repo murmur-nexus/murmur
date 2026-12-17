@@ -4960,14 +4960,9 @@ fn launch(
             Some(watch) => {
                 let pid = watch.identity().pid;
                 let (ended, on_ended) = tokio::sync::oneshot::channel::<()>();
-                watch
-                    .watch(move || {
-                        let _ = ended.send(());
-                    })
-                    .map_err(|error| RuntimeError::LauncherUnwatchable {
-                        pid,
-                        reason: format!("its watcher thread could not be started: {error}"),
-                    })?;
+                watch.watch(move || {
+                    let _ = ended.send(());
+                });
                 (pid, Some(on_ended))
             }
         };
@@ -6600,18 +6595,16 @@ fn launch(
     if let Some(watch) = launcher_watch {
         let pid = watch.identity().pid;
         let ending = shell_enforcement.clone();
-        watch
-            .watch(move || {
-                crate::runtime_err!("{} — ending the run", launcher_ended_line(pid));
-                ending.end_session();
-                ending.remove_runtime_dir();
-                crate::bootstrap_log::write_every_held();
-                std::process::exit(143);
-            })
-            .map_err(|error| RuntimeError::LauncherUnwatchable {
-                pid,
-                reason: format!("its watcher thread could not be started: {error}"),
-            })?;
+        watch.watch(move || {
+            crate::runtime_err!(
+                "{} — ending the run",
+                crate::launcher_watch::ended_line(pid)
+            );
+            ending.end_session();
+            ending.remove_runtime_dir();
+            crate::bootstrap_log::write_every_held();
+            std::process::exit(143);
+        });
     }
 
     // Built while `staged` is still whole; written once `session_start` is.
@@ -15864,13 +15857,6 @@ const CANCELED_BEFORE_START_MESSAGE: &str = "task canceled before it started";
 const SPAWNER_LIFELINE_CLOSED: &str =
     "[capsule-runtime] spawner lifeline closed — the session that delegated to this one has ended";
 
-/// What a session says, on standard error, when the process `mur run --parent-pid` named has
-/// ended. An agent session adds that it is winding down, a script capsule that its run is ending.
-#[cfg(unix)]
-fn launcher_ended_line(pid: u32) -> String {
-    format!("[capsule-runtime] launcher {pid} has ended")
-}
-
 /// What can begin an agent session's termination from outside it.
 #[cfg(unix)]
 struct TerminationSources {
@@ -16248,7 +16234,7 @@ fn begin_termination(
         ),
         TerminationCause::LauncherEnded(pid) => crate::runtime_err!(
             "{} — cancelling live tasks and ending the session",
-            launcher_ended_line(pid)
+            crate::launcher_watch::ended_line(pid)
         ),
         TerminationCause::Deadline => crate::runtime_err!(
             "[capsule-runtime] session deadline reached — cancelling live tasks and ending the \

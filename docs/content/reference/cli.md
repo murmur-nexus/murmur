@@ -2742,8 +2742,8 @@ bounds the parent's wait for a child separately, and whichever falls first ends 
 ### Ending with the launcher { #mur-run-parent-pid }
 
 `--parent-pid <PID>` ties the session to one process, named by its pid and its start time. `mur
-run` reads the start time once, before staging, and a watcher thread reads the process's state
-every 500 ms from then on. A pid the system later hands to another process reads as the launcher
+run` reads the start time once, before staging, and checks the process every 500 ms from then
+on. A pid the system later hands to another process reads as the launcher
 having ended, because that process started at another time.
 
 | Platform | Start time read from |
@@ -2759,6 +2759,7 @@ having ended, because that process started at another time.
 
 | Capsule | When the process ends |
 |---|---|
+| Still starting up | The process exits at once, with status 143, as `SIGTERM` ends it at that point. No door opens |
 | Agent capsule | The session ends within about a second, as a first [`SIGTERM`](#mur-run-sigterm) ends it: every live task is cancelled and ends `canceled`, the teardown runs, `session_end` is written and the [running-capsule record](#running-capsule-records) is removed. A session that was running a task ends `status:  canceled` and exits `1`; one that was waiting for a task ends `status:  ok` and exits `0`. No trace record names the cause, and the end never counts toward the second `SIGTERM` that exits at once |
 | Script capsule | The process exits at once, with status 143 |
 

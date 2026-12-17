@@ -442,8 +442,9 @@ enum Commands {
         /// another process does not keep the session alive. When it ends, by exiting, crashing or
         /// being killed, the session ends as a first SIGTERM ends it: live tasks are cancelled and
         /// the session exits with status canceled, or ok when it was idle. A script capsule exits
-        /// with status 143. A pid no running process holds is refused with E-RUN-073 before
-        /// anything is staged. Not with --roster.
+        /// with status 143, as does any session whose process ends while it is still starting up.
+        /// A pid no running process holds is refused with E-RUN-073 before anything is staged.
+        /// Not with --roster.
         #[arg(long, value_name = "PID", value_parser = clap::value_parser!(u32).range(1..))]
         parent_pid: Option<u32>,
 
