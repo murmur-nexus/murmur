@@ -356,6 +356,7 @@ async fn run_task_with_reopens(
 ) -> Result<AgentLoopExit, RuntimeError> {
     // The stream helpers take the optional form the agent loop shares with its unit tests.
     let sse = Some(sse);
+    state.last_reply = None;
     // The activation checkpoint: a refusal latched before the task began — its own `task.md`
     // write, or an idle-time write since the last task — fails it before anything reads the task
     // or sends a request for it.
@@ -1324,7 +1325,7 @@ fn done_check_summary(
 /// marker rather than an earlier attempt's text.
 #[allow(clippy::too_many_arguments)]
 async fn end_task(
-    state: &CapsuleStoreState,
+    state: &mut CapsuleStoreState,
     hooks: &mut HookRuntime,
     trace: &mut TraceWriter,
     mode: &ConversationMode,
@@ -1379,6 +1380,7 @@ async fn end_task(
     // The ending `GetTask` reports is recorded under the lock the terminal state is, after the
     // cancel override, and the stream's ending is read back from `GetTask`'s view under the same
     // lock, so the two cannot disagree.
+    let last_reply = state.last_reply.take();
     let (ending, reported) = match state.a2a_task_registry.as_ref() {
         None => (ending, None),
         Some(registry) => {
@@ -1407,6 +1409,11 @@ async fn end_task(
                     &no_answer_below,
                     &running_commands,
                 );
+                if matches!(ending.state, TaskState::Completed | TaskState::Canceled) {
+                    if let Some(reply) = last_reply {
+                        reg.record_reply(task_id, reply);
+                    }
+                }
             }
             let reported = reg.get_task(task_id);
             (ending, reported)
@@ -5444,6 +5451,14 @@ fn launch(
             .await
             .ok()
             .map(std::sync::Arc::new);
+            // The door marks a reply in the record the agent loop writes, under the same owner,
+            // and a session that keeps no record refuses every mark.
+            let delivery_door = Arc::new(crate::delivery_mark::DeliveryDoor::new(
+                run_config.conversation_root.clone(),
+                run_config.record_owner.clone(),
+                records_root.clone(),
+                resource_trace.clone(),
+            ));
             // Every shell command this session's enforcement spawns is watched for progress when
             // the capsule sets `lifecycle.shell_stall_secs`. A watch thread writes through the
             // concurrent appender, which it reaches without the loop's writer; with no appender
@@ -5576,6 +5591,7 @@ fn launch(
                             accepts_peer_tasks,
                             door_gate,
                             door_exit.clone(),
+                            Arc::clone(&delivery_door),
                         ));
 
                     // Read before `capability_policy` moves into the store state below. Hooks
@@ -5729,6 +5745,9 @@ fn launch(
                         a2a_task: None,
                         input_timeout_secs: effective_lifecycle.input_timeout_secs,
                         a2a_chunks_emitted: Arc::new(AtomicBool::new(false)),
+                        a2a_streamed_text: Arc::new(Mutex::new(String::new())),
+                        last_reply: None,
+                        delivery_door: Some(delivery_door),
                         a2a_tool_calls: Arc::default(),
                         registry: registry_for_pull,
                         source_supply: source_supply_for_pull,
@@ -6943,6 +6962,9 @@ fn launch(
         a2a_task: None,
         input_timeout_secs: None,
         a2a_chunks_emitted: Arc::new(AtomicBool::new(false)),
+        a2a_streamed_text: Arc::new(Mutex::new(String::new())),
+        last_reply: None,
+        delivery_door: None,
         a2a_tool_calls: Arc::default(),
         registry: Arc::clone(&staged.registry),
         source_supply: staged.source_supply.clone(),
@@ -10010,6 +10032,15 @@ pub(crate) struct CapsuleStoreState {
     /// Set to true when any emit-chunk call is made during the current driver dispatch.
     /// Reset to false before each driver dispatch in run_agent_loop.
     pub(crate) a2a_chunks_emitted: Arc<AtomicBool>,
+    /// The text every emit-chunk call of the current driver dispatch carried, in order. Cleared
+    /// before each driver dispatch in run_agent_loop and taken by a cancel that stops one.
+    pub(crate) a2a_streamed_text: Arc<Mutex<String>>,
+    /// The current task's last assistant message, set as a turn completes or is cancelled and
+    /// taken by `end_task` into the task registry.
+    pub(crate) last_reply: Option<crate::delivery_mark::TaskReply>,
+    /// What `murmur.MarkDelivered` shares with the agent loop: the contexts marked since their
+    /// last task. `None` for a session with no door.
+    pub(crate) delivery_door: Option<Arc<crate::delivery_mark::DeliveryDoor>>,
     /// The tool calls the inference driver has reported starting through `murmur:stream/events`
     /// during the current task attempt. Reset when an http attempt begins; only the driver turn's
     /// dispatch carries it.
@@ -10989,6 +11020,8 @@ pub(crate) struct ToolA2aWiring {
     sse: Option<(SseBroadcast, Arc<Mutex<SseEventBuffer>>)>,
     task: Option<StreamTask>,
     chunks_emitted: Arc<AtomicBool>,
+    /// Where the driver turn's streamed text accumulates; present exactly when `tool_calls` is.
+    streamed_text: Option<Arc<Mutex<String>>>,
     /// The calls the session's driver has started, present only on the agent loop's driver
     /// turn: `murmur:stream/events`' tool-call functions do nothing without it.
     tool_calls: Option<Arc<Mutex<ToolCallProgress>>>,
@@ -11002,6 +11035,7 @@ impl ToolA2aWiring {
             sse: None,
             task: None,
             chunks_emitted: Arc::new(AtomicBool::new(false)),
+            streamed_text: None,
             tool_calls: None,
             task_registry: None,
             input_timeout_secs: None,
@@ -11136,6 +11170,7 @@ pub(crate) fn prepare_tool_call(
         sse: a2a_sse,
         task: a2a_task,
         chunks_emitted: a2a_chunks_emitted,
+        streamed_text: a2a_streamed_text,
         tool_calls: a2a_tool_calls,
         task_registry: a2a_task_registry,
         input_timeout_secs,
@@ -11194,6 +11229,7 @@ pub(crate) fn prepare_tool_call(
             sse: a2a_sse.clone(),
             task: a2a_task.clone(),
             chunks_emitted: a2a_chunks_emitted,
+            streamed_text: a2a_streamed_text,
             tool_calls: a2a_tool_calls,
         },
         input: InputWiring {
@@ -11997,6 +12033,9 @@ impl CapsuleStoreState {
             sse: self.a2a_sse.clone(),
             task: self.a2a_task.clone(),
             chunks_emitted: Arc::clone(&self.a2a_chunks_emitted),
+            streamed_text: tool_calls
+                .is_some()
+                .then(|| Arc::clone(&self.a2a_streamed_text)),
             tool_calls,
             task_registry: self.a2a_task_registry.clone(),
             input_timeout_secs: self.input_timeout_secs,
@@ -22711,6 +22750,9 @@ inference:
             a2a_task: None,
             input_timeout_secs: None,
             a2a_chunks_emitted: Arc::new(AtomicBool::new(false)),
+            a2a_streamed_text: Arc::new(Mutex::new(String::new())),
+            last_reply: None,
+            delivery_door: None,
             a2a_tool_calls: Arc::default(),
             registry,
             source_supply: None,

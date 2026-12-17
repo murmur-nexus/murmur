@@ -2866,6 +2866,21 @@ error[E-CNV-007]: removing 4 conversations from record store 'cap-a' was not con
   hint: --yes skips the question
 ```
 
+### A mark refused by the door { #mark-delivered-refusals }
+
+A client's [`murmur.MarkDelivered`](agent-card.md#mark-delivered) call is refused with a JSON-RPC
+error, not an `E-` code. Each leaves the record unchanged:
+
+| Code | `reason` | Do this |
+|---|---|---|
+| `-31003` | `DELIVERED_NOT_A_PREFIX` | Send text from the start of the reply, as the client received it |
+| `-31004` | `NOT_THE_LAST_REPLY` | Mark only the newest reply of a context, once its task has completed or been cancelled |
+| `-31005` | `REPLY_HAS_NEWER_MESSAGE` | Mark before sending the context's next message |
+| `-31006` | `REPLY_ALREADY_MARKED` | Nothing: the reply keeps its first mark |
+| `-31007` | `CONVERSATION_NOT_RECORDED` | Run the capsule with a [conversation record](workdir.md#the-conversation-record) |
+
+[Murmur errors](agent-card.md#murmur-errors) lists each with its metadata.
+
 ---
 
 ## Build lints
@@ -5881,7 +5896,7 @@ address or hostname are off it. A capsule with no `inference:` block serves no d
 warns. `mur run` and `mur doctor` print the same bytes for the same manifest and address.
 
 ```text
-warning[W-SEC-032]: the door is bound to 0.0.0.0 and network.authentication is not declared — any caller that reaches it can call SendMessage, SendStreamingMessage, murmur.WatchSession, GetTask, ListTasks, CancelTask, SubscribeToTask, murmur.StopSession, and the agent card publishes to any A2A client the session id, tools [bash], shell: true, network: true and planes [files] (https://docs.murmur.nexus/reference/diagnostics/#w-sec-032)
+warning[W-SEC-032]: the door is bound to 0.0.0.0 and network.authentication is not declared — any caller that reaches it can call SendMessage, SendStreamingMessage, murmur.WatchSession, GetTask, ListTasks, CancelTask, SubscribeToTask, murmur.StopSession, murmur.MarkDelivered, and the agent card publishes to any A2A client the session id, tools [bash], shell: true, network: true and planes [files] (https://docs.murmur.nexus/reference/diagnostics/#w-sec-032)
 ```
 
 **Why it matters:** a public door answers every caller that reaches the port. Anyone on the network

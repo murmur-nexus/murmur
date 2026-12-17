@@ -135,6 +135,7 @@ fn a_formation_token_reaches_its_audience_and_nothing_else() {
     // Every other method is the ordinary scope refusal, naming the member credential.
     for (method, path, scope) in [
         ("murmur.StopSession", "/", "murmur.StopSession"),
+        ("murmur.MarkDelivered", "/", "murmur.MarkDelivered"),
         ("murmur.WatchSession", "/", "murmur.WatchSession"),
         ("", "/resources/files/x", "resources/files"),
     ] {

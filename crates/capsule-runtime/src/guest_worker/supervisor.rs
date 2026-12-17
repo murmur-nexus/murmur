@@ -101,6 +101,7 @@ impl CallEntry {
                 sse: None,
                 task: None,
                 chunks_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                streamed_text: None,
                 tool_calls: None,
             },
             input: crate::runtime::InputWiring::unavailable(),
@@ -1444,6 +1445,7 @@ impl GuestWorkers {
             sse: None,
             task: None,
             chunks_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            streamed_text: None,
             tool_calls: None,
         };
         let mut entry = CallEntry::bare("tool 'probe'".to_string());

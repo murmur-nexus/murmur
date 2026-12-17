@@ -315,7 +315,7 @@ after `artifact`.
 | `SendStreamingMessage` or `SubscribeToTask` whose `A2A-Extensions` headers name the URI | Activated. The response head's `A2A-Extensions` names the URI |
 | `SendStreamingMessage` or `SubscribeToTask` without it | Plain: the [standard events](#standard-events) of its task and nothing else. The response head does not name the URI |
 | `murmur.WatchSession` | Always activated, whatever the request says. The response head's `A2A-Extensions` names the door extension's URI, then this one |
-| `SendMessage`, `GetTask`, `ListTasks`, `CancelTask`, `murmur.StopSession`, `GetExtendedAgentCard` | Never activated. The response head does not name the URI |
+| `SendMessage`, `GetTask`, `ListTasks`, `CancelTask`, `murmur.StopSession`, `murmur.MarkDelivered`, `GetExtendedAgentCard` | Never activated. The response head does not name the URI |
 
 The door reads every `A2A-Extensions` request line, header name case-insensitive, splits each
 value on `,`, trims each entry and drops empty ones. The connection is activated when one entry

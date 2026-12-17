@@ -38,8 +38,11 @@ const STREAM_RESPONSE_MESSAGE: &str = "lf.a2a.v1.StreamResponse";
 /// The murmur extension methods the door serves beside the A2A ones, each with whether it
 /// streams. Their envelopes and stream events are checked; their params and unary results are
 /// murmur's own and are not.
-pub(crate) const EXTENSION_METHODS: [(&str, bool); 2] =
-    [("murmur.WatchSession", true), ("murmur.StopSession", false)];
+pub(crate) const EXTENSION_METHODS: [(&str, bool); 3] = [
+    ("murmur.WatchSession", true),
+    ("murmur.StopSession", false),
+    ("murmur.MarkDelivered", false),
+];
 
 /// Every error a strict protobuf JSON parse of `card` as `lf.a2a.v1.AgentCard` would raise.
 pub(crate) fn check_agent_card(card: &Value) -> Result<(), Vec<String>> {

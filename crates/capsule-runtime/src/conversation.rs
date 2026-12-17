@@ -18,7 +18,7 @@
 //! resolves and validates without touching the filesystem, and only the first append creates
 //! anything.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -361,7 +361,33 @@ impl ConversationRecord {
     fn append_line(&mut self, message: &Value) -> Result<(), String> {
         let line = serde_json::to_string(message)
             .map_err(|err| format!("failed to encode the message: {err}"))?;
-        let mut line = crate::secret_mask::mask_json_line(&line).into_owned();
+        self.write_line(&line)
+    }
+
+    /// Append one [`crate::delivery_mark::DeliveryLine`], on the terms every message line is
+    /// appended on: masked, after the header is settled, and noted for the session's record seal.
+    pub(crate) fn append_delivery(
+        &mut self,
+        delivery: &crate::delivery_mark::DeliveryLine,
+    ) -> Result<(), String> {
+        let line = serde_json::to_string(delivery)
+            .map_err(|err| format!("failed to encode the delivery line: {err}"))?;
+        self.write_line(&line)
+    }
+
+    /// The record's whole contents as written, or `""` when it does not exist.
+    pub(crate) fn raw(&self) -> Result<String, String> {
+        let path = self.path();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => Ok(raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(err) => Err(format!("{}: {err}", path.display())),
+        }
+    }
+
+    /// Append `line`, one encoded JSON object, with every registered credential value masked.
+    fn write_line(&mut self, line: &str) -> Result<(), String> {
+        let mut line = crate::secret_mask::mask_json_line(line).into_owned();
         line.push('\n');
 
         self.ensure_dirs()?;
@@ -656,17 +682,34 @@ fn read_record(
 }
 
 /// Every message line of `raw`, a record's whole contents, oldest first, by
-/// [`parse_message_line`]. A blank line is passed over; every other line that is not a message —
-/// the header, a torn final line — is skipped and its 1-based number handed to `skipped`.
+/// [`parse_message_line`], with each delivery line folded into the message it names.
+///
+/// A blank line is passed over. A delivery line folds the message with its `message_id` that
+/// appears earlier in the file, by [`crate::delivery_mark::fold`]; the first one for an id wins,
+/// and one naming no earlier message is ignored. Every other line that is not a message — the
+/// header, a torn final line — is skipped and its 1-based number handed to `skipped`.
 pub(crate) fn record_messages(raw: &str, mut skipped: impl FnMut(usize)) -> Vec<Value> {
     let mut messages = Vec::new();
+    // Position of each id in `messages`, and the ids a delivery line has already folded.
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut folded: HashSet<String> = HashSet::new();
     for (index, line) in raw.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        match parse_message_line(line) {
-            Some(message) => messages.push(message),
-            None => skipped(index + 1),
+        if let Some(message) = parse_message_line(line) {
+            if let Some(id) = crate::agent::message_id(&message) {
+                positions.insert(id.to_string(), messages.len());
+            }
+            messages.push(message);
+        } else if let Some(delivery) = crate::delivery_mark::parse_delivery_line(line) {
+            if let Some(&position) = positions.get(&delivery.message_id) {
+                if folded.insert(delivery.message_id.clone()) {
+                    crate::delivery_mark::fold(&mut messages[position], &delivery);
+                }
+            }
+        } else {
+            skipped(index + 1);
         }
     }
     messages
@@ -963,6 +1006,50 @@ mod tests {
         .unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.messages.len(), 2);
+
+        // Delivery lines are not messages either: the first one naming a message folds it, a
+        // second for the same message and one naming no message change nothing, and none is
+        // reported as skipped.
+        let delivery = |message_id: &str, delivered: &str| crate::delivery_mark::DeliveryLine {
+            kind: crate::delivery_mark::DELIVERY_LINE_TYPE.to_string(),
+            message_id: message_id.to_string(),
+            task_id: "tsk_1".to_string(),
+            delivered: delivered.to_string(),
+            undelivered: "two".to_string(),
+            at_ms: 1,
+        };
+        for line in [
+            delivery(&id_at(2), "tw"),
+            delivery(&id_at(2), "t"),
+            delivery(&id_at(9), ""),
+        ] {
+            record.append_delivery(&line).unwrap();
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut skipped = Vec::new();
+        let messages = record_messages(&raw, |line| skipped.push(line));
+        assert_eq!(skipped, [1], "only the header is skipped");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0], message(&id_at(1), "user", "one"));
+        assert_eq!(
+            messages[1],
+            json!({
+                "id": id_at(2),
+                "role": "assistant",
+                "content": [{"type": "text", "text": "tw"}],
+                "interrupted": true,
+                "undelivered": "two",
+            })
+        );
+        let page = super::page(
+            &mut cache,
+            Some(&path),
+            &crate::workdir_fs::WorkdirRoot::open(workdir.path()).unwrap(),
+            None,
+            100,
+        )
+        .unwrap();
+        assert_eq!(page.total, 2);
     }
 
     /// A record written before the header existed is unowned, and is adopted on the next append

@@ -5822,6 +5822,22 @@ struct ControlChangeEvent<'a> {
     replaced: Option<bool>,
 }
 
+/// `delivery_marked`: a client marked how much of a task's reply the person heard, and the
+/// conversation record gained the delivery line.
+#[derive(Serialize)]
+struct DeliveryMarkedEvent<'a> {
+    event_type: &'static str,
+    event_id: String,
+    parent_id: Option<String>,
+    session_id: String,
+    timestamp: u64,
+    context_id: &'a str,
+    task_id: &'a str,
+    message_id: &'a str,
+    delivered_bytes: usize,
+    reply_bytes: usize,
+}
+
 /// `control_refused`: the control plane refused a request, or the runtime refused the agent's
 /// change. `kind`, `name` and `token_id` are written only once a controller's request
 /// authenticated, so a `401` names nothing; the agent's refusal names its setting and no token.
@@ -6767,6 +6783,31 @@ impl ResourceTraceAppender {
     /// `admit` did. No other line lands between `admit` and this one.
     async fn append_if(&self, event: &impl Serialize, admit: impl FnOnce() -> bool) -> bool {
         self.append_sync_if(event, admit)
+    }
+
+    /// Records one mark `murmur.MarkDelivered` wrote. Synchronous: the door writes it while it
+    /// holds the task registry's lock. Sizes are UTF-8 bytes; neither text is written here.
+    pub(crate) fn write_delivery_marked(
+        &self,
+        context_id: &str,
+        task_id: &str,
+        message_id: &str,
+        delivered_bytes: usize,
+        reply_bytes: usize,
+    ) {
+        let event = DeliveryMarkedEvent {
+            event_type: "delivery_marked",
+            event_id: new_event_id(),
+            parent_id: Some(self.session_event_id.clone()),
+            session_id: self.session_id.clone(),
+            timestamp: timestamp_ms(),
+            context_id,
+            task_id,
+            message_id,
+            delivered_bytes,
+            reply_bytes,
+        };
+        self.append_sync_if(&event, || true);
     }
 
     /// The synchronous core of [`Self::append_if`]: it does no I/O that needs a runtime, so a

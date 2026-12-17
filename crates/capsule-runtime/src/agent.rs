@@ -320,6 +320,13 @@ const MESSAGE_INSERTED_BY_KEY: &str = "inserted_by";
 /// model that wrote it, away from every other driver and model: see [`WireView`].
 const MESSAGE_PRODUCED_BY_KEY: &str = "produced_by";
 
+/// Message field marking an assistant message a delivery line folded; see
+/// [`crate::delivery_mark`]. Never sent to a driver.
+const MESSAGE_INTERRUPTED_KEY: &str = crate::delivery_mark::MESSAGE_INTERRUPTED_KEY;
+
+/// Message field holding the whole reply a delivery line folded away. Never sent to a driver.
+const MESSAGE_UNDELIVERED_KEY: &str = crate::delivery_mark::MESSAGE_UNDELIVERED_KEY;
+
 /// `message` marked as produced by `producer`, or returned untouched when `producer` is `None`.
 fn with_producer(mut message: Value, producer: Option<&Value>) -> Value {
     if let (Some(producer), Some(fields)) = (producer, message.as_object_mut()) {
@@ -1195,6 +1202,17 @@ pub(crate) async fn run_agent_loop(
         ..
     } = thread;
 
+    // A context a client marked since its last task: the held continuation's provider-side copy
+    // of the conversation still carries the full reply, so the next request resends the whole
+    // list, with the marked reply folded.
+    if store_state
+        .delivery_door
+        .as_ref()
+        .is_some_and(|door| door.take_marked(context_id.as_deref()))
+    {
+        store_state.clear_continuation();
+    }
+
     match continuation {
         // A continued attempt continues the conversation its task already built — a rejected
         // answer, or a turn that ended waiting on a member — and the continuation is the one
@@ -1365,6 +1383,7 @@ pub(crate) async fn run_agent_loop(
                 // Whichever wait claimed the cancel, or `turn` when it landed between two.
                 signal.phase(),
                 producer.as_ref(),
+                String::new(),
             )
             .await);
         }
@@ -1628,10 +1647,15 @@ pub(crate) async fn run_agent_loop(
             gateway_timing,
             retry_note,
         ) = loop {
-            // Reset per-turn streaming flag before each driver dispatch.
+            // Reset per-turn streaming flag and text before each driver dispatch.
             store_state
                 .a2a_chunks_emitted
                 .store(false, Ordering::Relaxed);
+            store_state
+                .a2a_streamed_text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             // A call only this dispatch can start, report on or settle. Settled ids stay settled
             // for the attempt.
             store_state
@@ -1722,6 +1746,7 @@ pub(crate) async fn run_agent_loop(
                     turn_u32,
                     PHASE_INFERENCE,
                     producer.as_ref(),
+                    take_streamed_text(store_state),
                 )
                 .await);
             };
@@ -1848,6 +1873,7 @@ pub(crate) async fn run_agent_loop(
                     turn_u32,
                     PHASE_INFERENCE,
                     producer.as_ref(),
+                    take_streamed_text(store_state),
                 )
                 .await);
             }
@@ -3203,9 +3229,13 @@ fn failed_status_message(cause: &str, reason: &str) -> String {
 /// Nothing is killed and nothing is applied. The residue is what was running when the loop
 /// stopped, which is a second observation of the same registries the door read — the two may
 /// differ, and both are honest about their instant.
+///
+/// `streamed` is the text the driver streamed in the dispatch the cancel stopped, `""` for a
+/// cancel outside one. It is kept in memory as the turn's [`crate::delivery_mark::TaskReply`],
+/// never written to the record: it is what `murmur.MarkDelivered` measures a mark against.
 #[allow(clippy::too_many_arguments)]
 async fn finish_canceled_turn(
-    store_state: &CapsuleStoreState,
+    store_state: &mut CapsuleStoreState,
     trace: &mut TraceWriter,
     otel: &mut OtelEmitter,
     hooks: &mut HookRuntime,
@@ -3215,6 +3245,7 @@ async fn finish_canceled_turn(
     turn: u32,
     phase: &str,
     producer: Option<&Value>,
+    streamed: String,
 ) -> AgentLoopExit {
     let mut canceled = with_producer(
         with_new_id(json!({
@@ -3227,6 +3258,10 @@ async fn finish_canceled_turn(
         fields.insert(MESSAGE_CANCELED_KEY.to_string(), json!(true));
     }
     append_to_record(record, std::slice::from_ref(&canceled));
+    store_state.last_reply = message_id(&canceled).map(|id| crate::delivery_mark::TaskReply {
+        message_id: id.to_string(),
+        streamed: Some(streamed),
+    });
 
     flush_hook_dispatch_faults(hooks, trace).await;
 
@@ -3480,6 +3515,10 @@ async fn finish_completed_turn(
         }
     }
     append_to_record(record, std::slice::from_ref(&assistant));
+    store_state.last_reply = message_id(&assistant).map(|id| crate::delivery_mark::TaskReply {
+        message_id: id.to_string(),
+        streamed: None,
+    });
     messages.push(assistant);
     ReportedOccupancy::advance(reported, counts);
     // The assistant just recorded is known to the driver (it generated it), so advance the acked
@@ -4843,6 +4882,16 @@ fn load_recorded_history(
     }
 }
 
+/// The text the driver has streamed since the current dispatch began, emptying the buffer.
+fn take_streamed_text(store_state: &CapsuleStoreState) -> String {
+    std::mem::take(
+        &mut *store_state
+            .a2a_streamed_text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 /// Append every message that has entered the context to the durable record. A no-op for a
 /// session that keeps none.
 ///
@@ -5407,10 +5456,14 @@ fn wire_messages<'a>(messages: &'a [Value], continuation: Option<(&str, usize)>)
 
 /// The `messages` array as it goes on the wire: every message minus the runtime's own envelope
 /// keys — [`MESSAGE_ID_KEY`], [`MESSAGE_SOURCE_ID_KEY`], [`MESSAGE_CANCELED_KEY`],
-/// [`MESSAGE_TRUNCATED_KEY`], [`MESSAGE_FENCE_KEY`], [`MESSAGE_INSERTED_BY_KEY`] and
-/// [`MESSAGE_PRODUCED_BY_KEY`].
+/// [`MESSAGE_TRUNCATED_KEY`], [`MESSAGE_FENCE_KEY`], [`MESSAGE_INSERTED_BY_KEY`],
+/// [`MESSAGE_PRODUCED_BY_KEY`], [`MESSAGE_INTERRUPTED_KEY`] and [`MESSAGE_UNDELIVERED_KEY`].
 ///
-/// All seven are runtime bookkeeping the provider must never see. An id is a fresh uuid every time
+/// A message a delivery line folded (`interrupted: true`) goes out as one text block: its
+/// delivered text followed by [`crate::delivery_mark::INTERRUPTED_MARKER`]. The reply it
+/// replaced, under `undelivered`, never reaches a driver.
+///
+/// All nine are runtime bookkeeping the provider must never see. An id is a fresh uuid every time
 /// one is minted, so a seed message carrying its id at the head of the prompt is volatile
 /// content in the exact position a provider matches its cached prefix from — it would turn
 /// every request into a cache miss. A message carrying none of them is cloned through
@@ -5431,9 +5484,21 @@ fn strip_message_identity(messages: &[Value]) -> Value {
                         || fields.contains_key(MESSAGE_TRUNCATED_KEY)
                         || fields.contains_key(MESSAGE_FENCE_KEY)
                         || fields.contains_key(MESSAGE_INSERTED_BY_KEY)
-                        || fields.contains_key(MESSAGE_PRODUCED_BY_KEY) =>
+                        || fields.contains_key(MESSAGE_PRODUCED_BY_KEY)
+                        || fields.contains_key(MESSAGE_INTERRUPTED_KEY)
+                        || fields.contains_key(MESSAGE_UNDELIVERED_KEY) =>
                 {
                     let mut stripped = fields.clone();
+                    if crate::delivery_mark::is_interrupted(fields) {
+                        let delivered = crate::delivery_mark::reply_text(message);
+                        stripped.insert(
+                            "content".to_string(),
+                            json!([{
+                                "type": "text",
+                                "text": crate::delivery_mark::interrupted_wire_text(&delivered),
+                            }]),
+                        );
+                    }
                     stripped.remove(MESSAGE_ID_KEY);
                     stripped.remove(MESSAGE_SOURCE_ID_KEY);
                     stripped.remove(MESSAGE_CANCELED_KEY);
@@ -5441,6 +5506,8 @@ fn strip_message_identity(messages: &[Value]) -> Value {
                     stripped.remove(MESSAGE_FENCE_KEY);
                     stripped.remove(MESSAGE_INSERTED_BY_KEY);
                     stripped.remove(MESSAGE_PRODUCED_BY_KEY);
+                    stripped.remove(MESSAGE_INTERRUPTED_KEY);
+                    stripped.remove(MESSAGE_UNDELIVERED_KEY);
                     Value::Object(stripped)
                 }
                 _ => message.clone(),

@@ -732,7 +732,11 @@ fn a2a_wire_conformance_resolves_v1_and_extension_names() {
     }
     assert_eq!(
         EXTENSION_METHODS,
-        [("murmur.WatchSession", true), ("murmur.StopSession", false)]
+        [
+            ("murmur.WatchSession", true),
+            ("murmur.StopSession", false),
+            ("murmur.MarkDelivered", false),
+        ]
     );
     for (name, streaming) in EXTENSION_METHODS {
         let resolved = resolve_method(name).unwrap();

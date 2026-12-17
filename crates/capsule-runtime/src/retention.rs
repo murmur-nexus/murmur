@@ -701,8 +701,19 @@ pub(crate) fn stage_truncation(
         }),
     };
 
+    // A delivery line goes with the message it folds: one naming a dropped message would fold
+    // nothing, and is dropped with it.
+    let kept_ids: std::collections::HashSet<&str> = messages[dropped..]
+        .iter()
+        .filter_map(crate::agent::message_id)
+        .collect();
     let mut contents = header_line(&header)?;
     for line in &lines[first_kept_index..] {
+        if crate::delivery_mark::parse_delivery_line(line)
+            .is_some_and(|delivery| !kept_ids.contains(delivery.message_id.as_str()))
+        {
+            continue;
+        }
         contents.push_str(&crate::secret_mask::mask_json_line(line));
         contents.push('\n');
     }
@@ -1805,6 +1816,37 @@ mod tests {
             })
             .collect();
         assert_eq!(after, before[7..], "surviving ids are the bytes they were");
+
+        // A delivery line survives exactly when the message it folds does.
+        let delivery = |message_id: &str| {
+            serde_json::to_string(&crate::delivery_mark::DeliveryLine {
+                kind: crate::delivery_mark::DELIVERY_LINE_TYPE.to_string(),
+                message_id: message_id.to_string(),
+                task_id: "tsk_1".to_string(),
+                delivered: "heard".to_string(),
+                undelivered: "heard and more".to_string(),
+                at_ms: 1,
+            })
+            .unwrap()
+        };
+        let marked = format!("{raw}{}\n{}\n", delivery(&before[7]), delivery(&before[9]));
+        std::fs::write(&path, marked).unwrap();
+        truncate_record(&path, 2, "capsule").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let deliveries: Vec<String> = raw
+            .lines()
+            .filter_map(crate::delivery_mark::parse_delivery_line)
+            .map(|line| line.message_id)
+            .collect();
+        assert_eq!(deliveries, [before[9].clone()], "{raw}");
+        let messages = crate::conversation::record_messages(&raw, |_| {});
+        let ids: Vec<&str> = messages
+            .iter()
+            .filter_map(crate::agent::message_id)
+            .collect();
+        assert_eq!(ids, [before[8].as_str(), before[9].as_str()]);
+        assert_eq!(messages[1]["interrupted"], true);
+        assert_eq!(messages[1]["content"][0]["text"], "heard");
     }
 
     /// The header does not count as a message: `count_messages` — the same rule

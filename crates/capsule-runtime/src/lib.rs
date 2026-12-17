@@ -56,6 +56,7 @@ pub mod crypto_provider;
 pub mod declared_needs;
 pub mod delegation;
 pub mod delegation_plane;
+pub(crate) mod delivery_mark;
 pub mod detached;
 pub(crate) mod detached_reconcile;
 pub mod door_auth;

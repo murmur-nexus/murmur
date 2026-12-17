@@ -659,6 +659,7 @@ mod tests {
             sse: None,
             task: None,
             chunks_emitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            streamed_text: None,
             tool_calls: None,
         });
         tool_linker(
