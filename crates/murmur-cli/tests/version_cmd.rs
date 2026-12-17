@@ -93,6 +93,7 @@ fn version_json_is_one_object_naming_the_same_level_and_packages() {
     );
     let commands = concat!(
         "  \"commands\": {\n",
+        "    \"auth configure --json\": 1,\n",
         "    \"auth import\": 1,\n",
         "    \"auth status --json\": 1,\n",
         "    \"control show --json\": 1,\n",

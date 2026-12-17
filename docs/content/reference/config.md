@@ -331,8 +331,18 @@ a warning naming that file.
 
 | Command | With a malformed entry |
 |---|---|
-| `mur run`, `mur doctor`, `mur search` without `--index`, `mur beta list`, `mur auth` | Refused with [`E-CFG-007`](diagnostics.md#e-cfg-007), naming the file, the entry and the field, never a value |
+| `mur run`, `mur doctor`, `mur search` without `--index`, `mur beta list`, `mur auth` | Refused with [`E-CFG-007`](diagnostics.md#e-cfg-007), naming the file, the entry and the field, never a value. `mur auth configure NAME --force` replaces a malformed `oauth.NAME` |
 | `mur config set`, `mur config get`, `mur beta enable`, `mur beta disable` | Run as usual. A command that rewrites the file keeps every entry |
+
+[`mur auth configure`](cli.md#mur-auth-configure) writes a whole entry in one write, so no
+command reading the file sees it half written:
+
+```bash
+mur auth configure GOOGLE_CALENDAR_TOKEN \
+  --token-url https://oauth2.googleapis.com/token \
+  --client-id 1234.apps.googleusercontent.com \
+  --client-secret-ref GOOGLE_CLIENT_SECRET
+```
 
 `mur config set -g` writes one field of an entry at a time, and `mur config get -g` reads it back:
 

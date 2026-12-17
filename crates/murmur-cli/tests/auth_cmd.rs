@@ -1408,3 +1408,513 @@ fn login_with_artifact_writes_the_declared_entry_and_signs_in() {
         assert!(!printed.contains(secret), "printed a secret: {printed}");
     }
 }
+
+// ── configure ────────────────────────────────────────────────────────────────
+
+/// The config every `configure` test starts from: a credential, a registry and a hand-written
+/// entry the command must keep.
+const CONFIGURE_BASE: &str = "credentials:\n  GW_OAUTH_SECRET: gwk-d9fdfd93-held-secret-marker\n\
+     registry:\n  index_url: https://example.com/i.json\noauth:\n  OTHER_KEY:\n    token_url: \
+     http://127.0.0.1:9/other-token\n    client_id: other-client\n";
+/// A client secret given where a credential name belongs.
+const SECRET_MARKER: &str = "gwk-d9fdfd93-client-secret-marker";
+const TOKEN_URL: &str = "http://127.0.0.1:9/token";
+
+impl Home {
+    /// `mur auth configure` with `args` after `configure`, and `stdin` piped in when given.
+    fn configure(&self, args: &[&str], stdin: Option<&[u8]>) -> Output {
+        let mut command = self.mur();
+        command.args(["auth", "configure"]).args(args);
+        let Some(stdin) = stdin else {
+            return command.stdin(Stdio::null()).output().unwrap();
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refusal before stdin is read closes the pipe.
+        let _ = child.stdin.take().unwrap().write_all(stdin);
+        child.wait_with_output().unwrap()
+    }
+
+    fn config_yaml(&self) -> serde_norway::Value {
+        serde_norway::from_slice(&fs::read(self.config_path()).unwrap()).unwrap()
+    }
+}
+
+/// `oauth.<name>` of `config`, as written.
+fn oauth_entry(config: &serde_norway::Value, name: &str) -> serde_norway::Value {
+    config["oauth"][name].clone()
+}
+
+fn yaml(text: &str) -> serde_norway::Value {
+    serde_norway::from_str(text).unwrap()
+}
+
+/// One `configure` writes a whole entry from the flags or from stdin, keeps every other key, and
+/// replaces an existing entry only with `--force`, whole.
+#[test]
+fn configure_writes_one_whole_entry_and_replaces_one_only_with_force() {
+    let home = Home::new(CONFIGURE_BASE);
+    let config_path = home.config_path();
+    let base = home.config_yaml();
+
+    let wrote = home.configure(
+        &[
+            NAME,
+            "--token-url",
+            TOKEN_URL,
+            "--client-id",
+            CLIENT_ID,
+            "--client-secret-ref",
+            SECRET_NAME,
+            "--scope",
+            "a",
+            "--scope",
+            "b",
+            "--authorize-url",
+            "http://127.0.0.1:9/authorize",
+            "--authorize-param",
+            "access_type=offline",
+        ],
+        None,
+    );
+    assert!(wrote.status.success(), "{}", text(&wrote.stderr));
+    let stdout = text(&wrote.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(&format!("oauth.{NAME}")), "{stdout}");
+    for value in [CLIENT_ID, TOKEN_URL, SECRET_NAME, "offline"] {
+        assert!(!stdout.contains(value), "printed a value: {stdout}");
+    }
+    assert_eq!(mode(&config_path), 0o600);
+    let config = home.config_yaml();
+    assert_eq!(
+        oauth_entry(&config, NAME),
+        yaml(&format!(
+            "token_url: {TOKEN_URL}\nclient_id: {CLIENT_ID}\nclient_secret: ${{{SECRET_NAME}}}\n\
+             scopes: [a, b]\nauthorize_url: http://127.0.0.1:9/authorize\n\
+             authorize_params:\n  access_type: offline\n"
+        ))
+    );
+    for key in ["credentials", "registry"] {
+        assert_eq!(config[key], base[key], "{key}");
+    }
+    assert_eq!(
+        oauth_entry(&config, "OTHER_KEY"),
+        oauth_entry(&base, "OTHER_KEY")
+    );
+    let status = home.run(&["auth", "status", NAME]);
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    let secret = home.run(&[
+        "config",
+        "get",
+        "-g",
+        &format!("oauth.{NAME}.client_secret"),
+    ]);
+    assert_eq!(text(&secret.stdout).trim(), format!("${{{SECRET_NAME}}}"));
+    let beta = home.run(&["beta", "list"]);
+    assert!(beta.status.success(), "{}", text(&beta.stderr));
+
+    // `${NAME}` on the flag writes the same value; --json names the entry and the file.
+    let wrote = home.configure(
+        &[
+            "SECOND_KEY",
+            "--token-url",
+            TOKEN_URL,
+            "--client-id",
+            CLIENT_ID,
+            "--client-secret-ref",
+            &format!("${{{SECRET_NAME}}}"),
+            "--json",
+        ],
+        None,
+    );
+    assert!(wrote.status.success(), "{}", text(&wrote.stderr));
+    let report: Value = serde_json::from_slice(&wrote.stdout).unwrap();
+    assert_eq!(
+        report,
+        json!({"name": "SECOND_KEY", "replaced": false, "config": config_path.to_str().unwrap()})
+    );
+    assert_eq!(
+        oauth_entry(&home.config_yaml(), "SECOND_KEY"),
+        yaml(&format!(
+            "token_url: {TOKEN_URL}\nclient_id: {CLIENT_ID}\nclient_secret: ${{{SECRET_NAME}}}\n"
+        ))
+    );
+
+    // The same entry from one JSON object on stdin.
+    let piped = format!(
+        r#"{{"token_url":"{TOKEN_URL}","client_id":"{CLIENT_ID}","client_secret":"${{{SECRET_NAME}}}","scopes":["a"]}}"#
+    );
+    let wrote = home.configure(
+        &["GW_STDIN_KEY", "--stdin", "--json"],
+        Some(piped.as_bytes()),
+    );
+    assert!(wrote.status.success(), "{}", text(&wrote.stderr));
+    let report: Value = serde_json::from_slice(&wrote.stdout).unwrap();
+    assert_eq!(report["replaced"], false);
+    assert_eq!(
+        oauth_entry(&home.config_yaml(), "GW_STDIN_KEY"),
+        yaml(&format!(
+            "token_url: {TOKEN_URL}\nclient_id: {CLIENT_ID}\nclient_secret: ${{{SECRET_NAME}}}\n\
+             scopes: [a]\n"
+        ))
+    );
+
+    // --stdin with a field flag is a usage error that writes nothing.
+    let before = fs::read(&config_path).unwrap();
+    let both = home.configure(
+        &["THIRD_KEY", "--stdin", "--client-id", CLIENT_ID],
+        Some(piped.as_bytes()),
+    );
+    assert_eq!(both.status.code(), Some(2), "{}", text(&both.stderr));
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    // An existing entry is refused without --force, and the file stays as it was.
+    let again = home.configure(
+        &[
+            NAME,
+            "--token-url",
+            TOKEN_URL,
+            "--client-id",
+            "another-client",
+        ],
+        None,
+    );
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(error_code(&again).as_deref(), Some("E-AUTH-008"));
+    assert!(again.stdout.is_empty());
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    // --force replaces the whole entry: fields not given are gone.
+    let forced = home.configure(
+        &[
+            NAME,
+            "--token-url",
+            TOKEN_URL,
+            "--client-id",
+            "another-client",
+            "--force",
+            "--json",
+        ],
+        None,
+    );
+    assert!(forced.status.success(), "{}", text(&forced.stderr));
+    let report: Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(report["replaced"], true);
+    let config = home.config_yaml();
+    assert_eq!(
+        oauth_entry(&config, NAME),
+        yaml(&format!(
+            "token_url: {TOKEN_URL}\nclient_id: another-client\n"
+        ))
+    );
+    for key in ["credentials", "registry"] {
+        assert_eq!(config[key], base[key], "{key}");
+    }
+    assert_eq!(
+        oauth_entry(&config, "OTHER_KEY"),
+        oauth_entry(&base, "OTHER_KEY")
+    );
+    let forced = home.configure(
+        &[
+            NAME,
+            "--token-url",
+            TOKEN_URL,
+            "--client-id",
+            CLIENT_ID,
+            "--force",
+        ],
+        None,
+    );
+    assert!(forced.status.success(), "{}", text(&forced.stderr));
+    assert!(text(&forced.stdout).starts_with("Replaced"));
+}
+
+/// One refused `configure` row: the config before (`None`: no file), the args after
+/// `configure`, stdin, and the code it gives.
+type ConfigureRefusalRow = (Option<String>, Vec<String>, Option<Vec<u8>>, &'static str);
+
+/// Every input that is not one whole, valid entry, and every config the entry cannot be written
+/// into, is refused with its code: the config is left byte for byte (or absent), stdout is empty,
+/// and no value given reaches the output or any file. A malformed entry is repaired by `--force`.
+#[test]
+fn configure_refuses_bad_input_without_writing_or_echoing_it() {
+    let base = Some(CONFIGURE_BASE.to_string());
+    let broken = Some(format!(
+        "{CONFIGURE_BASE}  BROKEN:\n    token_url: http://127.0.0.1:9/token\n"
+    ));
+    let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+    let valid = |name: &str| args(&[name, "--token-url", TOKEN_URL, "--client-id", CLIENT_ID]);
+    let with = |extra: &[&str]| [valid(NAME), args(extra)].concat();
+    let stdin = |json: &str| Some(json.as_bytes().to_vec());
+    let marker_url = format!("http://example.com/{SECRET_MARKER}");
+    let marker_query = format!("https://x/t?q={SECRET_MARKER}");
+    let marker_scope = format!("{SECRET_MARKER} b");
+    let reserved = format!("client_id={SECRET_MARKER}");
+    let repeated = format!("access_type={SECRET_MARKER}");
+    let over = format!(
+        r#"{{"token_url":"{TOKEN_URL}","client_id":"{CLIENT_ID}","pad":"{SECRET_MARKER}{}"}}"#,
+        "x".repeat(64 * 1024)
+    );
+
+    let rows: Vec<ConfigureRefusalRow> = vec![
+        (
+            base.clone(),
+            args(&[NAME, "--client-id", CLIENT_ID]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--token-url", TOKEN_URL]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            None,
+            args(&[NAME, "--token-url", TOKEN_URL]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--token-url", &marker_url, "--client-id", CLIENT_ID]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--token-url", &marker_query, "--client-id", CLIENT_ID]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            with(&["--scope", &marker_scope]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            with(&["--authorize-param", &reserved]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            with(&["--authorize-param", SECRET_MARKER]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            with(&[
+                "--authorize-param",
+                &repeated,
+                "--authorize-param",
+                &repeated,
+            ]),
+            None,
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            with(&["--client-secret-ref", SECRET_MARKER]),
+            None,
+            "E-AUTH-007",
+        ),
+        (base.clone(), valid("lower_case"), None, "E-AUTH-001"),
+        (
+            base.clone(),
+            args(&[NAME, "--stdin"]),
+            stdin("[]"),
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--stdin"]),
+            stdin(&format!(r#"{{"token_url":"{TOKEN_URL}","client_id":5}}"#)),
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--stdin"]),
+            stdin(&format!(
+                r#"{{"token_url":"{TOKEN_URL}","client_id":"{CLIENT_ID}","refresh_token":"{SECRET_MARKER}"}}"#
+            )),
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--stdin"]),
+            stdin(&format!(r#"{{"token_url": {SECRET_MARKER}"#)),
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--stdin"]),
+            stdin(&over),
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--stdin"]),
+            stdin(&format!(
+                r#"{{"token_url":"{TOKEN_URL}","client_id":"{CLIENT_ID}","client_secret":"{SECRET_MARKER}"}}"#
+            )),
+            "E-AUTH-007",
+        ),
+        (
+            base.clone(),
+            args(&[NAME, "--stdin"]),
+            stdin(&format!(
+                r#"{{"token_url":"{TOKEN_URL}","client_id":"{CLIENT_ID}","client_secret":"{SECRET_NAME}"}}"#
+            )),
+            "E-AUTH-007",
+        ),
+        (broken.clone(), valid(NAME), None, "E-CFG-007"),
+        (
+            Some("oauth: [x]\n".to_string()),
+            valid(NAME),
+            None,
+            "E-CFG-007",
+        ),
+        (
+            Some("credentials: [\n".to_string()),
+            valid(NAME),
+            None,
+            "E-IO-003",
+        ),
+    ];
+
+    for (config, args, stdin, code) in &rows {
+        let home = Home::new(config.as_deref().unwrap_or_default());
+        let config_path = home.config_path();
+        if config.is_none() {
+            fs::remove_file(&config_path).unwrap();
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let label = format!("{args:?} {:?}", stdin.as_ref().map(|s| s.len()));
+        let output = home.configure(&args, stdin.as_deref());
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: {}",
+            text(&output.stderr)
+        );
+        assert_eq!(
+            error_code(&output).as_deref(),
+            Some(*code),
+            "{label}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{label}: {}",
+            text(&output.stdout)
+        );
+        match config {
+            Some(config) => assert_eq!(
+                text(&fs::read(&config_path).unwrap()),
+                config.as_str(),
+                "{label}"
+            ),
+            None => assert!(!config_path.exists(), "{label}"),
+        }
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!text(stream).contains(SECRET_MARKER), "{label}: echoed");
+        }
+        assert!(
+            files_containing(home.path(), SECRET_MARKER.as_bytes()).is_empty(),
+            "{label}: written"
+        );
+    }
+
+    // --force replaces a malformed entry, after which every reader loads the config again.
+    let home = Home::new(broken.as_deref().unwrap());
+    let refused = home.run(&["beta", "list"]);
+    assert_eq!(error_code(&refused).as_deref(), Some("E-CFG-007"));
+    let mut repair = valid("BROKEN");
+    repair.push("--force".to_string());
+    let repair: Vec<&str> = repair.iter().map(String::as_str).collect();
+    let repaired = home.configure(&repair, None);
+    assert!(repaired.status.success(), "{}", text(&repaired.stderr));
+    let listed = home.run(&["beta", "list"]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+}
+
+/// A reader that loads the config over and over while `configure` adds and replaces entries never
+/// sees one half written.
+#[test]
+fn configure_never_shows_a_reader_a_partial_entry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const ENTRIES: usize = 30;
+    let home = Arc::new(Home::new(CONFIGURE_BASE));
+    let writing = Arc::new(AtomicBool::new(true));
+    let reads_while_writing = Arc::new(AtomicUsize::new(0));
+    let (started, reader_started) = std::sync::mpsc::channel();
+
+    let reader = {
+        let (home, writing, reads) = (home.clone(), writing.clone(), reads_while_writing.clone());
+        std::thread::spawn(move || {
+            let mut refusals = Vec::new();
+            let _ = started.send(());
+            while writing.load(Ordering::Acquire) {
+                let output = home.run(&["beta", "list"]);
+                if !output.status.success() || text(&output.stderr).contains("E-CFG-007") {
+                    refusals.push(text(&output.stderr));
+                }
+                if writing.load(Ordering::Acquire) {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            refusals
+        })
+    };
+    reader_started.recv().unwrap();
+
+    for index in 0..ENTRIES {
+        let id = format!("id-{index}");
+        let name = format!("PROBE_{index}");
+        let wrote = home.configure(&[&name, "--token-url", TOKEN_URL, "--client-id", &id], None);
+        assert!(wrote.status.success(), "{name}: {}", text(&wrote.stderr));
+        if index > 0 {
+            let id = format!("id-0-{index}");
+            let forced = home.configure(
+                &[
+                    "PROBE_0",
+                    "--token-url",
+                    TOKEN_URL,
+                    "--client-id",
+                    &id,
+                    "--force",
+                ],
+                None,
+            );
+            assert!(forced.status.success(), "{}", text(&forced.stderr));
+        }
+    }
+    writing.store(false, Ordering::Release);
+    let refusals = reader.join().unwrap();
+
+    assert!(refusals.is_empty(), "a reader was refused: {refusals:?}");
+    let reads = reads_while_writing.load(Ordering::Relaxed);
+    assert!(
+        reads >= 2,
+        "only {reads} reads finished while configure ran"
+    );
+    let status = home.run(&["auth", "status", "--json"]);
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    let report: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let probes = report["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|credential| credential["name"].as_str().unwrap().starts_with("PROBE_"))
+        .count();
+    assert_eq!(probes, ENTRIES);
+}

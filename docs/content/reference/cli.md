@@ -21,7 +21,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur run` | Run a capsule with lockfile-aware artifact resolution |
 | `mur ps` | List the capsules running on this machine |
 | `mur token` | Print a door token of a running capsule |
-| `mur auth` | Sign in to an OAuth credential, show whether it is signed in, and sign out |
+| `mur auth` | Write an OAuth credential's entry, sign in to it, show whether it is signed in, and sign out |
 | `mur watch` | Stream live events from a running capsule's output to stdout |
 | `mur cancel` | Stop one running task on a capsule, leaving the session running |
 | `mur stop` | End one running capsule, or every member of a formation, and report what was left behind |
@@ -95,6 +95,7 @@ loses its key.
 
 | Key | Number | Output |
 |---|---:|---|
+| `auth configure --json` | 1 | [`mur auth configure --json`](#mur-auth-configure): one object naming the entry written; exit 0 when it is written, 1 with an error code when it is refused |
 | `auth import` | 1 | [`mur auth import`](#mur-auth-import): reads one refresh token on standard input; exit 0 when it is stored, 1 with `E-AUTH-001` or `E-AUTH-005` when it is refused |
 | `auth status --json` | 1 | [`mur auth status --json`](#mur-auth-status-json) |
 | `control show --json` | 1 | [`mur control`](#mur-control) |
@@ -3243,12 +3244,17 @@ MURMUR_DOOR_TOKEN=$(mur token) mur watch --url localhost:41873
 
 ## `mur auth` { #mur-auth }
 
-Sign in to an OAuth credential declared under [`oauth.NAME`](config.md#oauth) in
-`~/.murmur/config.yaml`, show whether it is signed in, and sign out. A sign in is the
+Write an OAuth credential's [`oauth.NAME`](config.md#oauth) entry in `~/.murmur/config.yaml`,
+sign in to it, show whether it is signed in, and sign out. A sign in is the
 [state file](config.md#oauth-state-file) `~/.murmur/oauth/NAME.json`, from which a gateway keyed
 `${NAME}` mints access tokens with no further step.
 
 ```bash
+mur auth configure <NAME> --token-url <URL> --client-id <ID>
+                          [--client-secret-ref <CREDENTIAL>] [--scope <SCOPE>]...
+                          [--authorize-url <URL>] [--authorize-param <KEY>=<VALUE>]...
+                          [--force] [--json]
+mur auth configure <NAME> --stdin [--force] [--json]
 mur auth import <NAME>
 mur auth login <NAME> [--no-browser] [--port <n>] [--timeout <seconds>]
 mur auth status [<NAME>] [--json]
@@ -3257,7 +3263,8 @@ mur auth logout <NAME>
 
 Every subcommand refuses a `NAME` that is not a credential name (`[A-Z][A-Z0-9_]*`) with
 [`E-AUTH-001`](diagnostics.md#e-auth-001), and refuses a malformed `oauth:` section with
-[`E-CFG-007`](diagnostics.md#e-cfg-007), as `mur run` does. `import` and `login` replace the whole
+[`E-CFG-007`](diagnostics.md#e-cfg-007), as `mur run` does; `configure --force` may replace the
+malformed entry itself. `import` and `login` replace the whole
 state file, and `logout` deletes it, while holding `~/.murmur/oauth/NAME.lock`, waiting up to 45
 seconds for a refresh a running `mur` has in progress. A refused `import` or `login` leaves the
 state file as it was.
@@ -3266,6 +3273,73 @@ No token, authorization code, PKCE verifier or `state` value is printed, put in 
 to any file but the state file. The one exception is the authorize URL `mur auth login` prints:
 the browser must carry its `state`, which is single use and ends with the login. `mur auth` writes
 no trace. The values it reads or receives are added to the [masked values](credential-masking.md#known-values).
+
+### `mur auth configure` { #mur-auth-configure }
+
+Writes a whole `oauth.NAME` entry in one write: the new file replaces the old one by rename, so
+`mur run`, `mur doctor`, `mur auth status` and a running gateway read either the file before or
+the file with the whole entry, never an entry that is half written. The entry comes from the
+flags or, with `--stdin`, from one JSON object on standard input.
+
+```bash
+mur auth configure GOOGLE_CALENDAR_TOKEN \
+  --token-url https://oauth2.googleapis.com/token \
+  --client-id 1234567890-abc.apps.googleusercontent.com \
+  --client-secret-ref GOOGLE_CLIENT_SECRET \
+  --scope https://www.googleapis.com/auth/calendar.readonly \
+  --authorize-url https://accounts.google.com/o/oauth2/v2/auth \
+  --authorize-param access_type=offline \
+  --authorize-param prompt=consent
+# Wrote oauth.GOOGLE_CALENDAR_TOKEN to ~/.murmur/config.yaml
+```
+
+| Argument | Default | Description |
+|---|---|---|
+| `NAME` | — | The entry's name: `[A-Z][A-Z0-9_]*` |
+| `--token-url` | — | Required. Written as `token_url` |
+| `--client-id` | — | Required. Written as `client_id` |
+| `--client-secret-ref` | none | The credential that holds the client secret, as `NAME` or `${NAME}`. Written as `client_secret: ${NAME}`; the secret itself stays under `credentials.NAME` or in the environment variable `NAME` |
+| `--scope` | none | One item of `scopes`. Repeat it for each scope |
+| `--authorize-url` | none | Written as `authorize_url` |
+| `--authorize-param` | none | One `KEY=VALUE` pair of `authorize_params`, split at the first `=`. Repeat it for each key |
+| `--stdin` | off | Read the entry from standard input instead of the flags above, which it cannot be combined with |
+| `--force` | off | Replace an existing `oauth.NAME` whole: a field not given is removed, not kept |
+| `--json` | off | Print one JSON object instead of the text line |
+
+Each value must pass the [`oauth:` rules](config.md#oauth) `mur run` applies. With `--stdin`, the
+object's keys are the entry's own: `token_url` and `client_id` (required), `client_secret` (a
+`"${NAME}"` string), `scopes` (an array of strings), `authorize_url` and `authorize_params` (an
+object of strings). Standard input is read to its end, at most 64 KiB. Giving the client id on
+standard input keeps it out of the process list.
+
+```bash
+printf '%s' '{"token_url":"https://oauth2.googleapis.com/token","client_id":"1234567890-abc.apps.googleusercontent.com","client_secret":"${GOOGLE_CLIENT_SECRET}"}' \
+  | mur auth configure GOOGLE_CALENDAR_TOKEN --stdin
+```
+
+| Case | Result |
+|---|---|
+| A missing `token_url` or `client_id`, a value the `oauth:` rules refuse, a client secret that is not a credential name, an `--authorize-param` without `=` or a key given twice, or standard input that is not one JSON object of at most 64 KiB | [`E-AUTH-007`](diagnostics.md#e-auth-007), naming the field and never the value |
+| `oauth.NAME` exists, well formed or not, and no `--force` | [`E-AUTH-008`](diagnostics.md#e-auth-008) |
+| Another `oauth:` entry is malformed, or `oauth:` is not a map | [`E-CFG-007`](diagnostics.md#e-cfg-007) |
+| The config file cannot be read or parsed | `E-IO-003` |
+| `--stdin` with a field flag | A usage error, exit status `2` |
+
+A refused run leaves the config file as it was, or absent when there was none. The client secret
+given is added to the [masked values](credential-masking.md#known-values) before it is checked.
+
+| Output | Standard output |
+|---|---|
+| Text | `Wrote oauth.NAME to ~/.murmur/config.yaml`, or `Replaced oauth.NAME in ~/.murmur/config.yaml` with `--force` over an existing entry |
+| `--json` | `{"name": "NAME", "replaced": false, "config": "<absolute path of ~/.murmur/config.yaml>"}`; `replaced` is `true` when an existing entry was replaced |
+
+Neither form prints a value. Exit status `0` when the entry is written; `1` when it is refused,
+with the error on standard error and nothing on standard output.
+
+The file is written whole, as by every command that changes it: comments in it are not kept. Two
+commands that change `~/.murmur/config.yaml` at the same moment (`mur auth configure`,
+`mur config set`, `mur beta enable`, `mur auth login --artifact`) are not serialized: each write
+is whole, and the later one wins.
 
 ### `mur auth import` { #mur-auth-import }
 

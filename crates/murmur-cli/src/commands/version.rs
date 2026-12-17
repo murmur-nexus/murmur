@@ -17,6 +17,7 @@ use crate::wit_level::package_table;
 /// renamed, a key's type or meaning changed, or a different number of lines or objects. A new
 /// key does not move it. Removing a command removes its entry.
 pub(crate) const MACHINE_COMMANDS: &[(&str, u32)] = &[
+    ("auth configure --json", 1),
     ("auth import", 1),
     ("auth status --json", 1),
     ("control show --json", 1),

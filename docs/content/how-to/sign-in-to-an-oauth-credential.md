@@ -41,27 +41,31 @@ clients accept any loopback port; a provider that wants each redirect URI regist
 
 Pick a name for the credential: upper-case letters, digits and underscores, such as
 `GOOGLE_CALENDAR_TOKEN`. It is the `NAME` your capsule's artifact entry uses in
-`gateway.api_key: ${NAME}`. Write each field with `mur config set -g`:
+`gateway.api_key: ${NAME}`.
 
-```bash
-mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.token_url https://oauth2.googleapis.com/token
-mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.authorize_url https://accounts.google.com/o/oauth2/v2/auth
-mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.client_id '<client id>'
-mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.scopes https://www.googleapis.com/auth/calendar.readonly
-mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.authorize_params.access_type offline
-mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.authorize_params.prompt consent
-```
-
-Google sends a refresh token only when the sign-in page is asked for offline access, and sends it
-again on a second sign in only with `prompt=consent`: the two `authorize_params` lines ask for both.
-
-The client secret is kept under `credentials:` and the entry refers to it by name. Single-quote the
-reference so the shell passes `${…}` as written:
+The client secret is kept under `credentials:`, and the entry refers to it by name. Store it first:
 
 ```bash
 mur config set -g credentials.GOOGLE_CLIENT_SECRET '<client secret>'
-mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.client_secret '${GOOGLE_CLIENT_SECRET}'
 ```
+
+Then write the whole entry with one `mur auth configure`:
+
+```bash
+mur auth configure GOOGLE_CALENDAR_TOKEN \
+  --token-url https://oauth2.googleapis.com/token \
+  --client-id '<client id>' \
+  --client-secret-ref GOOGLE_CLIENT_SECRET \
+  --scope https://www.googleapis.com/auth/calendar.readonly \
+  --authorize-url https://accounts.google.com/o/oauth2/v2/auth \
+  --authorize-param access_type=offline \
+  --authorize-param prompt=consent
+# Wrote oauth.GOOGLE_CALENDAR_TOKEN to ~/.murmur/config.yaml
+```
+
+Google sends a refresh token only when the sign-in page is asked for offline access, and sends it
+again on a second sign in only with `prompt=consent`: the two `--authorize-param` flags ask for
+both.
 
 The entry in `~/.murmur/config.yaml` now reads:
 
@@ -69,23 +73,27 @@ The entry in `~/.murmur/config.yaml` now reads:
 oauth:
   GOOGLE_CALENDAR_TOKEN:
     token_url: https://oauth2.googleapis.com/token
-    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
     client_id: <client id>
+    client_secret: ${GOOGLE_CLIENT_SECRET}
     scopes:
     - https://www.googleapis.com/auth/calendar.readonly
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
     authorize_params:
       access_type: offline
       prompt: consent
-    client_secret: ${GOOGLE_CLIENT_SECRET}
 ```
 
-Each value is checked as it is set, and a value a field cannot hold is refused with `E-CFG-006`
-before anything is written.
+Every value is checked before anything is written, and the entry lands in one write, so a
+`mur run` started meanwhile never sees it half done. A value a field cannot hold is refused with
+`E-AUTH-007`, naming the field. An entry that already exists is refused with `E-AUTH-008`: add
+`--force` to replace it whole. To keep the client ID out of the process list, pipe the entry in as
+one JSON object with `--stdin` — see [`mur auth configure`](../reference/cli.md#mur-auth-configure).
+To change one field later, use `mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.<field> <value>`.
 
 When an installed artifact declares the sign in, with `supplied_by: gateway` in its
 [`auth:` block](../reference/manifest.md#artifact-auth), `mur install` prints one command that
-writes the entry from the artifact's declaration and signs in, in place of the lines above and
-Step 3:
+writes the entry from the artifact's declaration and signs in, in place of `mur auth configure`
+and Step 3:
 
 ```bash
 mur auth login GOOGLE_CALENDAR_TOKEN --artifact ana/tool-calendar --client-id '<client id>'
@@ -196,6 +204,7 @@ the provider stays valid until you revoke it there, for Google at
 
 | Feature / setting | How it works |
 |---|---|
+| `mur auth configure NAME` | Writes the credential's whole entry in one write, checked before it is written |
 | `mur config set -g oauth.NAME.<field>` | Writes one field of the credential's entry, checked as it is set |
 | `mur auth login NAME` | Signs in through a browser and stores the refresh and access tokens |
 | `mur auth login NAME --artifact <scope>/<name> --client-id <id>` | Writes the entry from an installed artifact's `auth:` block when there is none, then signs in |
