@@ -682,6 +682,13 @@ pub enum RuntimeError {
     #[error("{0}")]
     GuestWorkerStart(String),
 
+    /// The supervisor panicked while serving one of a guest's host calls: the task the call
+    /// belonged to failed and the session goes on. `call` names the guest call
+    /// (`driver 'murmur-driver-anthropic'`, `hook 'audit' on-tool-call`), `message` is the panic's
+    /// payload text; both have every registered credential masked.
+    #[error("a host call panicked while serving {call}: {message}")]
+    HostCallPanicked { call: String, message: String },
+
     #[error(
         "shell subprocess '{binary}' was killed for exceeding \
          capabilities.resources.{limit}: {detail}"

@@ -450,9 +450,7 @@ async fn run_task_with_reopens(
     // a task no formation token started. The registry lock is released here, before `scope_task`
     // takes the member-calls lock.
     let caller = state.a2a_task_registry.as_ref().and_then(|registry| {
-        let registry = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = crate::a2a::lock_tasks(registry);
         registry
             .owner(task_id)
             .and_then(|owner| {
@@ -485,29 +483,36 @@ async fn run_task_with_reopens(
         let failures_before = trace.task_failures_written();
         thread.ending = None;
 
-        let result = agent::run_agent_loop(
-            state,
-            &attempt_inference,
-            inference.max_turns,
-            system_prompt.clone(),
-            run_config.clone(),
-            hooks,
-            trace,
-            otel,
-            Some(task_id.to_string()),
-            sse.clone(),
-            accessible_workdir,
-            capsule_name,
-            capsule_version,
-            mode.clone(),
-            context_id.clone(),
-            // Cloned per attempt rather than moved into the first: an attempt that restarts
-            // from a fresh context applies it, and a continued attempt never reads it.
-            seed.clone(),
-            Some(cancel.clone()),
-            &mut thread,
-            continuation.take(),
-        )
+        // Closed by the checkpoint below, or dropped on any other way out: a panic serving a guest
+        // call made inside it fails this attempt and no other. Boxed: the window's wrapper would
+        // otherwise grow this future by the whole loop's.
+        let window = state.open_host_call_window();
+        let result = Box::pin(crate::guest_worker::run_in_window(
+            window.as_ref().map(crate::guest_worker::AttemptWindow::id),
+            agent::run_agent_loop(
+                state,
+                &attempt_inference,
+                inference.max_turns,
+                system_prompt.clone(),
+                run_config.clone(),
+                hooks,
+                trace,
+                otel,
+                Some(task_id.to_string()),
+                sse.clone(),
+                accessible_workdir,
+                capsule_name,
+                capsule_version,
+                mode.clone(),
+                context_id.clone(),
+                // Cloned per attempt rather than moved into the first: an attempt that restarts
+                // from a fresh context applies it, and a continued attempt never reads it.
+                seed.clone(),
+                Some(cancel.clone()),
+                &mut thread,
+                continuation.take(),
+            ),
+        ))
         .await;
         let declined = state
             .member_calls
@@ -522,6 +527,18 @@ async fn run_task_with_reopens(
             result = Err(error);
             thread.ending = Some(agent::AttemptEnding::failed(reason));
         }
+        // A host call that panicked while the attempt ran fails it with one `task_failed`, when
+        // the loop did not end the attempt on it already.
+        agent::settle_host_call_panic(
+            state,
+            window,
+            hooks,
+            trace,
+            failures_before,
+            &mut result,
+            &mut thread.ending,
+        )
+        .await;
         // The same checkpoint settles the workdir ceiling. The attempt may have returned `ok`
         // before the guard's poll came round to a breach the command already made, so the session
         // measures once more here, before its status is decided, and a breach ends it with the
@@ -786,9 +803,7 @@ async fn run_task_with_reopens(
             // either finds the standing answer marked or has already stopped the task.
             let decision = match state.a2a_task_registry.as_ref() {
                 Some(registry) => {
-                    let mut registry = registry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut registry = crate::a2a::lock_tasks(registry);
                     let decision = keep_working_decision(
                         registry.stopped_at_deadline(task_id),
                         cancel.is_canceled(),
@@ -849,9 +864,7 @@ async fn run_task_with_reopens(
             // marked as standing, so it only stops the check, or has already stopped the task.
             let decision = match state.a2a_task_registry.as_ref() {
                 Some(registry) => {
-                    let mut registry = registry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut registry = crate::a2a::lock_tasks(registry);
                     let decision = done_check_decision(
                         registry.stopped_at_deadline(task_id),
                         cancel.is_canceled(),
@@ -1061,10 +1074,7 @@ async fn run_task_with_reopens(
                     // The done check marks the answer it runs on even when it keeps none.
                     if standing.take().is_some() || done_check_tally.runs > 0 {
                         if let Some(registry) = state.a2a_task_registry.as_ref() {
-                            registry
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clear_standing_answer(task_id);
+                            crate::a2a::lock_tasks(registry).clear_standing_answer(task_id);
                         }
                     }
                     standing_from_done_check = false;
@@ -1235,9 +1245,7 @@ fn task_end_status(
 /// answer, or its cancel was the one accepted for the task. `false` with no registry.
 fn registry_ended_by_deadline(state: &CapsuleStoreState, task_id: &str) -> bool {
     state.a2a_task_registry.as_ref().is_some_and(|registry| {
-        let registry = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = crate::a2a::lock_tasks(registry);
         registry.stopped_at_deadline(task_id) || registry.canceled_at_deadline(task_id)
     })
 }
@@ -1245,12 +1253,10 @@ fn registry_ended_by_deadline(state: &CapsuleStoreState, task_id: &str) -> bool 
 /// Whether the task registry recorded `task_id` as stopped by the session deadline while it held
 /// a standing answer. `false` with no registry.
 fn registry_stopped_at_deadline(state: &CapsuleStoreState, task_id: &str) -> bool {
-    state.a2a_task_registry.as_ref().is_some_and(|registry| {
-        registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stopped_at_deadline(task_id)
-    })
+    state
+        .a2a_task_registry
+        .as_ref()
+        .is_some_and(|registry| crate::a2a::lock_tasks(registry).stopped_at_deadline(task_id))
 }
 
 /// `task_end.keep_working`: `None` when the capsule does not set `lifecycle.keep_working`.
@@ -1428,7 +1434,7 @@ async fn end_task(
     let (ending, reported) = match state.a2a_task_registry.as_ref() {
         None => (ending, None),
         Some(registry) => {
-            let mut reg = registry.lock().unwrap();
+            let mut reg = crate::a2a::lock_tasks(registry);
             let recorded = reg.finish_running_task(task_id, ending.state.clone());
             // Immediately after the terminal state, so a resource-plane read that lands next
             // reports the turn these bytes belong to.
@@ -5582,7 +5588,7 @@ fn launch(
                 &resource_accessible_workdir,
                 exports_files.as_ref(),
                 resource_containment,
-                task_registry.lock().unwrap().resource_generation(),
+                crate::a2a::lock_tasks(&task_registry).resource_generation(),
                 resource_trace.clone(),
             ));
             // Always built, declared or not: an undeclared capsule still has to record the redeem
@@ -5596,7 +5602,7 @@ fn launch(
                     .map(|(export, key)| (export, std::sync::Arc::clone(key))),
                 session_id.clone(),
                 resource_containment,
-                task_registry.lock().unwrap().resource_generation(),
+                crate::a2a::lock_tasks(&task_registry).resource_generation(),
                 resource_trace.clone(),
             ));
 
@@ -6151,7 +6157,7 @@ fn launch(
                         }
                         // ── WAIT FOR NEXT TASK ──
                         let (incoming_lane, incoming) = if closing_out {
-                            let active = task_registry.lock().unwrap().active_lane();
+                            let active = crate::a2a::lock_tasks(&task_registry).active_lane();
                             match lanes.next(active) {
                                 Some(selected) => selected,
                                 None => break 'task_loop,
@@ -6222,7 +6228,7 @@ fn launch(
                                             .await;
                                             break 'task_loop;
                                         }
-                                        let active = task_registry.lock().unwrap().active_lane();
+                                        let active = crate::a2a::lock_tasks(&task_registry).active_lane();
                                         if let Some(selected) = lanes.next(active) {
                                             break selected;
                                         }
@@ -6335,7 +6341,7 @@ fn launch(
                         // registry already holds `Canceled` and has given the queue slot back,
                         // so all that is left is to say so and take the next task.
                         let cancel_signal = {
-                            let mut reg = task_registry.lock().unwrap();
+                            let mut reg = crate::a2a::lock_tasks(&task_registry);
                             if reg.is_canceled(&incoming.task_id) {
                                 None
                             } else {
@@ -7010,21 +7016,29 @@ fn launch(
             limits: capsule_limits,
             wasi: wasi_plan,
         };
-        let ran = match rt.block_on(workers.run_capsule(
-            &capsule_name,
-            &capsule_component,
-            spec,
-            Arc::clone(&shared),
-            &call_deadlines,
+        // The root's run is the run's one attempt: a panic serving a host call of the root's, or
+        // of work the root started, fails it.
+        let window = workers.open_window();
+        let ran = match rt.block_on(crate::guest_worker::run_in_window(
+            Some(window.id()),
+            workers.run_capsule(
+                &capsule_name,
+                &capsule_component,
+                spec,
+                Arc::clone(&shared),
+                &call_deadlines,
+            ),
         )) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(error.into_runtime()),
             Err(error) => Err(workers.runtime_error(error)),
         };
-        // A worker lost while the root ran fails the run, whatever the root made of it.
-        let ran = match workers.lost() {
-            Some(lost) => Err(RuntimeError::GuestWorkerLost(lost)),
-            None => ran,
+        // A worker lost while the root ran fails the run, whatever the root made of it, and so
+        // does a host call of the root's that panicked.
+        let ran = match (workers.lost(), window.close()) {
+            (Some(lost), _) => Err(RuntimeError::GuestWorkerLost(lost)),
+            (None, Some(panic)) => Err(panic),
+            (None, None) => ran,
         };
         let mut shared = shared;
         let state = loop {
@@ -9352,7 +9366,7 @@ pub(crate) async fn wait_for_input(
 
     let (tx, rx) = oneshot::channel::<String>();
     let cancel = {
-        let mut reg = task_registry.lock().unwrap();
+        let mut reg = crate::a2a::lock_tasks(&task_registry);
         reg.set_input_required(&task.task_id, prompt.clone(), tx)
             .map_err(|e| InputWaitEnd::NotWaiting(e.to_string()))?;
         reg.cancel_watch(&task.task_id)
@@ -9387,10 +9401,7 @@ pub(crate) async fn wait_for_input(
             Ok(text)
         }
         Err(InputWaitEnd::TimedOut) => {
-            task_registry
-                .lock()
-                .unwrap()
-                .record_input_timeout(&task.task_id);
+            crate::a2a::lock_tasks(&task_registry).record_input_timeout(&task.task_id);
             Err(InputWaitEnd::TimedOut)
         }
         Err(end) => Err(end),
@@ -9648,7 +9659,9 @@ impl WasiHttpHooks for NetworkPolicyHooks {
             let rules = self.network_allow_rules.clone();
             let uri = request.uri().clone();
             return Box::new(async move {
-                let resolved = tokio::task::spawn_blocking(move || {
+                // A panic in the resolve is raised again here, before the join error would read as a
+                // denial: it is the host call's panic.
+                let resolved = crate::panic_scope::spawn_blocking(move || {
                     resolve_formation_call(formation.as_deref(), &rules, &uri)
                 })
                 .await
@@ -10295,7 +10308,7 @@ impl CapsuleStoreState {
     pub(crate) fn task_cancel_signal(&self) -> Option<crate::cancel::CancelSignal> {
         let registry = self.a2a_task_registry.as_ref()?;
         let task = self.a2a_task.as_ref()?;
-        Some(registry.lock().unwrap().cancel_watch(&task.task_id))
+        Some(crate::a2a::lock_tasks(registry).cancel_watch(&task.task_id))
     }
 
     /// Whether `task_id`'s `request-input` wait timed out since this was last asked. Taking the
@@ -10304,7 +10317,7 @@ impl CapsuleStoreState {
     pub(crate) fn task_input_timed_out(&self, task_id: &str) -> bool {
         self.a2a_task_registry
             .as_ref()
-            .is_some_and(|registry| registry.lock().unwrap().take_input_timeout(task_id))
+            .is_some_and(|registry| crate::a2a::lock_tasks(registry).take_input_timeout(task_id))
     }
 
     /// Returns the held continuation `(id, acked_len)` iff a continuation is currently held
@@ -12328,7 +12341,10 @@ impl CapsuleStoreState {
         let call_deadlines = self.call_deadlines.clone();
         let settle = Arc::clone(code_mode);
         let call_ticket = ticket.clone();
-        let call = tokio::spawn(async move {
+        // The call runs on a task of its own: it carries the window of the attempt that made it,
+        // so a host-call panic serving it fails that attempt.
+        let window = crate::guest_worker::current_window();
+        let call = tokio::spawn(crate::guest_worker::run_in_window(window, async move {
             let reply = workers
                 .run_session_tool(
                     kind,
@@ -12341,7 +12357,7 @@ impl CapsuleStoreState {
                 )
                 .await;
             settle.finish(&call_ticket, reply).await
-        });
+        }));
         code_mode.set_abort(&ticket, call.abort_handle());
         Ok(StartedCodeModeCall { ticket, call })
     }
@@ -12352,6 +12368,24 @@ impl CapsuleStoreState {
             .as_ref()
             .and_then(|workers| workers.lost())
             .map(RuntimeError::GuestWorkerLost)
+    }
+
+    /// Takes the host-call panic latched in the window of the attempt the caller works for: the
+    /// error that attempt fails with when the supervisor panicked serving a host call of a guest
+    /// call made for it. Never retried, and never handed to the model. The window stays open.
+    pub(crate) fn host_call_panic(&self) -> Option<RuntimeError> {
+        self.guest_workers
+            .as_ref()
+            .and_then(|workers| workers.take_host_call_panic())
+    }
+
+    /// Opens a task attempt's host-call panic window: a panic serving a guest call made inside
+    /// [`crate::guest_worker::run_in_window`] with its id fails the attempt. None without guest
+    /// workers.
+    pub(crate) fn open_host_call_window(&self) -> Option<crate::guest_worker::AttemptWindow> {
+        self.guest_workers
+            .as_ref()
+            .map(|workers| workers.open_window())
     }
 
     /// The worker that runs tool `name`: the driver worker for a `runtime: driver` artifact, the
@@ -16766,7 +16800,7 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
         }
         while !stop_picking && !free.is_empty() {
             let picked = {
-                let running_contexts = task_registry.lock().unwrap().running_contexts();
+                let running_contexts = crate::a2a::lock_tasks(task_registry).running_contexts();
                 lanes.next_runnable(&running_contexts, free.len())
             };
             let Some((lane, incoming)) = picked else {
@@ -16774,7 +16808,7 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
             };
             // Started under the lock, so the next pick already sees this task's context running.
             let cancel = {
-                let mut reg = task_registry.lock().unwrap();
+                let mut reg = crate::a2a::lock_tasks(task_registry);
                 if reg.is_canceled(&incoming.task_id) {
                     None
                 } else {
@@ -16869,7 +16903,7 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
             outcome.record_terminated(result, termination_ending.get(), &task_trace, 0);
             if failed {
                 stop_picking = true;
-                let mut reg = task_registry.lock().unwrap();
+                let mut reg = crate::a2a::lock_tasks(task_registry);
                 let still_running: Vec<String> = reg
                     .running
                     .iter()
@@ -17059,7 +17093,7 @@ async fn record_canceled_before_start(
         .await;
     let _ = trace.flush().await;
     let reported = {
-        let mut reg = task_registry.lock().unwrap();
+        let mut reg = crate::a2a::lock_tasks(task_registry);
         reg.record_ending(
             &task.task_id,
             CANCELED_BEFORE_START_MESSAGE,
@@ -17435,7 +17469,7 @@ fn begin_termination(
     // The note is made under the registry's lock: a cancelled task records its terminal state
     // under the same lock, so by the time the session can read its result the note is made.
     {
-        let mut registry = task_registry.lock().unwrap();
+        let mut registry = crate::a2a::lock_tasks(task_registry);
         let cancelled = registry.cancel_every_live(matches!(cause, TerminationCause::Deadline));
         if !cancelled.is_empty() {
             termination_ending.note_cancelled_a_run();
@@ -17493,7 +17527,7 @@ async fn close_lanes_on_termination(
 ) {
     // `None` for the active lane is safe only because nothing taken here is started.
     while let Some((_, task)) = lanes.next(None) {
-        if task_registry.lock().unwrap().is_canceled(&task.task_id) {
+        if crate::a2a::lock_tasks(task_registry).is_canceled(&task.task_id) {
             record_canceled_before_start(
                 &task,
                 task_registry,
@@ -17533,14 +17567,14 @@ async fn refuse_undelivered_tasks(
     live_delegations: &crate::cancel::LiveDelegations,
     sse: &Option<(SseBroadcast, Arc<Mutex<SseEventBuffer>>)>,
 ) {
-    let refused = task_registry.lock().unwrap().close_to_new_work();
+    let refused = crate::a2a::lock_tasks(task_registry).close_to_new_work();
     while let Ok(task) = task_rx.try_recv() {
         lanes.push(task);
     }
     let mut sources: HashMap<String, &'static str> = HashMap::new();
     // `None` for the active lane is safe only because nothing taken here is started.
     while let Some((_, task)) = lanes.next(None) {
-        if task_registry.lock().unwrap().is_canceled(&task.task_id) {
+        if crate::a2a::lock_tasks(task_registry).is_canceled(&task.task_id) {
             record_canceled_before_start(
                 &task,
                 task_registry,
@@ -17561,7 +17595,7 @@ async fn refuse_undelivered_tasks(
     };
     for (task_id, context_id) in refused {
         let reported = {
-            let mut reg = task_registry.lock().unwrap();
+            let mut reg = crate::a2a::lock_tasks(task_registry);
             reg.record_ending(&task_id, reason, None, false, &[], &[]);
             reg.get_task(&task_id)
         };
@@ -17617,10 +17651,7 @@ fn enqueue_launch_task(
         images: Vec::new(),
         working_note: None,
     };
-    task_registry
-        .lock()
-        .unwrap()
-        .enqueue(&task.task_id, &task.context_id);
+    crate::a2a::lock_tasks(task_registry).enqueue(&task.task_id, &task.context_id);
     lanes.push(task);
 }
 
@@ -17762,10 +17793,7 @@ fn enqueue_runtime_task(
     task_registry: &Arc<Mutex<TaskRegistry>>,
     lanes: &mut LaneQueue,
 ) {
-    task_registry
-        .lock()
-        .unwrap()
-        .enqueue(&task.task_id, &task.context_id);
+    crate::a2a::lock_tasks(task_registry).enqueue(&task.task_id, &task.context_id);
     lanes.push(task);
 }
 

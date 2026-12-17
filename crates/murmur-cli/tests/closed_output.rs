@@ -2,8 +2,8 @@
 //!
 //! A closed stream is a pipe whose read end was dropped before the child started, so every write
 //! to it fails with `EPIPE`. The `mur` binary leaves `SIGPIPE` ignored, so the write error is
-//! the only thing the command sees. In the dev profile a print that panics on it exits 101 with
-//! `panicked at`; in the release profile, `panic = "abort"` turns the same panic into `SIGABRT`.
+//! the only thing the command sees. A print that panics on it writes `panicked at` and, under
+//! `mur`'s panic policy, ends the process by `SIGABRT`; a panic that unwinds would exit 101.
 //! [`assert_survived`] catches both shapes.
 
 use std::fs;

@@ -13,7 +13,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -1798,6 +1798,67 @@ fn oauth_tool_gateway_refreshes_and_records_no_token() {
     ] {
         project.assert_key_recorded_nowhere(&run, key);
     }
+}
+
+/// The OAuth refresh a tool's request starts panics in `mur` (a debug build's
+/// `MURMUR_DEBUG_HOST_CALL_PANIC=oauth-refresh:<text>`): the refresh runs as a task of its own,
+/// and its panic fails the task that made the call, with one `task_failed` of cause
+/// `host_call_panic`. `mur run` ends by itself, its records closed.
+#[test]
+fn a_panicking_oauth_refresh_fails_the_task_and_mur_ends_by_itself() {
+    let token_endpoint = RecordingUpstream::with_handler(|_, _| Reply::json("{}".to_string()));
+    let upstream = RecordingUpstream::replying(UPSTREAM_REPLY);
+    let provider = RecordingUpstream::with_handler(|index, _| {
+        Reply::json(match index {
+            0 => tool_use_turn("first"),
+            _ => end_turn(),
+        })
+    });
+    let mut project = agent_project(&provider, &upstream);
+    project.set_oauth(CREDENTIAL, &token_endpoint.endpoint);
+    project.write_oauth_state(
+        CREDENTIAL,
+        &json!({
+            "refresh_token": OAUTH_REFRESH_OLD,
+            "access_token": OAUTH_ACCESS_OLD,
+            "expires_at": now_unix() + 30,
+        }),
+    );
+
+    let run = project.run(
+        &[(
+            "MURMUR_DEBUG_HOST_CALL_PANIC",
+            "oauth-refresh:injected refresh panic",
+        )],
+        &[],
+    );
+    assert_eq!(run.output.status.signal(), None, "{}", run.context());
+    assert!(!run.output.status.success(), "{}", run.context());
+
+    let trace = run.trace();
+    let failed: Vec<&Value> = trace
+        .iter()
+        .filter(|event| event["event_type"] == "task_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{}", run.context());
+    assert_eq!(failed[0]["cause"], "host_call_panic", "{}", failed[0]);
+    assert!(
+        failed[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("injected refresh panic")),
+        "{}",
+        failed[0]
+    );
+    let at = |event: &str| {
+        trace
+            .iter()
+            .position(|line| line["event_type"] == event)
+            .unwrap_or_else(|| panic!("no {event}: {}", run.context()))
+    };
+    assert!(at("task_failed") < at("task_end"), "{}", run.context());
+    assert_eq!(trace[at("task_end")]["exit_status"], "failed");
+    assert!(at("task_end") < at("session_end"), "{}", run.context());
+    assert!(upstream.requests().is_empty(), "{}", run.context());
 }
 
 /// A driver keyed by `oauth.GW_DRIVER_KEY` whose refresh token the endpoint calls

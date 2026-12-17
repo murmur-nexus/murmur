@@ -1455,6 +1455,17 @@ pub(crate) struct RunningTask {
 
 // ── TaskRegistry — multi-task history tracker ─────────────────────────────────
 
+/// Locks a task registry, poisoned or not. A panic caught while serving a host call can poison
+/// it, and the session goes on after one: the registry is read as that panic left it rather than
+/// a later lock aborting `mur`.
+pub(crate) fn lock_tasks(
+    registry: &std::sync::Mutex<TaskRegistry>,
+) -> std::sync::MutexGuard<'_, TaskRegistry> {
+    registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Tracks all tasks (active + historical) for queue-mode capsules.
 pub(crate) struct TaskRegistry {
     /// The tasks running now, in the order they started. At most one outside

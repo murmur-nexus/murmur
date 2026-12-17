@@ -386,14 +386,17 @@ impl OAuthToken {
         let token = Arc::clone(self);
         let reach = reach.clone();
         let rejected = rejected.map(str::to_string);
-        let refresh = tokio::spawn(async move {
+        let refresh = crate::panic_scope::spawn(async move {
+            #[cfg(debug_assertions)]
+            crate::guest_worker::debug_oauth_refresh_panic();
             let mut events = Vec::new();
             let result = token
                 .refresh_held(&reach, rejected.as_deref(), read, &mut events)
                 .await;
             OAuthOutcome { result, events }
         });
-        // Nothing aborts the task, so a join error is its panic.
+        // Nothing aborts the task, so a join error is its panic. Inside a host-call scope the join
+        // has already raised it again; this raises it for an embedder with no panic policy.
         refresh
             .await
             .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
@@ -732,10 +735,10 @@ impl OAuthToken {
         let (response, io) = crate::credential_gateway::send_direct(request, Some(options))
             .await
             .map_err(|error| connection_reason(&error))?;
-        let io = tokio::spawn(Box::into_pin(io));
+        let io = crate::panic_scope::spawn(Box::into_pin(io));
         let status = response.status();
         if status.is_redirection() {
-            io.abort();
+            stop_connection(io).await;
             return Err("redirect");
         }
         let mut body = response.into_body();
@@ -753,9 +756,16 @@ impl OAuthToken {
             Ok(())
         }
         .await;
-        io.abort();
+        stop_connection(io).await;
         read.map(|()| (status, bytes))
     }
+}
+
+/// Stops the token request's connection task and joins it, so a panic it had already raised is
+/// raised again here rather than dropped with the task.
+async fn stop_connection<T>(io: crate::panic_scope::Spawned<T>) {
+    io.abort();
+    let _ = io.await;
 }
 
 fn connection_reason(error: &WasiHttpError) -> &'static str {

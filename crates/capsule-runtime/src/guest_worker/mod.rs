@@ -37,7 +37,10 @@ use crate::errors::RuntimeError;
 pub(crate) use http::RemoteHttp;
 pub(crate) use launch::{Launcher, WorkerSandbox};
 pub(crate) use remote::RemoteProcessDriver;
+#[cfg(debug_assertions)]
+pub(crate) use supervisor::debug_oauth_refresh_panic;
 pub use supervisor::GuestWorkers;
+pub(crate) use supervisor::{current_window, run_in_window, AttemptWindow};
 pub(crate) use wire::StreamEvent;
 pub use worker::RemoteLink;
 

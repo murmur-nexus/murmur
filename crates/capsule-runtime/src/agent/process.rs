@@ -1603,9 +1603,12 @@ async fn drive_harness(
             report = next_call_report(&mut report_rx) => {
                 sink.queue_report(report);
                 // A guest worker lost under a bridged call ends the run, never a tool error the
-                // harness carries on from.
+                // harness carries on from, and so does a host call that panicked under it.
                 if let Some(lost) = store_state.guest_worker_lost() {
                     break RunEnd::Failed(lost);
+                }
+                if let Some(panic) = store_state.host_call_panic() {
+                    break RunEnd::Failed(panic);
                 }
                 continue;
             }
@@ -1644,6 +1647,9 @@ async fn drive_harness(
         };
         if let Some(lost) = store_state.guest_worker_lost() {
             break RunEnd::Failed(lost);
+        }
+        if let Some(panic) = store_state.host_call_panic() {
+            break RunEnd::Failed(panic);
         }
         match sink.consume(events, hooks, trace, otel).await {
             SinkOutcome::Continue => {}

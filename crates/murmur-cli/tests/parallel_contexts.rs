@@ -689,6 +689,92 @@ fn concurrent_credential_rejections_each_fail_their_own_task() {
     }
 }
 
+/// With two tasks running, a panic in `mur` serving a host call of a tool task A called fails A
+/// alone, with cause `host_call_panic`, though task B opened and closed its own attempt meanwhile;
+/// B completes and the session goes on. The panic is injected with the debug build's
+/// `MURMUR_DEBUG_HOST_CALL_PANIC`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_panicking_host_call_fails_only_the_task_whose_attempt_made_it() {
+    const PROBE: &str = "local/gateway-probe";
+    let provider = HoldingProvider::start();
+    let tool = murmur_artifact::tool_name_of(PROBE);
+    provider.script(
+        "mark-A1",
+        vec![
+            held("a", tool_use(1, "toolu_probe", tool, json!({}))),
+            ok(end_turn(2, "answer A1")),
+        ],
+    );
+    provider.script("mark-B1", vec![ok(end_turn(3, "answer B1"))]);
+    let home = driver_home();
+    let artifacts = tempfile::tempdir().unwrap();
+    let probe = common::create_tool_artifact_with_auth(
+        artifacts.path(),
+        PROBE,
+        "0.1.0",
+        &common::fixture_path("gateway-probe/tool/gateway-probe.wasm"),
+        "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n",
+    );
+    common::publish_local(&home, &probe).success();
+    // Never reached: the panic comes before the request leaves `mur`.
+    let upstream = common::ScriptedServer::start(Vec::new());
+    let project = queue_project(&provider.endpoint, "  max_running: 2\n");
+    let manifest = project.path().join("murmur.yaml");
+    let yaml = fs::read_to_string(&manifest).unwrap().replacen(
+        "capabilities:",
+        &format!(
+            "  - name: {PROBE}\n    version: 0.1.0\n    runtime: tool\n    gateway:\n      \
+             endpoint: {}/v1\n      api_key: probe-key-{}\ncapabilities:",
+            upstream.endpoint,
+            std::process::id()
+        ),
+        1,
+    );
+    fs::write(&manifest, yaml).unwrap();
+    let trigger = format!("http@{tool}:injected panic");
+    let mut run = MurRun::start(
+        home.path(),
+        &manifest,
+        true,
+        &[],
+        &[("MURMUR_DEBUG_HOST_CALL_PANIC", &trigger)],
+    );
+    let url = run.url();
+
+    let a1 = send(&url, "ctx-alpha", "m-a1", "mark-A1");
+    assert_eq!(provider.next_arrival(), "mark-A1");
+    let b1 = send(&url, "ctx-beta", "m-b1", "mark-B1");
+    wait_state(&url, &b1, "TASK_STATE_COMPLETED");
+    provider.release("a");
+    assert_eq!(
+        wait_ended(&url, &a1),
+        "TASK_STATE_FAILED",
+        "{}",
+        run.stderr()
+    );
+    let task = rpc(&url, None, "GetTask", json!({"id": a1})).json();
+    let status = task["result"]["status"]["message"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        status.starts_with("task failed (host_call_panic):"),
+        "{task}"
+    );
+    assert!(run.child.try_wait().unwrap().is_none(), "{}", run.stderr());
+    assert_eq!(state(&url, &b1), "TASK_STATE_COMPLETED");
+
+    let trace = stop_and_read_trace(home.path(), project.path(), &mut run);
+    let failed: Vec<&Value> = trace
+        .iter()
+        .filter(|line| line["event_type"] == "task_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    assert_eq!(failed[0]["task_id"], a1.as_str(), "{}", failed[0]);
+    assert_eq!(failed[0]["cause"], "host_call_panic", "{}", failed[0]);
+    assert!(upstream.requests().is_empty());
+}
+
 /// The `request-input-tool` fixture, published into `home` as `local/request-input-tool`.
 fn publish_request_input_tool(home: &TempDir) {
     let artifacts = tempfile::tempdir().unwrap();

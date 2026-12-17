@@ -367,6 +367,9 @@ struct RemoteHook {
     limits: ExecutionLimits,
     purpose: HookInferencePurpose,
     call_deadlines: CallDeadlines,
+    /// Whether a panic serving one of the instance's calls fails the task attempt the call was
+    /// made under: false for an `execution_mode: async` hook, whose calls no attempt waits on.
+    latches: bool,
 }
 
 impl Drop for RemoteHook {
@@ -2061,6 +2064,7 @@ async fn instantiate_hook(
                 limits,
                 purpose: HookInferencePurpose::Lifecycle,
                 call_deadlines: env_vars.call_deadlines.clone(),
+                latches: !matches!(staged.config.execution_mode, HookExecutionMode::Async),
             }),
             funcs: fns.into_iter().map(|name| (name, None)).collect(),
             cut: None,
@@ -2288,6 +2292,7 @@ async fn call_typed(
                 &remote.host,
                 remote.limits,
                 &remote.call_deadlines,
+                remote.latches,
             )
             .await;
     }

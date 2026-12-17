@@ -27,7 +27,10 @@ strip = true
 lto = true
 codegen-units = 1
 opt-level = "z"
-panic = "abort"
+# `mur` catches a panic raised while it serves a guest's host call and fails that call's task, so
+# the release build unwinds. `capsule_runtime::panic_scope::install_process_policy` still aborts
+# the process on every other panic, with no destructor run.
+panic = "unwind"
 
 # A warm launch inflates entries out of each artifact's .mur.zip and checks their CRC-32: zip
 # reads the entries, flate2 and zlib-rs inflate them and crc32fast checks them, so these four are

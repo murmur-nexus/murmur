@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::a2a::{
-    read_send_params, A2aError, A2aTask, CancelOutcome, IncomingMessage, IncomingTask,
+    lock_tasks, read_send_params, A2aError, A2aTask, CancelOutcome, IncomingMessage, IncomingTask,
     JsonRpcRequest, JsonRpcResponse, ListCursor, MurmurError, Part, Role, StateFilter, TaskFilter,
     TaskRegistry, TaskState, TaskStatus, DATA_MEDIA_TYPE, INTERNAL_ERROR, INVALID_PARAMS,
     METHOD_NOT_FOUND, TEXT_MEDIA_TYPE,
@@ -1414,7 +1414,7 @@ async fn attachment_response(
         return not_found();
     };
     let indexed = {
-        let reg = task_registry.lock().unwrap();
+        let reg = lock_tasks(task_registry);
         if !visible_to(&reg, task_id, caller) {
             return not_found();
         }
@@ -1724,7 +1724,7 @@ fn subscribable_task(
             "SubscribeToTask requires an id",
         ));
     };
-    let reg = task_registry.lock().unwrap();
+    let reg = lock_tasks(task_registry);
     let Some(task) = reg
         .get_task(task_id)
         .filter(|_| visible_to(&reg, task_id, caller))
@@ -2251,12 +2251,12 @@ fn route_message(
 ) -> MessageRoute {
     // Decoded and checked outside the lock the rest of the route holds: an image can be megabytes
     // of base64, and no other door request should wait on it.
-    let image_policy = task_registry.lock().unwrap().image_policy();
+    let image_policy = lock_tasks(task_registry).image_policy();
     let images = match crate::a2a::message_images(&message, image_policy) {
         Ok(images) => images,
         Err(refusal) => return MessageRoute::Refused(refusal.into_response(id.clone())),
     };
-    let mut reg = task_registry.lock().unwrap();
+    let mut reg = lock_tasks(task_registry);
     let caller = &sender.caller;
     let mut text = message.agent_text();
     if let Some(block) = reg.reference_block(&message.reference_task_ids, |task_id| {
@@ -2586,7 +2586,7 @@ async fn hold_until_settled(
             }
         }
     }
-    let held = task_registry.lock().unwrap().get_task(task_id);
+    let held = lock_tasks(task_registry).get_task(task_id);
     held.unwrap_or_else(|| routed.clone())
 }
 
@@ -2597,7 +2597,7 @@ async fn hold_until_settled(
 /// before the task stops and its ending after, and a task's hooks decide before its ending is
 /// recorded.
 fn settled_task(task_registry: &Mutex<TaskRegistry>, task_id: &str) -> Option<A2aTask> {
-    let reg = task_registry.lock().unwrap();
+    let reg = lock_tasks(task_registry);
     let task = reg.get_task(task_id)?;
     let state = &task.status.state;
     let settled =
@@ -2666,7 +2666,7 @@ fn handle_tasks_get(
             .into_http_response();
     };
 
-    let reg = task_registry.lock().unwrap();
+    let reg = lock_tasks(task_registry);
     match reg
         .get_task(&task_id)
         .filter(|_| visible_to(&reg, &task_id, caller))
@@ -2798,7 +2798,7 @@ fn handle_tasks_list(
         Err(response) => return response.into_http_response(),
     };
     let page = {
-        let reg = task_registry.lock().unwrap();
+        let reg = lock_tasks(task_registry);
         reg.list_tasks(
             &request.filter,
             request.after.as_ref(),
@@ -2864,7 +2864,7 @@ fn handle_tasks_cancel(
     let residue = Residue::snapshot(detached, live_delegations);
 
     let (outcome, task) = {
-        let mut reg = task_registry.lock().unwrap();
+        let mut reg = lock_tasks(task_registry);
         if !visible_to(&reg, &task_id, caller) {
             return task_not_found(id, Some(&task_id));
         }
@@ -2942,7 +2942,7 @@ fn handle_stop_session(
         return (response.into_http_response(), false);
     }
 
-    let canceled = task_registry.lock().unwrap().cancel_every_live(false);
+    let canceled = lock_tasks(task_registry).cancel_every_live(false);
 
     // Read after every cancellation is recorded, so nothing this snapshot names can have been
     // started by a task afterwards.
@@ -2998,7 +2998,7 @@ async fn handle_mark_delivered(
     let settle_by = tokio::time::Instant::now() + MARK_SETTLE_LIMIT;
     let outcome = loop {
         let settled = {
-            let reg = task_registry.lock().unwrap();
+            let reg = lock_tasks(task_registry);
             if !visible_to(&reg, task_id, caller) || reg.task_context(task_id) != Some(context_id) {
                 return task_not_found(id, Some(task_id));
             }

@@ -199,7 +199,7 @@ impl DnsResolver {
         let resolver = self.clone();
         let name = name.to_string();
         let (answer_tx, answer_rx) = std::sync::mpsc::sync_channel(1);
-        handle.spawn(async move {
+        crate::panic_scope::spawn_on(handle, async move {
             // The receiver is still there — this task is the only thing it waits on — but a send
             // to a dropped receiver is not an error worth panicking over either.
             let _ = answer_tx.send(resolver.lookup(&name).await);

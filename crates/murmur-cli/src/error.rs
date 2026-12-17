@@ -1315,6 +1315,9 @@ impl From<RuntimeError> for CliError {
                 E_RUN_007,
                 format!("agent loop failed: {message}"),
             ),
+            error @ RuntimeError::HostCallPanicked { .. } => {
+                CliError::new(E_RUN_007, format!("agent loop failed: {error}"))
+            }
             error @ RuntimeError::TaskDidNotComplete {
                 exit_status: "canceled",
                 ..

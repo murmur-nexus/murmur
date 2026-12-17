@@ -810,7 +810,18 @@ fn exit_on_beta_refusal(
 /// Appended to the refusal of `mur new <task>`: the form of `mur new` every build has.
 const NEW_ROSTER_ASIDE: &str = "`mur new --roster <NAME>` scaffolds a formation without it";
 
+// `mur` catches a panic raised while it serves a guest's host call and fails only that call's
+// task; under `panic = "abort"` the same panic ends every task and the session with it.
+#[cfg(panic = "abort")]
+compile_error!(
+    "mur must be built with panic = \"unwind\": a panic serving a guest's host call fails that \
+     call's task, and capsule_runtime::panic_scope aborts on every other panic"
+);
+
 fn main() {
+    // First, before any thread starts: a panic outside a host-call scope ends the process by
+    // `SIGABRT`, a guest worker's included.
+    capsule_runtime::panic_scope::install_process_policy();
     if let Err(e) = capsule_runtime::security::harden_process_dumpable() {
         capsule_runtime::report_eprintln!(
             "mur: warning: failed to harden process against /proc environ reads: {e}"
