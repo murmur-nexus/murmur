@@ -2465,6 +2465,9 @@ pub(crate) async fn run_agent_loop(
                             // Set by the dispatch on exactly the branch that fenced the result,
                             // so it is `None` only for an operator-pinned skill.
                             let fence_source = outcome.fence_source.take();
+                            // Reaches the frame alone: the message, the trace and the hooks
+                            // already see the refusal as the tool reported it.
+                            let credential_refusal = outcome.credential_refusal.take();
                             let is_error = !matches!(outcome.result.status, Status::Passed);
                             // Read the tool's self-declared state effect and resource identity
                             // before the result's owned fields are consumed below.
@@ -2561,7 +2564,8 @@ pub(crate) async fn run_agent_loop(
                                             exit_code,
                                             truncated,
                                         )
-                                        .with_attachments(stream_attachments),
+                                        .with_attachments(stream_attachments)
+                                        .with_refusal(credential_refusal),
                                     ),
                                 );
                             }

@@ -385,6 +385,7 @@ On a process capsule the harness runs the turn, so its `artifact` frames differ 
 | `content` | The harness's report of the result, with each image the tool server returned replaced by `[image: <media_type>, <n> bytes, sha256 <hex>]` | Image bytes never reach a frame |
 | `fenceSource` | The source murmur's tool server fenced the result under, as on an http capsule, when the harness's report of the result still holds that fence's opening marker. `null` for a call the tool server refused or could not dispatch, an operator-pinned skill, a result whose tool name and arguments match no tool-server call, a report that dropped the fence, and the harness's own built-in tools. So `content` can be fenced while `fenceSource` is `null` | The harness reports a result with no reference to the tool-server call, so the runtime matches the two by tool name and arguments |
 | `exitCode`, `truncated` | Always `null` and `false` | A process driver reports no exit status or truncation flag |
+| `code`, `credential` | Present when the result is matched to a tool-server call, by the same tool name and arguments `fenceSource` is matched by, that had a [credential refusal](#credential-refusal). Absent on a result matched to no call | The harness reports a result with no reference to the tool-server call |
 | `attachments` | Always `[]` | Nothing is stored, so there is no address to fetch an image from |
 
 A provider retry writes no event on either transport; the driver reports it to the trace as
@@ -541,8 +542,10 @@ What a refused call writes depends on what refused it and on the transport:
 | A policy hook or `capabilities.filesystem.read_only` | No frame | One frame with `isError` `true`: the harness reports the refusal it was handed as its own failed tool call |
 | A missing [required field](manifest.md#input-schema) | One frame with `isError` `true` and the refusal text as `content`, the same frame as for a call that never reached a tool | One frame with `isError` `true`, from the harness's report |
 
-Every key is present on every frame, in this order. A key that does not apply to the frame is
-`null`, never absent.
+Every key but `code` and `credential` is present on every frame, in this order. A key that does
+not apply to the frame is `null`, never absent. `code` and `credential` follow `attachments` on a
+frame whose call had a keyed request [refused because of its credential](#credential-refusal), and
+are absent from every other frame.
 
 | Key | Type | Notes |
 |---|---|---|
@@ -556,6 +559,8 @@ Every key is present on every frame, in this order. A key that does not apply to
 | `exitCode` | i32 \| null | The exit status of the subprocess the call ran to completion. `null` for a WASM tool, a skill, a command moved to the background, a call that never reached a tool, and a hook artifact |
 | `truncated` | bool | The tool result's own `truncated` flag, unchanged. `false` on a call that never reached a tool and on a hook artifact |
 | `attachments` | array | The images the call [returned](wit-interfaces.md#tool-attachments) that the runtime accepted, in the order the call named them, each `{"mediaType", "sizeBytes", "sha256", "url"}`. `url` is `/attachments/<task-id>/<sha256>`, where the door serves the bytes: see [Attachment bytes](#attachment-bytes). A refused attachment is not listed. `[]` on every other frame |
+| `code` | string | Only on a call with a [credential refusal](#credential-refusal): `E-RUN-069`, `E-RUN-071` or `E-RUN-072` |
+| `credential` | string \| null | Only beside `code`: the credential's name, the `credential` of the call's [`gateway_credential`](observability-schemas.md#gateway-credential) event. `null` for a key written literally as `gateway.api_key`, which has no name |
 
 `isError` and `exitCode` are separate facts. A shell command that runs to completion is a
 successful call whatever its exit status, so `bash` reports `"isError":false` beside
@@ -567,6 +572,32 @@ successful call whatever its exit status, so `bash` reports `"isError":false` be
 | A call that never reached a tool | `{"frame":"artifact","toolName":"no-such-tool","content":"tool 'no-such-tool' is not declared in manifest allowlist","fenceSource":null,"toolCallId":"toolu_03","isError":true,"durationMs":0,"exitCode":null,"truncated":false,"attachments":[]}` |
 | A tool call that returned an image | `{"frame":"artifact","toolName":"screenshot","content":"<untrusted-content source=tool:screenshot>\nsaved shot.png\n</untrusted-content>","fenceSource":"tool:screenshot","toolCallId":"toolu_02","isError":false,"durationMs":40,"exitCode":null,"truncated":false,"attachments":[{"mediaType":"image/png","sizeBytes":48213,"sha256":"9f2c…","url":"/attachments/tsk_0199c4e2…/9f2c…"}]}` |
 | A hook artifact | `{"frame":"artifact","toolName":"my-hook","content":"{\"reviewed\":true}","fenceSource":null,"toolCallId":null,"isError":false,"durationMs":null,"exitCode":null,"truncated":false,"attachments":[]}` |
+| A tool call whose credential is not signed in | `{"frame":"artifact","toolName":"search","content":"<untrusted-content source=tool:search>\nerror=E-RUN-069: …\n</untrusted-content>","fenceSource":"tool:search","toolCallId":"toolu_04","isError":false,"durationMs":3,"exitCode":null,"truncated":false,"attachments":[],"code":"E-RUN-069","credential":"SEARCH_TOKEN"}` |
+
+### Credential refusal { #credential-refusal }
+
+A keyed request is refused because of its credential when the tool's
+[gateway](manifest.md#artifact-gateway) did not answer it with the upstream's acceptance. The
+call's frame names the last such request of the call as `code` and `credential`, whatever
+`isError` says: a tool can turn a refused request into a `passed` result. `content` and `isError`
+are the same as on a call with no refusal.
+
+| Refusal | [`gateway_credential`](observability-schemas.md#gateway-credential) event | What the tool receives | `code` |
+|---|---|---|---|
+| An OAuth credential that is not signed in | `change: "needs_sign_in"`, once per period with no usable token | A local refusal starting `E-RUN-069:`; nothing is sent | [`E-RUN-069`](diagnostics.md#e-run-069) |
+| An OAuth refresh that failed, with no valid access token held | `change: "refresh_failed"`, once per attempt | A local refusal starting `E-RUN-069:`; nothing is sent | [`E-RUN-069`](diagnostics.md#e-run-069) |
+| A [`control.secrets`](control-surface.md#secrets) name no controller has injected | `change: "unreadable"`, `reason: "not_injected"`, once per period with no value | A local refusal saying the credential has not been injected; nothing is sent | [`E-RUN-071`](diagnostics.md#e-run-071) |
+| A `401` from the upstream that stood after the re-read | `change: "rejected"`, `status: 401` | The `401` response | [`E-RUN-072`](diagnostics.md#e-run-072) |
+
+An event written once per period marks every later refused call's frame too, with the values that
+event carried. A `rotated`, `refreshed` or `refresh_token_rotated` event, an `unreadable` config
+entry whose last good key is still sent, and a `refresh_failed` while a valid access token is held
+are not refusals.
+
+Two calls of one tool in flight each name only their own refusal. A hook's keyed requests, a
+script capsule's own requests and a plan step's have no `artifact` frame, so their refusals are in
+the trace only. The inference driver's credential writes `inference_credential` and reaches no
+frame.
 
 ### Attachment bytes { #attachment-bytes }
 

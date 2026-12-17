@@ -157,6 +157,29 @@ pub(crate) struct StreamArtifact {
     /// The images the call returned that the runtime accepted, in the order the call named them;
     /// empty for every other frame. A refused attachment is not listed.
     pub attachments: Vec<StreamAttachment>,
+    /// Why a keyed request of this call was refused because of its gateway credential, written
+    /// after `attachments` as `code` and `credential`; neither key is written when none was.
+    #[serde(flatten)]
+    pub refusal: Option<RefusalKeys>,
+}
+
+/// An `artifact` frame's `code` and `credential`: the diagnostic code of the call's last keyed
+/// request its gateway refused because of the credential, and that credential's name as the
+/// `gateway_credential` trace event writes it. Never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RefusalKeys {
+    pub code: String,
+    /// `null` for a key written literally in the manifest, which has no name.
+    pub credential: Option<String>,
+}
+
+impl From<crate::gateway_credential::CredentialRefusal> for RefusalKeys {
+    fn from(refusal: crate::gateway_credential::CredentialRefusal) -> Self {
+        Self {
+            code: refusal.code.to_string(),
+            credential: refusal.credential,
+        }
+    }
 }
 
 /// One image an `artifact` frame's call returned: what it is, and where the door serves its bytes.
@@ -170,9 +193,10 @@ pub(crate) struct StreamAttachment {
     pub url: String,
 }
 
-// Every field above is serialized on every frame, `null` included, for the reason
+// Every field above but `refusal` is serialized on every frame, `null` included, for the reason
 // `fence_source` documents: an absent key tells a consumer the runtime does not report the fact,
-// which is not the same as the fact not applying to this frame.
+// which is not the same as the fact not applying to this frame. `code` and `credential` are
+// written only on a frame whose call had a request refused, so every other frame keeps its keys.
 impl StreamArtifact {
     /// The frame for one dispatched tool call, whether it reached a tool or failed before one.
     // One parameter per wire field, so a call site names every value the frame carries.
@@ -197,12 +221,23 @@ impl StreamArtifact {
             exit_code,
             truncated,
             attachments: Vec::new(),
+            refusal: None,
         }
     }
 
     /// This frame with `attachments` listed.
     pub(crate) fn with_attachments(mut self, attachments: Vec<StreamAttachment>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    /// This frame naming `refusal`, the call's last keyed request refused because of its gateway
+    /// credential, or nothing for `None`.
+    pub(crate) fn with_refusal(
+        mut self,
+        refusal: Option<crate::gateway_credential::CredentialRefusal>,
+    ) -> Self {
+        self.refusal = refusal.map(RefusalKeys::from);
         self
     }
 
@@ -221,6 +256,7 @@ impl StreamArtifact {
             exit_code: None,
             truncated: false,
             attachments: Vec::new(),
+            refusal: None,
         }
     }
 }
@@ -885,6 +921,49 @@ mod tests {
 
     fn artifact_json(artifact: StreamArtifact) -> String {
         payload(&MurmurFrame::Artifact(artifact))
+    }
+
+    /// A refused call's frame ends with `code` and `credential`, `null` for a literal key; a frame
+    /// with no refusal has neither key.
+    #[test]
+    fn tool_call_frame_names_a_refusal_after_attachments_and_only_then() {
+        use crate::gateway_credential::CredentialRefusal;
+        let frame = |refusal| {
+            artifact_json(
+                StreamArtifact::tool_call(
+                    "fetch".into(),
+                    "status=401".into(),
+                    None,
+                    "call_1",
+                    false,
+                    5,
+                    None,
+                    false,
+                )
+                .with_refusal(refusal),
+            )
+        };
+        let keys_before = r#"{"frame":"artifact","toolName":"fetch","content":"status=401","fenceSource":null,"toolCallId":"call_1","isError":false,"durationMs":5,"exitCode":null,"truncated":false,"attachments":[]"#;
+        let cases = [
+            (
+                Some(CredentialRefusal {
+                    code: "E-RUN-072",
+                    credential: None,
+                }),
+                r#","code":"E-RUN-072","credential":null}"#,
+            ),
+            (
+                Some(CredentialRefusal {
+                    code: "E-RUN-071",
+                    credential: Some("PARTNER_KEY".into()),
+                }),
+                r#","code":"E-RUN-071","credential":"PARTNER_KEY"}"#,
+            ),
+            (None, "}"),
+        ];
+        for (refusal, ending) in cases {
+            assert_eq!(frame(refusal), format!("{keys_before}{ending}"));
+        }
     }
 
     #[test]

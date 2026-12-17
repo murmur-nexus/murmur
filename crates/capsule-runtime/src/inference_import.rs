@@ -506,6 +506,7 @@ impl HookInferenceCtx {
             process: crate::session_process::ProcessAccess::Unavailable(
                 crate::session_process::unavailable::DRIVER,
             ),
+            credential_refusals: None,
         };
         // A hook's completion is not part of the user-facing turn: it must
         // not stream chunks into the SSE stream or ask the user for input.

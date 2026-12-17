@@ -81,6 +81,11 @@ pub(crate) struct DispatchOutcome {
     /// `None` whenever the tool ran, including when the tool itself reported failure or exited
     /// non-zero.
     pub runtime_error: Option<String>,
+    /// The last keyed request this call's own store made that its gateway refused because of the
+    /// credential, which the call's `artifact` frame names as `code` and `credential`. Set only
+    /// on the outcome of an agent's call to a WASM tool; `None` on every other outcome, and when
+    /// no request of the call was refused.
+    pub credential_refusal: Option<crate::gateway_credential::CredentialRefusal>,
 }
 
 impl DispatchOutcome {
@@ -94,6 +99,7 @@ impl DispatchOutcome {
             fatal: None,
             runtime_note: None,
             runtime_error: None,
+            credential_refusal: None,
         }
     }
 
@@ -107,6 +113,7 @@ impl DispatchOutcome {
             fatal: None,
             runtime_note: None,
             runtime_error: None,
+            credential_refusal: None,
         }
     }
 }

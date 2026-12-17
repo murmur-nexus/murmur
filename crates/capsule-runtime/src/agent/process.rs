@@ -1814,8 +1814,8 @@ async fn next_bridge_note(
     }
 }
 
-/// The report arm's future: what the next bridged call that named an attachment or was fenced
-/// came to.
+/// The report arm's future: what the next bridged call that named an attachment, was fenced or
+/// had a keyed request refused came to.
 async fn next_call_report(
     reports: &mut mpsc::UnboundedReceiver<claude_bridge::CallReport>,
 ) -> claude_bridge::CallReport {

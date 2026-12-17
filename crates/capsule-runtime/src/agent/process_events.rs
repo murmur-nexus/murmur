@@ -42,10 +42,11 @@
 //!
 //! # What the bridge reports of a call
 //!
-//! The bridge sends a [`CallReport`] for each dispatched call whose tool named an attachment or
-//! whose result it fenced, and the sink queues it until the harness's `tool-result` closes a call
-//! with the same bare name and arguments. The `tool_call` record of that call then carries the
-//! report's `attachments`, and every verbatim occurrence of a base64 image the bridge sent is
+//! The bridge sends a [`CallReport`] for each dispatched call whose tool named an attachment, whose
+//! result it fenced or that had a keyed request refused because of its gateway credential, and the
+//! sink queues it until the harness's `tool-result` closes a call with the same bare name and
+//! arguments. The `tool_call` record of that call then carries the report's `attachments`, its
+//! `artifact` frame the refusal's `code` and `credential`, and every verbatim occurrence of a base64 image the bridge sent is
 //! replaced in the recorded output by [`SentImage::placeholder`], so no image bytes reach the
 //! trace, a hook or a frame. The only text searched is the base64 the bridge itself produced.
 //!
@@ -682,14 +683,15 @@ impl<'a> ProcessEventSink<'a> {
                     return SinkOutcome::Continue;
                 };
                 let status = if result.is_error { "error" } else { "ok" };
-                let (output, attachments, fence_source) =
+                let (output, attachments, fence_source, credential_refusal) =
                     match self.claim_report(&call.name, &call.input, &result.output) {
                         Some(report) => (
                             without_sent_images(result.output, &report.images),
                             report.trace,
                             report.fence_source,
+                            report.credential_refusal,
                         ),
-                        None => (result.output, Vec::new(), None),
+                        None => (result.output, Vec::new(), None, None),
                     };
                 let fence_source = fence_source.filter(|source| carries_fence(&output, source));
                 let effect_id = self.claim_effect(&call.name, &call.input);
@@ -745,18 +747,22 @@ impl<'a> ProcessEventSink<'a> {
                 // subprocess this runtime saw the exit of, and the event carries no truncation
                 // flag, so `exitCode` and `truncated` say so. Its `attachments` stay empty:
                 // nothing is stored on this transport, so there is no address an image could be
-                // fetched from.
+                // fetched from. `code` and `credential` name the refusal of the report claimed, and
+                // a result that claimed none names none.
                 self.a2a
-                    .tool_result(StreamArtifact::tool_call(
-                        call.name,
-                        output,
-                        fence_source,
-                        &result_id,
-                        result.is_error,
-                        duration_ms,
-                        None,
-                        false,
-                    ))
+                    .tool_result(
+                        StreamArtifact::tool_call(
+                            call.name,
+                            output,
+                            fence_source,
+                            &result_id,
+                            result.is_error,
+                            duration_ms,
+                            None,
+                            false,
+                        )
+                        .with_refusal(credential_refusal),
+                    )
                     .await;
                 SinkOutcome::Continue
             }
@@ -3707,6 +3713,7 @@ mod tests {
                 sha256,
             }],
             fence_source: None,
+            credential_refusal: None,
         }
     }
 
@@ -3719,17 +3726,27 @@ mod tests {
             trace: Vec::new(),
             images: Vec::new(),
             fence_source: Some(source.to_string()),
+            credential_refusal: None,
         }
     }
 
     /// Two calls with one name and one set of arguments, the first refused at the decision point
-    /// and so unreported: its result leaves the second call's fence report for that call.
+    /// and so unreported: its result leaves the second call's fence report for that call, and
+    /// with it the credential refusal that report carries. The result that claimed no report
+    /// names no refusal.
     #[tokio::test]
     async fn a_result_without_the_fence_leaves_a_fence_report_queued() {
         let mut h = Harness::new(10).await.capturing_content().await;
         let fenced = "<untrusted-content source=tool:t>\ndone\n</untrusted-content>";
+        let refused = CallReport {
+            credential_refusal: Some(crate::gateway_credential::CredentialRefusal {
+                code: "E-RUN-071",
+                credential: Some("PARTNER_KEY".to_string()),
+            }),
+            ..fence_report("t", "{}", "tool:t")
+        };
         h.feed_with_reports(
-            vec![fence_report("t", "{}", "tool:t")],
+            vec![refused],
             vec![
                 call_with("c1", "t", "{}"),
                 call_with("c2", "t", "{}"),
@@ -3743,8 +3760,16 @@ mod tests {
         let artifacts = data_of(&frames, "artifact");
         assert_eq!(artifacts[0]["toolCallId"], "c1");
         assert_eq!(artifacts[0]["fenceSource"], Json::Null);
+        assert!(artifacts[0].get("code").is_none(), "{}", artifacts[0]);
+        assert!(artifacts[0].get("credential").is_none(), "{}", artifacts[0]);
         assert_eq!(artifacts[1]["toolCallId"], "c2");
         assert_eq!(artifacts[1]["fenceSource"], "tool:t");
+        assert_eq!(artifacts[1]["code"], "E-RUN-071");
+        assert_eq!(artifacts[1]["credential"], "PARTNER_KEY");
+        assert_eq!(
+            artifacts[1]["content"], fenced,
+            "the harness's output as it was"
+        );
         let calls = h.of_type("tool_call").await;
         assert!(calls.iter().all(|call| call.get("attachments").is_none()));
         assert_eq!(calls[1]["output"], fenced);

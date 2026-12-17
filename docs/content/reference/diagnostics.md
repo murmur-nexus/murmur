@@ -192,6 +192,8 @@ section that explains it.
 | `E-RUN-068` | `inference.model`, an `inference.alternates` entry's `model` or `inference.compaction.model` names a model its driver does not serve: the driver's `models:` table lists other models, and the driver does not declare `serves_only_listed_models: false` | [E-RUN-068](#e-run-068) |
 | `E-RUN-069` | An OAuth credential has no usable access token: it is not signed in, or its refresh failed with no valid token left. The keyed request is refused and nothing is sent upstream | [E-RUN-069](#e-run-069) |
 | `E-RUN-070` | `inference.effort`, `inference.thinking`, an `inference.alternates` entry's or `inference.compaction`'s sets a value its driver does not declare for the model, or any value where the driver declares none | [E-RUN-070](#e-run-070) |
+| `E-RUN-071` | A tool call's keyed request was refused because its `control.secrets` credential has no injected value. Nothing is sent upstream | [E-RUN-071](#e-run-071) |
+| `E-RUN-072` | A tool call's keyed request was answered `401` by its gateway's upstream, and the rejection stood after the credential was re-read | [E-RUN-072](#e-run-072) |
 | `E-TOP-001` | Tempo endpoint unreachable, or invalid `--window` format | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-002` | Tempo HTTP query failed (search or trace fetch) | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-003` | Tempo response JSON parse failure | [`mur topology`](cli.md#mur-topology) |
@@ -768,7 +770,7 @@ Sign in with `mur auth login NAME`, or pipe a refresh token into `mur auth impor
 
 | Artifact | What happens |
 |---|---|
-| A tool or hook | Its request fails with the message, starting `E-RUN-069:`. The capsule keeps running |
+| A tool or hook | Its request fails with the message, starting `E-RUN-069:`. The capsule keeps running. A tool call's [`artifact`](streaming-protocol.md#credential-refusal) frame carries `code` `E-RUN-069` and the credential's name |
 | The configured driver, in the agent loop or a hook's `run-inference` | `mur run` prints the error and hint above. The message, without the code, goes to `out/result.txt` and to a [`task_failed`](observability-schemas.md#task-failed) line with `cause: "credential_rejected"`, and the task fails, as for [`E-RUN-027`](#e-run-027) |
 
 The trace records the refusal as a `needs_sign_in` or `refresh_failed`
@@ -810,6 +812,41 @@ the same refusal with a `Fix:` line, under `Model limits:` for `transport: http`
 **What to do:** set the field to one of the values listed, or remove it to use the provider's
 default. A driver author declares the values the driver takes under `models.<id>.effort`,
 `models.<id>.thinking` or `inference_settings:`.
+
+### E-RUN-071 — a controller has not injected the credential { #e-run-071 }
+
+A gateway whose `api_key` is `${NAME}` with `NAME` in [`control.secrets`](control-surface.md#secrets)
+carries only a value a controller has injected. A keyed request made while none is held is refused
+before anything is sent upstream.
+
+| Where it shows | What it says |
+|---|---|
+| The tool's request | Fails with a message naming the credential and the artifact and saying it has not been injected. The capsule keeps running |
+| The call's [`artifact`](streaming-protocol.md#credential-refusal) frame | `code` `E-RUN-071`, `credential` `NAME` |
+| The trace | A [`gateway_credential`](observability-schemas.md#gateway-credential) event with `change: "unreadable"`, `reason: "not_injected"`, once per period with no value |
+
+Inject the value with `mur control secret NAME`; the gateway uses it on its next request. See the
+[control surface](control-surface.md#secrets).
+
+### E-RUN-072 — the upstream rejected a tool's credential { #e-run-072 }
+
+A tool's gateway upstream answered a keyed request with `401`, and re-reading the credential did
+not cure it: the value was unchanged, or the one resend with a new value was rejected too.
+
+| Where it shows | What it says |
+|---|---|
+| The tool's request | Receives the `401` response itself. The capsule keeps running |
+| The call's [`artifact`](streaming-protocol.md#credential-refusal) frame | `code` `E-RUN-072`, and `credential` the credential's name, `null` for a key written literally as `gateway.api_key` |
+| The trace | A [`gateway_credential`](observability-schemas.md#gateway-credential) event with `change: "rejected"`, `status: 401` and `retried` |
+
+Replace the key where it comes from:
+
+| Source | What to do |
+|---|---|
+| `credentials.<NAME>` in the global config | `mur config set -g credentials.<NAME> <key>`; running capsules use it on their next call |
+| A `control.secrets` name | Inject a valid value with `mur control secret NAME`; the gateway uses it on its next request |
+| An `oauth.<NAME>` entry | Sign in again with `mur auth login NAME`, or pipe a refresh token into `mur auth import NAME` |
+| The environment, or a literal `gateway.api_key` | Restart the capsule with a valid key, or store it as `credentials.<NAME>` |
 
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 

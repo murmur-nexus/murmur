@@ -1167,6 +1167,7 @@ fn hook_network_policy(
             &env_vars.network_requests,
             staged.name.clone(),
         )),
+        credential_refusals: None,
     }
 }
 
@@ -2821,6 +2822,7 @@ pub(crate) async fn guard_probe(
             task_provenance: None,
             member_requests: None,
             network_requests: None,
+            credential_refusals: None,
         })
     };
     let instance = open_instance(
@@ -5739,6 +5741,7 @@ mod tests {
                 task_provenance: None,
                 member_requests: None,
                 network_requests: None,
+                credential_refusals: None,
             }),
             inference_purpose: HookInferencePurpose::Lifecycle,
             call_deadlines: CallDeadlines::default(),
