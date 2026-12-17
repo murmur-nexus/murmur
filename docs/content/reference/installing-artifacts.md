@@ -88,7 +88,7 @@ The fit is checked on every install that resolves an artifact by name, wherever 
 | Install | Checked against |
 |---|---|
 | `mur install <scope>/<name>@<version>` | The stored payload's interfaces when the global store holds it, else the version's `exports` and `imports` in the index, read before the payload is downloaded |
-| `mur install` with no argument | Each version `murmur.yaml` pins: the project store's payload, the global store's, or the index's `exports` and `imports`. One that does not fit refuses the whole install, and nothing is written. A payload fetched by the [download location](workdir.md#lock-download) its `murmur.lock` entry records is checked once downloaded, before it is stored |
+| `mur install` with no argument | Each version `murmur.yaml` pins: the project store's payload, the global store's, or the index's `exports` and `imports`. One that does not fit refuses the whole install, and nothing is written. A payload fetched by the [download location](workdir.md#lock-download) its `murmur.lock` entry records is checked once downloaded instead: one that does not fit is not stored, and the other artifacts still install |
 
 These install the bytes they are given without the check; a launch refuses a driver among them that does not fit:
 
@@ -116,7 +116,7 @@ Before anything is downloaded or written, the id the source answers with is comp
 | `murmur` | `190196424`, the id of `murmur-nexus`, compiled into `mur`. Checked even with no `murmur.lock` |
 | Any other | Every `owner_id` the project's `murmur.lock` records for an entry of that scope |
 
-A project install served from the global store compares the `owner_id` of the stored payload the same way, without a request.
+A project install served from the global store compares the `owner_id` of the stored payload the same way, without a request. One that fetches by [download location](workdir.md#lock-download) compares the `owner_id` of its `murmur.lock` entry, asks the source for no owner id, and holds the bytes to the entry's `sha256.any`.
 
 A different id is refused with [`E-REG-010`](diagnostics.md#e-reg-010). It means the account that owned the scope was renamed and its name registered again by someone else, or the repository changed hands. To trust the new owner, delete the scope's entries from `murmur.lock` and install again.
 
@@ -130,6 +130,7 @@ An attestation is a Sigstore bundle, as GitHub's `actions/attest-build-provenanc
 |---|---|
 | `<scope>/<name>@<version>`, or `mur install` with no argument | The asset `<payload file>.sigstore.json` on the release that holds the payload, for example `tool-git-1.0.0.mur.zip.sigstore.json` |
 | `github:<owner>/<repo>@<tag>` | `<payload file>.sigstore.json` on release `<tag>`, for each `.mur.zip` it installs |
+| `mur install` with no argument, fetching by [download location](workdir.md#lock-download) | The asset `download.attestation_asset_id` names; none when the entry records none |
 | From the project or global store | The `<name>-<version>.sigstore.json` file kept beside the payload |
 
 A release that lists no bundle costs no request. Verification reads the bundle and the trusted root and nothing else, so it needs no network: a store copied to a host with none verifies the same way.
@@ -140,7 +141,7 @@ A release that lists no bundle costs no request. Verification reads the bundle a
 2. The envelope's signature verifies with the key of the bundle's signing certificate.
 3. The bundle's Rekor transparency-log entry (kind `dsse` 0.0.1) carries a signed entry timestamp from a log the trusted root holds, its inclusion proof and signed checkpoint verify when present, and the entry records this envelope and this certificate. The entry's integrated time is the signing time.
 4. The signing certificate chains to a certificate authority in the trusted root, valid for code signing at the signing time.
-5. The certificate was issued to GitHub Actions (`https://token.actions.githubusercontent.com`), for the repository that served the payload and its owner id. The repository is compared by GitHub's numeric repository id, which a rename keeps: a payload signed before its repository was renamed verifies, and its recorded signer names the old repository. For a payload read from a store, the owner id is the one the stored payload records (`190196424` for the `murmur` scope) and the repository is not compared.
+5. The certificate was issued to GitHub Actions (`https://token.actions.githubusercontent.com`), for the repository that served the payload and its owner id. The repository is compared by GitHub's numeric repository id, which a rename keeps: a payload signed before its repository was renamed verifies, and its recorded signer names the old repository. For a payload read from a store or fetched by download location, the owner id is the one the stored payload or the `murmur.lock` entry records (`190196424` for the `murmur` scope) and the repository is not compared.
 6. Some subject of the statement carries the payload's SHA-256.
 
 The signer `mur` records is the workflow from the certificate, without its `@<ref>`: `https://github.com/<owner>/<repo>/.github/workflows/<file>`. Certificate transparency timestamps (SCTs) in the certificate are not checked.
@@ -199,7 +200,7 @@ Lookups sent without a token share GitHub's limit of 60 API requests an hour per
 | The payload download | Once per artifact |
 | The attestation download | Once per artifact whose release publishes one |
 
-So the first artifact of a scope can spend five requests and each further one two. What one artifact costs depends on where its bytes come from:
+So the first artifact of a scope can spend five requests and each further one two, plus one for each attestation. What one artifact costs depends on where its bytes come from:
 
 | Where the bytes come from | Requests |
 |---|---|

@@ -745,7 +745,7 @@ other with [`E-IDX-002`](diagnostics.md#e-idx-002).
 | Command | Resolves from, in order |
 |---|---|
 | `mur install <scope>/<name>@<version>` | 1. The global store `~/.murmur/artifacts/`<br>2. The source of `<scope>`, through its [index](installing-artifacts.md#index-resolution). A `local/` artifact is never asked of a source |
-| `mur install` (no argument) | 1. The project store<br>2. The global store<br>3. The source of the scope — for each artifact `murmur.yaml` declares |
+| `mur install` (no argument) | 1. The project store<br>2. The global store<br>3. The source of the scope, by the [download location](workdir.md#lock-download) the `murmur.lock` entry records, else through its index — for each artifact `murmur.yaml` declares |
 | `mur install <scope>/<name>` | The source of `<scope>`: the newest version that [fits this `mur`](installing-artifacts.md#version-selection) |
 | `mur install github:<owner>/<repo>@<tag>` | That repository's release |
 | `mur install <path>` | The file, installed as `local/<name>` |

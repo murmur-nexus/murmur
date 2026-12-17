@@ -861,9 +861,11 @@ covers the pinned payload, for example `https://github.com/ana/artifacts/.github
 Only `mur install` with no reference (with or without `--frozen`) reads `download`, and only for an
 entry whose `resolved_version` is the version `murmur.yaml` declares and whose scope is served by
 the source `download.source` names. Such an install fetches the payload by `asset_id`, plus the
-attestation by `attestation_asset_id` when recorded, and checks the bytes against `sha256.any`. When
-the asset is gone, it looks the artifact up as for an entry without `download`. A `mur` release
-without this key reads the lock and drops `download` when it rewrites the file.
+attestation by `attestation_asset_id` when recorded, and checks the bytes against `sha256.any`.
+
+It looks the artifact up as for an entry without `download` when either recorded asset is gone, or
+when the entry has a `signer` and no `attestation_asset_id`. A `mur` release without this key reads
+the lock and drops `download` when it rewrites the file.
 
 Each entry pins one hash, `sha256.any`: the SHA-256 of the one payload every host resolves. An
 entry carrying `sha256.platforms` is refused with `E-RUN-003`, naming the entry; delete that entry

@@ -1357,7 +1357,7 @@ it names is at the version the level lists for its package. Two commands refuse 
 
 | Command | Refuses |
 |---|---|
-| `mur install` | A version it resolves by name, before anything is fetched or written: `<scope>/<name>@<version>` and each version `murmur.yaml` pins when run with no argument, whether its payload would come from the project store, the global store or the scope's source |
+| `mur install` | A version it resolves by name, before anything is fetched or written: `<scope>/<name>@<version>` and each version `murmur.yaml` pins when run with no argument, whether its payload would come from the project store, the global store or the scope's source. A payload fetched by its [download location](workdir.md#lock-download) is refused after the download, before it is stored |
 | `mur run`, `mur eval`, `mur new` | A driver, at staging, before any driver runs |
 
 `mur install ./<file>.mur.zip`, `mur install github:<owner>/<repo>@<tag>`, `mur publish` and

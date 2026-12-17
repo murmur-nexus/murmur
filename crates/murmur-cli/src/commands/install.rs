@@ -1912,7 +1912,8 @@ struct LockedAsset {
 
 /// `held` as [`Held::Locked`] when it is [`Held::Source`] and `lock`'s entry for `name` pins
 /// `version` with a recorded download location whose source is the one `sources` serves `name`'s
-/// scope from; otherwise `held` unchanged. Makes no request.
+/// scope from; otherwise `held` unchanged. An entry that pins a `signer` also needs the bundle's
+/// asset recorded: without it only a lookup finds the bundle. Makes no request.
 fn locked_payload(
     held: Result<Held, CliError>,
     name: &ArtifactName,
@@ -1933,6 +1934,9 @@ fn locked_payload(
     let Some(download) = &entry.download else {
         return Ok(held);
     };
+    if entry.signer.is_some() && download.attestation_asset_id.is_none() {
+        return Ok(held);
+    }
     match sources.source_for(name, Some(version)) {
         Ok(source) if source.label() == download.source => Ok(Held::Locked(LockedAsset {
             source,
@@ -2233,8 +2237,9 @@ fn store_received(
 /// Checked in order, before anything is stored: the bytes against the entry's pin (`E-REG-005`),
 /// the packed `name:` and `version:`, the fit to the WIT level this mur serves, and the
 /// attestation the entry recorded, fetched by its own asset id and verified offline against the
-/// pin and the owner id the scope is held to. An asset the source no longer holds falls back to
-/// [`fetch_from_source`]; any other failure to answer is the error the lookup gives for it.
+/// pin and the owner id the scope is held to. A payload or bundle asset the source no longer holds
+/// falls back to [`fetch_from_source`]; any other failure to answer is the error the lookup gives
+/// for it.
 fn fetch_locked(
     name: &ArtifactName,
     version: &str,
@@ -2289,7 +2294,11 @@ fn fetch_locked(
         None => None,
         Some(asset_id) => match source.fetch_asset(asset_id, false) {
             Ok(bundle) => Some(bundle),
-            Err(SourceError::NotFound(_)) => None,
+            // A bundle uploaded again has a new id: reading the old one as absent would drop a
+            // pinned signer the release still attests.
+            Err(SourceError::NotFound(_)) => {
+                return fetch_from_source(name, version, sources, lock, store, check)
+            }
             Err(error) => return Err(unanswered(error)),
         },
     };

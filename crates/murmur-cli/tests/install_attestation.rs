@@ -20,7 +20,7 @@ use std::{
 use assert_cmd::Command;
 use common::attestation::{repo_id_for, sha256_hex, signer_for, BundleSpec, Minter};
 use common::github_release::{mur_index, release_assets, wasm_tool_zip, MockGitHub};
-use murmur_artifact::read_lockfile;
+use murmur_artifact::{read_lockfile, write_lockfile_atomic};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -330,6 +330,36 @@ fn an_attested_artifact_installs_verified_and_keeps_its_bundle() {
         .unwrap(),
         world.bundle_for("tool-git-1.0.0.mur.zip")
     );
+
+    // A recorded location that cannot serve the pinned signer's bundle, because that asset is
+    // gone or none is recorded, is looked up again: the signer is kept and the location repaired.
+    let recorded = lock.artifact_for("ana/tool-git").unwrap().download.clone();
+    for stale in [Some(999_999), None] {
+        let home = configured_home();
+        let project = tempfile::tempdir().unwrap();
+        fs::copy(
+            world.project.path().join("murmur.yaml"),
+            project.path().join("murmur.yaml"),
+        )
+        .unwrap();
+        let mut edited = lock.clone();
+        let mut download = recorded.clone().unwrap();
+        download.attestation_asset_id = stale;
+        assert!(edited.set_download("ana/tool-git", Some(download)));
+        write_lockfile_atomic(&project.path().join("murmur.lock"), &edited).unwrap();
+
+        let ran = ok(world.mur_in(home.path(), project.path(), &["install", "--no-precompile"]));
+        assert!(!ran.all().contains("W-REG-006"), "{stale:?}: {}", ran.all());
+        let repaired = read_lockfile(&project.path().join("murmur.lock")).unwrap();
+        assert_eq!(repaired, lock, "{stale:?}");
+        assert!(
+            project
+                .path()
+                .join(".murmur/artifacts/ana/tool-git/1.0.0/tool-git-1.0.0.sigstore.json")
+                .exists(),
+            "{stale:?}"
+        );
+    }
 }
 
 // ─── Scenario 2 ──────────────────────────────────────────────────────────────
