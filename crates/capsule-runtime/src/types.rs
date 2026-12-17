@@ -116,8 +116,9 @@ pub struct ArtifactRequest {
     pub name: String,
     pub version: String,
     pub runtime: ArtifactRuntime,
-    /// Optional local source path (skill artifacts only). When set, the runtime resolves the
-    /// skill's `SKILL.md` directly from this path and skips registry resolution entirely.
+    /// Optional local source path, on a skill or a tool. When set, the runtime reads the
+    /// skill's `SKILL.md`, or packs the tool's folder, from this path and skips registry
+    /// resolution entirely.
     /// Relative paths resolve against the manifest: `StageRequest::manifest_dir`, or the
     /// installed package of `StageRequest::capsule_artifact`.
     pub source: Option<String>,
@@ -1186,8 +1187,7 @@ pub fn capability_policy_from_runtime_manifest(
     // (plus a pulled tool, which starts the tools worker at its first call); keep the two in step.
     let guest_workers = !install_tool.is_empty()
         || manifest.artifacts.iter().any(|artifact| {
-            artifact.source.is_none()
-                && crate::guest_worker::WorkerKind::for_runtime(artifact.runtime.clone()).is_some()
+            crate::guest_worker::WorkerKind::for_runtime(artifact.runtime.clone()).is_some()
         });
 
     CapabilityPolicy {

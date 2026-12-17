@@ -918,8 +918,9 @@ pub(crate) fn run_run(
                     let mut pinned_artifacts = Vec::with_capacity(requested_artifacts.len());
                     let mut expectations = Vec::with_capacity(requested_artifacts.len());
                     for artifact in &requested_artifacts {
-                        // Local-source skills are not registry-resolved and not locked — pass
-                        // them through untouched without requiring a lockfile entry.
+                        // Local-source skills and tools are not registry-resolved and not
+                        // locked — pass them through untouched without requiring a lockfile
+                        // entry.
                         if artifact.source.is_some() {
                             pinned_artifacts.push(artifact.clone());
                             continue;
@@ -1428,7 +1429,7 @@ fn run_status_for(error: &RuntimeError) -> RunStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ArtifactPresence {
     /// Declared with a local `source:` path — resolved from the filesystem at stage
-    /// time, never from a registry, so there is nothing to check.
+    /// time, never from a registry, so there is nothing to look up in a store.
     LocalSource,
     /// Resolved from the project store or the global store. Carries the artifact that
     /// was resolved, so a caller that wants to inspect the bytes (e.g. `mur doctor`

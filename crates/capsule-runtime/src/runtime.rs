@@ -2492,10 +2492,11 @@ fn refuse_undeclarable_runtime_pin(
 }
 
 /// The guest workers a capsule with `artifacts` starts at staging, one per guest kind it stages:
-/// tools for a staged WASM tool, driver for any `runtime: driver` artifact (the process driver
-/// included) or a script component, hooks for any hook. A skill runs no guest. The policy-side
-/// spelling of the same rule, over the manifest, is `CapabilityPolicy::guest_workers`
-/// (`capability_policy_from_runtime_manifest`); a change to one changes the other.
+/// tools for a staged WASM tool, whether from a store or a local `source:` folder, driver for any
+/// `runtime: driver` artifact (the process driver included) or a script component, hooks for any
+/// hook. A skill runs no guest. The policy-side spelling of the same rule, over the manifest, is
+/// `CapabilityPolicy::guest_workers` (`capability_policy_from_runtime_manifest`); a change to one
+/// changes the other.
 fn guest_worker_kinds(
     artifacts: &[ArtifactRequest],
     has_script_component: bool,
@@ -2505,10 +2506,7 @@ fn guest_worker_kinds(
     if has_script_component {
         kinds.push(WorkerKind::Driver);
     }
-    for artifact in artifacts
-        .iter()
-        .filter(|artifact| artifact.source.is_none())
-    {
+    for artifact in artifacts {
         let Some(kind) = WorkerKind::for_runtime(artifact.runtime.clone()) else {
             continue;
         };
@@ -3328,96 +3326,60 @@ pub fn stage_session(
     let mut process_driver: Option<(String, String, Component)> = None;
 
     for artifact in &request.artifacts {
-        // Local-source skill: resolve SKILL.md directly from the filesystem and skip the
-        // registry/lock pipeline entirely. Validated as skill-only at manifest parse time.
-        if let Some(source) = &artifact.source {
-            let skill = load_local_skill_files(&manifest_files, source)?;
-            skill_files.push((artifact.name.clone(), skill.files));
-            // The manifest a published skill carries in its package, so the skill is in the
-            // model's tool list, and MURMUR.md names it, on the same terms.
-            installed_manifests.push((
-                artifact.name.clone(),
-                local_skill_manifest_yaml(&artifact.name, &artifact.version, &skill.description),
-            ));
-            installed_artifacts.push(InstalledArtifactSummary {
-                name: artifact.name.clone(),
-                version: artifact.version.clone(),
-                runtime: artifact.runtime.clone(),
-                origin: LockOrigin::Operator,
-            });
-            continue;
-        }
-
         let full_name = crate::tool_names::full_name_of(&full_names, &artifact.name).to_string();
-        let (resolved_version, expected_hash, origin) = match &lock_expectations {
-            Some(expected_by_name) => {
-                let expected = expected_by_name.get(&full_name).ok_or_else(|| {
-                    RuntimeError::LockMissingEntry {
-                        name: full_name.clone(),
-                    }
-                })?;
-
-                if artifact.version != expected.resolved_version {
-                    return Err(RuntimeError::LockVersionMismatch {
-                        name: full_name.clone(),
-                        requested: artifact.version.clone(),
-                        pinned: expected.resolved_version.clone(),
-                    });
-                }
-
-                if let LockOrigin::Runtime { session } = &expected.origin {
-                    refuse_undeclarable_runtime_pin(
-                        artifact,
-                        &full_name,
-                        &expected.resolved_version,
-                        session,
-                        request
-                            .inference
-                            .as_ref()
-                            .and_then(|inference| inference.system_prompt_artifact.as_deref()),
-                    )?;
-                }
-
-                (
-                    expected.resolved_version.clone(),
-                    Some(expected.sha256.clone()),
-                    expected.origin.clone(),
-                )
-            }
-            None => (artifact.version.clone(), None, LockOrigin::Operator),
-        };
-
-        let artifact_name = ArtifactName::parse(&full_name).map_err(|error| {
-            RuntimeError::Runtime(format!("cannot resolve artifact '{full_name}': {error}"))
-        })?;
-        let resolved = registry
-            .resolve(&artifact_name, &resolved_version)
-            .map_err(|err| map_registry_error(&full_name, &resolved_version, err))?;
-
-        verify_sha256(
-            &full_name,
-            &resolved_version,
-            &resolved.bytes,
-            &resolved.sha256,
-        )
-        .map_err(|_| RuntimeError::artifact_integrity_failed(&full_name, &resolved_version))?;
-
-        if let Some(expected) = expected_hash {
-            if resolved.sha256 != expected {
-                return Err(RuntimeError::artifact_integrity_failed(
-                    &full_name,
-                    &resolved_version,
+        let payload = match &artifact.source {
+            // Local-source skill: resolve SKILL.md directly from the filesystem and skip the
+            // registry/lock pipeline entirely.
+            Some(source) if artifact.runtime == ArtifactRuntime::Skill => {
+                let skill = load_local_skill_files(&manifest_files, source)?;
+                skill_files.push((artifact.name.clone(), skill.files));
+                // The manifest a published skill carries in its package, so the skill is in the
+                // model's tool list, and MURMUR.md names it, on the same terms.
+                installed_manifests.push((
+                    artifact.name.clone(),
+                    local_skill_manifest_yaml(
+                        &artifact.name,
+                        &artifact.version,
+                        &skill.description,
+                    ),
                 ));
+                installed_artifacts.push(InstalledArtifactSummary {
+                    name: artifact.name.clone(),
+                    version: artifact.version.clone(),
+                    runtime: artifact.runtime.clone(),
+                    origin: LockOrigin::Operator,
+                });
+                continue;
             }
-        }
+            // Manifest validation accepts `source:` on a skill or a tool only, so this is a
+            // tool: its folder is packed and staged from here on as a registry tool would be.
+            Some(source) => local_tool_payload(&manifest_files, artifact, source)?,
+            None => resolve_registry_payload(
+                registry.as_ref(),
+                artifact,
+                &full_name,
+                lock_expectations.as_ref(),
+                request
+                    .inference
+                    .as_ref()
+                    .and_then(|inference| inference.system_prompt_artifact.as_deref()),
+            )?,
+        };
+        let ArtifactPayload {
+            version: resolved_version,
+            origin,
+            bytes: resolved_bytes,
+            sha256: resolved_sha256,
+            locked,
+        } = payload;
 
         // Ahead of reading anything else out of the payload, so a store an older mur left holding
         // a native tool stops the launch here, before any session starts.
-        refuse_native_payload(&full_name, &resolved.bytes)
+        refuse_native_payload(&full_name, &resolved_bytes)
             .map_err(|error| native_tool_error(&full_name, error))?;
 
         let manifest_yaml =
-            extract_manifest_yaml(&artifact.name, &resolved_version, &resolved.bytes)?;
+            extract_manifest_yaml(&artifact.name, &resolved_version, &resolved_bytes)?;
         // The one artifact a `murmur:bus` import is accepted from.
         let code_mode_repl = request.code_mode.as_ref().map(|c| c.repl.as_str());
 
@@ -3452,8 +3414,8 @@ pub fn stage_session(
                     &compiled_forms,
                     &artifact.name,
                     &resolved_version,
-                    &resolved.bytes,
-                    &resolved.sha256,
+                    &resolved_bytes,
+                    &resolved_sha256,
                 )?;
                 let contracts = murmur_contracts(&engine, &tool_component);
                 crate::bus::refuse_bus_import(&full_name, &contracts.imports, code_mode_repl)?;
@@ -3471,7 +3433,7 @@ pub fn stage_session(
                 }) =>
             {
                 let driver_wasm =
-                    extract_root_wasm(&artifact.name, &resolved_version, &resolved.bytes)?;
+                    extract_root_wasm(&artifact.name, &resolved_version, &resolved_bytes)?;
                 // Read from the bytes about to be compiled rather than the registry's metadata,
                 // which a remote resolve leaves empty.
                 let contracts = murmur_artifact::extract_wit_contracts(&driver_wasm)
@@ -3490,7 +3452,7 @@ pub fn stage_session(
                 // A process driver is granted nothing: no `stage_artifact_grant`, and it never
                 // enters `tool_components`, so nothing can dispatch it as a tool.
                 let driver_component = compiled_forms
-                    .compile(&engine, &resolved.sha256, &driver_wasm)
+                    .compile(&engine, &resolved_sha256, &driver_wasm)
                     .map_err(|err| RuntimeError::ToolComponentCompile {
                         name: artifact.name.clone(),
                         version: resolved_version.clone(),
@@ -3516,7 +3478,7 @@ pub fn stage_session(
                     &mut artifact_grants,
                 )?;
                 let tool_wasm =
-                    extract_root_wasm(&artifact.name, &resolved_version, &resolved.bytes)?;
+                    extract_root_wasm(&artifact.name, &resolved_version, &resolved_bytes)?;
                 let contracts = murmur_artifact::extract_wit_contracts(&tool_wasm)
                     .ok()
                     .flatten();
@@ -3551,7 +3513,7 @@ pub fn stage_session(
                     )?;
                 }
                 let tool_component = compiled_forms
-                    .compile(&engine, &resolved.sha256, &tool_wasm)
+                    .compile(&engine, &resolved_sha256, &tool_wasm)
                     .map_err(|err| RuntimeError::ToolComponentCompile {
                         name: artifact.name.clone(),
                         version: resolved_version.clone(),
@@ -3571,8 +3533,8 @@ pub fn stage_session(
                     &compiled_forms,
                     &artifact.name,
                     &resolved_version,
-                    &resolved.bytes,
-                    &resolved.sha256,
+                    &resolved_bytes,
+                    &resolved_sha256,
                 )?;
                 crate::bus::refuse_bus_import(
                     &full_name,
@@ -3619,16 +3581,19 @@ pub fn stage_session(
                 });
             }
             ArtifactRuntime::Skill => {
-                let files = extract_skill_files(&full_name, &resolved_version, &resolved.bytes)?;
+                let files = extract_skill_files(&full_name, &resolved_version, &resolved_bytes)?;
                 skill_files.push((artifact.name.clone(), files));
             }
         }
 
-        resolved_lock_artifacts.push(ResolvedLockArtifact {
-            name: full_name.clone(),
-            resolved_version: resolved_version.clone(),
-            sha256: resolved.sha256,
-        });
+        // A local tool is never pinned: its folder is packed afresh at every launch.
+        if locked {
+            resolved_lock_artifacts.push(ResolvedLockArtifact {
+                name: full_name.clone(),
+                resolved_version: resolved_version.clone(),
+                sha256: resolved_sha256,
+            });
+        }
         installed_artifacts.push(InstalledArtifactSummary {
             name: full_name,
             version: resolved_version,
@@ -8737,6 +8702,112 @@ fn inert_capability_sub_blocks(
     .into_iter()
     .filter_map(|(name, present)| present.then_some(name))
     .collect()
+}
+
+/// The payload one tool, driver, hook or packaged skill entry stages from.
+struct ArtifactPayload {
+    version: String,
+    origin: LockOrigin,
+    bytes: bytes::Bytes,
+    sha256: String,
+    /// The payload came from the registry, so `murmur.lock` pins it.
+    locked: bool,
+}
+
+/// Resolve a registry artifact at the version its lock entry pins, or at the requested version
+/// without a lockfile, and check the bytes against the registry's hash and the lock's.
+fn resolve_registry_payload(
+    registry: &dyn Registry,
+    artifact: &ArtifactRequest,
+    full_name: &str,
+    lock_expectations: Option<&HashMap<String, crate::types::LockExpectation>>,
+    system_prompt_artifact: Option<&str>,
+) -> Result<ArtifactPayload, RuntimeError> {
+    let (resolved_version, expected_hash, origin) = match lock_expectations {
+        Some(expected_by_name) => {
+            let expected =
+                expected_by_name
+                    .get(full_name)
+                    .ok_or_else(|| RuntimeError::LockMissingEntry {
+                        name: full_name.to_string(),
+                    })?;
+
+            if artifact.version != expected.resolved_version {
+                return Err(RuntimeError::LockVersionMismatch {
+                    name: full_name.to_string(),
+                    requested: artifact.version.clone(),
+                    pinned: expected.resolved_version.clone(),
+                });
+            }
+
+            if let LockOrigin::Runtime { session } = &expected.origin {
+                refuse_undeclarable_runtime_pin(
+                    artifact,
+                    full_name,
+                    &expected.resolved_version,
+                    session,
+                    system_prompt_artifact,
+                )?;
+            }
+
+            (
+                expected.resolved_version.clone(),
+                Some(expected.sha256.clone()),
+                expected.origin.clone(),
+            )
+        }
+        None => (artifact.version.clone(), None, LockOrigin::Operator),
+    };
+
+    let artifact_name = ArtifactName::parse(full_name).map_err(|error| {
+        RuntimeError::Runtime(format!("cannot resolve artifact '{full_name}': {error}"))
+    })?;
+    let resolved = registry
+        .resolve(&artifact_name, &resolved_version)
+        .map_err(|err| map_registry_error(full_name, &resolved_version, err))?;
+
+    verify_sha256(
+        full_name,
+        &resolved_version,
+        &resolved.bytes,
+        &resolved.sha256,
+    )
+    .map_err(|_| RuntimeError::artifact_integrity_failed(full_name, &resolved_version))?;
+
+    if let Some(expected) = expected_hash {
+        if resolved.sha256 != expected {
+            return Err(RuntimeError::artifact_integrity_failed(
+                full_name,
+                &resolved_version,
+            ));
+        }
+    }
+
+    Ok(ArtifactPayload {
+        version: resolved_version,
+        origin,
+        bytes: resolved.bytes,
+        sha256: resolved.sha256,
+        locked: true,
+    })
+}
+
+/// Pack a local-source tool's folder. Its version is the entry's (`local`) and its origin the
+/// operator's; nothing pins it, so the bytes are hashed here for the compiled-form cache.
+fn local_tool_payload(
+    manifest_files: &ManifestFiles,
+    artifact: &ArtifactRequest,
+    source: &str,
+) -> Result<ArtifactPayload, RuntimeError> {
+    let bytes = manifest_files.pack_tool_source(&artifact.name, source)?;
+    let sha256 = murmur_artifact::sha256_hex(&bytes);
+    Ok(ArtifactPayload {
+        version: artifact.version.clone(),
+        origin: LockOrigin::Operator,
+        bytes: bytes::Bytes::from(bytes),
+        sha256,
+        locked: false,
+    })
 }
 
 /// The component for a WASM artifact's verified `payload`, whose sha256 `payload_sha256` the
@@ -21478,6 +21549,32 @@ inference:
             capabilities: None,
             config: None,
             gateway: None,
+        }
+    }
+
+    /// A local-source tool starts the tools worker at staging, as an installed one does; a
+    /// local-source skill starts none.
+    #[test]
+    fn guest_worker_kinds_counts_a_local_source_tool() {
+        use crate::guest_worker::WorkerKind;
+        let local = |runtime| crate::types::ArtifactRequest {
+            source: Some("./folder".to_string()),
+            ..registry_artifact("folder", runtime)
+        };
+        for (case, artifact, kinds) in [
+            (
+                "local tool",
+                local(ArtifactRuntime::Tool),
+                vec![WorkerKind::Tools],
+            ),
+            ("local skill", local(ArtifactRuntime::Skill), vec![]),
+            (
+                "installed tool",
+                registry_artifact("local/t", ArtifactRuntime::Tool),
+                vec![WorkerKind::Tools],
+            ),
+        ] {
+            assert_eq!(guest_worker_kinds(&[artifact], false), kinds, "{case}");
         }
     }
 

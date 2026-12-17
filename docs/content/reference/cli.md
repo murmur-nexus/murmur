@@ -1398,7 +1398,8 @@ In a project, it prints one checklist line per declared artifact:
 | Line | Meaning |
 |---|---|
 | `✓ name@version   installed` | Resolved from the project store or the global store |
-| `✓ name@version   local source` | Declared with a `source:` path; resolved from the filesystem at stage time, never checked against a store or a lockfile |
+| `✓ name@local   local source` | Declared with a `source:` path, resolved from the filesystem at stage time and never checked against a store or a lockfile. A tool's folder packs by the rules `mur run` packs it with; a skill's source is not read |
+| `✗ name@local   — error[<code>]: local tool '<name>' (<folder>): <message>` | A tool's `source:` folder that `mur run` refuses, with the code and message the launch gives. See [Local-source artifacts](manifest.md#local-source-skills) |
 | `✗ name@version   — missing` | Resolved from neither store |
 | `✗ name@version   — error[E-RUN-061]: installed artifact <scope>/<name> declares <field>: native in its murmur.yaml; …` | The installed payload declares a native implementation; `mur run` refuses it before any session starts. See [`E-RUN-061`](diagnostics.md#e-run-061) |
 | `✗ name@version   — built against <interface>, this mur serves <package>@<version>` | The artifact names an interface version this `mur` does not serve, and `mur run` refuses it at launch. The line ends `this mur serves no version of <package>` when this `mur` has no such package, and `(+N more)` follows when the artifact names several. See [WIT level](#doctor-interface-versions) |
@@ -1949,7 +1950,6 @@ When `mur doctor` has no installed driver it can load, the block is one line and
 | Line | When |
 |---|---|
 | `Process harness: not checked, driver <name> did not pass the checklist` | The driver is missing, its `murmur.lock` entry does not match, or it is built against a `murmur:driver` version this `mur` does not serve. The checklist line above it is the counted error |
-| `Process harness: not checked, driver <name> is a local source` | The driver is declared with `source:`, which `mur doctor` does not load |
 
 ### Memory bound { #doctor-memory-bound }
 

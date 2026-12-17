@@ -312,7 +312,7 @@ pub use door_auth::{
     render_public_door_warning, AuthRefusal, DoorAuth, DoorExposure, DoorGrant, DoorToken,
     PublicDoorDisclosure, DOOR_TOKEN_ENV,
 };
-pub use errors::{RuntimeError, UnreachableEntrypoint};
+pub use errors::{RuntimeError, ToolSourceRefusal, UnreachableEntrypoint};
 pub use formation::{FormationId, FormationPeer, FormationPeers};
 pub use formation_credentials::{
     FormationAuthority, FormationBundle, FormationMember, FormationToken, FormationVerifier,

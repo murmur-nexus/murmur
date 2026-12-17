@@ -2334,6 +2334,11 @@ mod tests {
                 "pulled tool",
                 "capabilities:\n  install:\n    tool:\n      - local/t-*\n",
             ),
+            (
+                "local tool",
+                "artifacts:\n  - name: t\n    runtime: tool\n    local_source: true\n    \
+                 source: ./t\n",
+            ),
         ] {
             let policy = policy(artifacts);
             assert!(policy.guest_workers, "{case}");
@@ -2358,6 +2363,10 @@ mod tests {
             (
                 "skill",
                 "artifacts:\n  - name: local/s\n    version: 0.1.0\n    runtime: skill\n",
+            ),
+            (
+                "local skill",
+                "artifacts:\n  - name: s\n    runtime: skill\n    source: ./s\n",
             ),
         ] {
             let policy = policy(artifacts);

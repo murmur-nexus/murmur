@@ -685,8 +685,8 @@ A relative path resolves against the manifest, wherever the manifest came from:
 An absolute path is read from that path on the host under either launch.
 
 An installed capsule reads only what its package holds, so a file it names must be packed: list it
-under [`requires_files`](#artifact-manifest) and rebuild. For a folder `source:`, list each file in
-the folder. The work folder and the current directory are never searched. Under `--capsule`, a missing file fails with
+under [`requires_files`](#artifact-manifest) and rebuild. For a skill folder `source:`, list each
+file in the folder; a relative tool `source:` is [refused](#local-source-skills). The work folder and the current directory are never searched. Under `--capsule`, a missing file fails with
 `E-RUN-009` for a prompt file and `E-IO-001` for a skill source, and a
 path with a `..` component is refused as naming a path outside the installed package.
 
@@ -706,7 +706,7 @@ Manifest files
 | `artifacts[].name` | string | yes (per entry) | The artifact's full name, `<scope>/<name>`, such as `murmur/tool-git` — see [Artifact names](../concepts/registry.md#artifact-names). A bare name is refused with `E-MAN-003` and a hint naming its scoped forms. An entry that declares `source:` takes the bare name instead, and a scope on it is refused. The bare part is the tool name the model calls, so two entries may not share one ([`E-CAP-020`](diagnostics.md#e-cap-020)). |
 | `artifacts[].version` | string | yes (per entry) | Optional when `source` is set — see [Local-source artifacts](#local-source-skills). |
 | `artifacts[].runtime` | `tool \| driver \| hook \| skill` | no | Default: `tool`. `tool` and `skill` artifacts are model-visible; `driver` and `hook` artifacts are hidden from the model. `wasm` and `native` are refused: a tool's role is `tool`. |
-| `artifacts[].source` | string | no | Local path the runtime resolves this artifact from instead of the registry. Requires `local_source: true`. See [Local-source artifacts](#local-source-skills). |
+| `artifacts[].source` | string | no | Local path the runtime resolves this artifact from instead of the registry: a skill folder or `SKILL.md`, or a tool folder. Recognized on `runtime: skill` and `runtime: tool` only; on `driver` or `hook` it fails with `E-MAN-003`. Requires `local_source: true`. See [Local-source artifacts](#local-source-skills). |
 | `artifacts[].local_source` | bool | no | Opts this artifact into `source:` resolution. Default: `true` for `runtime: skill`, `false` for every other role; an explicit value overrides that default in both directions. See [Local-source artifacts](#local-source-skills). |
 | `artifacts[].prompt_payload` | bool | no | Opts this artifact into being named by `inference.system_prompt_artifact`. Default: `true` for `runtime: skill`, `false` for every other role; an explicit value overrides that default. See [`inference.system_prompt_artifact`](#inference-system-prompt-artifact). |
 | `artifacts[].capabilities` | map | no | Per-artifact capability grant, recognized on `runtime: hook`, `runtime: tool` and `runtime: driver`. The baseline differs by role: on a hook, absent means no network and no filesystem at all (see [Hook capabilities](#hook-capabilities)); on a tool or driver, absent means the unchanged capsule-wide ceiling, and a declared block *narrows* below it (see [Tool and driver capabilities](#tool-capabilities)). `capabilities.state` is the exception to both baselines: absent means no durable store for any role, and a declared block opens one directory outside every workdir. Declaring it on `runtime: skill` fails with `E-MAN-003`. |
@@ -1152,27 +1152,34 @@ recorded as `credential_source: "keyless"` in
 
 ##### Local-source artifacts { #local-source-skills }
 
-Any artifact can be sourced from a local path instead of the registry by setting `source:` and
-declaring `local_source: true`. This is the authoring loop for skills, and for any other role that
-opts in: edit the file, relaunch the capsule, and the change is live — no build/publish round-trip.
+A skill or a tool can be sourced from a local path instead of the registry by setting `source:`.
+Edit the folder, relaunch the capsule, and the change is live: no `mur build`, no `mur install`.
+
+| Role | `source` names | `local_source` |
+|---|---|---|
+| `skill` | A skill folder, or a `SKILL.md` file | Default: `true` |
+| `tool` | A folder holding the tool's `murmur.yaml` and the files its `requires_files:` names, the component among them | Must be declared `true` |
 
 ```yaml
 artifacts:
-  # source points at a skill folder: SKILL.md and its supporting files — skill defaults local_source to true
+  # a skill folder: SKILL.md and its supporting files
   - name: review-conventions
     source: ./skills/review-conventions/
     runtime: skill
 
-  # source points directly at a SKILL.md file
+  # a SKILL.md file
   - name: house-style
     source: ./skills/house-style/SKILL.md
     runtime: skill
 
-  # a non-skill role must opt in explicitly
+  # a tool folder: murmur.yaml and the prebuilt .wasm its requires_files names
   - name: my-tool
-    source: ./local/my-tool
+    source: ./tools/my-tool
     local_source: true
     runtime: tool
+    capabilities:
+      filesystem:
+        scope: work
 ```
 
 Rules:
@@ -1180,18 +1187,26 @@ Rules:
 - **A `source:` entry is named by its bare name**, such as `house-style`. A scope says where an
   installed artifact came from, and a `source:` entry is not installed: `name: ana/house-style`
   with `source:` is refused with `E-MAN-003` and the hint `drop the scope: name it 'house-style'`.
-- **`local_source` gates `source:`, not the role directly.** When `local_source` is absent its
-  value is derived from the role: `true` for `runtime: skill`, `false` for everything else.
-  Declaring `local_source: true` on a `tool`, `driver` or `hook` artifact opts it in; declaring
-  `local_source: false` on a skill opts it back out.
-- **`version` is optional when `source` is set.** A local file has no registry version, so the
-  runtime substitutes the literal `local` wherever a version is shown (the installed-path label and
-  the `MURMUR.md` listing). A `version` set anyway is ignored, and a warning is printed to stderr.
+- **`source:` is recognized on `runtime: skill` and `runtime: tool` entries.** On a `driver` or
+  `hook` entry it is refused with `E-MAN-003`. `local_source: true` without `source:` is accepted
+  on every role.
+- **`local_source` gates `source:`.** When `local_source` is absent its value is derived from the
+  role: `true` for `runtime: skill`, `false` for everything else. Declaring `local_source: false`
+  on a skill opts it back out.
+- **`version` is optional when `source` is set.** A local folder has no registry version, so the
+  runtime substitutes the literal `local` wherever a version is shown (the installed-path label,
+  the `MURMUR.md` listing, `mur doctor`). A `version` set anyway is ignored, and a warning is
+  printed to stderr.
 - **A relative path resolves against the manifest**: the folder holding `murmur.yaml`, or the
   installed package of a capsule run by name — see
   [Paths a manifest names](#manifest-relative-paths). Absolute paths are used as-is.
-- **For a skill, `source` may point at a skill folder or at a `SKILL.md` file**, on the host or
-  inside an installed capsule package.
+- **Never in `murmur.lock`.** A local-source entry is resolved fresh from disk on every `mur run`,
+  needs no lock entry, and is skipped by `mur install`.
+
+**Skills.**
+
+- `source` may point at a skill folder or at a `SKILL.md` file, on the host or inside an installed
+  capsule package.
 
     | `source` | Installed under `tools/<name>/` | Folder the front block `name` must equal |
     |---|---|---|
@@ -1202,29 +1217,55 @@ Rules:
     `runtime: skill`, and the front block's `description`, which the tool inventory and
     `MURMUR.md` show.
 
-- **`SKILL.md` is checked at launch** by the [skill packaging](cli.md#skill-packaging-skill) rules
+- `SKILL.md` is checked at launch by the [skill packaging](cli.md#skill-packaging-skill) rules
   of `mur build`, except `metadata.version`, which is not needed and not read. The entry's `name`
   is the tool name and is not compared with the front block's `name`.
-
 - Everything downstream is identical to a registry skill: the files are installed under
   `tools/<name>/` in the session's [runtime directory](workdir.md#runtime-directory) and the skill
   is listed under `## Installed Skills` in `MURMUR.md`.
-- A non-skill artifact declaring `local_source: true` passes manifest validation, but only a
-  skill-shaped local payload — a `SKILL.md` file, or a folder holding one — resolves at
-  launch.
+
+**Tools.**
+
+- At every launch `mur run` packs the folder by the rules of a
+  [standard `mur build`](cli.md#standard-build): `murmur.yaml` plus exactly the files
+  `requires_files:` lists, the same path checks, and the same root `.wasm` selection. Nothing is
+  compiled from source: the component must already be built.
+- The packed tool then launches as an installed tool does: the native-payload refusal, the
+  [WIT level](wit-levels.md) check, the compiled-form cache, and the tools worker. An unchanged
+  folder packs to the same bytes, so the cache serves its compiled form; a replaced `.wasm` is
+  compiled and runs at that launch.
+- The tool's grant is the operator's entry: its `capabilities:` and `config:` blocks, as on any
+  [tool entry](#tool-capabilities). A `capabilities:` block in the folder's own `murmur.yaml`
+  grants nothing.
+- The tool's description and input schema come from the folder's `murmur.yaml`, as an installed
+  tool's come from its packed one.
+- [`mur doctor`](cli.md#mur-doctor) packs the folder the same way and prints
+  `✓  <name>@local   local source`, or a `✗` line with the code `mur run` would refuse it with.
+  It does not compile the component, so a [WIT level](wit-levels.md) refusal shows only at
+  `mur run`.
+- A [`programs:` block](#artifact-programs) in the folder's `murmur.yaml` applies at launch, with
+  two differences from an installed tool:
+    - A pinned `download:` is never fetched, because `mur install` skips the entry. The program
+      comes from the host, or from a copy the program store already holds.
+    - `mur run --explain-scope` and `mur doctor` do not list the block's needs or downloads.
+- A relative `source` in an installed capsule (`mur run --capsule`) is refused: a package holds
+  files, not a folder to pack. Run the capsule from its project with `--manifest`, or install the
+  tool and name it by version.
 
 Failure modes (all exit non-zero before the workdir is created):
 
 | Condition | Code | Message |
 |---|---|---|
 | `source` declared without `local_source: true` | `E-MAN-003` | `artifact '<name>' declares 'source:' but does not declare 'local_source: true' (runtime: <role>)` |
-| `source` path does not exist | `E-IO-001` | `skill source path not found: <path>` |
-| `source` directory has no `SKILL.md` | `E-IO-001` | `skill source directory '<path>' contains no SKILL.md` |
-| `source` directory holds a symlink or a root `murmur-build.json` | `E-BLD-002` | `skill source refused: <what and where>` |
+| `source` declared on a `driver` or `hook` entry | `E-MAN-003` | `artifact '<name>' declares 'source:' on 'runtime: <role>'; 'source:' is recognized only on 'runtime: skill' and 'runtime: tool' entries` |
+| Skill `source` path does not exist | `E-IO-001` | `skill source path not found: <path>` |
+| Skill `source` directory has no `SKILL.md` | `E-IO-001` | `skill source directory '<path>' contains no SKILL.md` |
+| Skill `source` directory holds a symlink or a root `murmur-build.json` | `E-BLD-002` | `skill source refused: <what and where>` |
 | `SKILL.md` breaks a front block rule, the skill's file is named `skill.md` in another casing, or a `murmur.yaml` sits beside `SKILL.md` | [`E-BLD-009`](diagnostics.md#e-bld-009) | `<path>: <rule>` |
-
-Local-source artifacts are never written to `murmur.lock` and are skipped by `mur install` — they
-are resolved fresh from disk on every `mur run`.
+| Tool folder does not exist, or holds no `murmur.yaml` | `E-IO-001` | `local tool '<name>' (<folder>): murmur.yaml not found at <folder>/murmur.yaml` |
+| Tool folder lacks a file `requires_files:` names | `E-IO-003` | `local tool '<name>' (<folder>): missing required file '<file>' in <folder>` |
+| Tool folder breaks another `mur build` rule | The code [`mur build <folder>`](cli.md#standard-build) gives | `local tool '<name>' (<folder>): <the mur build message>` |
+| Relative tool `source` in an installed capsule | `E-MAN-003` | `tool '<name>' declares source '<path>', a path inside the installed capsule; a local tool is packed from a folder on the host` |
 
 ##### `inference.system_prompt_artifact` { #inference-system-prompt-artifact }
 

@@ -60,8 +60,9 @@ pub use artifact_name::{
 };
 pub use artifact_ref::{ArtifactRef, ArtifactRefError};
 pub use build::{
-    artifact_name_format_error, build_artifact, refuse_skill_manifest, validate_artifact_name,
-    BuildError, BuiltArtifact, MAX_ARTIFACT_NAME_LEN, PACKED_MANIFEST_ENTRY,
+    artifact_name_format_error, build_artifact, pack_artifact_folder, refuse_skill_manifest,
+    validate_artifact_name, BuildError, BuiltArtifact, MAX_ARTIFACT_NAME_LEN,
+    PACKED_MANIFEST_ENTRY,
 };
 pub use build_info::{build_info_from_artifact_bytes, BuildInfo, BuildInfoError, BUILD_INFO_FILE};
 pub use build_lints::{

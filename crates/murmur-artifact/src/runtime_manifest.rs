@@ -1095,9 +1095,10 @@ pub struct RuntimeArtifact {
     pub runtime: ArtifactRuntime,
     /// Optional local source path. When set, the runtime resolves the artifact directly from
     /// this path instead of from the registry — no `.mur.zip`, no publish. For a skill the path
-    /// names a `SKILL.md` file or a directory holding one, spelled exactly so.
+    /// names a `SKILL.md` file or a directory holding one, spelled exactly so; for a tool, a
+    /// directory `mur build` would pack.
     /// Relative paths resolve against the directory containing `murmur.yaml`.
-    /// Only permitted when `local_source` is true.
+    /// Only permitted on a skill or a tool, and only when `local_source` is true.
     pub source: Option<String>,
     /// Whether this artifact may be resolved from a local `source:` path. Declared via
     /// `local_source:` in the project manifest's artifact entry; when absent it defaults to
@@ -4310,13 +4311,28 @@ impl RuntimeManifest {
                     });
                 }
 
+                // A local folder stages as a skill or as a tool; no other role has a local
+                // staging path.
+                if source.is_some()
+                    && !matches!(runtime, ArtifactRuntime::Skill | ArtifactRuntime::Tool)
+                {
+                    return Err(RuntimeManifestError::InvalidArtifact {
+                        index,
+                        message: format!(
+                            "artifact '{name}' declares 'source:' on 'runtime: {}'; 'source:' \
+                             is recognized only on 'runtime: skill' and 'runtime: tool' entries",
+                            runtime.as_str()
+                        ),
+                    });
+                }
+
                 // When `source:` is present, `version:` is optional — substitute "local".
                 // If both are set, `version:` is ignored and a warning is printed to stderr.
                 let version = if source.is_some() {
                     if let Some(explicit) = artifact.version.filter(|s| !s.trim().is_empty()) {
                         crate::warn_line(format_args!(
                             "warning: artifact '{name}' declares both 'source:' and \
-                             'version: {explicit}'; version is ignored for local-source skills \
+                             'version: {explicit}'; version is ignored for local-source artifacts \
                              (using 'local')"
                         ));
                     }
@@ -12488,7 +12504,9 @@ artifacts:
 
     #[test]
     fn local_source_true_allows_source_on_non_skill_runtime() {
-        for runtime in ["tool", "driver", "hook"] {
+        // `source:` stages on a tool; a driver or hook has no local staging path, so
+        // validation refuses it even with `local_source: true`.
+        for (runtime, accepted) in [("tool", true), ("driver", false), ("hook", false)] {
             let yaml = format!(
                 r#"
 name: cap
@@ -12500,12 +12518,32 @@ artifacts:
     runtime: {runtime}
 "#
             );
-            let manifest = RuntimeManifest::from_yaml_str(&yaml)
+            let parsed = RuntimeManifest::from_yaml_str(&yaml);
+            if accepted {
+                let manifest = parsed.unwrap_or_else(|err| panic!("runtime {runtime}: {err}"));
+                let artifact = &manifest.artifacts[0];
+                assert!(artifact.local_source, "runtime {runtime}");
+                assert_eq!(artifact.source.as_deref(), Some("./local/path"));
+                assert_eq!(artifact.version, "local", "runtime {runtime}");
+            } else {
+                let err = parsed.expect_err(runtime);
+                assert!(
+                    matches!(err, RuntimeManifestError::InvalidArtifact { index: 0, .. }),
+                    "runtime {runtime}: {err:?}"
+                );
+                let msg = err.to_string();
+                assert!(msg.contains("my-thing"), "runtime {runtime}: {msg}");
+                assert!(msg.contains("runtime: tool"), "runtime {runtime}: {msg}");
+            }
+        }
+        // `local_source: true` without `source:` stays accepted on every role.
+        for runtime in ["tool", "driver", "hook", "skill"] {
+            let yaml = format!(
+                "name: cap\nversion: 0.0.1\nartifacts:\n  - name: local/my-thing\n    \
+                 version: 1.0.0\n    local_source: true\n    runtime: {runtime}\n"
+            );
+            RuntimeManifest::from_yaml_str(&yaml)
                 .unwrap_or_else(|err| panic!("runtime {runtime}: {err}"));
-            let artifact = &manifest.artifacts[0];
-            assert!(artifact.local_source, "runtime {runtime}");
-            assert_eq!(artifact.source.as_deref(), Some("./local/path"));
-            assert_eq!(artifact.version, "local", "runtime {runtime}");
         }
     }
 

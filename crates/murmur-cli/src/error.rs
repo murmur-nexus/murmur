@@ -765,6 +765,24 @@ impl From<RuntimeError> for CliError {
             RuntimeError::SkillSourceNotStandard { message, hint } => {
                 CliError::with_hint(E_BLD_009, message, hint)
             }
+            RuntimeError::ToolSourceRefused(refusal) => {
+                let capsule_runtime::ToolSourceRefusal {
+                    name,
+                    folder,
+                    error,
+                } = *refusal;
+                let refused = CliError::from(error);
+                CliError {
+                    message: format!("local tool '{name}' ({folder}): {}", refused.message),
+                    ..refused
+                }
+            }
+            error @ RuntimeError::ToolSourceInPackage { .. } => CliError::with_hint(
+                E_MAN_003,
+                error.to_string(),
+                "run the capsule from its project with `mur run --manifest`, or install the tool \
+                 and name it by version",
+            ),
             error @ RuntimeError::SkillArtifactLayout { .. } => {
                 CliError::with_hint(E_REG_017, error.to_string(), SKILL_LAYOUT_HINT)
             }

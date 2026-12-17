@@ -1,5 +1,6 @@
 //! Where the files a capsule manifest names by path are read from: `inference.system_prompt_file`,
-//! `inference.compaction.system_prompt_file` and a local-source `artifacts[].source`.
+//! `inference.compaction.system_prompt_file` and a local-source `artifacts[].source` (a skill's
+//! `SKILL.md` or folder, or a tool's folder).
 //!
 //! A relative path resolves against the manifest. For a capsule launched from a project
 //! (`mur run --manifest`) that is the folder holding `murmur.yaml`; for an installed capsule
@@ -205,6 +206,27 @@ impl ManifestFiles {
                 })
             }
         }
+    }
+
+    /// A local-source tool's folder, packed in memory by the rules `mur build` packs it with
+    /// ([`murmur_artifact::pack_artifact_folder`]). The folder is a host path: an absolute
+    /// `source`, or a relative one under [`ManifestFiles::Directory`]. A relative `source` of an
+    /// installed capsule is refused.
+    pub fn pack_tool_source(&self, name: &str, source: &str) -> Result<Vec<u8>, RuntimeError> {
+        let (location, shown, _) = self.locate(source);
+        let Location::Host(folder) = location else {
+            return Err(RuntimeError::ToolSourceInPackage {
+                name: name.to_string(),
+                declared: source.to_string(),
+            });
+        };
+        murmur_artifact::pack_artifact_folder(&folder).map_err(|error| {
+            RuntimeError::ToolSourceRefused(Box::new(crate::errors::ToolSourceRefusal {
+                name: name.to_string(),
+                folder: shown,
+                error,
+            }))
+        })
     }
 }
 

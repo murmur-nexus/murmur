@@ -2036,8 +2036,7 @@ const HARNESS_LOGIN_UNCHECKED_FIX: &str =
 /// only line.
 ///
 /// `driver` is the inference driver when the checklist passed it. When it did not, the checklist
-/// already counted why, so the block is one line and no finding; so is a driver declared with
-/// `source:` (`local_source`), whose bytes doctor does not hold. A refusal staging would make
+/// already counted why, so the block is one line and no finding. A refusal staging would make
 /// before resolving the binary is an error under that refusal's code; a binary that does not
 /// resolve is `E-RUN-006` and gets no version or login line; a logged-out harness is `E-RUN-064`;
 /// an untested version is `W-RUN-002` and a login doctor could not check is `W-RUN-013`. Only the
@@ -2045,7 +2044,6 @@ const HARNESS_LOGIN_UNCHECKED_FIX: &str =
 fn report_process_harness(
     runtime_manifest: &RuntimeManifest,
     driver: Option<&InstalledDriver>,
-    local_source: bool,
     installed: &[(String, String, String)],
     policy: &capsule_runtime::CapabilityPolicy,
     project_root: &Path,
@@ -2066,12 +2064,9 @@ fn report_process_harness(
             .as_ref()
             .map(|driver| driver.artifact.as_str())
             .unwrap_or_default();
-        let why = if local_source {
-            "is a local source"
-        } else {
-            "did not pass the checklist"
-        };
-        capsule_runtime::report_println!("Process harness: not checked, driver {name} {why}");
+        capsule_runtime::report_println!(
+            "Process harness: not checked, driver {name} did not pass the checklist"
+        );
         return;
     };
     let reference = &driver.reference;
@@ -3251,7 +3246,6 @@ fn check_project(
         .and_then(|inference| inference.driver.as_ref())
         .map(|driver| driver.artifact.as_str());
     let mut process_driver: Option<InstalledDriver> = None;
-    let mut process_driver_local_source = false;
 
     for artifact in &runtime_manifest.artifacts {
         let request = ArtifactRequest {
@@ -3272,10 +3266,40 @@ fn check_project(
             // Local-source artifacts are never registry-resolved and never locked, so
             // they are exempt from every lock check — the same exemption `mur run` makes.
             ArtifactPresence::LocalSource => {
+                // A local tool's folder is packed as staging packs it, so a folder `mur run`
+                // would refuse is refused here with the same code and message.
+                let refusal = artifact
+                    .source
+                    .as_deref()
+                    .filter(|_| artifact.runtime == ArtifactRuntime::Tool)
+                    .and_then(|source| {
+                        capsule_runtime::ManifestFiles::Directory(project_root.clone())
+                            .pack_tool_source(name, source)
+                            .err()
+                    });
+                if let Some(refusal) = refusal {
+                    let error = CliError::from(refusal);
+                    capsule_runtime::report_println!(
+                        "  \u{2717}  {ref_str:<col_width$}   \u{2014} error[{}]: {}",
+                        error.code,
+                        error.message
+                    );
+                    findings.coded(
+                        error.code,
+                        DoctorBlock::Artifacts,
+                        Some(ref_str.clone()),
+                        &error.message,
+                        error.hint.unwrap_or_else(|| {
+                            "put the tool's murmur.yaml and the files its requires_files names in \
+                             the source folder"
+                                .to_string()
+                        }),
+                    );
+                    continue;
+                }
                 capsule_runtime::report_println!(
                     "  \u{2713}  {ref_str:<col_width$}   local source"
                 );
-                process_driver_local_source |= process_driver_name == Some(name.as_str());
                 total_pass += 1;
             }
             ArtifactPresence::Installed(resolved) => {
@@ -3563,7 +3587,6 @@ fn check_project(
     report_process_harness(
         &runtime_manifest,
         process_driver.as_ref(),
-        process_driver_local_source,
         &installed_manifests,
         &capability_policy,
         &project_root,
