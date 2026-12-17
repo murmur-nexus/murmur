@@ -87,6 +87,8 @@ mod state;
 mod streaming_protocol_doc;
 #[path = "../supervisor_workers.rs"]
 mod supervisor_workers;
+#[path = "../tool_local_source.rs"]
+mod tool_local_source;
 #[path = "../topology_cmd.rs"]
 mod topology_cmd;
 #[path = "../trace_attach.rs"]

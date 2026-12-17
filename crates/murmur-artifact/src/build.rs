@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -205,27 +205,7 @@ pub fn build_artifact(
     output_path: &Path,
     levels: &[WitLevel],
 ) -> Result<BuiltArtifact, BuildError> {
-    let manifest_path = resolve_manifest_path(source_dir);
-    let manifest = load_manifest(&manifest_path)?;
-    refuse_skill_manifest(&manifest, &manifest_path)?;
-    let manifest_yaml =
-        fs::read_to_string(&manifest_path).map_err(|source| BuildError::ReadSource {
-            path: manifest_path.display().to_string(),
-            source,
-        })?;
-    refuse_retired_auth_block(&manifest_yaml).map_err(BuildError::RetiredAuthBlock)?;
-    parse_model_limits(&manifest_yaml).map_err(BuildError::ModelLimits)?;
-    parse_provider_tool(&manifest_yaml).map_err(BuildError::ProviderTool)?;
-    crate::parse_program_needs(&manifest_yaml).map_err(BuildError::ProgramNeeds)?;
-    if let Some(auth) = parse_auth(&manifest_yaml).map_err(BuildError::Auth)? {
-        refuse_key_method_without_upstream_auth(&auth, declares_upstream_auth(&manifest_yaml)?)
-            .map_err(BuildError::AuthWithoutUpstreamAuth)?;
-    }
-
-    // Everything that decides *what* ships — name validation, per-entry path safety, curation
-    // and archive-name collisions — happens here, and is the same computation the build lints
-    // read. Nothing below re-derives the entry list.
-    let plan = plan_packed_entries(source_dir, &manifest, output_path)?;
+    let (manifest, plan) = check_artifact_folder(source_dir, Some(output_path))?;
 
     if !output_path.to_string_lossy().ends_with(".mur.zip") {
         return Err(BuildError::InvalidOutputExtension(
@@ -233,16 +213,7 @@ pub fn build_artifact(
         ));
     }
 
-    // The shape check the runtime applies at launch, applied to the entry set about to be
-    // written. An artifact whose payload cannot be selected is a build failure now rather than
-    // a `mur run` failure later; the message is the runtime's, verbatim.
-    let root_wasm = if manifest.registry_runtime() == RuntimeType::Wasm {
-        Some(select_root_wasm_from_entries(
-            plan.entries.iter().map(|entry| entry.archive_name.as_str()),
-        )?)
-    } else {
-        None
-    };
+    let root_wasm = select_root_wasm(&manifest, &plan)?;
 
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).map_err(|source| BuildError::CreateOutput {
@@ -256,38 +227,15 @@ pub fn build_artifact(
         source,
     })?;
     let mut zip = ZipWriter::new(output_file);
-    let options: SimpleFileOptions =
-        FileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    let mut contracts = None;
-    for entry in plan.entries {
-        zip.start_file(&entry.archive_name, options)
-            .map_err(|source| BuildError::Zip {
-                path: entry.source_path.display().to_string(),
-                source,
-            })?;
-
-        let mut content = Vec::new();
-        File::open(&entry.source_path)
-            .and_then(|mut f| f.read_to_end(&mut content))
-            .map_err(|source| BuildError::PackageFile {
-                path: entry.source_path.display().to_string(),
-                source,
-            })?;
-
-        zip.write_all(&content)
-            .map_err(|source| BuildError::PackageFile {
-                path: entry.source_path.display().to_string(),
-                source,
-            })?;
-        if root_wasm.as_deref() == Some(entry.archive_name.as_str()) {
-            contracts = extract_wit_contracts(&content).ok().flatten();
-        }
-    }
+    let root_bytes = write_packed_entries(&mut zip, plan.entries, root_wasm.as_deref())?;
+    let contracts = root_bytes
+        .as_deref()
+        .and_then(|content| extract_wit_contracts(content).ok().flatten());
 
     let built_at_level = newest_fitting_level(&contracts.unwrap_or_default(), levels);
     if let Some(built_at_level) = built_at_level {
-        zip.start_file(BUILD_INFO_FILE, options)
+        zip.start_file(BUILD_INFO_FILE, packed_entry_options())
             .map_err(|source| BuildError::Zip {
                 path: output_path.display().to_string(),
                 source,
@@ -310,6 +258,111 @@ pub fn build_artifact(
     })
 }
 
+/// Pack `source_dir` in memory by the rules [`build_artifact`] packs it with: the same
+/// manifest checks, the same curated entry set and the same payload-shape check, written with
+/// the same entry options. No [`BUILD_INFO_FILE`] is appended; a caller that needs the WIT
+/// level reads it from the component.
+///
+/// The bytes are a function of the folder's packed files alone, so an unchanged folder packs
+/// to the same bytes, and the same sha256, every time.
+pub fn pack_artifact_folder(source_dir: &Path) -> Result<Vec<u8>, BuildError> {
+    let (manifest, plan) = check_artifact_folder(source_dir, None)?;
+    let root_wasm = select_root_wasm(&manifest, &plan)?;
+
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    write_packed_entries(&mut zip, plan.entries, root_wasm.as_deref())?;
+    let cursor = zip.finish().map_err(|source| BuildError::Zip {
+        path: source_dir.display().to_string(),
+        source,
+    })?;
+    Ok(cursor.into_inner())
+}
+
+/// Every check [`build_artifact`] and [`pack_artifact_folder`] run before writing a byte, and
+/// the entry plan they write. `output_path`, when given, is left out of the plan.
+fn check_artifact_folder(
+    source_dir: &Path,
+    output_path: Option<&Path>,
+) -> Result<(Manifest, PackedPlan), BuildError> {
+    let manifest_path = resolve_manifest_path(source_dir);
+    let manifest = load_manifest(&manifest_path)?;
+    refuse_skill_manifest(&manifest, &manifest_path)?;
+    let manifest_yaml =
+        fs::read_to_string(&manifest_path).map_err(|source| BuildError::ReadSource {
+            path: manifest_path.display().to_string(),
+            source,
+        })?;
+    refuse_retired_auth_block(&manifest_yaml).map_err(BuildError::RetiredAuthBlock)?;
+    parse_model_limits(&manifest_yaml).map_err(BuildError::ModelLimits)?;
+    parse_provider_tool(&manifest_yaml).map_err(BuildError::ProviderTool)?;
+    crate::parse_program_needs(&manifest_yaml).map_err(BuildError::ProgramNeeds)?;
+    if let Some(auth) = parse_auth(&manifest_yaml).map_err(BuildError::Auth)? {
+        refuse_key_method_without_upstream_auth(&auth, declares_upstream_auth(&manifest_yaml)?)
+            .map_err(BuildError::AuthWithoutUpstreamAuth)?;
+    }
+
+    // Everything that decides *what* ships — name validation, per-entry path safety, curation
+    // and archive-name collisions — happens here, and is the same computation the build lints
+    // read. Nothing downstream re-derives the entry list.
+    let plan = plan_packed_entries(source_dir, &manifest, output_path)?;
+    Ok((manifest, plan))
+}
+
+/// The shape check the runtime applies at launch, applied to the entry set about to be
+/// written: a wasm payload whose root component cannot be selected is refused before packing,
+/// with the runtime's own message. `None` for a payload that is not wasm.
+fn select_root_wasm(manifest: &Manifest, plan: &PackedPlan) -> Result<Option<String>, BuildError> {
+    if manifest.registry_runtime() != RuntimeType::Wasm {
+        return Ok(None);
+    }
+    Ok(Some(select_root_wasm_from_entries(
+        plan.entries.iter().map(|entry| entry.archive_name.as_str()),
+    )?))
+}
+
+/// Options for every packed entry. The timestamp is fixed so the archive bytes depend only on
+/// the packed files.
+fn packed_entry_options() -> SimpleFileOptions {
+    FileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default())
+}
+
+/// Write `entries` in plan order, and return the bytes of the entry named `root_wasm`.
+fn write_packed_entries<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    entries: Vec<PackedEntry>,
+    root_wasm: Option<&str>,
+) -> Result<Option<Vec<u8>>, BuildError> {
+    let options = packed_entry_options();
+    let mut root_bytes = None;
+    for entry in entries {
+        zip.start_file(&entry.archive_name, options)
+            .map_err(|source| BuildError::Zip {
+                path: entry.source_path.display().to_string(),
+                source,
+            })?;
+
+        let mut content = Vec::new();
+        File::open(&entry.source_path)
+            .and_then(|mut f| f.read_to_end(&mut content))
+            .map_err(|source| BuildError::PackageFile {
+                path: entry.source_path.display().to_string(),
+                source,
+            })?;
+
+        zip.write_all(&content)
+            .map_err(|source| BuildError::PackageFile {
+                path: entry.source_path.display().to_string(),
+                source,
+            })?;
+        if root_wasm == Some(entry.archive_name.as_str()) {
+            root_bytes = Some(content);
+        }
+    }
+    Ok(root_bytes)
+}
+
 /// Decide the exact entry set `build_artifact` will write, rejecting anything unsafe.
 ///
 /// The single source of truth for "what's packed": [`build_artifact`] writes this list and
@@ -319,7 +372,7 @@ pub fn build_artifact(
 pub(crate) fn plan_packed_entries(
     source_dir: &Path,
     manifest: &Manifest,
-    output_path: &Path,
+    output_path: Option<&Path>,
 ) -> Result<PackedPlan, BuildError> {
     validate_artifact_name(&manifest.name)?;
 
@@ -329,7 +382,7 @@ pub(crate) fn plan_packed_entries(
         check_declared_entry(source_dir, required)?;
     }
 
-    let output_abs = absolute_normalized(output_path)?;
+    let output_abs = output_path.map(absolute_normalized).transpose()?;
     let source_abs = source_dir
         .canonicalize()
         .map_err(|source| BuildError::ReadSource {
@@ -366,7 +419,9 @@ pub(crate) fn plan_packed_entries(
             });
         }
     }
-    entries.retain(|entry| entry.source_path != output_abs);
+    if let Some(output_abs) = output_abs {
+        entries.retain(|entry| entry.source_path != output_abs);
+    }
 
     // Deduping on the source path is not enough: the archive name is a rewrite of the declared
     // path (`\` → `/`), so two distinct files can still land in the same slot, where one would
@@ -576,6 +631,99 @@ mod tests {
         fs::write(dir.path().join("config.json"), "{}\n").unwrap();
         build_artifact(dir.path(), &out, &[])
             .expect("build succeeds once the declared file exists");
+    }
+
+    /// `pack_artifact_folder` refuses every folder `build_artifact` refuses, with the same
+    /// error, and its bytes follow the packed files alone.
+    #[test]
+    fn pack_artifact_folder_matches_build_and_is_deterministic() {
+        const TOOL: &str =
+            "name: probe\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - tool.wasm\n";
+        type Setup = fn(&Path);
+        type Expected = fn(&BuildError) -> bool;
+        let refusals: [(&str, Setup, Expected); 5] = [
+            (
+                "no murmur.yaml",
+                |_| {},
+                |err| matches!(err, BuildError::Manifest(ManifestError::NotFound(_))),
+            ),
+            (
+                "runtime: skill",
+                |dir| {
+                    fs::write(
+                        dir.join(MANIFEST_FILENAME),
+                        "name: probe\nversion: 0.1.0\nruntime: skill\n",
+                    )
+                    .unwrap()
+                },
+                |err| matches!(err, BuildError::SkillManifest { .. }),
+            ),
+            (
+                "missing requires_files entry",
+                |dir| fs::write(dir.join(MANIFEST_FILENAME), TOOL).unwrap(),
+                |err| matches!(err, BuildError::MissingRequiredFile { file, .. } if file == "tool.wasm"),
+            ),
+            (
+                "symlinked entry",
+                |dir| {
+                    fs::write(dir.join(MANIFEST_FILENAME), TOOL).unwrap();
+                    fs::write(dir.join("real.wasm"), b"\0asm").unwrap();
+                    std::os::unix::fs::symlink(dir.join("real.wasm"), dir.join("tool.wasm"))
+                        .unwrap();
+                },
+                |err| matches!(err, BuildError::SymlinkedRequiredFile { .. }),
+            ),
+            (
+                "no root wasm",
+                |dir| {
+                    fs::write(
+                        dir.join(MANIFEST_FILENAME),
+                        "name: probe\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - lib/tool.wasm\n",
+                    )
+                    .unwrap();
+                    fs::create_dir_all(dir.join("lib")).unwrap();
+                    fs::write(dir.join("lib/tool.wasm"), b"\0asm").unwrap();
+                },
+                |err| {
+                    matches!(
+                        err,
+                        BuildError::PayloadShape(PayloadShapeError::MissingRootWasm)
+                    )
+                },
+            ),
+        ];
+        for (case, setup, expected) in refusals {
+            let dir = tempdir().unwrap();
+            let folder = dir.path().join("tool");
+            fs::create_dir(&folder).unwrap();
+            setup(&folder);
+            let packed = pack_artifact_folder(&folder).expect_err(case);
+            assert!(expected(&packed), "{case}: pack gave {packed}");
+            let built =
+                build_artifact(&folder, &dir.path().join("out.mur.zip"), &[]).expect_err(case);
+            assert_eq!(packed.to_string(), built.to_string(), "{case}");
+        }
+
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(MANIFEST_FILENAME), TOOL).unwrap();
+        fs::write(dir.path().join("tool.wasm"), b"\0asm first").unwrap();
+        let first = pack_artifact_folder(dir.path()).unwrap();
+        assert_eq!(
+            first,
+            pack_artifact_folder(dir.path()).unwrap(),
+            "unchanged folder"
+        );
+        let mut archive = ZipArchive::new(std::io::Cursor::new(&first)).unwrap();
+        assert!(
+            archive.by_name(BUILD_INFO_FILE).is_err(),
+            "no build info packed"
+        );
+        fs::write(dir.path().join("tool.wasm"), b"\0asm second").unwrap();
+        assert_ne!(
+            first,
+            pack_artifact_folder(dir.path()).unwrap(),
+            "changed .wasm"
+        );
     }
 
     /// Names every entry in a built archive, in the order the packer wrote them.

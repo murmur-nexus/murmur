@@ -221,6 +221,19 @@ pub enum RuntimeError {
     #[error("{message}")]
     SkillSourceNotStandard { message: String, hint: String },
 
+    /// A local-source tool folder that `mur build` would refuse to pack, or that has no
+    /// `murmur.yaml`.
+    #[error("local tool '{}' ({}): {}", .0.name, .0.folder, .0.error)]
+    ToolSourceRefused(Box<ToolSourceRefusal>),
+
+    /// A local-source tool path relative to an installed capsule's package. A package holds
+    /// files, not a folder a tool is packed from.
+    #[error(
+        "tool '{name}' declares source '{declared}', a path inside the installed capsule; a \
+         local tool is packed from a folder on the host"
+    )]
+    ToolSourceInPackage { name: String, declared: String },
+
     /// A staged skill archive holds no root `SKILL.md`: an older mur stored it.
     #[error("skill artifact {name}@{version} cannot be installed: {reason}")]
     SkillArtifactLayout {
@@ -1223,6 +1236,17 @@ impl From<crate::workdir_fs::WorkdirError> for RuntimeError {
     fn from(error: crate::workdir_fs::WorkdirError) -> Self {
         Self::from_workdir(error, |path, source| Self::CreateWorkdir { path, source })
     }
+}
+
+/// Why [`RuntimeError::ToolSourceRefused`] refused a local-source tool folder.
+#[derive(Debug)]
+pub struct ToolSourceRefusal {
+    /// The artifact entry's name.
+    pub name: String,
+    /// The folder as the launch resolved it.
+    pub folder: String,
+    /// The refusal `mur build <folder>` gives.
+    pub error: murmur_artifact::BuildError,
 }
 
 #[cfg(test)]

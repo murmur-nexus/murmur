@@ -136,17 +136,10 @@ pub(crate) fn installed_harness_report(
             "the manifest names no inference.driver".to_string(),
         )));
     };
-    // The driver's declared entry: a `source:` driver holds no installed bytes.
     let declared = runtime_manifest
         .artifacts
         .iter()
         .find(|artifact| artifact.name == driver_name);
-    if declared.is_some_and(|artifact| artifact.source.is_some()) {
-        return Ok(Some(capsule_runtime::harness_needs::unresolved_report(
-            &driver_name,
-            format!("driver {driver_name} is a local source, whose bytes are not held here"),
-        )));
-    }
     let version = match (lock, declared) {
         (Some(lock), _) => match lock.artifact_for(&driver_name) {
             Some(entry) => entry.resolved_version.clone(),

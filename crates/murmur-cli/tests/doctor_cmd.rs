@@ -524,6 +524,48 @@ fn doctor_skips_local_source_skills() {
     assert!(stdout.contains("All checks passed."), "got:\n{stdout}");
 }
 
+/// A `source:` tool's folder is packed as `mur run` packs it: a folder that packs passes as a
+/// local source, and one missing its `.wasm` fails with the code `mur run` refuses it with.
+#[test]
+fn doctor_packs_a_local_source_tool_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let folder = project.path().join("tools/probe-tool");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("murmur.yaml"),
+        "name: probe-tool\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - tool.wasm\n",
+    )
+    .unwrap();
+    fs::copy(
+        common::fixture_path("runtime-dir-probe/tool/runtime-dir-probe.wasm"),
+        folder.join("tool.wasm"),
+    )
+    .unwrap();
+    create_project(
+        project.path(),
+        "  - name: probe-tool\n    runtime: tool\n    local_source: true\n    \
+         source: ./tools/probe-tool\n",
+    );
+
+    let packs = mur_doctor(&home, project.path()).success();
+    let stdout = String::from_utf8(packs.get_output().stdout.clone()).unwrap();
+    assert!(
+        stdout.contains("\u{2713}  probe-tool@local   local source"),
+        "got:\n{stdout}"
+    );
+
+    fs::remove_file(folder.join("tool.wasm")).unwrap();
+    let refused = mur_doctor(&home, project.path()).failure();
+    let stdout = String::from_utf8(refused.get_output().stdout.clone()).unwrap();
+    let line = stdout
+        .lines()
+        .find(|line| line.contains("probe-tool@local"))
+        .unwrap_or_else(|| panic!("no probe-tool line:\n{stdout}"));
+    assert!(line.contains('\u{2717}'), "{line}");
+    assert!(line.contains("error[E-IO-003]"), "{line}");
+}
+
 #[test]
 fn doctor_walks_up_to_the_project_root_from_a_subdirectory() {
     let home = tempfile::tempdir().unwrap();

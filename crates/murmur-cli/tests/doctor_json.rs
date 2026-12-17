@@ -894,36 +894,6 @@ fn a_level_4_driver_fails_the_checklist_and_the_harness_is_not_checked() {
     );
 }
 
-/// A driver declared with `source:` is not loaded, and the harness block says so.
-#[test]
-fn a_local_source_driver_is_not_checked() {
-    let capsule = ProcessProject::new();
-    let manifest = capsule.project.path().join("murmur.yaml");
-    // A `source:` entry is named by its bare name and declares `local_source: true`.
-    let body = fs::read_to_string(&manifest)
-        .unwrap()
-        .replace(DRIVER, "fixture-process-driver")
-        .replace(
-            "    runtime: driver\n",
-            "    runtime: driver\n    source: ./driver\n    local_source: true\n",
-        );
-    fs::write(&manifest, body).unwrap();
-    fs::create_dir(capsule.project.path().join("driver")).unwrap();
-    let output = capsule.doctor(false, "happy");
-    let text = stdout(&output);
-    assert!(
-        text.contains("  fixture-process-driver@local   local source\n"),
-        "{text}\nstderr:\n{}",
-        stderr(&output)
-    );
-    assert!(
-        text.contains(
-            "Process harness: not checked, driver fixture-process-driver is a local source\n"
-        ),
-        "{text}"
-    );
-}
-
 /// S8: no project is still one document: `refused`, the error's code, block `project`.
 #[test]
 fn no_project_is_one_refused_document() {
