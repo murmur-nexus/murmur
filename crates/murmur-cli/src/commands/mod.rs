@@ -180,6 +180,8 @@ pub(crate) fn runtime_manifest_error_to_cli(error: RuntimeManifestError) -> CliE
             CliError::with_hint(E_MAN_003, error.to_string(), QUEUE_WITHOUT_ROOM_HINT)
         }
         error @ (RuntimeManifestError::ShellStallZero { .. }
+        | RuntimeManifestError::MaxRunningOutOfRange { .. }
+        | RuntimeManifestError::MaxRunningConflict { .. }
         | RuntimeManifestError::ShellStallStopWithoutStall
         | RuntimeManifestError::ShellStallStopNotAfterStall { .. }) => {
             CliError::new(E_MAN_003, error.to_string())

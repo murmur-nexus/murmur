@@ -29,6 +29,24 @@ Every line also **ends** with `prev_hash`, the hash of the line before it (`"gen
 1), which chains the file so a changed, inserted or removed line is detectable. A reader that
 parses lines as JSON objects ignores it; [Sealed records](#sealed-records) has the format.
 
+**Tasks running at once.** In a session whose [`lifecycle.max_running`](manifest.md#lifecycle-max-running)
+is above `1`, lines of different tasks interleave, and every line except `session_start` and
+`session_end` names the task and context it belongs to:
+
+| A line written by | `task_id` | `context_id` |
+|---|---|---|
+| A running task, naming no task or a `null` one | That task's | That task's |
+| A running task, naming a task | Kept | The named task's context while it runs, else the writing task's |
+| The session, between tasks, naming a running task | Kept | That task's context |
+
+A value the line already carries is never replaced, and a key added this way comes after the line's
+own payload. `parent_id` still hangs each line off its own task's node, so
+[`mur trace steps`](cli.md#mur-trace-steps) builds one tree per task.
+
+Running tasks share the driver's credential gateway. While two tasks' calls are in flight, an
+`inference` line's `gateway_reached_ms` and `upstream_responded_ms` can describe the other task's
+request, or be `null` for a request that reached the gateway.
+
 **The event tree.** `parent_id` makes the file walkable: every non-null `parent_id` names an
 `event_id` that appears earlier in the same file, and following them upward from any line
 terminates at `session_start`. The tree is session → task → turn → the turn's own events:
@@ -68,6 +86,7 @@ before the first task begins
 | `model_limits` | object \| null | The primary driver choice's [output cap, context window, input ceiling and input budget](manifest.md#inference-max-tokens), keys below. Always present; `null` under `transport: process` |
 | `max_session_tokens` | u64 \| null | [`inference.max_session_tokens`](manifest.md#inference-max-session-tokens). Always present; `null` when no session ceiling applies |
 | `machine_tokens_per_day` | u64 \| null | [`spend.machine_tokens_per_day`](config.md#spend) when this session is counted against it. Always present; `null` when no machine ceiling was in effect, and under `transport: process` |
+| `max_running` | u64 | [`lifecycle.max_running`](manifest.md#lifecycle-max-running). Present only when it is above `1` and the session runs `task_acceptance: queue` with `after_task: sleep` |
 | `deadline` | object \| null | The [deadline](cli.md#mur-run-deadline) this session runs under, the earliest placed on it: `at` (string, RFC 3339 UTC, when the runtime ends the session), `secs` (u64, seconds from `mur run`'s start to `at`: the `--deadline` value, or for an inherited deadline the seconds left at the start, rounded up, `0` once passed), `notice_secs` (u64, the [notice](runtime-provided-tools.md#deadline-notice) margin in force; `0` sends none) and `source` (string, `"own"` for the session's own `--deadline`, `"inherited"` for the formation's or its parent's). Every key is always present; `null` when the session has no deadline |
 | `capabilities` | string[] | The capability categories the manifest granted anything under: `"network"`, `"filesystem"`, `"shell"` |
 | `tools_declared` | string[] | Names of the tools offered to the model: each artifact's bare name, the part of its full name after the `/` |

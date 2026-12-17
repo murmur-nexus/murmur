@@ -113,7 +113,16 @@ pub struct LifecycleConfig {
     /// output, up to [`DoneCheck::limit`] times per task. `None` (the default, and what a manifest
     /// without `lifecycle.done_check` gets) ends a task when the model stops.
     pub done_check: Option<DoneCheck>,
+    /// How many tasks may run at once, each in a different context, under `queue` + `sleep`.
+    /// `1` (the default) runs one task at a time. Between 1 and [`MAX_RUNNING_LIMIT`]; above `1`
+    /// only beside `queue` + `sleep` and nothing whose state is scoped to one task at a time
+    /// ([`RuntimeManifestError::MaxRunningConflict`]). Read it through
+    /// [`Self::running_at_once`], which folds a lifecycle override back to `1`.
+    pub max_running: usize,
 }
+
+/// The highest `lifecycle.max_running` a manifest may declare.
+pub const MAX_RUNNING_LIMIT: usize = 16;
 
 /// `lifecycle.keep_working`: what the runtime sends when a task's attempt ends at a turn end, and
 /// how many times per task it does so. Both fields are required; see
@@ -185,7 +194,18 @@ impl LifecycleConfig {
         match self.task_acceptance {
             TaskAcceptance::None => 0,
             TaskAcceptance::Single => 1,
-            TaskAcceptance::Queue => self.queue_depth + 1,
+            TaskAcceptance::Queue => self.queue_depth + self.running_at_once(),
+        }
+    }
+
+    /// How many tasks a session under this lifecycle runs at once: [`Self::max_running`] under
+    /// `queue` + `sleep`, and `1` under every other combination, including one a
+    /// `--lifecycle-*` or mur-roost override produced from a manifest that declared more.
+    pub fn running_at_once(&self) -> usize {
+        if self.can_receive_background_tasks() {
+            self.max_running.max(1)
+        } else {
+            1
         }
     }
 }
@@ -207,6 +227,7 @@ impl Default for LifecycleConfig {
             deadline_notice_secs: None,
             keep_working: None,
             done_check: None,
+            max_running: 1,
         }
     }
 }
@@ -2355,6 +2376,24 @@ pub enum RuntimeManifestError {
         MANIFEST_FILENAME
     )]
     QueueWithoutRoom,
+    /// `lifecycle.max_running` of 0 or above [`MAX_RUNNING_LIMIT`].
+    #[error(
+        "{}: invalid lifecycle config for 'lifecycle.max_running': {value} is outside 1 to \
+         {MAX_RUNNING_LIMIT}",
+        MANIFEST_FILENAME
+    )]
+    MaxRunningOutOfRange { value: usize },
+    /// `lifecycle.max_running` above 1 beside something that runs one task at a time.
+    #[error(
+        "{}: invalid lifecycle config for 'lifecycle.max_running': {value} cannot be declared \
+         beside {with}: {reason}",
+        MANIFEST_FILENAME
+    )]
+    MaxRunningConflict {
+        value: usize,
+        with: &'static str,
+        reason: &'static str,
+    },
     /// `lifecycle.shell_stall_secs` or `lifecycle.shell_stall_stop_secs` set to `0`.
     #[error(
         "{}: invalid lifecycle config for 'lifecycle.{field}': 0 is not a duration; declare at \
@@ -2628,6 +2667,8 @@ struct RawLifecycleConfig {
     keep_working: Option<RawKeepWorking>,
     #[serde(default)]
     done_check: Option<RawDoneCheck>,
+    #[serde(default)]
+    max_running: Option<usize>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3463,6 +3504,95 @@ fn parse_done_check(
     })
 }
 
+/// Refuses a `lifecycle.max_running` out of range, or above 1 beside anything whose state is
+/// scoped to one task at a time.
+fn check_max_running(
+    lifecycle: &LifecycleConfig,
+    inference: Option<&InferenceConfig>,
+    code_mode: bool,
+    artifacts: &[RuntimeArtifact],
+    capabilities: Option<&Capabilities>,
+) -> Result<(), RuntimeManifestError> {
+    let value = lifecycle.max_running;
+    if value == 0 || value > MAX_RUNNING_LIMIT {
+        return Err(RuntimeManifestError::MaxRunningOutOfRange { value });
+    }
+    if value == 1 {
+        return Ok(());
+    }
+    let conflict = |with, reason| {
+        Err(RuntimeManifestError::MaxRunningConflict {
+            value,
+            with,
+            reason,
+        })
+    };
+    match lifecycle.task_acceptance {
+        TaskAcceptance::Queue => {}
+        TaskAcceptance::Single => {
+            return conflict(
+                "lifecycle.task_acceptance: single",
+                "only a queue holds tasks to run side by side",
+            )
+        }
+        TaskAcceptance::None => {
+            return conflict(
+                "lifecycle.task_acceptance: none",
+                "only a queue holds tasks to run side by side",
+            )
+        }
+    }
+    if lifecycle.after_task != AfterTask::Sleep {
+        return conflict(
+            "lifecycle.after_task: exit",
+            "the session ends after its first task",
+        );
+    }
+    let Some(inference) = inference else {
+        return conflict(
+            "a capsule without inference",
+            "a script capsule runs one task at a time",
+        );
+    };
+    if inference.transport == "process" {
+        return conflict(
+            "inference.transport: process",
+            "a harness process holds one conversation at a time",
+        );
+    }
+    if code_mode {
+        return conflict("code_mode", "its REPL holds one task's state");
+    }
+    if artifacts
+        .iter()
+        .any(|artifact| artifact.runtime == ArtifactRuntime::Hook)
+    {
+        return conflict(
+            "an artifact with runtime: hook",
+            "hooks hold one task in scope",
+        );
+    }
+    if let Some(capabilities) = capabilities {
+        if capabilities.install.is_some() {
+            return conflict(
+                "capabilities.install",
+                "a runtime pull changes the tool inventory under every running task",
+            );
+        }
+        if capabilities
+            .spawn
+            .as_ref()
+            .is_some_and(|spawn| !spawn.allow.is_empty())
+        {
+            return conflict(
+                "capabilities.spawn.allow",
+                "a delegation's watch is scoped to one task at a time",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a `lifecycle.shell_stall_secs` / `lifecycle.shell_stall_stop_secs` pair that cannot
 /// describe a watch: a `0`, a stop with no stall, or a stop that would come before the stall is
 /// noted.
@@ -3507,6 +3637,7 @@ impl RawBlock for RawLifecycleConfig {
         "deadline_notice_secs",
         "keep_working",
         "done_check",
+        "max_running",
     ];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
@@ -4702,6 +4833,7 @@ impl RuntimeManifest {
                             parse_done_check(raw, shell_allow)
                         })
                         .transpose()?,
+                    max_running: raw_lc.max_running.unwrap_or(defaults.max_running),
                 };
                 if !lifecycle.queue_has_room() {
                     return Err(RuntimeManifestError::QueueWithoutRoom);
@@ -4715,6 +4847,15 @@ impl RuntimeManifest {
         let control = parse_control(raw.control, &gateway_references, inference.as_ref())?;
         validate_alternates_selectable(inference.as_ref(), control.as_ref())?;
         let code_mode = parse_code_mode(raw.code_mode, &artifacts, inference.as_ref())?;
+        if let Some(lifecycle) = &lifecycle {
+            check_max_running(
+                lifecycle,
+                inference.as_ref(),
+                code_mode.is_some(),
+                &artifacts,
+                capabilities.as_ref(),
+            )?;
+        }
 
         Ok(Self {
             name,
@@ -18227,5 +18368,195 @@ mod inference_settings_tests {
                 other => panic!("expected a refusal at {field}, got {other:?}\n{yaml}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod max_running_tests {
+    use super::*;
+
+    const DRIVER: &str = "  - name: murmur/driver-anthropic\n    version: 0.1.0\n    \
+                          runtime: driver\n    gateway:\n      \
+                          endpoint: https://api.anthropic.com\n      api_key: test-key\n";
+    const HTTP: &str = "inference:\n  transport: http\n  model: test-model\n  driver:\n    \
+                        artifact: murmur/driver-anthropic\n";
+    const QUEUE_SLEEP: &str = "  task_acceptance: queue\n  after_task: sleep\n";
+
+    /// A table row: label, extra artifact entries, the `inference` block, other top-level blocks,
+    /// the lifecycle block before `max_running`, and the `with` a refusal at 2 names.
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    );
+
+    fn yaml(extra_artifacts: &str, inference: &str, rest: &str, lifecycle: &str) -> String {
+        let driver = if inference == HTTP { DRIVER } else { "" };
+        format!(
+            "name: cap\nversion: 0.0.1\nartifacts:\n{driver}{extra_artifacts}{inference}{rest}\
+             lifecycle:\n{lifecycle}"
+        )
+    }
+
+    /// Each row: the manifest pieces beside `lifecycle`, the lifecycle block before
+    /// `max_running`, and what `max_running: 2` gets — `None` for a manifest that parses, or the
+    /// `with` its refusal names. Every row also parses at `max_running: 1`, so a refusal comes
+    /// from the value and not from the rest of the manifest.
+    #[test]
+    fn max_running_parses_and_refuses_by_what_it_runs_beside() {
+        let process_driver = "  - name: murmur/driver-claude-code\n    version: 0.1.0\n    \
+                              runtime: driver\n";
+        let process = "inference:\n  transport: process\n  command: claude\n  model: m\n  \
+                       driver:\n    artifact: murmur/driver-claude-code\n";
+        let tool = "  - name: local/counter-tool\n    version: 0.1.0\n    runtime: tool\n";
+        let hook = "  - name: local/a-hook\n    version: 0.1.0\n    runtime: hook\n";
+        let rows: [Row; 10] = [
+            ("queue+sleep", "", HTTP, "", QUEUE_SLEEP, None),
+            (
+                "single",
+                "",
+                HTTP,
+                "",
+                "  task_acceptance: single\n  after_task: sleep\n",
+                Some("lifecycle.task_acceptance: single"),
+            ),
+            (
+                "none",
+                "",
+                HTTP,
+                "",
+                "  task_acceptance: none\n  after_task: sleep\n",
+                Some("lifecycle.task_acceptance: none"),
+            ),
+            (
+                "exit",
+                "",
+                HTTP,
+                "",
+                "  task_acceptance: queue\n",
+                Some("lifecycle.after_task: exit"),
+            ),
+            (
+                "script",
+                "",
+                "",
+                "",
+                QUEUE_SLEEP,
+                Some("a capsule without inference"),
+            ),
+            (
+                "process",
+                process_driver,
+                process,
+                "",
+                QUEUE_SLEEP,
+                Some("inference.transport: process"),
+            ),
+            (
+                "code_mode",
+                tool,
+                HTTP,
+                "code_mode:\n  repl: local/counter-tool\n",
+                QUEUE_SLEEP,
+                Some("code_mode"),
+            ),
+            (
+                "hook",
+                hook,
+                HTTP,
+                "",
+                QUEUE_SLEEP,
+                Some("an artifact with runtime: hook"),
+            ),
+            (
+                "install",
+                "",
+                HTTP,
+                "capabilities:\n  install:\n    tool: [\"murmur/tool-*\"]\n",
+                QUEUE_SLEEP,
+                Some("capabilities.install"),
+            ),
+            (
+                "spawn",
+                "",
+                HTTP,
+                "capabilities:\n  spawn:\n    allow: [local/worker]\n",
+                QUEUE_SLEEP,
+                Some("capabilities.spawn.allow"),
+            ),
+        ];
+        for (label, artifacts, inference, rest, lifecycle, refused) in rows {
+            let one = yaml(
+                artifacts,
+                inference,
+                rest,
+                &format!("{lifecycle}  max_running: 1\n"),
+            );
+            let parsed = RuntimeManifest::from_yaml_str(&one)
+                .unwrap_or_else(|error| panic!("{label} at 1: {error}"));
+            assert_eq!(parsed.effective_lifecycle().running_at_once(), 1, "{label}");
+            let two = yaml(
+                artifacts,
+                inference,
+                rest,
+                &format!("{lifecycle}  max_running: 2\n"),
+            );
+            match (RuntimeManifest::from_yaml_str(&two), refused) {
+                (Ok(manifest), None) => {
+                    let lifecycle = manifest.effective_lifecycle();
+                    assert_eq!(lifecycle.max_running, 2, "{label}");
+                    assert_eq!(lifecycle.running_at_once(), 2, "{label}");
+                    assert_eq!(lifecycle.tasks_held_at_once(), 3, "{label}");
+                }
+                (
+                    Err(RuntimeManifestError::MaxRunningConflict { value: 2, with, .. }),
+                    Some(expected),
+                ) => assert_eq!(with, expected, "{label}"),
+                (other, _) => panic!("{label}: {other:?}"),
+            }
+        }
+
+        for value in [0, MAX_RUNNING_LIMIT + 1] {
+            let error = RuntimeManifest::from_yaml_str(&yaml(
+                "",
+                HTTP,
+                "",
+                &format!("{QUEUE_SLEEP}  max_running: {value}\n"),
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, RuntimeManifestError::MaxRunningOutOfRange { value: v } if v == value),
+                "{value}: {error:?}"
+            );
+        }
+        let at_limit = RuntimeManifest::from_yaml_str(&yaml(
+            "",
+            HTTP,
+            "",
+            &format!("{QUEUE_SLEEP}  queue_depth: 4\n  max_running: {MAX_RUNNING_LIMIT}\n"),
+        ))
+        .unwrap()
+        .effective_lifecycle();
+        assert_eq!(at_limit.running_at_once(), MAX_RUNNING_LIMIT);
+        assert_eq!(at_limit.tasks_held_at_once(), 4 + MAX_RUNNING_LIMIT);
+
+        let absent = RuntimeManifest::from_yaml_str(&yaml("", HTTP, "", QUEUE_SLEEP))
+            .unwrap()
+            .effective_lifecycle();
+        assert_eq!(absent.max_running, 1);
+        assert_eq!(absent.running_at_once(), 1);
+        assert_eq!(absent.tasks_held_at_once(), 2);
+        assert_eq!(LifecycleConfig::default().max_running, 1);
+
+        let overridden = LifecycleConfig {
+            max_running: 4,
+            after_task: AfterTask::Exit,
+            ..at_limit
+        };
+        assert_eq!(overridden.running_at_once(), 1);
+        assert_eq!(overridden.tasks_held_at_once(), 4 + 1);
     }
 }

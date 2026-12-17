@@ -25,6 +25,8 @@ mod native_refusal;
 mod no_registry_service;
 #[path = "../output_cap.rs"]
 mod output_cap;
+#[path = "../parallel_contexts.rs"]
+mod parallel_contexts;
 #[path = "../pinned_programs.rs"]
 mod pinned_programs;
 #[path = "../plan_tool.rs"]

@@ -1321,6 +1321,57 @@ impl HookRuntime {
         self.total_turns
     }
 
+    /// A runtime for another slot of a session running tasks at once, which declares no hooks
+    /// (`lifecycle.max_running` above 1 refuses them): its own task-io and conversation scope,
+    /// the session's context and inference backing, and zero totals. [`Self::absorb`] folds the
+    /// slot back in.
+    pub(crate) fn fork_for_slot(&self, conversation_root: Option<PathBuf>) -> HookRuntime {
+        debug_assert!(self.blocking_hooks.is_empty() && self.async_hooks.is_empty());
+        let (fault_tx, fault_rx) = mpsc::unbounded_channel();
+        HookRuntime {
+            records_root: self.records_root.clone(),
+            blocking_hooks: Vec::new(),
+            async_hooks: Vec::new(),
+            fault_tx,
+            fault_rx,
+            context: self.context.clone(),
+            inference: self.inference.clone(),
+            task_io: Arc::new(TaskIoState::new()),
+            conversation: Arc::new(ConversationState::new(
+                conversation_root,
+                &self.records_root,
+            )),
+            dispatch_faults: Vec::new(),
+            gates_calls: false,
+            started: self.started,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_tool_calls: 0,
+            total_shell_calls: 0,
+            total_turns: 0,
+        }
+    }
+
+    /// Folds a [`Self::fork_for_slot`] runtime's totals and unreported dispatch faults into this
+    /// one, before the session's own `on-session-end` and fault flush.
+    pub(crate) fn absorb(&mut self, mut slot: HookRuntime) {
+        self.total_input_tokens = self
+            .total_input_tokens
+            .saturating_add(slot.total_input_tokens);
+        self.total_output_tokens = self
+            .total_output_tokens
+            .saturating_add(slot.total_output_tokens);
+        self.total_tool_calls = self.total_tool_calls.saturating_add(slot.total_tool_calls);
+        self.total_shell_calls = self
+            .total_shell_calls
+            .saturating_add(slot.total_shell_calls);
+        self.total_turns = self.total_turns.saturating_add(slot.total_turns);
+        while let Ok(fault) = slot.fault_rx.try_recv() {
+            self.dispatch_faults.push(fault);
+        }
+        self.dispatch_faults.append(&mut slot.dispatch_faults);
+    }
+
     /// Take every `run-inference` trace record buffered since the last drain.
     /// The agent loop calls this after hook dispatch and writes each one through
     /// the session's `TraceWriter`/`OtelEmitter` — one record per call, success

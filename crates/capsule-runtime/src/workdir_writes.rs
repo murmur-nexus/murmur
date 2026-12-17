@@ -294,6 +294,14 @@ mod tests {
     /// the reason no entry name can be resolved from the source text.
     const DYNAMIC_EXEMPT: &[(&str, &str, &str)] = &[
         (
+            "runtime.rs",
+            "file",
+            "The running task's file, `write_task_input` and `rewrite_task_input`'s `file`: one of \
+             `TASK_INPUT_FILES` (`task.md`, then `task.2.md` to `task.16.md` for the further \
+             slots of a session under `lifecycle.max_running`), written through `runtime_root`. \
+             Declared through RUNTIME_DIR_WRITES' `task.md` entry.",
+        ),
+        (
             "program_probe.rs",
             "&file.path",
             "A file a `mur doctor --programs` probe step writes (`hello.c`, `hello/Cargo.toml`, \
@@ -672,7 +680,8 @@ mod tests {
         (
             "task.md",
             "The task: `mur run --task`, the import from the workdir, every A2A message and \
-             every reopen's rewrite.",
+             every reopen's rewrite. A session under `lifecycle.max_running` above 1 writes \
+             the task of each further running slot beside it, as `task.2.md` to `task.16.md`.",
         ),
         (
             "plans",

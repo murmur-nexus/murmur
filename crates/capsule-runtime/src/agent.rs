@@ -953,7 +953,9 @@ pub(crate) async fn run_agent_loop(
     // user message. The raw text is checked, because an untrusted task's fence is never empty.
     let blank_task = continuation.is_none()
         && store_state.current_task_images.is_empty()
-        && fresh_task_text(&store_state.runtime_root).trim().is_empty();
+        && fresh_task_text(&store_state.runtime_root, store_state.task_input_file)
+            .trim()
+            .is_empty();
     // The attempt-start checkpoint, on both transports: a `task.md` that is a link reads as blank
     // and is refused, and the refusal, not the blank task, is what ends the attempt.
     if let Some((error, reason)) = fail_on_workdir_refusals(store_state, trace).await {
@@ -1297,7 +1299,7 @@ pub(crate) async fn run_agent_loop(
             }
             let mut task = task_user_message(
                 store_state.task_message_provenance(),
-                fresh_task_text(&store_state.runtime_root),
+                fresh_task_text(&store_state.runtime_root, store_state.task_input_file),
             );
             if !store_state.current_task_images.is_empty() {
                 attach_task_images(
@@ -6414,15 +6416,16 @@ pub(crate) fn fence_task_payload(
     }
 }
 
-/// The task text a fresh attempt would send, read from the runtime directory's `task.md` and
-/// unfenced, or `""` when there is none.
+/// The task text a fresh attempt would send, read from the runtime directory's `file` (the
+/// running task's, [`CapsuleStoreState::task_input_file`]) and unfenced, or `""` when there is
+/// none.
 ///
 /// This is the one reader of task text for both transports, so the check that refuses a blank
 /// task and the message a transport sends can never read different files. The workdir's own
 /// `task.md` or `input.txt` reaches it only through the import at session start.
-pub(crate) fn fresh_task_text(runtime_root: &WorkdirRoot) -> String {
+pub(crate) fn fresh_task_text(runtime_root: &WorkdirRoot, file: &str) -> String {
     runtime_root
-        .read_to_string(crate::runtime::TASK_INPUT_FILE)
+        .read_to_string(file)
         .ok()
         .flatten()
         .unwrap_or_default()
@@ -9715,20 +9718,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap();
         fs::write(dir.path().join("input.txt"), "from input.txt").unwrap();
-        assert_eq!(fresh_task_text(&root), "");
+        assert_eq!(fresh_task_text(&root, crate::runtime::TASK_INPUT_FILE), "");
         fs::write(dir.path().join("task.md"), "from task.md").unwrap();
-        assert_eq!(fresh_task_text(&root), "from task.md");
+        assert_eq!(
+            fresh_task_text(&root, crate::runtime::TASK_INPUT_FILE),
+            "from task.md"
+        );
     }
 
     #[test]
     fn fresh_task_text_that_is_only_whitespace_trims_to_blank() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("task.md"), "  \n\t \n").unwrap();
-        assert!(
-            fresh_task_text(&crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap())
-                .trim()
-                .is_empty()
-        );
+        assert!(fresh_task_text(
+            &crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap(),
+            crate::runtime::TASK_INPUT_FILE
+        )
+        .trim()
+        .is_empty());
     }
 
     /// Measurement harness, not a check: prints the runtime's own count of the tools and system

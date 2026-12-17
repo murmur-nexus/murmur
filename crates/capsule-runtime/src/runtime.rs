@@ -186,12 +186,22 @@ fn pending_task_input(runtime_root: &WorkdirRoot) -> Option<u64> {
 /// inside the workdir and nothing was written.
 const PEER_FETCH_PATH_REFUSED: &str = "path_refused";
 
-/// Rewrites the runtime directory's `task.md` as `text`, the original task plus `what` has added,
-/// for a restarted attempt to read. A refusal is latched, and the next attempt's checkpoint fails
-/// the task before it starts; any other failure is reported and the task goes on.
-fn rewrite_task_input(runtime_root: &WorkdirRoot, text: &str, what: &str) {
-    if let Err(e) = runtime_root.write_file(TASK_INPUT_FILE, text.as_bytes(), DEFAULT_FILE_MODE) {
-        crate::runtime_err!("[capsule-runtime] failed to inject {what} into task.md: {e}");
+/// Rewrites the running task's file in the runtime directory, `file` (one of
+/// [`TASK_INPUT_FILES`]), as `text`, the original task plus `what` has added, for a restarted
+/// attempt to read. A refusal is latched, and the next attempt's checkpoint fails the task before
+/// it starts; any other failure is reported and the task goes on.
+fn rewrite_task_input(runtime_root: &WorkdirRoot, file: &str, text: &str, what: &str) {
+    if let Err(e) = runtime_root.write_file(file, text.as_bytes(), DEFAULT_FILE_MODE) {
+        crate::runtime_err!("[capsule-runtime] failed to inject {what} into {file}: {e}");
+    }
+}
+
+/// Writes an activated task's text as the running task's file in the runtime directory, `file`
+/// (one of [`TASK_INPUT_FILES`]). A refusal is latched; `run_task_with_reopens` fails the task on
+/// it before anything is sent for it.
+fn write_task_input(runtime_root: &WorkdirRoot, file: &str, text: &str) {
+    if let Err(e) = runtime_root.write_file(file, text.as_bytes(), DEFAULT_FILE_MODE) {
+        crate::runtime_err!("[capsule-runtime] failed to write A2A message to {file}: {e}");
     }
 }
 
@@ -199,6 +209,28 @@ fn rewrite_task_input(runtime_root: &WorkdirRoot, text: &str, what: &str) {
 /// message is written to, and what a fresh attempt reads. The workdir file of the same name is
 /// read once, by [`import_task_input`].
 pub(crate) const TASK_INPUT_FILE: &str = "task.md";
+
+/// The running task's file in the runtime directory, one per slot of a session running tasks at
+/// once (`lifecycle.max_running`): slot 0 is [`TASK_INPUT_FILE`], so a session running one task
+/// at a time uses only that.
+pub(crate) const TASK_INPUT_FILES: [&str; murmur_artifact::MAX_RUNNING_LIMIT] = [
+    TASK_INPUT_FILE,
+    "task.2.md",
+    "task.3.md",
+    "task.4.md",
+    "task.5.md",
+    "task.6.md",
+    "task.7.md",
+    "task.8.md",
+    "task.9.md",
+    "task.10.md",
+    "task.11.md",
+    "task.12.md",
+    "task.13.md",
+    "task.14.md",
+    "task.15.md",
+    "task.16.md",
+];
 
 /// The task file a launch on any transport but `process` also accepts from the workdir when it
 /// has no `task.md`.
@@ -382,7 +414,8 @@ async fn run_task_with_reopens(
     // reopens re-inject a fresh copy of every feedback item rather than compounding. A refused
     // read is latched and fails the first attempt at its own checkpoint.
     let runtime_root = state.runtime_root.clone();
-    let original_task = agent::fresh_task_text(&runtime_root);
+    let task_input_file = state.task_input_file;
+    let original_task = agent::fresh_task_text(&runtime_root, task_input_file);
     // Every reopen's (hook_name, reason) so far — all re-injected on each reopen.
     let mut feedback: Vec<(String, String)> = Vec::new();
     let mut reopens_used: u32 = 0;
@@ -653,6 +686,7 @@ async fn run_task_with_reopens(
                         if !thread.can_continue(&inference.transport) {
                             rewrite_task_input(
                                 &runtime_root,
+                                task_input_file,
                                 &rewritten,
                                 "handed-off work's outcomes",
                             );
@@ -964,7 +998,12 @@ async fn run_task_with_reopens(
                                         &delegation_outcomes,
                                         &done_check_results,
                                     );
-                                    rewrite_task_input(&runtime_root, &rewritten, "done check");
+                                    rewrite_task_input(
+                                        &runtime_root,
+                                        task_input_file,
+                                        &rewritten,
+                                        "done check",
+                                    );
                                     as_given = rewritten;
                                     continuation = Some(agent::Continuation::DoneCheck(message));
                                     continue;
@@ -1074,7 +1113,12 @@ async fn run_task_with_reopens(
                         &delegation_outcomes,
                         &done_check_results,
                     );
-                    rewrite_task_input(&runtime_root, &rewritten, "reopen feedback");
+                    rewrite_task_input(
+                        &runtime_root,
+                        task_input_file,
+                        &rewritten,
+                        "reopen feedback",
+                    );
                     as_given = rewritten;
                     continue;
                 }
@@ -1385,7 +1429,7 @@ async fn end_task(
         None => (ending, None),
         Some(registry) => {
             let mut reg = registry.lock().unwrap();
-            let recorded = reg.finish_task(ending.state.clone());
+            let recorded = reg.finish_running_task(task_id, ending.state.clone());
             // Immediately after the terminal state, so a resource-plane read that lands next
             // reports the turn these bytes belong to.
             reg.advance_resource_generation();
@@ -3138,6 +3182,8 @@ pub fn stage_session(
     // `dispatch-task`'s outcome arrives as a task of its own once the dispatching task is over,
     // so the grant is refused on any launch that would not take that task.
     check_dispatch_lifecycle(request.capability_policy.spawn_dispatch, &launch_lifecycle)?;
+    // A member's `call-member` calls are scoped to one task at a time.
+    check_formation_member_runs_one(request.formation_member.is_some(), &launch_lifecycle)?;
     // A second, independent floor question, deliberately asked right here next to the first: not
     // "can this host back what was declared?" but "did the capsule declare enough for what it
     // asks for?". A `staged_runtime` grant needs a composed root to be staged into, and one is
@@ -5418,6 +5464,7 @@ fn launch(
             trace.set_instruction_files(instruction_files_for_trace.as_ref());
             trace.set_capsule_block(capsule_block_record.clone());
             trace.set_build_cache(build_cache_for_trace);
+            trace.set_max_running(effective_lifecycle.running_at_once());
             trace
                 .write_session_start(inference.max_turns, primary_limits, tools_declared)
                 .await
@@ -5687,7 +5734,8 @@ fn launch(
                         session_status: Some(Arc::clone(&session_status)),
                         delegation: delegation_plane,
                         plan_trace,
-                        plan_counter: AtomicU64::new(0),
+                        plan_counter: Arc::new(AtomicU64::new(0)),
+        task_input_file: TASK_INPUT_FILE,
                         inference_env: all_env,
                         gateways,
                         spend,
@@ -6042,10 +6090,55 @@ fn launch(
                         .filter(|_| state.capability_policy.spawn_dispatch)
                         .map(|plane| plane.result_timeout() + DELEGATION_ARRIVAL_GRACE);
 
+                    // A session under `queue` + `sleep` with `lifecycle.max_running` above 1 runs
+                    // its tasks in slots, one per running context; every other session runs the
+                    // loop below, one task at a time.
+                    let running_at_once = effective_lifecycle.running_at_once();
+                    let mut slot_otels: Vec<OtelEmitter> = Vec::new();
+                    if running_at_once > 1 {
+                        slot_otels = Box::pin(run_parallel_task_loop(ParallelLoop {
+                            slots: running_at_once,
+                            state: &mut state,
+                            hooks: &mut hooks,
+                            trace: &mut trace,
+                            otel_endpoint: otel_endpoint.clone(),
+                            shared: SlotShared {
+                                inference,
+                                lifecycle: &effective_lifecycle,
+                                system_prompt: &agent_system_prompt,
+                                run_config: &run_config,
+                                sse: (sse_tx.clone(), Arc::clone(&sse_buffer)),
+                                accessible_root: &accessible_root,
+                                runtime_root: &runtime_root,
+                                records_root: &records_root,
+                                capsule_name: &capsule_name,
+                                capsule_version: &capsule_version,
+                                conversation_mode: &conversation_mode,
+                                seed_budget_tokens,
+                                context_window,
+                            },
+                            task_registry: &task_registry,
+                            lanes: &mut lanes,
+                            task_rx: &mut task_rx,
+                            completion_rx: &mut completion_rx,
+                            detached: &detached,
+                            live_delegations: &live_delegations,
+                            terminating: &terminating,
+                            termination_ending: &termination_ending,
+                            outcome: &mut outcome,
+                            dispatch_bound,
+                        }))
+                        .await?;
+                    }
+
                     // ── LOOP BODY STARTS HERE ──────────────────────────────
                     // Each iteration processes one task. Every lifecycle but queue+sleep ends
                     // after its first task; queue+sleep iterates until the channel closes.
                     'task_loop: loop {
+                        // Above 1, `run_parallel_task_loop` has already run every task.
+                        if running_at_once > 1 {
+                            break 'task_loop;
+                        }
                         if terminating.is_canceled() {
                             close_lanes_on_termination(
                                 &mut lanes,
@@ -6268,112 +6361,32 @@ fn launch(
                             .await;
                             continue 'task_loop;
                         };
-                        // A refusal here is latched; `run_task_with_reopens` fails the task on it
-                        // before anything is sent for it.
-                        if let Err(e) = runtime_root.write_file(
-                            TASK_INPUT_FILE,
-                            incoming.message_text.as_bytes(),
-                            DEFAULT_FILE_MODE,
-                        ) {
-                            crate::runtime_err!(
-                                "[capsule-runtime] failed to write A2A message to task.md: {e}"
-                            );
-                        }
-                        // Only a task that actually arrived over the peer door gets the
-                        // received record; the launch's own task and a report the runtime
-                        // produced for itself never crossed that boundary.
-                        if let (crate::a2a::SOURCE_A2A, Some(caller)) =
-                            (incoming.source, incoming.caller.as_ref())
-                        {
-                            let _ = trace
-                                .write_a2a_task_received(
-                                    &incoming.task_id,
-                                    &incoming.context_id,
-                                    &incoming.message_id,
-                                    incoming.traceparent.as_deref(),
-                                    caller,
-                                    incoming.caller_member.as_deref(),
-                                    incoming.member_request_id.as_deref(),
-                                    &incoming.message_text,
-                                )
-                                .await;
-                        }
-                        let _ = trace
-                            .write_task_start_with_attachments(
-                                &incoming.task_id,
-                                &incoming.context_id,
-                                incoming.source,
-                                incoming.provenance,
-                                incoming.message_text.len() as u64,
-                                &incoming.part_kinds,
-                                &incoming.reference_task_ids,
-                                incoming
-                                    .images
-                                    .iter()
-                                    .map(|(part, image)| {
-                                        image.trace_record(&format!("message.parts[{part}]"))
-                                    })
-                                    .collect(),
-                            )
-                            .await;
-                        let seed = hooks
-                            .dispatch_task_start(
-                                incoming.task_id.clone(),
-                                incoming.context_id.clone(),
-                                incoming.source.to_string(),
-                                incoming.message_text.len() as u64,
-                                seed_budget_tokens,
-                                u64::from(context_window),
-                                // Counted only for a hook that can read it: with none, the
-                                // event goes nowhere and the history is never measured.
-                                if hooks.receives_task_start() {
-                                    agent::prior_history_tokens(
-                                        run_config.conversation_root.as_deref(),
-                                        &records_root,
-                                        &conversation_mode,
-                                        Some(&incoming.context_id),
-                                        run_config.resume.is_some(),
-                                    )
-                                } else {
-                                    0
-                                },
-                            )
-                            .await;
+                        write_task_input(
+                            &runtime_root,
+                            state.task_input_file,
+                            &incoming.message_text,
+                        );
+                        let seed = open_task(
+                            &incoming,
+                            &mut trace,
+                            &mut hooks,
+                            &run_config,
+                            &records_root,
+                            &conversation_mode,
+                            seed_budget_tokens,
+                            context_window,
+                        )
+                        .await;
 
                         // ── RUN AGENT LOOP ──
-                        otel.flush_session_end(trace.current_head().as_ref()).await;
-                        otel.begin_session(incoming.traceparent.as_deref());
-                        state.current_traceparent = otel.outgoing_traceparent();
-                        state.current_task_provenance = Some(incoming.provenance);
-                        state.current_task_id = Some(incoming.task_id.clone());
-                        state.current_task_images =
-                            incoming.images.iter().map(|(_, image)| image.clone()).collect();
-                        state.current_task_prefenced =
-                            incoming.source == crate::a2a::SOURCE_DETACHED_DELEGATION;
-                        state.current_context_id = Some(incoming.context_id.clone());
-                        // A launch's own task carries `mur run --forget-session`; every other
-                        // task carries what its message asked.
-                        let launch_task = incoming.source == crate::a2a::SOURCE_TASK_MD;
-                        state.current_forget_harness_session =
-                            incoming.forget_session.then_some(if launch_task {
-                                crate::harness_session::FORGET_BY_CLI
-                            } else {
-                                crate::harness_session::FORGET_BY_A2A
-                            });
-                        state.a2a_task = Some(StreamTask::new(
-                            &incoming.task_id,
-                            &incoming.context_id,
-                        ));
-                        // What a client streaming the session is shown of a report the runtime
-                        // enqueued for itself, ahead of the task's first turn.
-                        if let Some(note) = incoming.working_note.clone() {
-                            emit_task_working(
-                                &Some((sse_tx.clone(), Arc::clone(&sse_buffer))),
-                                Some(&incoming.task_id),
-                                Some(&incoming.context_id),
-                                note,
-                            );
-                        }
+                        let launch_task = enter_task(
+                            &incoming,
+                            &mut state,
+                            &mut otel,
+                            &trace,
+                            &(sse_tx.clone(), Arc::clone(&sse_buffer)),
+                        )
+                        .await;
                         let failures_before = trace.task_failures_written();
                         let loop_result = run_task_with_reopens(
                             &mut state,
@@ -6445,7 +6458,7 @@ fn launch(
                                 closing_out = true;
                                 continue 'task_loop;
                             }
-                            let _ = runtime_root.remove_file(TASK_INPUT_FILE);
+                            let _ = runtime_root.remove_file(state.task_input_file);
                             continue 'task_loop;
                         }
                         // Closing out runs down whatever is already in a lane and then ends the
@@ -6471,7 +6484,7 @@ fn launch(
                                 // Queue+sleep: clear task.md and wait for next task. A peer's
                                 // task reports its own outcome through `GetTask` and its
                                 // stream; it does not decide how a long-lived session ends.
-                                let _ = runtime_root.remove_file(TASK_INPUT_FILE);
+                                let _ = runtime_root.remove_file(state.task_input_file);
                                 continue 'task_loop;
                             }
                         }
@@ -6662,6 +6675,9 @@ fn launch(
                     // conversation record this session appended to.
                     crate::record_seal::seal_session_teardown(&records_root, &session_id);
                     otel.flush_session_end(trace.sealed_head()).await;
+                    for mut slot_otel in slot_otels {
+                        slot_otel.flush_session_end(trace.sealed_head()).await;
+                    }
 
                     outcome.into_launch_result()
                 })
@@ -6893,7 +6909,8 @@ fn launch(
         // Nor a plan surface: `submit-plan` is an agent-loop tool too, so a script capsule that
         // declares `capabilities.plan.submit` has nothing to call and nothing to record.
         plan_trace: None,
-        plan_counter: AtomicU64::new(0),
+        plan_counter: Arc::new(AtomicU64::new(0)),
+        task_input_file: TASK_INPUT_FILE,
         // Nor a delegation surface: `delegate-task` is an agent-loop tool and no WIT import
         // exposes delegation to a wasm component. A script capsule that declares
         // `capabilities.spawn.allow` still registers, and its credential is still what a
@@ -9837,7 +9854,11 @@ pub(crate) struct CapsuleStoreState {
     pub(crate) plan_trace: Option<Arc<crate::trace::PlanTraceAppender>>,
     /// How many plans this session has submitted. The plan file is named from this and never from
     /// anything the model wrote, so a plan `id` reaches no path.
-    pub(crate) plan_counter: AtomicU64,
+    pub(crate) plan_counter: Arc<AtomicU64>,
+    /// The runtime-directory file holding the task this state runs: one of [`TASK_INPUT_FILES`],
+    /// [`TASK_INPUT_FILE`] everywhere but a second or later slot of a session running tasks at
+    /// once.
+    pub(crate) task_input_file: &'static str,
     pub(crate) inference_env: Vec<(String, String)>,
     /// Moved over from [`StagedSession::gateways`]. The inference gateway is handed only to
     /// [`Self::dispatch_driver_async`]; every other artifact's gateway to that artifact's own
@@ -10080,6 +10101,123 @@ pub(crate) struct CapsuleStoreState {
 }
 
 impl CapsuleStoreState {
+    /// A state for another slot of a session running tasks at once, reading its task from
+    /// `task_input_file`. Every session service is shared with this state; the store's own
+    /// resources (`table`, `wasi`, `http`) are built fresh the way the session's were, and every
+    /// per-task field starts empty. Only the agent path forks: a script capsule runs one task.
+    pub(crate) fn fork_for_slot(
+        &self,
+        task_input_file: &'static str,
+    ) -> Result<CapsuleStoreState, RuntimeError> {
+        Ok(CapsuleStoreState {
+            guest_workers: self.guest_workers.clone(),
+            code_mode: self.code_mode.clone(),
+            limits: self.capability_policy.limits.limiter(),
+            call_deadlines: self.call_deadlines.clone(),
+            member_requests: self.member_requests.clone(),
+            network_requests: self.network_requests.clone(),
+            table: ResourceTable::new(),
+            wasi: build_wasi_ctx(
+                &self.accessible_workdir,
+                None,
+                None,
+                None,
+                &self.inference_env,
+                &self.capability_policy,
+                None,
+                &[],
+            )?,
+            http: WasiHttpCtx::new(),
+            http_hooks: NetworkPolicyHooks {
+                network_allow_rules: self.http_hooks.network_allow_rules.clone(),
+                gateway: self.http_hooks.gateway.clone(),
+                formation: self.http_hooks.formation.clone(),
+                task_provenance: None,
+                member_requests: self.http_hooks.member_requests.clone(),
+                network_requests: self.http_hooks.network_requests.clone(),
+                credential_refusals: None,
+            },
+            network_allow_rules: self.network_allow_rules.clone(),
+            peer_fetch_rules: self.peer_fetch_rules.clone(),
+            peer_plane: self.peer_plane.clone(),
+            peer_own_audience: self.peer_own_audience.clone(),
+            peer_trace: self.peer_trace.clone(),
+            session_status: self.session_status.clone(),
+            delegation: self.delegation.clone(),
+            plan_trace: self.plan_trace.clone(),
+            plan_counter: Arc::clone(&self.plan_counter),
+            task_input_file,
+            inference_env: self.inference_env.clone(),
+            gateways: self.gateways.clone(),
+            spend: Arc::clone(&self.spend),
+            engine: self.engine.clone(),
+            accessible_workdir: self.accessible_workdir.clone(),
+            accessible_root: self.accessible_root.clone(),
+            runtime_root: self.runtime_root.clone(),
+            runtime_dirs: self.runtime_dirs.clone(),
+            records_root: self.records_root.clone(),
+            manifest_file_name: self.manifest_file_name.clone(),
+            capsule_block_omit: self.capsule_block_omit.clone(),
+            murmur_md: self.murmur_md.clone(),
+            tool_components: self.tool_components.clone(),
+            process_driver: self.process_driver.clone(),
+            artifact_grants: self.artifact_grants.clone(),
+            allowlisted_tools: self.allowlisted_tools.clone(),
+            installed_artifacts: self.installed_artifacts.clone(),
+            installed_generation: self.installed_generation,
+            provider_tool_terms: self.provider_tool_terms.clone(),
+            declared_artifacts: self.declared_artifacts.clone(),
+            removed_artifacts: self.removed_artifacts.clone(),
+            required_schema_warned: Mutex::new(
+                self.required_schema_warned
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            ),
+            logged_tool_inventory: None,
+            session_id: self.session_id.clone(),
+            pending_artifact_pulls: Vec::new(),
+            script_session: None,
+            capability_policy: self.capability_policy.clone(),
+            protected_paths: self.protected_paths.clone(),
+            tool_annotations: self.tool_annotations.clone(),
+            shell_enforcement: self.shell_enforcement.clone(),
+            harness_enforcement: self.harness_enforcement.clone(),
+            current_traceparent: None,
+            current_task_provenance: None,
+            unfinished_effects: None,
+            current_task_id: None,
+            image_limits: self.image_limits,
+            current_task_images: Vec::new(),
+            current_task_prefenced: false,
+            current_context_id: None,
+            current_forget_harness_session: None,
+            live_delegations: Arc::clone(&self.live_delegations),
+            dispatched_delegations: Arc::clone(&self.dispatched_delegations),
+            detached: self.detached.clone(),
+            session_processes: self.session_processes.clone(),
+            shell_grace_secs: self.shell_grace_secs,
+            bridged_call_limit: self.bridged_call_limit,
+            background_results_delivered: self.background_results_delivered,
+            a2a_task_registry: self.a2a_task_registry.clone(),
+            a2a_sse: self.a2a_sse.clone(),
+            a2a_task: None,
+            input_timeout_secs: self.input_timeout_secs,
+            a2a_chunks_emitted: Arc::new(AtomicBool::new(false)),
+            a2a_tool_calls: Arc::default(),
+            registry: Arc::clone(&self.registry),
+            source_supply: self.source_supply.clone(),
+            compiled_forms: self.compiled_forms.clone(),
+            lock_path: self.lock_path.clone(),
+            driver_continuation_id: None,
+            driver_continuation_context_id: None,
+            driver_continuation_acked_len: 0,
+            driver_continuation_choice: None,
+            control: self.control.clone(),
+            member_calls: self.member_calls.clone(),
+        })
+    }
+
     /// The provenance the running task's message is fenced on, by every transport. `None`, which
     /// sends the message as written, for one the runtime composed already fenced: fencing it again
     /// would neutralise the fences inside it.
@@ -15047,6 +15185,19 @@ fn check_queue_has_room(lifecycle: &LifecycleConfig) -> Result<(), RuntimeError>
     }
 }
 
+/// Refuses a formation member whose launch lifecycle runs more than one task at once.
+fn check_formation_member_runs_one(
+    formation_member: bool,
+    lifecycle: &LifecycleConfig,
+) -> Result<(), RuntimeError> {
+    let max_running = lifecycle.running_at_once();
+    if formation_member && max_running > 1 {
+        Err(RuntimeError::FormationMemberRunsTasksAtOnce { max_running })
+    } else {
+        Ok(())
+    }
+}
+
 /// Refuses `capabilities.spawn.dispatch: true` on a launch lifecycle other than
 /// `task_acceptance: queue` with `after_task: sleep`: the only one that takes a task the runtime
 /// enqueues after the dispatching task has ended.
@@ -16366,6 +16517,436 @@ fn validate_capability_policy(policy: &CapabilityPolicy) -> Result<(), RuntimeEr
     Ok(())
 }
 
+/// One slot of a session running tasks at once: the store state, hook runtime and OTel emitter
+/// one running task owns. `index` picks its task file from [`TASK_INPUT_FILES`].
+struct TaskSlot {
+    index: usize,
+    state: CapsuleStoreState,
+    hooks: HookRuntime,
+    otel: OtelEmitter,
+}
+
+/// What every running task of a session running tasks at once reads, borrowed from the launch.
+struct SlotShared<'a> {
+    inference: &'a InferenceConfig,
+    lifecycle: &'a LifecycleConfig,
+    system_prompt: &'a Option<String>,
+    run_config: &'a agent::AgentRunConfig,
+    sse: (SseBroadcast, Arc<Mutex<SseEventBuffer>>),
+    accessible_root: &'a WorkdirRoot,
+    runtime_root: &'a WorkdirRoot,
+    records_root: &'a WorkdirRoot,
+    capsule_name: &'a str,
+    capsule_version: &'a str,
+    conversation_mode: &'a ConversationMode,
+    seed_budget_tokens: u64,
+    context_window: u32,
+}
+
+/// What a finished slot task hands back to the loop: its slot, its trace writer, its id, whether
+/// it was the launch's own task, and its result.
+type SlotDone = (
+    TaskSlot,
+    TraceWriter,
+    String,
+    bool,
+    Result<AgentLoopExit, RuntimeError>,
+);
+
+/// The launch's task loop for `lifecycle.max_running` above 1: what it reads from the launch.
+struct ParallelLoop<'a> {
+    slots: usize,
+    state: &'a mut CapsuleStoreState,
+    hooks: &'a mut HookRuntime,
+    trace: &'a mut TraceWriter,
+    otel_endpoint: Option<String>,
+    shared: SlotShared<'a>,
+    task_registry: &'a Arc<Mutex<TaskRegistry>>,
+    lanes: &'a mut LaneQueue,
+    task_rx: &'a mut tokio::sync::mpsc::Receiver<IncomingTask>,
+    completion_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<DetachedReport>,
+    detached: &'a Arc<DetachedRegistry>,
+    live_delegations: &'a Arc<crate::cancel::LiveDelegations>,
+    terminating: &'a crate::cancel::CancelSignal,
+    termination_ending: &'a TerminationEnding,
+    outcome: &'a mut LaunchOutcome,
+    dispatch_bound: Option<std::time::Duration>,
+}
+
+/// Run one task on its slot: write its task file, open it, put it in scope and run it, exactly as
+/// the one-at-a-time loop does, then remove the task file.
+async fn run_slot_task(
+    mut slot: TaskSlot,
+    mut trace: TraceWriter,
+    incoming: IncomingTask,
+    cancel: crate::cancel::CancelSignal,
+    shared: &SlotShared<'_>,
+) -> SlotDone {
+    let task_input_file = slot.state.task_input_file;
+    debug_assert_eq!(task_input_file, TASK_INPUT_FILES[slot.index]);
+    write_task_input(shared.runtime_root, task_input_file, &incoming.message_text);
+    let seed = open_task(
+        &incoming,
+        &mut trace,
+        &mut slot.hooks,
+        shared.run_config,
+        shared.records_root,
+        shared.conversation_mode,
+        shared.seed_budget_tokens,
+        shared.context_window,
+    )
+    .await;
+    let launch_task = enter_task(
+        &incoming,
+        &mut slot.state,
+        &mut slot.otel,
+        &trace,
+        &shared.sse,
+    )
+    .await;
+    let result = Box::pin(run_task_with_reopens(
+        &mut slot.state,
+        shared.inference,
+        shared.lifecycle.max_task_reopens,
+        shared.lifecycle.keep_working.clone(),
+        shared.lifecycle.done_check.clone(),
+        shared.system_prompt.clone(),
+        shared.run_config.clone(),
+        &mut slot.hooks,
+        &mut trace,
+        &mut slot.otel,
+        shared.sse.clone(),
+        shared.accessible_root,
+        shared.capsule_name,
+        shared.capsule_version,
+        shared.conversation_mode.clone(),
+        Some(incoming.context_id.clone()),
+        &incoming.task_id,
+        seed,
+        cancel,
+    ))
+    .await;
+    let _ = shared.runtime_root.remove_file(task_input_file);
+    (slot, trace, incoming.task_id, launch_task, result)
+}
+
+/// The task loop of a session under `queue` + `sleep` with `lifecycle.max_running` above 1: up to
+/// `slots` tasks run at once, each of a context no other running task has, picked in lane order
+/// ([`LaneQueue::next_runnable`]). Every task runs on a slot of its own ([`TaskSlot`]) and writes
+/// through its own trace writer, stamped with its task and context. Returns once the loop has
+/// stopped taking work and every task it started has ended: the door closed, the session is
+/// terminating, or the launch's own task failed. Hands back each slot's OTel emitter, whose last
+/// session span the launch posts with the sealed head.
+async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter>, RuntimeError> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let ParallelLoop {
+        slots,
+        state,
+        hooks,
+        trace,
+        otel_endpoint,
+        shared,
+        task_registry,
+        lanes,
+        task_rx,
+        completion_rx,
+        detached,
+        live_delegations,
+        terminating,
+        termination_ending,
+        outcome,
+        dispatch_bound,
+    } = run;
+    let sse = Some(shared.sse.clone());
+    let contexts: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    trace.stamp_running_contexts(Arc::clone(&contexts));
+
+    // Popped from the back, so slot 0, which reads `task.md`, takes the first task.
+    let mut free: Vec<TaskSlot> = Vec::with_capacity(slots);
+    for index in (0..slots).rev() {
+        let mut otel = OtelEmitter::new(
+            otel_endpoint.clone(),
+            shared.records_root,
+            shared.capsule_name.to_string(),
+            shared.capsule_version.to_string(),
+        );
+        otel.defer_session_span();
+        free.push(TaskSlot {
+            index,
+            state: state.fork_for_slot(TASK_INPUT_FILES[index])?,
+            hooks: hooks.fork_for_slot(shared.run_config.conversation_root.clone()),
+            otel,
+        });
+    }
+
+    let mut running = FuturesUnordered::new();
+    // Set once nothing new may start: the door closed, the session is terminating, or the
+    // launch's own task failed. The tasks already running are still awaited.
+    let mut stop_picking = false;
+    loop {
+        if !stop_picking {
+            if let Some(bound) = dispatch_bound {
+                enqueue_overdue_dispatched(state, bound, task_registry, lanes).await;
+            }
+            while let Ok(report) = completion_rx.try_recv() {
+                enqueue_detached_report(report, state, detached, task_registry, lanes, trace).await;
+            }
+            while let Ok(task) = task_rx.try_recv() {
+                lanes.push(task);
+            }
+            if terminating.is_canceled() {
+                stop_picking = true;
+            }
+        }
+        while !stop_picking && !free.is_empty() {
+            let picked = {
+                let running_contexts = task_registry.lock().unwrap().running_contexts();
+                lanes.next_runnable(&running_contexts, free.len())
+            };
+            let Some((lane, incoming)) = picked else {
+                break;
+            };
+            // Started under the lock, so the next pick already sees this task's context running.
+            let cancel = {
+                let mut reg = task_registry.lock().unwrap();
+                if reg.is_canceled(&incoming.task_id) {
+                    None
+                } else {
+                    reg.start_task(incoming.task_id.clone(), incoming.context_id.clone(), lane);
+                    debug_assert!(reg.running_count() <= slots);
+                    Some(reg.cancel_watch(&incoming.task_id))
+                }
+            };
+            let Some(cancel) = cancel else {
+                record_canceled_before_start(
+                    &incoming,
+                    task_registry,
+                    trace,
+                    detached,
+                    live_delegations,
+                    &sse,
+                )
+                .await;
+                continue;
+            };
+            contexts
+                .lock()
+                .unwrap()
+                .insert(incoming.task_id.clone(), incoming.context_id.clone());
+            let mut slot = free.pop().expect("a free slot was counted above");
+            // Calls a resumed session left without an outcome are reported to the first task.
+            if let Some(effects) = state.unfinished_effects.take() {
+                slot.state.unfinished_effects = Some(effects);
+            }
+            let task_trace = trace.fork_for_task(crate::trace::TaskStamp {
+                task_id: incoming.task_id.clone(),
+                context_id: incoming.context_id.clone(),
+                contexts: Arc::clone(&contexts),
+            });
+            running.push(Box::pin(run_slot_task(
+                slot, task_trace, incoming, cancel, &shared,
+            )));
+        }
+        if stop_picking && running.is_empty() {
+            break;
+        }
+
+        let overdue_at = dispatch_bound
+            .filter(|_| !stop_picking)
+            .and_then(|bound| state.dispatched_delegations.next_overdue(bound));
+        let done: SlotDone = tokio::select! {
+            Some(done) = running.next(), if !running.is_empty() => done,
+            () = terminating.canceled(), if !stop_picking => {
+                stop_picking = true;
+                continue;
+            }
+            arrived = task_rx.recv(), if !stop_picking => {
+                match arrived {
+                    Some(task) => lanes.push(task),
+                    None => stop_picking = true,
+                }
+                continue;
+            }
+            Some(report) = completion_rx.recv(), if !stop_picking => {
+                enqueue_detached_report(report, state, detached, task_registry, lanes, trace)
+                    .await;
+                continue;
+            }
+            () = async {
+                match overdue_at {
+                    Some(at) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if overdue_at.is_some() => continue,
+        };
+
+        let (slot, task_trace, task_id, launch_task, result) = done;
+        contexts.lock().unwrap().remove(&task_id);
+        if terminating.is_canceled() {
+            outcome.record_terminated(result, termination_ending.get(), &task_trace, 0);
+        } else if launch_task {
+            // The launch's own task decides the launch's outcome; a failed one ends the session,
+            // and the tasks still running with it are cancelled.
+            let failed = result.is_err();
+            outcome.record_terminated(result, termination_ending.get(), &task_trace, 0);
+            if failed {
+                stop_picking = true;
+                let mut reg = task_registry.lock().unwrap();
+                let still_running: Vec<String> = reg
+                    .running
+                    .iter()
+                    .map(|task| task.task_id.clone())
+                    .collect();
+                for task_id in still_running {
+                    reg.request_cancel(&task_id);
+                }
+            }
+        }
+        // A task other than the launch's own reports its outcome through `GetTask` and its
+        // stream; it does not decide how a long-lived session ends.
+        trace.absorb(task_trace);
+        free.push(slot);
+    }
+    drop(running);
+
+    if terminating.is_canceled() {
+        close_lanes_on_termination(
+            lanes,
+            task_registry,
+            trace,
+            detached,
+            live_delegations,
+            &sse,
+        )
+        .await;
+    }
+    let mut otels = Vec::with_capacity(free.len());
+    for slot in free {
+        hooks.absorb(slot.hooks);
+        otels.push(slot.otel);
+    }
+    Ok(otels)
+}
+
+/// Write what a task's start writes, in order — the `a2a_task_received` record for a task that
+/// arrived over the peer door, then `task_start` — and dispatch `on-task-start`, returning the
+/// seed it proposed.
+#[allow(clippy::too_many_arguments)]
+async fn open_task(
+    incoming: &IncomingTask,
+    trace: &mut TraceWriter,
+    hooks: &mut HookRuntime,
+    run_config: &agent::AgentRunConfig,
+    records_root: &WorkdirRoot,
+    conversation_mode: &ConversationMode,
+    seed_budget_tokens: u64,
+    context_window: u32,
+) -> Option<HookSeed> {
+    // Only a task that actually arrived over the peer door gets the
+    // received record; the launch's own task and a report the runtime
+    // produced for itself never crossed that boundary.
+    if let (crate::a2a::SOURCE_A2A, Some(caller)) = (incoming.source, incoming.caller.as_ref()) {
+        let _ = trace
+            .write_a2a_task_received(
+                &incoming.task_id,
+                &incoming.context_id,
+                &incoming.message_id,
+                incoming.traceparent.as_deref(),
+                caller,
+                incoming.caller_member.as_deref(),
+                incoming.member_request_id.as_deref(),
+                &incoming.message_text,
+            )
+            .await;
+    }
+    let _ = trace
+        .write_task_start_with_attachments(
+            &incoming.task_id,
+            &incoming.context_id,
+            incoming.source,
+            incoming.provenance,
+            incoming.message_text.len() as u64,
+            &incoming.part_kinds,
+            &incoming.reference_task_ids,
+            incoming
+                .images
+                .iter()
+                .map(|(part, image)| image.trace_record(&format!("message.parts[{part}]")))
+                .collect(),
+        )
+        .await;
+    hooks
+        .dispatch_task_start(
+            incoming.task_id.clone(),
+            incoming.context_id.clone(),
+            incoming.source.to_string(),
+            incoming.message_text.len() as u64,
+            seed_budget_tokens,
+            u64::from(context_window),
+            // Counted only for a hook that can read it: with none, the
+            // event goes nowhere and the history is never measured.
+            if hooks.receives_task_start() {
+                agent::prior_history_tokens(
+                    run_config.conversation_root.as_deref(),
+                    records_root,
+                    conversation_mode,
+                    Some(&incoming.context_id),
+                    run_config.resume.is_some(),
+                )
+            } else {
+                0
+            },
+        )
+        .await
+}
+
+/// Put `incoming` in scope on `state` and `otel`: post the slot's previous task's session span,
+/// begin this task's, set every `current_*` field and the stream task, and show a report's
+/// working note. Returns whether `incoming` is the launch's own task.
+async fn enter_task(
+    incoming: &IncomingTask,
+    state: &mut CapsuleStoreState,
+    otel: &mut OtelEmitter,
+    trace: &TraceWriter,
+    sse: &(SseBroadcast, Arc<Mutex<SseEventBuffer>>),
+) -> bool {
+    otel.flush_session_end(trace.current_head().as_ref()).await;
+    otel.begin_session(incoming.traceparent.as_deref());
+    state.current_traceparent = otel.outgoing_traceparent();
+    state.current_task_provenance = Some(incoming.provenance);
+    state.current_task_id = Some(incoming.task_id.clone());
+    state.current_task_images = incoming
+        .images
+        .iter()
+        .map(|(_, image)| image.clone())
+        .collect();
+    state.current_task_prefenced = incoming.source == crate::a2a::SOURCE_DETACHED_DELEGATION;
+    state.current_context_id = Some(incoming.context_id.clone());
+    // A launch's own task carries `mur run --forget-session`; every other
+    // task carries what its message asked.
+    let launch_task = incoming.source == crate::a2a::SOURCE_TASK_MD;
+    state.current_forget_harness_session = incoming.forget_session.then_some(if launch_task {
+        crate::harness_session::FORGET_BY_CLI
+    } else {
+        crate::harness_session::FORGET_BY_A2A
+    });
+    state.a2a_task = Some(StreamTask::new(&incoming.task_id, &incoming.context_id));
+    // What a client streaming the session is shown of a report the runtime
+    // enqueued for itself, ahead of the task's first turn.
+    if let Some(note) = incoming.working_note.clone() {
+        emit_task_working(
+            &Some(sse.clone()),
+            Some(&incoming.task_id),
+            Some(&incoming.context_id),
+            note,
+        );
+    }
+    launch_task
+}
+
 /// What ended the task loop's bounded wait: a task arriving (or its channel closing) or a report
 /// on work this runtime started.
 enum Woke {
@@ -16947,7 +17528,7 @@ fn enqueue_launch_task(
         task_id: format!("tsk_{}", uuid::Uuid::now_v7().simple()),
         context_id: task_context_id(supplied_context_id),
         message_id: format!("msg_{}", uuid::Uuid::now_v7().simple()),
-        message_text: agent::fresh_task_text(runtime_root),
+        message_text: agent::fresh_task_text(runtime_root, TASK_INPUT_FILE),
         provenance: TaskProvenance::derive(TaskOrigin::User, None),
         traceparent: None,
         source: crate::a2a::SOURCE_TASK_MD,
@@ -19409,6 +19990,43 @@ inference:
                     }
                     Err(other) => panic!("{pair}: {other:?}"),
                 }
+            }
+        }
+    }
+
+    /// A formation member stages only while it runs one task at a time; an override that
+    /// leaves `queue` + `sleep` folds `max_running` back to 1 and stages.
+    #[test]
+    fn a_formation_member_running_tasks_at_once_is_refused() {
+        let queue_sleep = |max_running| LifecycleConfig {
+            task_acceptance: TaskAcceptance::Queue,
+            after_task: murmur_artifact::AfterTask::Sleep,
+            max_running,
+            ..Default::default()
+        };
+        let to_exit = murmur_artifact::LifecycleOverride {
+            task_acceptance: None,
+            after_task: Some(murmur_artifact::AfterTask::Exit),
+        };
+        for (label, member, lifecycle, refused) in [
+            ("member at 1", true, queue_sleep(1), None),
+            ("member at 2", true, queue_sleep(2), Some(2)),
+            ("member at 16", true, queue_sleep(16), Some(16)),
+            ("not a member at 2", false, queue_sleep(2), None),
+            (
+                "member at 2 overridden to exit",
+                true,
+                resolve_lifecycle(Some(queue_sleep(2)), Some(&to_exit)),
+                None,
+            ),
+        ] {
+            match (check_formation_member_runs_one(member, &lifecycle), refused) {
+                (Ok(()), None) => {}
+                (
+                    Err(RuntimeError::FormationMemberRunsTasksAtOnce { max_running }),
+                    Some(expected),
+                ) => assert_eq!(max_running, expected, "{label}"),
+                (other, _) => panic!("{label}: {other:?}"),
             }
         }
     }
@@ -22686,7 +23304,8 @@ inference:
             peer_trace: None,
             session_status: None,
             plan_trace: None,
-            plan_counter: AtomicU64::new(0),
+            plan_counter: Arc::new(AtomicU64::new(0)),
+            task_input_file: TASK_INPUT_FILE,
             delegation: None,
             inference_env: Vec::new(),
             gateways: GatewayTable::default(),
@@ -32505,7 +33124,12 @@ inference:
         planted.link(&planted.sentinel, "task.md");
         let state = planted.state();
 
-        rewrite_task_input(&state.accessible_root, "do it\n\noutcomes", "outcomes");
+        rewrite_task_input(
+            &state.accessible_root,
+            TASK_INPUT_FILE,
+            "do it\n\noutcomes",
+            "outcomes",
+        );
 
         planted.assert_outside_unchanged();
         let refusal = only_refusal(&state);
@@ -32921,7 +33545,10 @@ inference:
     fn workdir_path_refused_read_absent_task_is_empty_and_unrefused() {
         let planted = Planted::new();
         let state = planted.state();
-        assert_eq!(agent::fresh_task_text(&state.runtime_root), "");
+        assert_eq!(
+            agent::fresh_task_text(&state.runtime_root, TASK_INPUT_FILE),
+            ""
+        );
         assert!(state.accessible_root.take_refusals().is_empty());
     }
 

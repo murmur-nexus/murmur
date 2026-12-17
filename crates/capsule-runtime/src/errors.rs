@@ -794,6 +794,16 @@ pub enum RuntimeError {
         after_task: &'static str,
     },
 
+    /// A formation member whose launch lifecycle runs more than one task at once
+    /// (`lifecycle.max_running` above 1 under `queue` + `sleep`). A member's `call-member` calls
+    /// are scoped to one task at a time. Refused at staging, before any registry pull or workdir
+    /// creation. Renders as `E-RUN-075`.
+    #[error(
+        "this formation member declares lifecycle.max_running: {max_running}, and a formation \
+         member runs one task at a time"
+    )]
+    FormationMemberRunsTasksAtOnce { max_running: usize },
+
     /// An [`crate::types::ArtifactRequest`]'s gateway carries neither a credential nor the
     /// operator's `keyless: true`. The manifest parser refuses that shape first; staging refuses
     /// it again so no caller can build a gateway that sends keyless by omission.
