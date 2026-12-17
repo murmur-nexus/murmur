@@ -11,7 +11,7 @@ use crate::common;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -1733,6 +1733,225 @@ fn oauth_driver_invalid_grant_fails_with_e_run_069() {
     let report = [doctor.stdout, doctor.stderr].concat();
     let report = String::from_utf8_lossy(&report);
     assert!(!report.contains("E-CAP-014"), "{report}");
+}
+
+/// One way a tool's keyed request is refused because of its credential: how the project is set
+/// up, the `gateway_credential` event the trace records, and the frame's `code`.
+struct RefusalRow {
+    name: &'static str,
+    /// `${GW_PROBE_KEY}` is an `oauth:` entry.
+    oauth: bool,
+    /// Its state file holds a refresh token and no access token; without it there is no file.
+    refresh_token: bool,
+    /// The manifest lists `GW_PROBE_KEY` under `control.secrets`, and nothing is injected.
+    injected: bool,
+    /// What the tool upstream and the token endpoint answer.
+    upstream_status: u16,
+    token_status: u16,
+    /// The event's `change`, and the field that tells the kind apart with its value.
+    change: &'static str,
+    detail: (&'static str, Value),
+    code: &'static str,
+    /// Text the tool's own result holds, as the tool reported the refusal.
+    content: &'static str,
+    /// Whether the refused request reached the tool upstream.
+    sent: bool,
+    /// The tool is stopped at its deadline after the refusal, so the call returns no result.
+    stopped: bool,
+}
+
+/// A tool upstream that sends a `401`'s head and never the body its `content-length` promises, so
+/// the tool reading it is still waiting when its deadline passes.
+fn stalled_rejection() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut open = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0u8; 4096];
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 64\r\n\r\n");
+            open.push(stream);
+        }
+    });
+    endpoint
+}
+
+/// A refused keyed request names its credential and the refusal's code on the call's `artifact`
+/// frame, the same name the trace's `gateway_credential` event writes, while the frame's
+/// `content` and `isError` stay what the call came to, a result or a deadline, and no key reaches
+/// the stream.
+#[test]
+fn a_refused_call_names_its_credential_on_the_artifact_frame() {
+    let rows = [
+        RefusalRow {
+            name: "needs_sign_in",
+            oauth: true,
+            refresh_token: false,
+            injected: false,
+            upstream_status: 200,
+            token_status: 200,
+            change: "needs_sign_in",
+            detail: ("reason", json!("missing")),
+            code: "E-RUN-069",
+            content: "E-RUN-069:",
+            sent: false,
+            stopped: false,
+        },
+        RefusalRow {
+            name: "refresh_failed",
+            oauth: true,
+            refresh_token: true,
+            injected: false,
+            upstream_status: 200,
+            token_status: 500,
+            change: "refresh_failed",
+            detail: ("reason", json!("http_status")),
+            code: "E-RUN-069",
+            content: "E-RUN-069:",
+            sent: false,
+            stopped: false,
+        },
+        RefusalRow {
+            name: "not_injected",
+            oauth: false,
+            refresh_token: false,
+            injected: true,
+            upstream_status: 200,
+            token_status: 200,
+            change: "unreadable",
+            detail: ("reason", json!("not_injected")),
+            code: "E-RUN-071",
+            content: "has not been injected",
+            sent: false,
+            stopped: false,
+        },
+        RefusalRow {
+            name: "rejected",
+            oauth: false,
+            refresh_token: false,
+            injected: false,
+            upstream_status: 401,
+            token_status: 200,
+            change: "rejected",
+            detail: ("status", json!(401)),
+            code: "E-RUN-072",
+            content: "status=401",
+            sent: true,
+            stopped: false,
+        },
+        RefusalRow {
+            name: "rejected_then_stopped",
+            oauth: false,
+            refresh_token: false,
+            injected: false,
+            upstream_status: 401,
+            token_status: 200,
+            change: "rejected",
+            detail: ("status", json!(401)),
+            code: "E-RUN-072",
+            content: "execution deadline",
+            sent: true,
+            stopped: true,
+        },
+    ];
+    for row in rows {
+        let key = format!("gwk-78b0ccd4-{}-key-marker", row.name);
+        let driver_key = format!("gwk-78b0ccd4-{}-driver-marker", row.name);
+        let refresh = format!("gwk-78b0ccd4-{}-refresh-marker", row.name);
+        let (upstream_status, token_status) = (row.upstream_status, row.token_status);
+        let upstream = RecordingUpstream::with_handler(move |_, _| Reply {
+            status: upstream_status,
+            content_type: "application/json",
+            body: UPSTREAM_REPLY.to_string(),
+        });
+        let token_endpoint = RecordingUpstream::with_handler(move |_, _| Reply {
+            status: token_status,
+            content_type: "application/json",
+            body: "{}".to_string(),
+        });
+        let provider = RecordingUpstream::with_handler(|index, _| {
+            Reply::json(match index {
+                0 => tool_use_turn("first"),
+                _ => end_turn(),
+            })
+        });
+        let mut project = if row.stopped {
+            agent_project_with(&provider, &tool_entry(&stalled_rejection()))
+        } else {
+            agent_project(&provider, &upstream)
+        };
+        project.set_credential(CREDENTIAL, &key);
+        project.set_credential(DRIVER_CREDENTIAL, &driver_key);
+        if row.oauth {
+            project.set_oauth(CREDENTIAL, &token_endpoint.endpoint);
+        }
+        if row.refresh_token {
+            project.write_oauth_state(CREDENTIAL, &json!({ "refresh_token": refresh }));
+        }
+        let manifest = project.project.path().join("murmur.yaml");
+        if row.injected {
+            let mut text = fs::read_to_string(&manifest).unwrap();
+            text.push_str(&format!("control:\n  secrets: [{CREDENTIAL}]\n"));
+            fs::write(&manifest, text).unwrap();
+        }
+        if row.stopped {
+            let mut text = fs::read_to_string(&manifest).unwrap();
+            text.push_str("capabilities:\n  limits:\n    deadline_seconds: 10\n");
+            fs::write(&manifest, text).unwrap();
+        }
+
+        let capsule =
+            common::door_capsule::MurRun::start(project.home.path(), &manifest, true, &[], &[]);
+        let (response, events) = common::stream::stream_message(
+            &capsule.url(),
+            None,
+            json!({"message": {"messageId": "msg-1", "role": "ROLE_USER",
+                "parts": [{"text": "call the probe", "mediaType": "text/plain"}]}}),
+            true,
+        );
+        let context = format!("{}: {}\n{}", row.name, response.body, capsule.stderr());
+        let artifacts: Vec<&Value> = events
+            .iter()
+            .filter(|event| event.kind() == "artifact")
+            .map(|event| event.frame())
+            .collect();
+        assert_eq!(artifacts.len(), 1, "{context}");
+        let frame = artifacts[0];
+        assert_eq!(frame["toolName"], tool_name_of(TOOL), "{context}");
+        assert_eq!(frame["code"], row.code, "{context}");
+        assert_eq!(frame["credential"], CREDENTIAL, "{context}");
+        // The probe reports a refusal as passed; only the stopped call is an error.
+        assert_eq!(frame["isError"], row.stopped, "{context}");
+        let content = frame["content"].as_str().unwrap();
+        assert!(content.contains(row.content), "{}: {content}", row.name);
+        // The stalled upstream stands in for the recording one.
+        assert_eq!(
+            upstream.requests().len(),
+            usize::from(row.sent && !row.stopped),
+            "{context}"
+        );
+
+        let trace = only_trace(project.home.path());
+        let event = trace
+            .iter()
+            .find(|event| {
+                event["event_type"] == "gateway_credential"
+                    && event["artifact"] == TOOL
+                    && event["change"] == row.change
+            })
+            .unwrap_or_else(|| panic!("{}: no {} event in {trace:?}", row.name, row.change));
+        assert_eq!(frame["credential"], event["credential"], "{event}");
+        assert_eq!(event[row.detail.0], row.detail.1, "{event}");
+        if row.change == "rejected" {
+            assert_eq!(event["retried"], false, "{event}");
+        }
+
+        for marker in [key.as_str(), &driver_key, &refresh, OAUTH_CLIENT_SECRET] {
+            assert!(!frame.to_string().contains(marker), "{}", row.name);
+            assert!(!response.body.contains(marker), "{}", row.name);
+        }
+    }
 }
 
 const LOGIN_ACCESS: &str = "gwk-510fdd4f-login-access-marker";

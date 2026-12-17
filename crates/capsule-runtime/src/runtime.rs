@@ -68,7 +68,8 @@ use crate::{
     formation::{FormationId, FormationPeers},
     formation_credentials::{is_formation_host, virtual_member, FormationMember, FormationToken},
     gateway_credential::{
-        config_holds_credential, config_holds_oauth, CredentialEvent, GatewayCredential,
+        config_holds_credential, config_holds_oauth, CredentialEvent, CredentialRefusalSlot,
+        GatewayCredential,
     },
     hooks::{
         dispatch_stage, HookEnvVars, HookEvent, HookRuntime, HookSeed, ResolvedCall,
@@ -5579,6 +5580,7 @@ fn launch(
                                 &network_requests,
                                 capsule_name.clone(),
                             )),
+                            credential_refusals: None,
                         },
                         network_allow_rules,
                         peer_fetch_rules,
@@ -6691,6 +6693,7 @@ fn launch(
                 &staged.network_requests,
                 staged.capsule_name.clone(),
             )),
+            credential_refusals: None,
         },
         network_allow_rules,
         // A script capsule has no peer-handoff surface: `share-file` and `fetch-peer-file` are
@@ -9122,6 +9125,10 @@ pub(crate) struct NetworkPolicyHooks {
     /// recorded under. A request admitted to the metered inference gateway is recorded by its
     /// `inference` line instead. `None` records nothing.
     pub(crate) network_requests: Option<NetworkRequestScope>,
+    /// The tool call's own record of a keyed request its unmetered gateway refused because of the
+    /// credential, which the call's `artifact` frame names. `None` on every store no tool call is
+    /// behind: a hook's, a script capsule's own, a driver's.
+    pub(crate) credential_refusals: Option<crate::gateway_credential::CredentialRefusalSlot>,
 }
 
 /// Where [`NetworkPolicyHooks::admit`] lets a request go.
@@ -9375,8 +9382,9 @@ impl WasiHttpHooks for NetworkPolicyHooks {
                     request.method(),
                     started,
                 );
+                let refusals = self.credential_refusals.clone();
                 Box::new(send_network_recorded(recorder, request, move |request| {
-                    gateway.send(request, options)
+                    gateway.send_for_call(request, options, refusals)
                 }))
             }
             Ok(Admission::Direct) => {
@@ -10658,6 +10666,9 @@ pub(crate) struct ToolInvokeEnv<'a> {
     /// What the store's `murmur:process` import serves: an agent capsule's tool call gets the
     /// session's processes, every other call the reason it gets none.
     pub(crate) process: crate::session_process::ProcessAccess,
+    /// The agent's tool call's own slot, where the store's gateway records a keyed request it
+    /// refused because of the credential; `None` for every other call.
+    pub(crate) credential_refusals: Option<crate::gateway_credential::CredentialRefusalSlot>,
 }
 
 /// Per-session A2A wiring registered on a tool linker.
@@ -10814,6 +10825,7 @@ pub(crate) fn prepare_tool_call(
         network_requests,
         task_id,
         process,
+        credential_refusals,
     } = env;
     let ToolA2aWiring {
         sse: a2a_sse,
@@ -10871,6 +10883,7 @@ pub(crate) fn prepare_tool_call(
                 role,
                 task_id,
             )),
+            credential_refusals,
         },
         events: StreamEventsTarget {
             sse: a2a_sse.clone(),
@@ -11515,6 +11528,7 @@ impl CapsuleStoreState {
             crate::session_process::ProcessAccess::Unavailable(
                 crate::session_process::unavailable::DRIVER,
             ),
+            None,
         )
         .await
     }
@@ -11535,6 +11549,7 @@ impl CapsuleStoreState {
             crate::session_process::ProcessAccess::Unavailable(
                 crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
             ),
+            None,
         )
         .await
     }
@@ -11595,12 +11610,20 @@ impl CapsuleStoreState {
         tool_calls: Option<Arc<Mutex<ToolCallProgress>>>,
         role: ComponentRole,
         process: crate::session_process::ProcessAccess,
+        refusals: Option<&CredentialRefusalSlot>,
     ) -> Result<murmur::tool::run::ToolResult, String> {
         let Some(component) = self.tool_components.get(name) else {
             return Err(format!("tool '{name}' is not available in this session"));
         };
-        let (spec, host) =
-            self.prepared_tool_call(name, gateway, inference_env, tool_calls, role, process)?;
+        let (spec, host) = self.prepared_tool_call(
+            name,
+            gateway,
+            inference_env,
+            tool_calls,
+            role,
+            process,
+            refusals,
+        )?;
         if let Some(workers) = &self.guest_workers {
             let kind = self.worker_kind_of(name);
             return Box::pin(workers.run_tool(
@@ -11628,7 +11651,8 @@ impl CapsuleStoreState {
     }
 
     /// The store spec and host objects of a call to tool `name` from this session: its grant,
-    /// its preopens, and what its host imports reach.
+    /// its preopens, and what its host imports reach. `refusals` is the agent's tool call's own
+    /// slot for a keyed request its gateway refuses because of the credential.
     #[allow(clippy::too_many_arguments)]
     fn prepared_tool_call(
         &self,
@@ -11638,6 +11662,7 @@ impl CapsuleStoreState {
         tool_calls: Option<Arc<Mutex<ToolCallProgress>>>,
         role: ComponentRole,
         process: crate::session_process::ProcessAccess,
+        refusals: Option<&CredentialRefusalSlot>,
     ) -> Result<(ToolCallSpec, ToolCallHost), String> {
         let extra_roots = self.extra_roots_preopen(name);
         let env = ToolInvokeEnv {
@@ -11661,6 +11686,7 @@ impl CapsuleStoreState {
             network_requests: &self.network_requests,
             task_id: self.current_task_id.clone(),
             process,
+            credential_refusals: refusals.cloned(),
         };
         let a2a = ToolA2aWiring {
             sse: self.a2a_sse.clone(),
@@ -11689,9 +11715,10 @@ impl CapsuleStoreState {
         process: crate::session_process::ProcessAccess,
         detachable: bool,
         bus: crate::bus::CodeModeBus,
+        refusals: Option<&CredentialRefusalSlot>,
     ) -> Result<murmur::tool::run::ToolResult, String> {
         let StartedCodeModeCall { ticket, mut call } = self
-            .start_code_mode_call(code_mode, name, input, gateway, process, bus)
+            .start_code_mode_call(code_mode, name, input, gateway, process, bus, refusals)
             .await?;
         let mut attached = AttachedCodeModeCall {
             code_mode,
@@ -11720,6 +11747,7 @@ impl CapsuleStoreState {
 
     /// Admits a call to the code mode tool `name` to the session's instance and starts it on its
     /// own task, its store linking `murmur:bus` with requests going where `bus` says.
+    #[allow(clippy::too_many_arguments)]
     async fn start_code_mode_call(
         &self,
         code_mode: &Arc<crate::code_mode::CodeMode>,
@@ -11728,6 +11756,7 @@ impl CapsuleStoreState {
         gateway: Option<&Arc<CredentialGateway>>,
         process: crate::session_process::ProcessAccess,
         bus: crate::bus::CodeModeBus,
+        refusals: Option<&CredentialRefusalSlot>,
     ) -> Result<StartedCodeModeCall, String> {
         let Some(workers) = self.guest_workers.clone() else {
             return Err(RuntimeError::CodeModeWithoutGuestWorkers.to_string());
@@ -11742,6 +11771,7 @@ impl CapsuleStoreState {
             None,
             ComponentRole::Tool,
             process,
+            refusals,
         )?;
         let task_id = self
             .session_status
@@ -11970,8 +12000,18 @@ impl CapsuleStoreState {
         gate: Option<&mut crate::agent::CallGate<'_>>,
         cancel: Option<&crate::cancel::CancelSignal>,
     ) -> Result<DispatchOutcome, String> {
-        self.dispatch_fenced(name, input, gate, None, cancel.cloned(), None, None)
-            .await
+        let refusals = CredentialRefusalSlot::default();
+        self.dispatch_fenced(
+            name,
+            input,
+            gate,
+            None,
+            cancel.cloned(),
+            None,
+            None,
+            &refusals,
+        )
+        .await
     }
 
     /// [`Self::dispatch_agent_tool_async`] for a call the process-transport tool bridge serves,
@@ -11991,6 +12031,7 @@ impl CapsuleStoreState {
         input: murmur::tool::run::ToolInput,
         abandon: crate::detached::AbandonSignal,
         process_gate: crate::session_process::GateSender,
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         self.dispatch_fenced(
             name,
@@ -12000,6 +12041,7 @@ impl CapsuleStoreState {
             None,
             Some(process_gate),
             None,
+            refusals,
         )
         .await
     }
@@ -12022,6 +12064,7 @@ impl CapsuleStoreState {
         canceled: Option<crate::cancel::CancelSignal>,
         process_gate: Option<crate::session_process::GateSender>,
         frame: Option<crate::bus::BusFrame<'_>>,
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         let mut outcome = self
             .dispatch_agent_tool_unfenced(
@@ -12034,6 +12077,7 @@ impl CapsuleStoreState {
                 true,
                 &crate::bus::CallOrigin::Model,
                 frame,
+                refusals,
             )
             .await?;
         fence_and_label(name, &self.artifact_origin(name), &mut outcome);
@@ -12115,6 +12159,7 @@ impl CapsuleStoreState {
         detachable: bool,
         origin: &crate::bus::CallOrigin,
         frame: Option<crate::bus::BusFrame<'_>>,
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         // The two runtime-provided peer-handoff tools, intercepted ahead of every other path.
         // They have no artifact, no binary and no component: the manifests under
@@ -12273,7 +12318,7 @@ impl CapsuleStoreState {
                 "tool '{name}' is not declared in manifest allowlist"
             ));
         }
-        self.dispatch_agent_wasm_tool(name, input, gate, process_gate, detachable, frame)
+        self.dispatch_agent_wasm_tool(name, input, gate, process_gate, detachable, frame, refusals)
             .await
     }
 
@@ -12294,6 +12339,8 @@ impl CapsuleStoreState {
         process_gate: Option<crate::session_process::GateSender>,
         detachable: bool,
         frame: Option<crate::bus::BusFrame<'_>>,
+        // Held by the caller, so a call that fails after a refused request still names it.
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         use crate::session_process::{
             GateRoute, GateSender, ProcessAccess, ProcessCallCtx, ProcessGateRequest,
@@ -12308,9 +12355,9 @@ impl CapsuleStoreState {
         // the frame, which also answers the decision point for its programs.
         let gate = match (code_mode, frame, gate) {
             (Some(code_mode), Some(frame), Some(gate)) => {
-                return Box::pin(
-                    self.dispatch_code_mode_framed(code_mode, name, input, gateway, gate, frame),
-                )
+                return Box::pin(self.dispatch_code_mode_framed(
+                    code_mode, name, input, gateway, gate, frame, refusals,
+                ))
                 .await;
             }
             (_, _, gate) => gate,
@@ -12327,7 +12374,14 @@ impl CapsuleStoreState {
             match code_mode {
                 Some(code_mode) => {
                     Box::pin(self.dispatch_code_mode(
-                        code_mode, name, input, gateway, process, detachable, unanswered,
+                        code_mode,
+                        name,
+                        input,
+                        gateway,
+                        process,
+                        detachable,
+                        unanswered,
+                        Some(refusals),
                     ))
                     .await
                 }
@@ -12340,6 +12394,7 @@ impl CapsuleStoreState {
                         None,
                         ComponentRole::Tool,
                         process,
+                        Some(refusals),
                     )
                     .await
                 }
@@ -13681,6 +13736,7 @@ impl CapsuleStoreState {
                     false,
                     &crate::bus::CallOrigin::Model,
                     None,
+                    &CredentialRefusalSlot::default(),
                 ))
                 .await
                 .map(|outcome| outcome.result);
@@ -17228,6 +17284,7 @@ mod tests {
                 },
                 crate::detached::AbandonSignal::new(),
                 Arc::new(|_| true),
+                &Default::default(),
             )
             .await
     }
@@ -21718,6 +21775,7 @@ inference:
                 task_provenance: None,
                 member_requests: None,
                 network_requests: None,
+                credential_refusals: None,
             },
             network_allow_rules: Vec::new(),
             peer_fetch_rules: Vec::new(),
@@ -26038,6 +26096,7 @@ inference:
             task_provenance: None,
             member_requests: None,
             network_requests: None,
+            credential_refusals: None,
         };
         hooks.admit(&uri.parse().expect("uri parses")).is_ok()
     }
@@ -26127,6 +26186,7 @@ inference:
             task_provenance: None,
             member_requests: None,
             network_requests: None,
+            credential_refusals: None,
         };
         let request = http::Request::builder()
             .uri("http://127.0.0.1:9/")
@@ -26482,6 +26542,7 @@ inference:
                     process: crate::session_process::ProcessAccess::Unavailable(
                         crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
                     ),
+                    credential_refusals: None,
                 },
                 ToolA2aWiring::silent(),
                 "scoped-tool",
@@ -26537,6 +26598,7 @@ inference:
                     process: crate::session_process::ProcessAccess::Unavailable(
                         crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
                     ),
+                    credential_refusals: None,
                 },
                 ToolA2aWiring::silent(),
                 "plain-tool",
@@ -29995,6 +30057,7 @@ inference:
             task_provenance: task,
             member_requests: None,
             network_requests: None,
+            credential_refusals: None,
         }
     }
 
@@ -30549,6 +30612,7 @@ inference:
                     process: crate::session_process::ProcessAccess::Unavailable(
                         crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
                     ),
+                    credential_refusals: None,
                 },
                 ToolA2aWiring::silent(),
                 "formation-probe",

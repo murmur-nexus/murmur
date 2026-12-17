@@ -40,6 +40,47 @@ use crate::{
 /// The diagnostic code a session fails with when the provider keeps rejecting its credential.
 pub(crate) const E_RUN_027: &str = "E-RUN-027";
 
+/// The code of a tool call's keyed request refused because its `control.secrets` credential has
+/// no injected value.
+pub(crate) const E_RUN_071: &str = "E-RUN-071";
+
+/// The code of a tool call's keyed request whose `401` stood: the re-read found the same value,
+/// or the one resend with a new value was rejected too.
+pub(crate) const E_RUN_072: &str = "E-RUN-072";
+
+/// Why one keyed request was refused because of its gateway credential: the code an `artifact`
+/// frame carries as `code`, and the credential's name as the `gateway_credential` event writes
+/// it. Never carries a value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CredentialRefusal {
+    /// [`E_RUN_069`] for an OAuth credential with no usable access token, [`E_RUN_071`] for an
+    /// injected credential with no value, [`E_RUN_072`] for a standing `401`.
+    pub(crate) code: &'static str,
+    /// [`CredentialSource::credential_name`]: `None`, serialized as `null`, for a key written
+    /// literally in the manifest.
+    pub(crate) credential: Option<String>,
+}
+
+/// One tool call's record of the last keyed request its own store had refused, written by
+/// [`crate::credential_gateway::CredentialGateway::send_for_call`] and read when the call ends.
+///
+/// Belongs to the call, never to the shared [`GatewayCredential`], so two calls of one tool in
+/// flight never see each other's refusal. Clones share the record.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CredentialRefusalSlot(Arc<Mutex<Option<CredentialRefusal>>>);
+
+impl CredentialRefusalSlot {
+    /// Records `refusal`, replacing an earlier one: the last refused request wins.
+    pub(crate) fn record(&self, refusal: CredentialRefusal) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(refusal);
+    }
+
+    /// The last refusal recorded, leaving none.
+    pub(crate) fn take(&self) -> Option<CredentialRefusal> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 /// What [`GatewayCredential::redact`] puts where a credential value stood.
 pub(crate) const REDACTED: &str = crate::secret_mask::MARKER;
 
@@ -763,6 +804,27 @@ impl GatewayCredential {
              supplied it over the control surface, so nothing was sent upstream",
             self.artifact
         )
+    }
+
+    /// The refusal of a keyed request [`Self::current`] gave no value for. Only an OAuth
+    /// credential ([`E_RUN_069`]) and an injected one ([`E_RUN_071`]) ever give none.
+    pub(crate) fn local_refusal(&self) -> CredentialRefusal {
+        CredentialRefusal {
+            code: if self.oauth.is_some() {
+                E_RUN_069
+            } else {
+                E_RUN_071
+            },
+            credential: self.source.credential_name().map(str::to_string),
+        }
+    }
+
+    /// The refusal of a keyed request whose `401` stood, as [`Self::record_rejection`] records it.
+    pub(crate) fn standing_rejection(&self) -> CredentialRefusal {
+        CredentialRefusal {
+            code: E_RUN_072,
+            credential: self.source.credential_name().map(str::to_string),
+        }
     }
 
     fn pending_refusal(&self) -> Option<OAuthUnavailable> {

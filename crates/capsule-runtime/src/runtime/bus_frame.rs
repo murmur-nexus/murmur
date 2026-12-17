@@ -33,6 +33,7 @@ use crate::bus::{
     CodeModeBus, Operation,
 };
 use crate::errors::RuntimeError;
+use crate::gateway_credential::CredentialRefusalSlot;
 use crate::session_process::{GateSender, ProcessGateRequest, ProcessRefusal};
 use crate::trace::CodeModeMark;
 use crate::types::DispatchOutcome;
@@ -124,6 +125,7 @@ impl CapsuleStoreState {
     /// An operation that ends the session — a `fatal` outcome, a lost guest worker, a record that
     /// could not be written — is answered to the program and returned as the code mode call's
     /// own [`DispatchOutcome::fatal`], which ends the session after the call is recorded.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_code_mode_framed(
         &self,
         code_mode: &Arc<crate::code_mode::CodeMode>,
@@ -132,6 +134,7 @@ impl CapsuleStoreState {
         gateway: Option<&Arc<CredentialGateway>>,
         gate: &mut CallGate<'_>,
         frame: BusFrame<'_>,
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         use crate::session_process::{GateRoute, ProcessAccess, ProcessCallCtx};
 
@@ -171,6 +174,7 @@ impl CapsuleStoreState {
                     turn: gate.turn(),
                     repl_call_id: frame.repl_call_id.clone(),
                 },
+                Some(refusals),
             )
             .await?;
         let mut attached = AttachedCodeModeCall {
@@ -452,6 +456,8 @@ impl CapsuleStoreState {
                     false,
                     &origin,
                     None,
+                    // A program's operation has no `artifact` frame to name a refusal.
+                    &CredentialRefusalSlot::default(),
                 )
                 .await;
             if let Ok(outcome) = result.as_mut() {

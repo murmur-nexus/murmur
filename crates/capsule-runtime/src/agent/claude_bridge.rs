@@ -38,9 +38,9 @@
 //! - An image a tool attaches to its result is returned as an MCP `image` content item after the
 //!   result's text, under the `context.images` checks, and stored nowhere: the harness holds the
 //!   conversation.
-//! - Each dispatched call that named an attachment or whose result was fenced sends one
-//!   [`CallReport`] to the task driving the harness, for the `tool_call` record and the A2A
-//!   `artifact` frame it writes.
+//! - Each dispatched call that named an attachment, whose result was fenced or that had a keyed
+//!   request refused because of its gateway credential sends one [`CallReport`] to the task
+//!   driving the harness, for the `tool_call` record and the A2A `artifact` frame it writes.
 
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -289,8 +289,9 @@ fn error_result(text: String) -> Value {
 ///
 /// Both are written from the harness's `tool-result` event, which carries nothing tying it to this
 /// bridge's request, so the report names the call the way the event sink can match it: by the bare
-/// tool name and the arguments. Sent only for a dispatched call that named at least one attachment
-/// or whose result was fenced, before its answer is written.
+/// tool name and the arguments. Sent only for a dispatched call that named at least one attachment,
+/// whose result was fenced or that had a keyed request refused because of its gateway credential,
+/// before its answer is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CallReport {
     /// The tool's bare name, as the harness asked for it.
@@ -304,6 +305,10 @@ pub(super) struct CallReport {
     /// The source the result was fenced under, as [`crate::types::DispatchOutcome::fence_source`]
     /// names it; `None` for an operator-pinned skill, whose result goes back unfenced.
     pub(super) fence_source: Option<String>,
+    /// The call's last keyed request refused because of its gateway credential, as
+    /// [`crate::types::DispatchOutcome::credential_refusal`] names it, for the frame's `code` and
+    /// `credential`.
+    pub(super) credential_refusal: Option<crate::gateway_credential::CredentialRefusal>,
 }
 
 /// One image a bridged answer carries as an MCP `image` content item.
@@ -506,9 +511,11 @@ impl BridgeHandle {
     /// runs the required-field check on each call and then, only for a capsule with a policy hook
     /// or a `read_only` path, the manifest's `read_only` check and the policy hook.
     ///
-    /// `reports` gets one [`CallReport`] per dispatched call whose tool named an attachment or
-    /// whose result was fenced, sent before that call's answer is written. A call refused at the
-    /// decision point or at the in-flight bound, and one whose dispatch failed, sends none.
+    /// `reports` gets one [`CallReport`] per dispatched call whose tool named an attachment, whose
+    /// result was fenced or that had a keyed request refused because of its gateway credential,
+    /// sent before that call's answer is written. A call whose dispatch failed sends one only
+    /// for such a refusal. A call refused at the decision point or at the in-flight bound sends
+    /// none.
     pub(super) async fn serve(
         &self,
         store: &CapsuleStoreState,
@@ -733,8 +740,7 @@ impl BridgeHandle {
     /// `abandon` is raised by the caller if the harness goes away; see
     /// [`CapsuleStoreState::dispatch_bridged_tool_async`].
     ///
-    /// Returns the result with the [`CallReport`] of a dispatched call whose tool named an
-    /// attachment or whose result was fenced, and the demotion of a shell command the call moved
+    /// Returns the result with the call's [`CallReport`], when it has one, and the demotion of a shell command the call moved
     /// to the background.
     async fn dispatch_tool_call(
         &self,
@@ -767,6 +773,7 @@ impl BridgeHandle {
                 gate.send(GateAsk::Process(request)).is_ok()
             })
         };
+        let refusals = crate::gateway_credential::CredentialRefusalSlot::default();
         match store
             .dispatch_bridged_tool_async(
                 name,
@@ -776,6 +783,7 @@ impl BridgeHandle {
                 },
                 abandon,
                 process_gate,
+                &refusals,
             )
             .await
         {
@@ -801,27 +809,44 @@ impl BridgeHandle {
                     is_error,
                     &attachments,
                     fence_source,
+                    refusals.take(),
                 );
                 (result, report, detached)
             }
-            Err(err) => (
-                error_result(format!("tool '{name}' failed: {err}")),
-                None,
-                None,
-            ),
+            Err(err) => {
+                let report = refusals.take().map(|refusal| CallReport {
+                    tool_name: name.to_string(),
+                    input_json,
+                    trace: Vec::new(),
+                    images: Vec::new(),
+                    fence_source: None,
+                    credential_refusal: Some(refusal),
+                });
+                let text = format!("{}{err}", dispatch_failure_prefix(name));
+                (error_result(text), report, None)
+            }
         }
     }
 }
 
+/// What heads the answer to a call of `name` whose dispatch failed, by which the event sink knows
+/// the harness's report of it.
+pub(super) fn dispatch_failure_prefix(name: &str) -> String {
+    format!("tool '{name}' failed: ")
+}
+
 /// The result of a dispatched call whose tool returned `text`, and its [`CallReport`] when the
-/// tool named any `attachments` or the result was fenced under `fence_source`.
+/// tool named any `attachments`, the result was fenced under `fence_source` or a keyed request of
+/// the call was refused for `credential_refusal`.
 ///
 /// Each attachment adds one line after the fence's closing marker: `[image attached: …]` for one
 /// that passes the `context.images` checks, the refusal note for one that does not. Each accepted
 /// one also becomes an `image` item after the text item, carried whatever `is_error` says. With no
 /// attachment the result is the text item alone. Nothing is stored.
 ///
-/// `fence_source` reaches the report only: the result is the same whatever it says.
+/// `fence_source` and `credential_refusal` reach the report only: the result is the same whatever
+/// they say.
+#[allow(clippy::too_many_arguments)]
 fn answer(
     store: &CapsuleStoreState,
     name: &str,
@@ -830,6 +855,7 @@ fn answer(
     is_error: bool,
     attachments: &[Attachment],
     fence_source: Option<String>,
+    credential_refusal: Option<crate::gateway_credential::CredentialRefusal>,
 ) -> (Value, Option<CallReport>) {
     let checked = crate::images::check_bridged_attachments(
         attachments
@@ -844,12 +870,15 @@ fn answer(
     }
     let images: Vec<SentImage> = checked.images.iter().map(SentImage::encode).collect();
     let result = tool_result(text, is_error, &images);
-    let report = (!checked.trace.is_empty() || fence_source.is_some()).then(|| CallReport {
+    let reported =
+        !checked.trace.is_empty() || fence_source.is_some() || credential_refusal.is_some();
+    let report = reported.then(|| CallReport {
         tool_name: name.to_string(),
         input_json,
         trace: checked.trace,
         images,
         fence_source,
+        credential_refusal,
     });
     (result, report)
 }
@@ -1033,6 +1062,7 @@ mod tests {
                 attachment("image/png", "note.png"),
             ],
             None,
+            None,
         );
         let text = result["content"][0]["text"].as_str().unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -1068,6 +1098,7 @@ mod tests {
             "fenced".to_string(),
             false,
             &[attachment("image/png", "a.png")],
+            None,
             None,
         );
         let content = result["content"].as_array().unwrap();
@@ -1126,6 +1157,7 @@ mod tests {
                 attachment("image/png", "two.png"),
             ],
             None,
+            None,
         );
         let content = result["content"].as_array().unwrap();
         assert_eq!(content.len(), 3);
@@ -1145,6 +1177,7 @@ mod tests {
             "it failed".to_string(),
             true,
             &[attachment("image/png", "a.png")],
+            None,
             None,
         );
         assert_eq!(result["isError"], true);
@@ -1166,6 +1199,7 @@ mod tests {
                 "fenced result".to_string(),
                 is_error,
                 &[],
+                None,
                 None,
             );
             assert_eq!(
@@ -1197,6 +1231,7 @@ mod tests {
                     is_error,
                     &[],
                     fence_source,
+                    None,
                 )
             };
             let (unlabelled, none) = call(None);
@@ -1211,6 +1246,7 @@ mod tests {
                     trace: Vec::new(),
                     images: Vec::new(),
                     fence_source: Some("tool:t".to_string()),
+                    credential_refusal: None,
                 })
             );
         }
@@ -1233,6 +1269,7 @@ mod tests {
             "fenced".to_string(),
             false,
             &[attachment("image/png", "big.png")],
+            None,
             None,
         );
         assert_eq!(result["content"].as_array().unwrap().len(), 1);
@@ -1265,6 +1302,7 @@ mod tests {
             "fenced".to_string(),
             false,
             &attachments,
+            None,
             None,
         );
         let content = result["content"].as_array().unwrap();

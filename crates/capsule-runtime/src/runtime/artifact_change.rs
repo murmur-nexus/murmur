@@ -990,13 +990,23 @@ impl CapsuleStoreState {
         gate: Option<&mut crate::agent::CallGate<'_>>,
         cancel: Option<&crate::cancel::CancelSignal>,
         frame: Option<crate::bus::BusFrame<'_>>,
+        refusals: &crate::gateway_credential::CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         let mut outcome = match name {
             PULL_ARTIFACT_TOOL => self.call_pull_artifact(&input)?,
             REMOVE_ARTIFACT_TOOL => self.call_remove_artifact(&input)?,
             _ => {
                 return self
-                    .dispatch_fenced(name, input, gate, None, cancel.cloned(), None, frame)
+                    .dispatch_fenced(
+                        name,
+                        input,
+                        gate,
+                        None,
+                        cancel.cloned(),
+                        None,
+                        frame,
+                        refusals,
+                    )
                     .await
             }
         };
@@ -1338,6 +1348,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .expect("a granted tool pulls");
@@ -1363,6 +1374,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .expect("the pulled tool is dispatchable");
@@ -1375,6 +1387,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .expect("a pulled tool is removable");
@@ -1397,6 +1410,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .err()
@@ -1413,6 +1427,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .unwrap();

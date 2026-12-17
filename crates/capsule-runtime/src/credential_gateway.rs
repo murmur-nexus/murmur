@@ -37,7 +37,11 @@ use http_body_util::{BodyExt, Full};
 use murmur_artifact::UpstreamAuth;
 use wasmtime_wasi_http::{Error as WasiHttpError, RequestOptions, WasiBody};
 
-use crate::{errors::RuntimeError, gateway_credential::GatewayCredential, spend::SpendMeter};
+use crate::{
+    errors::RuntimeError,
+    gateway_credential::{CredentialRefusalSlot, GatewayCredential},
+    spend::SpendMeter,
+};
 
 /// The future a sent request's response comes with. It drives the rest of the connection, so the
 /// response body arrives only while it runs.
@@ -438,6 +442,17 @@ impl CredentialGateway {
         request: http::Request<WasiBody>,
         options: Option<RequestOptions>,
     ) -> Result<(http::Response<WasiBody>, ConnectionIo), WasiHttpError> {
+        self.send_for_call(request, options, None).await
+    }
+
+    /// [`Self::send`] for a request a tool call's store made: a local refusal and a standing `401`
+    /// are also recorded in `refusals`, the call's own slot, at the point the request is refused.
+    pub(crate) async fn send_for_call(
+        self: Arc<Self>,
+        request: http::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        refusals: Option<CredentialRefusalSlot>,
+    ) -> Result<(http::Response<WasiBody>, ConnectionIo), WasiHttpError> {
         self.timing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -462,6 +477,9 @@ impl CredentialGateway {
         // usable access token: refused here, so the upstream never sees a keyless request it
         // would answer with a rejection of its own.
         let Some(sent) = credential.current().await else {
+            if let Some(refusals) = &refusals {
+                refusals.record(credential.local_refusal());
+            }
             return Err(WasiHttpError::InternalError(Some(
                 credential.local_refusal_message(),
             )));
@@ -482,6 +500,9 @@ impl CredentialGateway {
             credential
                 .record_rejection(StatusCode::UNAUTHORIZED.as_u16(), false)
                 .await;
+            if let Some(refusals) = &refusals {
+                refusals.record(credential.standing_rejection());
+            }
             return Ok(response);
         };
         drop(response);
@@ -493,6 +514,9 @@ impl CredentialGateway {
             credential
                 .record_rejection(StatusCode::UNAUTHORIZED.as_u16(), true)
                 .await;
+            if let Some(refusals) = &refusals {
+                refusals.record(credential.standing_rejection());
+            }
         } else {
             credential.clear_rejection();
         }
@@ -864,6 +888,72 @@ mod tests {
         assert_eq!(timing.responded, None);
         std::thread::sleep(Duration::from_millis(100));
         assert!(upstream.accept().is_err(), "nothing reached the upstream");
+    }
+
+    /// Two calls in flight on one gateway each have their own slot: the call whose `401` stood
+    /// holds `E-RUN-072`, the call the upstream accepted holds nothing.
+    #[test]
+    fn a_standing_rejection_reaches_only_the_refused_calls_slot() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", upstream.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = upstream.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                    head.push(byte[0]);
+                }
+                let status = if head.starts_with(b"POST /refused ") {
+                    "401 Unauthorized"
+                } else {
+                    "200 OK"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let gateway = Arc::new(gateway(&endpoint, auth("x-api-key", "{key}"), Some(KEY)));
+        let (refused_call, accepted_call) = (
+            CredentialRefusalSlot::default(),
+            CredentialRefusalSlot::default(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (refused, accepted) = rt.block_on(async {
+            tokio::join!(
+                Arc::clone(&gateway).send_for_call(
+                    request("http://127.0.0.1:9/refused", &[]),
+                    None,
+                    Some(refused_call.clone()),
+                ),
+                Arc::clone(&gateway).send_for_call(
+                    request("http://127.0.0.1:9/accepted", &[]),
+                    None,
+                    Some(accepted_call.clone()),
+                ),
+            )
+        });
+        server.join().unwrap();
+        assert_eq!(refused.unwrap().0.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(accepted.unwrap().0.status(), StatusCode::OK);
+        assert_eq!(
+            refused_call.take(),
+            Some(crate::gateway_credential::CredentialRefusal {
+                code: crate::gateway_credential::E_RUN_072,
+                credential: None,
+            }),
+            "a literal key has no name"
+        );
+        assert_eq!(accepted_call.take(), None);
     }
 
     /// A `429`'s `retry-after` is recorded with its status, and taking the outcome leaves

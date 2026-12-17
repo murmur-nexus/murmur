@@ -56,7 +56,7 @@ without a value for it.
 
 | State | A keyed request from that artifact |
 |---|---|
-| No value injected, or the value forgotten | Refused inside the runtime; nothing is sent upstream. The tool sees an error naming the credential and saying it has not been injected |
+| No value injected, or the value forgotten | Refused inside the runtime; nothing is sent upstream. The tool sees an error naming the credential and saying it has not been injected, and the call's [`artifact`](streaming-protocol.md#credential-refusal) frame carries `code` [`E-RUN-071`](diagnostics.md#e-run-071) |
 | A value injected | Sent with the value, rendered as the artifact's `upstream_auth:` says |
 
 The gateway reads the value on every keyed request, so a replacement reaches the next one. The
