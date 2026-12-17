@@ -341,7 +341,7 @@ fn list_json_tells_declared_from_installed() {
         "local/bravo",
         "2.0.0",
         "tool",
-        "description: Bravo.\n",
+        "description: Bravo.\ncapabilities: []\n",
         None,
     );
 

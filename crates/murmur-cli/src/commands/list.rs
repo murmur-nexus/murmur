@@ -20,7 +20,7 @@ pub(crate) fn run_list(
         return run_list_all(contract);
     }
 
-    let store = resolve_store(global)?;
+    let (store, _) = resolve_labelled_store(global)?;
     let index = store.list_index().map_err(CliError::from)?;
     let index = filter_by_contract(index, contract);
 
@@ -37,11 +37,6 @@ pub(crate) fn run_list(
 
 /// Returns the project store when inside a project dir, global store otherwise.
 /// With `global = true`, always returns the global store.
-fn resolve_store(global: bool) -> Result<LocalRegistry, CliError> {
-    resolve_labelled_store(global).map(|(store, _)| store)
-}
-
-/// [`resolve_store`]'s choice, with the label of the store it chose.
 fn resolve_labelled_store(global: bool) -> Result<(LocalRegistry, StoreLabel), CliError> {
     let global_store = || {
         LocalRegistry::from_default_home()
@@ -89,26 +84,32 @@ fn format_contracts(meta: &ArtifactMeta, prefix: &str) -> String {
 
 // ── --all: both stores with STORE column ─────────────────────────────────────
 
-fn run_list_all(contract: Option<&str>) -> Result<(), CliError> {
-    let mut entries: Vec<(String, ArtifactMeta)> = Vec::new();
-
-    // Project store first (if we're in a project).
+/// The stores `--all` lists, each with its rows sorted by name then version: the project store
+/// when inside a project and its index can be read, then the global store.
+fn both_stores() -> Result<Vec<(LocalRegistry, StoreLabel, Vec<ArtifactMeta>)>, CliError> {
+    let sorted = |mut index: Vec<ArtifactMeta>| {
+        index.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+        index
+    };
+    let mut stores = Vec::new();
     if let Ok(root) = find_project_root() {
         let store = LocalRegistry::new(root.join(".murmur").join("artifacts"));
-        if let Ok(mut index) = store.list_index() {
-            index.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-            for meta in filter_by_contract(index, contract) {
-                entries.push(("project".to_string(), meta));
-            }
+        if let Ok(index) = store.list_index() {
+            stores.push((store, StoreLabel::Project, sorted(index)));
         }
     }
+    let store = LocalRegistry::from_default_home().map_err(CliError::from)?;
+    let index = store.list_index().map_err(CliError::from)?;
+    stores.push((store, StoreLabel::Global, sorted(index)));
+    Ok(stores)
+}
 
-    // Global store second.
-    let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
-    let mut global_index = global_store.list_index().map_err(CliError::from)?;
-    global_index.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-    for meta in filter_by_contract(global_index, contract) {
-        entries.push(("global".to_string(), meta));
+fn run_list_all(contract: Option<&str>) -> Result<(), CliError> {
+    let mut entries: Vec<(String, ArtifactMeta)> = Vec::new();
+    for (_, label, index) in both_stores()? {
+        for meta in filter_by_contract(index, contract) {
+            entries.push((label.as_str().to_string(), meta));
+        }
     }
 
     if entries.is_empty() {
@@ -133,7 +134,7 @@ struct ArtifactListing {
 /// One row of [`ArtifactListing`]. Every key is written on every row.
 #[derive(Debug, PartialEq, Serialize)]
 struct ListedArtifact {
-    /// The full `<scope>/<name>`.
+    /// The full `<scope>/<name>`; the bare name of a `source:` entry.
     name: String,
     /// The stored version of an installed row; the version the project resolves the entry to
     /// for a row that is not installed.
@@ -159,6 +160,16 @@ struct ListedArtifact {
 enum StoreLabel {
     Project,
     Global,
+}
+
+impl StoreLabel {
+    /// The table's `STORE` value.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Global => "global",
+        }
+    }
 }
 
 /// What an installed payload's own packed `murmur.yaml` says about itself.
@@ -207,6 +218,11 @@ impl DeclaredEntry {
             source,
         }
     }
+
+    /// Whether `row` is this entry at the version the project resolves it to.
+    fn matches(&self, row: &InstalledRow) -> bool {
+        self.name == row.name && self.version == row.version
+    }
 }
 
 fn run_list_json(global: bool, all: bool, contract: Option<&str>) -> Result<(), CliError> {
@@ -216,22 +232,15 @@ fn run_list_json(global: bool, all: bool, contract: Option<&str>) -> Result<(), 
         None => Vec::new(),
     };
 
-    let mut installed = Vec::new();
-    if all {
-        if let Some(root) = &project_root {
-            let store = LocalRegistry::new(root.join(".murmur").join("artifacts"));
-            if let Ok(mut index) = store.list_index() {
-                index.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-                push_installed(&mut installed, &store, StoreLabel::Project, index, contract);
-            }
-        }
-        let store = LocalRegistry::from_default_home().map_err(CliError::from)?;
-        let mut index = store.list_index().map_err(CliError::from)?;
-        index.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-        push_installed(&mut installed, &store, StoreLabel::Global, index, contract);
+    let stores = if all {
+        both_stores()?
     } else {
         let (store, label) = resolve_labelled_store(global)?;
         let index = store.list_index().map_err(CliError::from)?;
+        vec![(store, label, index)]
+    };
+    let mut installed = Vec::new();
+    for (store, label, index) in stores {
         push_installed(&mut installed, &store, label, index, contract);
     }
 
@@ -305,7 +314,7 @@ fn packed_manifest(store: &LocalRegistry, meta: &ArtifactMeta) -> PackedManifest
             .map(|text| text.trim_end().to_string()),
         capabilities: manifest
             .get("capabilities")
-            .filter(|block| !block.is_null())
+            .filter(|block| block.is_mapping())
             .and_then(|block| serde_json::to_value(block).ok()),
     }
 }
@@ -319,39 +328,29 @@ fn listed_artifacts(
     declared: &[DeclaredEntry],
     contract_filtered: bool,
 ) -> Vec<ListedArtifact> {
-    let matching = |row: &InstalledRow| {
-        declared
-            .iter()
-            .find(|entry| entry.name == row.name && entry.version == row.version)
-    };
     let unmatched: Vec<&DeclaredEntry> = if contract_filtered {
         Vec::new()
     } else {
         declared
             .iter()
-            .filter(|entry| {
-                !installed
-                    .iter()
-                    .any(|row| entry.name == row.name && entry.version == row.version)
-            })
+            .filter(|entry| !installed.iter().any(|row| entry.matches(row)))
             .collect()
     };
 
     let mut rows: Vec<ListedArtifact> = installed
         .iter()
-        .map(|row| {
-            let entry = matching(row);
-            ListedArtifact {
-                name: row.name.clone(),
-                version: row.version.clone(),
-                runtime: row.runtime.clone(),
-                store: Some(row.store),
-                installed: true,
-                declared: entry.is_some(),
-                source: entry.and_then(|entry| entry.source.clone()),
-                description: row.packed.description.clone(),
-                declared_capabilities: row.packed.capabilities.clone(),
-            }
+        .map(|row| ListedArtifact {
+            name: row.name.clone(),
+            version: row.version.clone(),
+            runtime: row.runtime.clone(),
+            store: Some(row.store),
+            installed: true,
+            declared: declared.iter().any(|entry| entry.matches(row)),
+            // A `source:` entry is named bare and a stored artifact is scoped, so no installed
+            // row is one.
+            source: None,
+            description: row.packed.description.clone(),
+            declared_capabilities: row.packed.capabilities.clone(),
         })
         .collect();
     rows.extend(unmatched.into_iter().map(|entry| ListedArtifact {
@@ -581,21 +580,14 @@ mod tests {
                 vec![installed(Project, "local/b", "1.0.0")],
                 vec![
                     declared("local/z", "3.0.0", "hook", None),
-                    declared("local/b", "1.0.0", "tool", Some("tools/b")),
-                    declared("local/a", "1.0.0", "skill", Some("skills/a")),
+                    declared("local/b", "1.0.0", "tool", None),
+                    declared("notes", "local", "skill", Some("skills/notes")),
                 ],
                 false,
                 vec![
-                    (
-                        "local/b",
-                        "1.0.0",
-                        Some(Project),
-                        true,
-                        true,
-                        Some("tools/b"),
-                    ),
+                    ("local/b", "1.0.0", Some(Project), true, true, None),
                     ("local/z", "3.0.0", None, false, true, None),
-                    ("local/a", "1.0.0", None, false, true, Some("skills/a")),
+                    ("notes", "local", None, false, true, Some("skills/notes")),
                 ],
             ),
             (

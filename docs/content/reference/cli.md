@@ -1327,8 +1327,8 @@ mur list --all --json
       "declared_capabilities": null
     },
     {
-      "name": "local/notes",
-      "version": "0.1.0",
+      "name": "notes",
+      "version": "local",
       "runtime": "skill",
       "store": null,
       "installed": false,
@@ -1345,19 +1345,21 @@ Every row carries all nine keys, in this order:
 
 | Key | Type | Holds |
 |---|---|---|
-| `name` | string | The full `<scope>/<name>` |
-| `version` | string | An installed row: the stored version. A row that is not installed: the version the project resolves the entry to, the `murmur.lock` pin when the lock pins the name, else the entry's `version:` |
+| `name` | string | The full `<scope>/<name>`. An entry with `source:` has its bare name |
+| `version` | string | An installed row: the stored version. A row that is not installed: the version the project resolves the entry to, the `murmur.lock` pin when the lock pins the name, else the entry's `version:`. An entry with `source:` reads `local` |
 | `runtime` | string | The role: `tool`, `driver`, `hook` or `skill`. The table's `RUNTIME` value for an installed row, the entry's `runtime:` for one that is not |
 | `store` | `"project"`, `"global"` or `null` | The store holding the row. `null` when no listed store holds it |
 | `installed` | boolean | A store this command lists holds this `name@version` |
 | `declared` | boolean | The project's `artifacts:` names this artifact and resolves it to this version. `false` on every row outside a project |
-| `source` | string or `null` | The entry's local `source:` path as written. `null` when the entry has none or the row is not declared |
+| `source` | string or `null` | The entry's local `source:` path as written. `null` on every other row |
 | `description` | string or `null` | The `description:` of the artifact's own `murmur.yaml`; for a skill, the one `mur build` takes from `SKILL.md`. `null` when the row is not installed, the artifact declares none, or its manifest cannot be read |
 | `declared_capabilities` | object or `null` | The top-level `capabilities:` block of the artifact's own `murmur.yaml`, as written. `null` on the same terms as `description` |
 
 `declared_capabilities` is what the artifact says it needs. What a capsule grants it comes from the capsule's own `murmur.yaml`; [`mur run --explain-scope`](#mur-run) reports those grants.
 
-The plain listing reads the project store only, so an artifact the project declares that only the global store holds reads `installed: false` there. Use `mur list --all --json` for what the project resolves across both stores.
+An entry with `source:` runs from that path and is held by no store, so it reads `installed: false`.
+
+Inside a project, `mur list --json` reads the project store only, so a declared artifact that only the global store holds reads `installed: false`. Use `mur list --all --json` for what the project resolves across both stores.
 
 | Flag | Rows |
 |---|---|
