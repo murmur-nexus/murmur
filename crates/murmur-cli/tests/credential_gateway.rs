@@ -1415,10 +1415,9 @@ fn removed_inference_fields_are_refused() {
 }
 
 /// A `${NAME}` held neither in the global config nor in the environment refuses the launch,
-/// naming the artifact, the field and the variable, and says how to store it.
-/// A credential found nowhere refuses with `E-MAN-003` unless the operator's own entry writes
-/// `required: false`: not with `required: true`, and not when the artifact's bundled manifest
-/// carries `required: false` and `auth.requirement: optional`.
+/// naming the artifact, the field and the variable, and says how to store it. Only the operator's
+/// own entry can lift this, with `required: false`: `required: true` does not, and neither does
+/// an artifact's bundled `required: false` or `auth.requirement: optional`.
 #[test]
 fn gateway_credential_not_found_refuses() {
     const UNSET: &str = "GW_UNSET_2A94F6C1";

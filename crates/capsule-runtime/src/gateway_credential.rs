@@ -54,8 +54,9 @@ pub(crate) const E_RUN_072: &str = "E-RUN-072";
 /// it. Never carries a value.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CredentialRefusal {
-    /// [`E_RUN_069`] for an OAuth credential with no usable access token, [`E_RUN_071`] for an
-    /// injected credential with no value, [`E_RUN_072`] for a standing `401`.
+    /// [`E_RUN_069`] for an OAuth credential with no usable access token or an unresolved
+    /// optional one, [`E_RUN_071`] for an injected credential with no value, [`E_RUN_072`] for a
+    /// standing `401`.
     pub(crate) code: &'static str,
     /// [`CredentialSource::credential_name`]: `None`, serialized as `null`, for a key written
     /// literally in the manifest.
@@ -285,7 +286,7 @@ pub fn gateway_credential_reports<'a>(
                         .is_some_and(|path| config_holds_credential(path, name))
                     {
                         "config"
-                    } else if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
+                    } else if std::env::var(name).is_ok_and(|value| !value.is_empty()) {
                         "environment"
                     } else {
                         UNRESOLVED
@@ -1715,6 +1716,16 @@ mod tests {
             .rejection_hint()
             .contains(&format!("mur control secret {NAME}")));
         assert!(credential.local_refusal_message().contains(NAME));
+    }
+
+    /// The code is what a tool call's `artifact` frame carries beside the credential's name.
+    #[tokio::test]
+    async fn gateway_credential_unresolved_refuses_as_e_run_069() {
+        let credential = GatewayCredential::unresolved("card-api", NAME, None);
+        assert_eq!(credential.current().await, None);
+        let refusal = credential.local_refusal();
+        assert_eq!(refusal.code, E_RUN_069);
+        assert_eq!(refusal.credential.as_deref(), Some(NAME));
     }
 
     /// `not_injected` is reported once per period with no value: once before the first

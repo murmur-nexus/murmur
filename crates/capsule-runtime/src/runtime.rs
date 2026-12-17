@@ -8288,22 +8288,13 @@ pub fn warn_on_unmetered_gateways(
         .filter(|inference| inference.transport == "http")
         .and_then(|inference| inference.driver.as_ref())
         .map(|driver| driver.artifact.as_str());
-    let alternate_drivers: Vec<&str> = inference
-        .filter(|inference| inference.transport == "http")
-        .map(|inference| {
-            inference
-                .alternates
-                .iter()
-                .map(|alternate| alternate.driver.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let alternate_drivers = crate::gateway_credential::alternate_drivers(inference);
     for artifact in artifacts {
         let Some(gateway) = artifact.gateway.as_ref() else {
             continue;
         };
         if inference_driver == Some(artifact.name.as_str())
-            || alternate_drivers.contains(&artifact.name.as_str())
+            || alternate_drivers.contains(artifact.name.as_str())
         {
             continue;
         }

@@ -1423,7 +1423,7 @@ Two kinds of request are recorded by their own line and never by this one:
 | `"sent"` | — | The host answered, whatever the status. A response the component dropped before its end, or was still reading when its call ended, is `sent` with the bytes read |
 | `"refused"` | `"not_allowed"` | No [`capabilities.network.allow`](manifest.md#network-allow-entries) rule reaches the host |
 | `"refused"` | `"not_admitted"` | The request is addressed to the inference gateway with no driver call open to send it for. `route` is `gateway` |
-| `"failed"` | `"connection_failed"` | No response arrived: the connection or the write failed, or the gateway's injected credential was not supplied |
+| `"failed"` | `"connection_failed"` | No response arrived: the connection or the write failed, or the gateway held no credential to send: a [`control.secrets`](manifest.md#field-control) value not injected, an [OAuth](config.md#oauth-gateway) credential with no usable access token, or an [optional credential](manifest.md#gateway-required) found nowhere |
 | `"failed"` | `"response_interrupted"` | The response could not be read to its end. Keeps `http_status` and counts the bytes read |
 | `"failed"` | `"interrupted"` | No response arrived before the request was abandoned: the component's call ended — past its [`capabilities.limits.deadline_seconds`](manifest.md#field-capabilities), cancelled, or with its [guest worker](../concepts/guest-workers.md) lost — or the component dropped the request |
 

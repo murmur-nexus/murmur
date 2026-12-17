@@ -7714,24 +7714,26 @@ fn validate_driver_gateways(
     }
 
     for (index, artifact) in artifacts.iter().enumerate() {
-        if artifact.runtime != ArtifactRuntime::Driver || artifact.gateway.is_none() {
+        let Some(gateway) = artifact.gateway.as_ref() else {
             continue;
-        }
-        if artifact
-            .gateway
-            .as_ref()
-            .is_some_and(|gateway| !gateway.required)
-        {
+        };
+        let is_driver = artifact.runtime == ArtifactRuntime::Driver;
+        // The entry `inference.driver.artifact` names is the driver even where it writes no
+        // `runtime: driver`.
+        if !gateway.required && (is_driver || configured_driver == Some(artifact.name.as_str())) {
             return Err(RuntimeManifestError::InvalidArtifact {
                 index,
                 message: format!(
-                    "artifact '{}' declares gateway.required: false on a 'runtime: driver' entry; \
+                    "artifact '{}' declares gateway.required: false on a driver's entry; \
                      the configured driver can do nothing without its key, and an \
                      inference.alternates driver whose key is missing is already staged \
                      unavailable",
                     artifact.name
                 ),
             });
+        }
+        if !is_driver {
+            continue;
         }
         if under_process {
             return Err(RuntimeManifestError::InvalidArtifact {
@@ -11293,7 +11295,12 @@ inference:
                 tool_gateway_manifest("\n      endpoint: https://api.tavily.com\n      keyless: true\n      required: true"),
                 "gateway.required with gateway.keyless: true",
             ),
-            (driver("", "").replace("${DRIVER_KEY}\n", "${DRIVER_KEY}\n      required: false\n"), "gateway.required: false"),
+            (driver("      required: false\n", ""), "gateway.required: false"),
+            // Named by inference.driver.artifact, with no `runtime: driver` of its own.
+            (
+                driver("      required: false\n", "").replace("    runtime: driver\n", ""),
+                "gateway.required: false",
+            ),
             (
                 driver(
                     "  - name: local/alt\n    version: 0.1.0\n    runtime: driver\n    gateway:\n      endpoint: https://alt.example.com\n      api_key: ${ALT_KEY}\n      required: false\n",

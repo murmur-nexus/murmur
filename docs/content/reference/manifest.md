@@ -715,7 +715,7 @@ Manifest files
 | `artifacts[].gateway.endpoint` | string | yes (when `gateway` is set) | Upstream URL. A `gateway:` without it fails with `E-MAN-003`. See [`gateway.endpoint` validation](#gateway-endpoint-validation). |
 | `artifacts[].gateway.api_key` | string | yes, unless `keyless: true` | Literal value or `${NAME}` reference. A gateway with neither a non-blank `api_key` nor `keyless: true` fails with [`E-CAP-018`](diagnostics.md#e-cap-018). See [`gateway.api_key` resolution](#gateway-api-key). |
 | `artifacts[].gateway.keyless` | boolean | no | `true` declares an upstream that takes no key: requests go out with no credential header. Default: `false`. Writing it with `api_key` fails with `E-MAN-003`. See [Keyless upstreams](#gateway-keyless). |
-| `artifacts[].gateway.required` | boolean | no | `false` lets `mur run` launch when the `api_key` reference is found nowhere: the artifact's keyed requests then fail with [`E-RUN-069`](diagnostics.md#e-run-069). Default: `true`. Must be a boolean. Refused with `E-MAN-003` beside `keyless: true` and on any `runtime: driver` entry. See [Optional credentials](#gateway-required). |
+| `artifacts[].gateway.required` | boolean | no | `false` lets `mur run` launch when the `api_key` reference is found nowhere: the artifact's keyed requests then fail with [`E-RUN-069`](diagnostics.md#e-run-069). Default: `true`. Must be a boolean. Refused with `E-MAN-003` beside `keyless: true` and on a driver's entry. See [Optional credentials](#gateway-required). |
 | `artifacts[].on_overflow` | `drop \| block` | no | Default: `drop`. Recognized only on `runtime: hook`; declaring it on any other role fails with `E-MAN-003`. Governs what happens when an `execution_mode: async` hook's job queue is full — see [Async hook execution](#hook-overflow). Legal but inert on a hook that turns out to be `execution_mode: blocking`, which has no queue. |
 
 ##### Hook capabilities { #hook-capabilities }
@@ -1074,7 +1074,7 @@ Only `${UPPER_SNAKE_CASE}` is a reference. Anything else is a literal value.
 | 2 | An [`oauth.ANTHROPIC_API_KEY`](config.md#oauth) entry in `~/.murmur/config.yaml` | An access token refreshed while the capsule runs |
 | 3 | `credentials.ANTHROPIC_API_KEY` in `~/.murmur/config.yaml`, when non-empty | Re-read while the capsule runs: a key replaced with `mur config set -g` is used on the artifact's next request |
 | 4 | The environment variable `ANTHROPIC_API_KEY`, when non-empty | Read once at launch, with [`W-SEC-027`](diagnostics.md#w-sec-027) |
-| — | None of these | `mur run` refuses with `E-MAN-003`, naming the artifact, `gateway.api_key` and the places looked; with [`required: false`](#gateway-required) it launches instead |
+| — | None of these | `mur run` refuses with `E-MAN-003`, naming the artifact, `gateway.api_key`, `credentials.ANTHROPIC_API_KEY` and the variable; with [`required: false`](#gateway-required) it launches instead |
 
 A literal is read once at launch, also with `W-SEC-027`. The re-read cadence, the single retry
 after a `401`, and what removing an entry does are in [`credentials:`](config.md#credentials).
@@ -1103,7 +1103,7 @@ artifacts:
 | `api_key: <literal>`, `required: false` | Accepted; a literal always resolves |
 | `keyless: true` and `required` (any value) | `E-MAN-003` |
 | `required` that is not a boolean | `E-MAN-003` naming `gateway.required` |
-| `required: false` on a `runtime: driver` entry | `E-MAN-003`. An [`inference.alternates`](#inference-alternates) driver whose key is missing is staged unavailable with [`W-RUN-003`](diagnostics.md#w-run-003) without it |
+| `required: false` on a driver's entry (`runtime: driver`, or the one `inference.driver.artifact` names) | `E-MAN-003`. An [`inference.alternates`](#inference-alternates) driver whose key is missing is staged unavailable with [`W-RUN-003`](diagnostics.md#w-run-003) without it |
 | `required: false`, no `api_key` and no `keyless` | [`E-CAP-018`](diagnostics.md#e-cap-018) |
 
 `required` changes nothing about the [resolution order](#gateway-api-key): it decides only what

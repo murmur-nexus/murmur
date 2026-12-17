@@ -586,6 +586,7 @@ refusal changes neither `content` nor `isError`.
 |---|---|---|---|
 | An OAuth credential that is not signed in | `change: "needs_sign_in"`, once per period with no usable token | A local refusal starting `E-RUN-069:`; nothing is sent | [`E-RUN-069`](diagnostics.md#e-run-069) |
 | An OAuth refresh that failed, with no valid access token held | `change: "refresh_failed"`, once per attempt | A local refusal starting `E-RUN-069:`; nothing is sent | [`E-RUN-069`](diagnostics.md#e-run-069) |
+| An [optional credential](manifest.md#gateway-required) found nowhere at launch | None | A local refusal starting `E-RUN-069:`; nothing is sent | [`E-RUN-069`](diagnostics.md#e-run-069) |
 | A [`control.secrets`](control-surface.md#secrets) name no controller has injected | `change: "unreadable"`, `reason: "not_injected"`, once per period with no value | A local refusal saying the credential has not been injected; nothing is sent | [`E-RUN-071`](diagnostics.md#e-run-071) |
 | A `401` from the upstream that stood after the re-read | `change: "rejected"`, `status: 401` | The `401` response | [`E-RUN-072`](diagnostics.md#e-run-072) |
 
