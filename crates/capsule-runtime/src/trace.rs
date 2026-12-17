@@ -5822,6 +5822,17 @@ struct ControlChangeEvent<'a> {
     replaced: Option<bool>,
 }
 
+/// What a `delivery_marked` line is written from.
+pub(crate) struct DeliveryMark<'a> {
+    pub(crate) task_id: &'a str,
+    pub(crate) context_id: &'a str,
+    pub(crate) message_id: &'a str,
+    pub(crate) delivered: &'a str,
+    pub(crate) reply: &'a str,
+    pub(crate) turn_canceled: bool,
+    pub(crate) caller: &'a crate::identity::TaskCaller,
+}
+
 /// `delivery_marked`: a client marked how much of a task's reply the person heard, and the
 /// conversation record gained the delivery line.
 #[derive(Serialize)]
@@ -5831,11 +5842,15 @@ struct DeliveryMarkedEvent<'a> {
     parent_id: Option<String>,
     session_id: String,
     timestamp: u64,
-    context_id: &'a str,
     task_id: &'a str,
+    context_id: &'a str,
     message_id: &'a str,
-    delivered_bytes: usize,
-    reply_bytes: usize,
+    delivered_chars: usize,
+    reply_chars: usize,
+    /// Whether the marked turn was cancelled mid-task.
+    turn_canceled: bool,
+    /// Who the door let the request in as, in `a2a_task_received.caller`'s words.
+    caller: &'static str,
 }
 
 /// `control_refused`: the control plane refused a request, or the runtime refused the agent's
@@ -6786,26 +6801,26 @@ impl ResourceTraceAppender {
     }
 
     /// Records one mark `murmur.MarkDelivered` wrote. Synchronous: the door writes it while it
-    /// holds the task registry's lock. Sizes are UTF-8 bytes; neither text is written here.
-    pub(crate) fn write_delivery_marked(
-        &self,
-        context_id: &str,
-        task_id: &str,
-        message_id: &str,
-        delivered_bytes: usize,
-        reply_bytes: usize,
-    ) {
+    /// holds the task registry's lock. Sizes are in characters; neither text is written here.
+    pub(crate) fn write_delivery_marked(&self, mark: &DeliveryMark<'_>) {
+        use crate::identity::TaskCaller;
         let event = DeliveryMarkedEvent {
             event_type: "delivery_marked",
             event_id: new_event_id(),
             parent_id: Some(self.session_event_id.clone()),
             session_id: self.session_id.clone(),
             timestamp: timestamp_ms(),
-            context_id,
-            task_id,
-            message_id,
-            delivered_bytes,
-            reply_bytes,
+            task_id: mark.task_id,
+            context_id: mark.context_id,
+            message_id: mark.message_id,
+            delivered_chars: mark.delivered.chars().count(),
+            reply_chars: mark.reply.chars().count(),
+            turn_canceled: mark.turn_canceled,
+            caller: match mark.caller {
+                TaskCaller::Operator => RECEIVED_FROM_OPERATOR,
+                TaskCaller::Public => RECEIVED_FROM_PUBLIC,
+                TaskCaller::Credential(_) => RECEIVED_FROM_CREDENTIAL,
+            },
         };
         self.append_sync_if(&event, || true);
     }

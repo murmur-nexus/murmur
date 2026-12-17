@@ -388,7 +388,21 @@ fn a_marked_reply_reads_as_delivered_everywhere_and_a_repeat_changes_nothing() {
     assert_eq!(added[0]["message_id"], reply_line["id"]);
     assert_eq!(added[0]["delivered"], "First open settings.");
     assert_eq!(added[0]["undelivered"], REPLY);
-    assert_eq!(capsule.marks_traced(), 1);
+    let event = trace_events(&capsule.records_dir)
+        .into_iter()
+        .find(|event| event["event_type"] == "delivery_marked")
+        .expect("the mark is traced");
+    for (key, expected) in [
+        ("task_id", json!(task)),
+        ("context_id", json!(context)),
+        ("message_id", reply_line["id"].clone()),
+        ("delivered_chars", json!("First open settings.".len())),
+        ("reply_chars", json!(REPLY.len())),
+        ("turn_canceled", json!(false)),
+        ("caller", json!("public")),
+    ] {
+        assert_eq!(event[key], expected, "{key}: {event}");
+    }
 
     let shown = capsule.shown(context);
     let shown_reply = shown
@@ -505,6 +519,12 @@ fn a_cancelled_turn_is_marked_against_what_it_streamed() {
     );
     let added = lines(&after[before.len()..]);
     assert_eq!(added[0]["undelivered"], streamed, "{after}");
+    assert!(
+        trace_events(&capsule.records_dir)
+            .iter()
+            .any(|event| event["event_type"] == "delivery_marked" && event["turn_canceled"] == true),
+        "the cancelled turn's mark says so"
+    );
 
     let shown = capsule.shown(context);
     let shown_turn = shown

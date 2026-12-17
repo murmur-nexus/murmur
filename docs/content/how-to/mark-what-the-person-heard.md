@@ -120,7 +120,7 @@ curl -s -X POST http://localhost:52222/ \
 
 `delivered` must be the start of the reply. Whitespace does not have to match: a speech engine's text with different spacing or line breaks is accepted. Send `""` when the person heard none of it.
 
-Mark before the context's next message. Once a newer message follows the reply, the mark is refused with `-31005`, and a reply a later reply followed is refused with `-31004`. Sending the same mark again answers `"marked": false` and changes nothing; a different one is refused with `-31006`. [Agent Card: `murmur.MarkDelivered`](../reference/agent-card.md#mark-delivered) lists every refusal.
+Mark before the context's next message. A reply followed by a newer message is refused with `-31005`, or with `-31004` when the context has already replied again. Sending the same mark again answers `"marked": false` and changes nothing; a different one is refused with `-31006`. [Agent Card: `murmur.MarkDelivered`](../reference/agent-card.md#mark-delivered) lists every refusal.
 
 ---
 

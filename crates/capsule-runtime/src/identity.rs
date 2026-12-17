@@ -3005,7 +3005,7 @@ async fn handle_mark_delivered(
             let stopping =
                 reg.task_state(task_id) == Some(TaskState::Canceled) && reg.is_running(task_id);
             (!stopping || tokio::time::Instant::now() >= settle_by)
-                .then(|| delivery.mark(&reg, task_id, context_id, delivered))
+                .then(|| delivery.mark(&reg, task_id, context_id, delivered, caller))
         };
         match settled {
             Some(outcome) => break outcome,

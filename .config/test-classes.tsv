@@ -1066,6 +1066,7 @@ capsule-runtime	delegation_plane::tests::the_output_ceiling_bounds_a_refusal_too
 capsule-runtime	delegation_plane::tests::the_result_timeout_reads_its_override	capsule	unit	beta-all	false
 capsule-runtime	delegation_plane::tests::the_two_paths_differ_in_the_completion_target_and_its_deadline_alone	capsule	unit	beta-all	false
 capsule-runtime	delegation_plane::tests::workdir_snapshot_is_composed_for_a_listed_capsule_only	capsule	unit	beta-all	false
+capsule-runtime	delivery_mark::tests::a_cancelled_turn_is_marked_against_its_streamed_text_masked	capsule	unit	beta-all	false
 capsule-runtime	delivery_mark::tests::delivered_prefix_is_the_shortest_matching_byte_prefix_of_the_reply	capsule	unit	beta-all	false
 capsule-runtime	detached::tests::a_command_outrunning_the_grace_period_is_demoted	isolation	unit	beta-all	false
 capsule-runtime	detached::tests::a_command_that_finished_during_teardown_is_reported_with_its_result	isolation	unit	beta-all	false

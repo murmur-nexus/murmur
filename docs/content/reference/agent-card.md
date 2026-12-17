@@ -1096,6 +1096,9 @@ or tool calls; for a cancelled task, it is the text the model had streamed when 
 cancelled. What is stored is the shortest start of the reply's own text that matches, so a mark can
 shorten a reply and never adds words to it.
 
+A task cancelled while a tool was running, or between two model calls, has no streamed text to mark:
+only `""` is accepted for it.
+
 A mark sent right after `CancelTask` is answered once the capsule has recorded the turn the cancel
 stopped. The door waits up to 5 seconds for that; a turn still unrecorded then is answered
 `-31004`.

@@ -411,8 +411,10 @@ writes none. Neither text is in the line.
 | `context_id` | string | The context the reply is in |
 | `task_id` | string | The task that produced the reply |
 | `message_id` | string | The reply's record id |
-| `delivered_bytes` | integer | UTF-8 bytes of the delivered text stored |
-| `reply_bytes` | integer | UTF-8 bytes of the whole reply |
+| `delivered_chars` | integer | Characters of the delivered text stored |
+| `reply_chars` | integer | Characters of the whole reply |
+| `turn_canceled` | boolean | `true` when the marked reply belongs to a cancelled task |
+| `caller` | string | Who the door let the request in as: `operator`, `credential` or `public`, as on [`a2a_task_received`](#a2a-task-received) |
 
 ### `tools_refreshed` { #tools-refreshed }
 

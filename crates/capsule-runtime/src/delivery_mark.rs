@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 
 use crate::{
     a2a::{MurmurError, TaskRegistry, TaskState},
+    identity::TaskCaller,
     workdir_fs::WorkdirRoot,
 };
 
@@ -105,12 +106,7 @@ pub(crate) fn interrupted_wire_text(delivered: &str) -> String {
 pub(crate) fn reply_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(Value::Array(blocks)) => crate::agent::extract_text_content(blocks),
         _ => String::new(),
     }
 }
@@ -260,6 +256,7 @@ impl DeliveryDoor {
         task_id: &str,
         context_id: &str,
         delivered: &str,
+        caller: &TaskCaller,
     ) -> Result<Marked, MarkRefusal> {
         let not_recorded = || {
             MarkRefusal::refused(
@@ -364,8 +361,11 @@ impl DeliveryDoor {
             ));
         }
 
+        // A completed reply is read back from the record, which is masked. The streamed text is
+        // masked too: the client's frames were, and a cut through a credential would otherwise
+        // write a part of it that line masking no longer matches.
         let reply_text = match &reply.streamed {
-            Some(streamed) => streamed.clone(),
+            Some(streamed) => crate::secret_mask::mask_text(streamed).into_owned(),
             None => reply_text(&message),
         };
         let Some(stored) = delivered_prefix(&reply_text, delivered) else {
@@ -391,13 +391,15 @@ impl DeliveryDoor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(context_id.to_string());
         if let Some(trace) = &self.trace {
-            trace.write_delivery_marked(
-                context_id,
+            trace.write_delivery_marked(&crate::trace::DeliveryMark {
                 task_id,
+                context_id,
                 message_id,
-                line.delivered.len(),
-                reply_text.len(),
-            );
+                delivered: &line.delivered,
+                reply: &reply_text,
+                turn_canceled: reply.streamed.is_some(),
+                caller,
+            });
         }
         Ok(Marked {
             message_id: line.message_id,
@@ -466,5 +468,64 @@ mod tests {
                 assert!(reply.as_bytes().starts_with(stored.as_bytes()), "{name}");
             }
         }
+    }
+
+    /// A cancelled turn's streamed text is measured as the client's masked frames read it, so no
+    /// part of a credential reaches the record.
+    #[test]
+    fn a_cancelled_turn_is_marked_against_its_streamed_text_masked() {
+        let secret = crate::secret_mask::registered_test_value("mark");
+        let streamed = format!("The key is {secret} for now");
+        let heard = crate::secret_mask::mask_text(&format!("The key is {secret}")).into_owned();
+
+        let home = tempfile::tempdir().unwrap();
+        let records_root = WorkdirRoot::open(home.path()).unwrap();
+        let root = home.path().join("conversations");
+        let message_id = "msg_00000000000000000000000000000001";
+        let mut record = crate::conversation::ConversationRecord::open(
+            &root,
+            "ctx_1",
+            &records_root,
+            Some("capsule"),
+        )
+        .unwrap();
+        record.append(&[json!({"id": message_id, "role": "assistant", "content": []})]);
+
+        let mut reg = TaskRegistry::new(1, murmur_artifact::TaskAcceptance::Queue);
+        reg.enqueue("tsk_1", "ctx_1");
+        reg.start_task(
+            "tsk_1".to_string(),
+            "ctx_1".to_string(),
+            crate::lanes::TaskLane::User,
+        );
+        reg.finish_task(TaskState::Canceled);
+        reg.record_reply(
+            "tsk_1",
+            TaskReply {
+                message_id: message_id.to_string(),
+                streamed: Some(streamed),
+            },
+        );
+        let door = DeliveryDoor::new(Some(root), Some("capsule".to_string()), records_root, None);
+
+        assert!(matches!(
+            door.mark(
+                &reg,
+                "tsk_1",
+                "ctx_1",
+                &format!("The key is {}", &secret[..8]),
+                &TaskCaller::Public
+            ),
+            Err(MarkRefusal::Refused {
+                error: MurmurError::DeliveredNotAPrefix,
+                ..
+            })
+        ));
+        let marked = door
+            .mark(&reg, "tsk_1", "ctx_1", &heard, &TaskCaller::Public)
+            .unwrap();
+        assert_eq!(marked.delivered, heard);
+        let raw = record.raw().unwrap();
+        assert!(!raw.contains(&secret[..8]), "{raw}");
     }
 }
