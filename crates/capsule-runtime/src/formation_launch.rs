@@ -52,9 +52,11 @@
 //! * Peers lead process groups of their own, so a terminal's `^C` reaches only the launcher and
 //!   the entry member, and the launcher stops the peers in order. The entry member stays in the
 //!   launcher's group and behaves at a terminal as a hand-run `mur run` does.
-//! * Under `panic = "abort"` no destructor runs, so a panic hook — installed once per process —
-//!   `SIGKILL`s every registered member's process group before the abort. It reads a lock-free
-//!   registry of member pids, never a mutex a panicking thread might hold.
+//! * A panic that ends the process (every panic in a launcher, under
+//!   [`crate::panic_scope::install_process_policy`]) runs no destructor, so a panic hook —
+//!   installed once per process — `SIGKILL`s every registered member's process group before the
+//!   panic is reported and the process aborts. It reads a lock-free registry of member pids,
+//!   never a mutex a panicking thread might hold.
 //! * [`catch_launcher_signals`] turns `SIGINT`, `SIGTERM` and `SIGHUP` into a flag every wait here
 //!   polls, so a signalled launcher stops its members — the entry member through its lifeline,
 //!   like every other — before it exits.
@@ -615,18 +617,19 @@ pub(crate) fn kill_registered_members() {
     }
 }
 
-/// Install, once per process, the hook that kills every registered member before a
-/// `panic = "abort"` build aborts. An unwinding build runs the owner's `Drop` instead, which stops
+/// Install, once per process, the hook that kills every registered member before a panic that
+/// ends the process ([`crate::panic_scope::panic_aborts`]) is reported, since the previous hook
+/// may be the one that aborts. A panic that unwinds runs the owner's `Drop` instead, which stops
 /// members in order.
 fn install_panic_hook() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            previous(info);
-            if cfg!(panic = "abort") {
+            if crate::panic_scope::panic_aborts() {
                 kill_registered_members();
             }
+            previous(info);
         }));
     });
 }

@@ -1,10 +1,10 @@
 //! The runtime's one way to write a line to standard output or standard error.
 //!
-//! `println!` and friends panic when the write fails, and `panic = "abort"` in the release
-//! profile turns that panic into `SIGABRT` at the print site — no unwind, no destructors, no
-//! `session_end`. A reader that takes the readiness line `mur run --json` writes and then closes
-//! the pipe is the ordinary success case, and every later write to that stream fails. Nothing
-//! here panics on a write error.
+//! `println!` and friends panic when the write fails, and outside a host-call scope
+//! [`crate::panic_scope::install_process_policy`] turns that panic into `SIGABRT` at the print
+//! site — no unwind, no destructors, no `session_end`. A reader that takes the readiness line
+//! `mur run --json` writes and then closes the pipe is the ordinary success case, and every later
+//! write to that stream fails. Nothing here panics on a write error.
 //!
 //! A line the stream refused is not discarded where it can be kept: it goes to
 //! `<records dir>/logs/bootstrap.log` through [`crate::agent::append_bootstrap_log`], the same

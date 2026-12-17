@@ -389,6 +389,8 @@ async fn run_task_with_reopens(
     // The stream helpers take the optional form the agent loop shares with its unit tests.
     let sse = Some(sse);
     state.last_reply = None;
+    // A host-call panic caught before this task began belongs to no task of it.
+    let _ = state.host_call_panic();
     // The activation checkpoint: a refusal latched before the task began — its own `task.md`
     // write, or an idle-time write since the last task — fails it before anything reads the task
     // or sends a request for it.
@@ -522,6 +524,17 @@ async fn run_task_with_reopens(
             result = Err(error);
             thread.ending = Some(agent::AttemptEnding::failed(reason));
         }
+        // A host call that panicked while the attempt ran fails it with one `task_failed`, when
+        // the loop did not end the attempt on it already.
+        agent::settle_host_call_panic(
+            state,
+            hooks,
+            trace,
+            failures_before,
+            &mut result,
+            &mut thread.ending,
+        )
+        .await;
         // The same checkpoint settles the workdir ceiling. The attempt may have returned `ok`
         // before the guard's poll came round to a breach the command already made, so the session
         // measures once more here, before its status is decided, and a breach ends it with the
@@ -7021,10 +7034,12 @@ fn launch(
             Ok(Err(error)) => Err(error.into_runtime()),
             Err(error) => Err(workers.runtime_error(error)),
         };
-        // A worker lost while the root ran fails the run, whatever the root made of it.
-        let ran = match workers.lost() {
-            Some(lost) => Err(RuntimeError::GuestWorkerLost(lost)),
-            None => ran,
+        // A worker lost while the root ran fails the run, whatever the root made of it, and so
+        // does a host call of the root's that panicked.
+        let ran = match (workers.lost(), workers.take_host_call_panic()) {
+            (Some(lost), _) => Err(RuntimeError::GuestWorkerLost(lost)),
+            (None, Some(panic)) => Err(panic),
+            (None, None) => ran,
         };
         let mut shared = shared;
         let state = loop {
@@ -12352,6 +12367,15 @@ impl CapsuleStoreState {
             .as_ref()
             .and_then(|workers| workers.lost())
             .map(RuntimeError::GuestWorkerLost)
+    }
+
+    /// Takes the session's host-call panic latch: the error the task in flight fails with when
+    /// the supervisor panicked serving one of its guests' host calls since the latch was last
+    /// taken. Never retried, and never handed to the model.
+    pub(crate) fn host_call_panic(&self) -> Option<RuntimeError> {
+        self.guest_workers
+            .as_ref()
+            .and_then(|workers| workers.take_host_call_panic())
     }
 
     /// The worker that runs tool `name`: the driver worker for a `runtime: driver` artifact, the

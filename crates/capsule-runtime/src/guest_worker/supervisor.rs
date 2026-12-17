@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
@@ -14,7 +14,8 @@ use wasmtime_wasi_http::WasiHttpHooks;
 
 use super::http::{head_of, request_from_head, to_wire};
 use super::wire::{
-    read_frame, write_frame, FromWorker, HostReply, HostRequest, Reply, StreamEvent, ToWorker,
+    read_frame, write_frame, FromWorker, HostReply, HostRequest, HttpError, Reply, StreamEvent,
+    ToWorker,
 };
 use super::{Launcher, WorkerKind, PROTOCOL_VERSION};
 use crate::bindings::hook::exports::murmur::hook::lifecycle::{HookOutput, StageEvent};
@@ -23,6 +24,7 @@ use crate::errors::RuntimeError;
 use crate::hooks::{HookArg, HookCallHost, HookSpec};
 use crate::inference_import::HookInferencePurpose;
 use crate::limits::{CallDeadlines, ExecutionLimits};
+use crate::panic_scope;
 use crate::process_driver::{DriverAnswer, DriverCall};
 use crate::runtime::{
     CapsuleSpec, CapsuleStoreState, NetworkPolicyHooks, ToolCallHost, ToolCallSpec,
@@ -79,6 +81,9 @@ struct CallEntry {
     http_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Where the code mode instance's `murmur:bus` requests go, for its calls.
     bus: crate::bus::BusLink,
+    /// Set by the first panic caught while serving this call's host calls: a later one fails its
+    /// own host call but is not reported again.
+    panicked: AtomicBool,
 }
 
 impl CallEntry {
@@ -116,6 +121,7 @@ impl CallEntry {
             capsule_requests: None,
             http_tasks: Mutex::new(Vec::new()),
             bus: crate::bus::BusLink::none(),
+            panicked: AtomicBool::new(false),
         }
     }
 
@@ -162,6 +168,41 @@ impl Drop for CallEntry {
     }
 }
 
+/// A panic caught while the supervisor served a host call: the guest call it broke and the
+/// panic's payload text, each with every registered credential masked.
+#[derive(Debug, Clone)]
+pub(crate) struct CaughtPanic {
+    pub(crate) call: String,
+    pub(crate) message: String,
+}
+
+impl CaughtPanic {
+    fn new(call: &str, payload: &str) -> Self {
+        Self {
+            call: crate::secret_mask::mask_text(call).into_owned(),
+            message: crate::secret_mask::mask_text(payload).into_owned(),
+        }
+    }
+
+    /// The error the task the panic broke fails with.
+    pub(crate) fn into_error(self) -> RuntimeError {
+        RuntimeError::HostCallPanicked {
+            call: self.call,
+            message: self.message,
+        }
+    }
+}
+
+/// What the guest is told when serving its host call panicked.
+enum PanicAnswer {
+    /// The host call has no reply yet: it is refused with the panic's text.
+    Host(u64),
+    /// A response body is streaming on this host id: it ends with the panic's text as its error.
+    Body(u64),
+    /// The guest waits on nothing: an event, a call's start, a connection's I/O.
+    Nothing,
+}
+
 /// One worker's connection, seen from the supervisor.
 pub(crate) struct WorkerConn {
     kind: WorkerKind,
@@ -182,6 +223,8 @@ pub(crate) struct WorkerConn {
     unresponsive: Mutex<Option<String>>,
     /// The session-wide loss latch this connection reports into.
     session_lost: Arc<Mutex<Option<String>>>,
+    /// The session-wide latch of the first host-call panic not yet taken by the task it fails.
+    session_panic: Arc<Mutex<Option<CaughtPanic>>>,
     /// The guest-worker cgroup the worker runs in, read for [`limit_suffix`] when it is lost or
     /// refused. Weak, so the cgroup is removed when the session's `GuestWorkers` drops, after its
     /// workers are reaped, whatever this connection's thread still holds.
@@ -423,25 +466,21 @@ impl WorkerConn {
                 }
             }
             FromWorker::Event { call, event } => {
-                let entry = self.call(call);
-                if let Some(entry) = entry {
-                    apply_event(&entry.events, event);
+                let applied = panic_scope::catch(|| {
+                    if let Some(entry) = self.call(call) {
+                        apply_event(&entry.events, event);
+                    }
+                });
+                if let Err(payload) = applied {
+                    let entry = self.call(call);
+                    self.host_call_panicked(entry.as_deref(), call, &payload, PanicAnswer::Nothing);
                 }
             }
             FromWorker::RunStarted { call, deadline } => {
-                if let Some(entry) = self.call(call) {
-                    let started = match entry.process.try_lock() {
-                        Ok(mut process) => {
-                            process.begin_call(deadline);
-                            true
-                        }
-                        Err(_) => false,
-                    };
-                    if !started {
-                        self.host_runtime.spawn(async move {
-                            entry.process.lock().await.begin_call(deadline);
-                        });
-                    }
+                let begun = panic_scope::catch(|| self.begin_call(call, deadline));
+                if let Err(payload) = begun {
+                    let entry = self.call(call);
+                    self.host_call_panicked(entry.as_deref(), call, &payload, PanicAnswer::Nothing);
                 }
             }
             FromWorker::HostCall {
@@ -449,24 +488,146 @@ impl WorkerConn {
                 call,
                 request,
             } => {
-                let Some(entry) = self.call(call) else {
-                    self.reply_host(
-                        host,
-                        HostReply::Refused(format!(
-                            "call {call} is not in flight on this guest worker's connection"
-                        )),
+                let dispatched =
+                    panic_scope::catch(|| self.dispatch_host_call(host, call, request));
+                if let Err(payload) = dispatched {
+                    let entry = self.call(call);
+                    self.host_call_panicked(
+                        entry.as_deref(),
+                        call,
+                        &payload,
+                        PanicAnswer::Host(host),
                     );
-                    return;
-                };
-                let http = matches!(request, HostRequest::Http(_)).then(|| Arc::clone(&entry));
-                let conn = Arc::clone(self);
-                let task = self.host_runtime.spawn(async move {
-                    conn.answer(host, call, entry, request).await;
-                });
-                if let Some(entry) = http {
-                    entry.track_http(task.abort_handle());
                 }
             }
+        }
+    }
+
+    /// Starts the session-process clock of `call`'s run, on the reader thread when its process
+    /// host is free and on the host-call runtime when a host call holds it.
+    fn begin_call(self: &Arc<Self>, call: u64, deadline: Duration) {
+        let Some(entry) = self.call(call) else {
+            return;
+        };
+        let started = match entry.process.try_lock() {
+            Ok(mut process) => {
+                process.begin_call(deadline);
+                true
+            }
+            Err(_) => false,
+        };
+        if !started {
+            let conn = Arc::clone(self);
+            self.host_runtime.spawn(async move {
+                let begun = panic_scope::scoped(async {
+                    entry.process.lock().await.begin_call(deadline);
+                })
+                .await;
+                if let Err(payload) = begun {
+                    conn.host_call_panicked(Some(&entry), call, &payload, PanicAnswer::Nothing);
+                }
+            });
+        }
+    }
+
+    /// Serves host call `host` of `call` on the host-call runtime, or refuses it when `call` is
+    /// not in flight.
+    fn dispatch_host_call(self: &Arc<Self>, host: u64, call: u64, request: HostRequest) {
+        let Some(entry) = self.call(call) else {
+            self.reply_host(
+                host,
+                HostReply::Refused(format!(
+                    "call {call} is not in flight on this guest worker's connection"
+                )),
+            );
+            return;
+        };
+        let http = matches!(request, HostRequest::Http(_)).then(|| Arc::clone(&entry));
+        let conn = Arc::clone(self);
+        let task = self.host_runtime.spawn(async move {
+            let replied = AtomicBool::new(false);
+            let served = panic_scope::scoped(Arc::clone(&conn).answer(
+                host,
+                call,
+                Arc::clone(&entry),
+                request,
+                &replied,
+            ))
+            .await;
+            if let Err(payload) = served {
+                let answer = if replied.load(Ordering::SeqCst) {
+                    PanicAnswer::Nothing
+                } else {
+                    PanicAnswer::Host(host)
+                };
+                conn.host_call_panicked(Some(&entry), call, &payload, answer);
+            }
+        });
+        if let Some(entry) = http {
+            entry.track_http(task.abort_handle());
+        }
+    }
+
+    /// Fails the host call whose serving panicked with `payload`: tells the guest as `answer`
+    /// says and, for the first panic in `entry`'s call, latches it for the task the call belongs
+    /// to and reports it on standard error. The worker is neither killed nor marked lost.
+    fn host_call_panicked(
+        &self,
+        entry: Option<&CallEntry>,
+        call: u64,
+        payload: &str,
+        answer: PanicAnswer,
+    ) {
+        let description =
+            entry.map_or_else(|| format!("call {call}"), |entry| entry.description.clone());
+        self.fail_panicked_call(entry, &description, payload, answer);
+    }
+
+    /// [`Self::host_call_panicked`] for a task an `Http` host call spawned, which may outlive
+    /// its call: `description` names the call once its entry is gone.
+    fn spawned_task_panicked(
+        &self,
+        entry: &Weak<CallEntry>,
+        description: &str,
+        payload: &str,
+        answer: PanicAnswer,
+    ) {
+        self.fail_panicked_call(entry.upgrade().as_deref(), description, payload, answer);
+    }
+
+    fn fail_panicked_call(
+        &self,
+        entry: Option<&CallEntry>,
+        description: &str,
+        payload: &str,
+        answer: PanicAnswer,
+    ) {
+        let caught = CaughtPanic::new(description, payload);
+        let reason = caught.clone().into_error().to_string();
+        // Latched before the guest hears of the failure: the task's check runs once the guest
+        // call returns, which the reply can bring about.
+        let first = !entry.is_some_and(|entry| entry.panicked.swap(true, Ordering::SeqCst));
+        if first {
+            let mut latch = self
+                .session_panic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if latch.is_none() {
+                *latch = Some(caught);
+            }
+        }
+        match answer {
+            PanicAnswer::Host(host) => self.reply_host(host, HostReply::Refused(reason.clone())),
+            PanicAnswer::Body(stream) => {
+                let _ = self.send(&ToWorker::BodyEnd {
+                    stream,
+                    error: Some(HttpError::InternalError(Some(reason.clone()))),
+                });
+            }
+            PanicAnswer::Nothing => {}
+        }
+        if first {
+            crate::runtime_err!("{reason}; the task fails and the session goes on");
         }
     }
 
@@ -478,17 +639,26 @@ impl WorkerConn {
             .cloned()
     }
 
+    /// Serves one host call of `call` and replies to it, setting `replied` once the reply is
+    /// sent. Runs inside a host-call scope, as does every task it spawns for an `Http` response.
     async fn answer(
         self: Arc<Self>,
         host: u64,
         call: u64,
         entry: Arc<CallEntry>,
         request: HostRequest,
+        replied: &AtomicBool,
     ) {
+        #[cfg(debug_assertions)]
+        debug_host_call_panic(&request, &entry.description);
+        let reply_host = |reply: HostReply| {
+            self.reply_host(host, reply);
+            replied.store(true, Ordering::SeqCst);
+        };
         match request {
             HostRequest::Bus(call) => {
                 let reply = entry.bus.answer(call).await;
-                self.reply_host(host, HostReply::Bus(reply));
+                reply_host(HostReply::Bus(reply));
             }
             HostRequest::RequestInput { prompt } => {
                 let answer = entry
@@ -496,11 +666,11 @@ impl WorkerConn {
                     .request(prompt)
                     .await
                     .map_err(|error| error.to_string());
-                self.reply_host(host, HostReply::Input(answer));
+                reply_host(HostReply::Input(answer));
             }
             HostRequest::Process(call) => {
                 let reply = entry.process.lock().await.answer(call).await;
-                self.reply_host(host, HostReply::Process(reply));
+                reply_host(HostReply::Process(reply));
             }
             HostRequest::Inference { purpose, request } => {
                 let answer = match entry.hook.as_deref() {
@@ -517,12 +687,12 @@ impl WorkerConn {
                         .message()
                         .to_string()),
                 };
-                self.reply_host(host, HostReply::Inference(answer));
+                reply_host(HostReply::Inference(answer));
             }
             HostRequest::TaskIo(call) => {
                 let state = entry.hook.as_ref().and_then(|hook| hook.task_io.as_deref());
                 let reply = crate::task_io_import::answer_task_io(state, call);
-                self.reply_host(host, HostReply::TaskIo(reply));
+                reply_host(HostReply::TaskIo(reply));
             }
             HostRequest::Conversation { cursor, limit } => {
                 let page = match entry
@@ -533,7 +703,7 @@ impl WorkerConn {
                     Some(state) => state.read_messages(cursor, limit),
                     None => Err("not-granted".to_string()),
                 };
-                self.reply_host(host, HostReply::Conversation(page));
+                reply_host(HostReply::Conversation(page));
             }
             HostRequest::Capsule(capsule_call) => {
                 let reply = match &entry.capsule {
@@ -547,7 +717,7 @@ impl WorkerConn {
                         "this call is not a script capsule's run".to_string(),
                     ),
                 };
-                self.reply_host(host, HostReply::Capsule(Box::new(reply)));
+                reply_host(HostReply::Capsule(Box::new(reply)));
                 // A worker lost while the root waited on this call ends the root's run: the
                 // registry call it made may have been the one the loss failed.
                 let lost = self
@@ -587,12 +757,26 @@ impl WorkerConn {
                     }
                 };
                 match sent {
-                    Err(error) => self.reply_host(host, HostReply::Http(Err(to_wire(&error)))),
+                    Err(error) => reply_host(HostReply::Http(Err(to_wire(&error)))),
                     Ok((response, io)) => {
-                        tokio::spawn(Box::into_pin(io));
-                        self.reply_host(host, HostReply::Http(Ok(head_of(&response))));
                         let conn = Arc::clone(&self);
-                        let body = tokio::spawn(async move {
+                        let (io_entry, description) =
+                            (Arc::downgrade(&entry), entry.description.clone());
+                        tokio::spawn(async move {
+                            if let Err(payload) = panic_scope::scoped(Box::into_pin(io)).await {
+                                conn.spawned_task_panicked(
+                                    &io_entry,
+                                    &description,
+                                    &payload,
+                                    PanicAnswer::Nothing,
+                                );
+                            }
+                        });
+                        reply_host(HostReply::Http(Ok(head_of(&response))));
+                        let conn = Arc::clone(&self);
+                        let (body_entry, description) =
+                            (Arc::downgrade(&entry), entry.description.clone());
+                        let pump = async move {
                             let mut body = response.into_body();
                             loop {
                                 match body.frame().await {
@@ -625,6 +809,17 @@ impl WorkerConn {
                                     }
                                 }
                             }
+                        };
+                        let conn = Arc::clone(&self);
+                        let body = tokio::spawn(async move {
+                            if let Err(payload) = panic_scope::scoped(pump).await {
+                                conn.spawned_task_panicked(
+                                    &body_entry,
+                                    &description,
+                                    &payload,
+                                    PanicAnswer::Body(host),
+                                );
+                            }
                         });
                         entry.track_http(body.abort_handle());
                     }
@@ -646,6 +841,67 @@ fn apply_event(target: &StreamEventsTarget, event: StreamEvent) {
             stream_events::tool_call_input_bytes(target, &id, bytes, Instant::now())
         }
     }
+}
+
+/// `MURMUR_DEBUG_HOST_CALL_PANIC=<kind>[@<call>]:<payload>`, read once: the first host call of
+/// `<kind>` (`http`, `input`, `process`, `inference`, `task-io`, `conversation`, `capsule`, `bus`)
+/// whose call description contains `<call>` panics with `<payload>`, once per process. `<kind>`
+/// `unscoped` panics with `<payload>` on a thread of its own, outside any host-call scope, at the
+/// first host call. Absent from release builds.
+#[cfg(debug_assertions)]
+fn debug_host_call_panic(request: &HostRequest, description: &str) {
+    struct Trigger {
+        kind: String,
+        call: Option<String>,
+        payload: String,
+    }
+    static TRIGGER: std::sync::OnceLock<Option<Trigger>> = std::sync::OnceLock::new();
+    static FIRED: AtomicBool = AtomicBool::new(false);
+    let trigger = TRIGGER.get_or_init(|| {
+        let value = std::env::var("MURMUR_DEBUG_HOST_CALL_PANIC").ok()?;
+        let (selector, payload) = value.split_once(':')?;
+        let (kind, call) = match selector.split_once('@') {
+            Some((kind, call)) => (kind, Some(call.to_string())),
+            None => (selector, None),
+        };
+        Some(Trigger {
+            kind: kind.to_string(),
+            call,
+            payload: payload.to_string(),
+        })
+    });
+    let Some(trigger) = trigger else {
+        return;
+    };
+    if trigger.kind == "unscoped" {
+        if !FIRED.swap(true, Ordering::SeqCst) {
+            let payload = trigger.payload.clone();
+            let _ = std::thread::Builder::new()
+                .name("debug-unscoped-panic".to_string())
+                .spawn(move || std::panic::panic_any(payload));
+        }
+        return;
+    }
+    let kind = match request {
+        HostRequest::Http(_) => "http",
+        HostRequest::RequestInput { .. } => "input",
+        HostRequest::Process(_) => "process",
+        HostRequest::Inference { .. } => "inference",
+        HostRequest::TaskIo(_) => "task-io",
+        HostRequest::Conversation { .. } => "conversation",
+        HostRequest::Capsule(_) => "capsule",
+        HostRequest::Bus(_) => "bus",
+    };
+    if kind != trigger.kind
+        || trigger
+            .call
+            .as_deref()
+            .is_some_and(|call| !description.contains(call))
+        || FIRED.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    std::panic::panic_any(trigger.payload.clone());
 }
 
 /// How a worker process ended, as the lost-worker message words it.
@@ -722,6 +978,9 @@ pub struct GuestWorkers {
     /// The guests each worker holds, by tool name, with their guest ids.
     loaded: Mutex<LoadedGuests>,
     lost: Arc<Mutex<Option<String>>>,
+    /// The first host-call panic caught since the latch was last taken: the task in flight fails
+    /// with it, and the session goes on.
+    panicked: Arc<Mutex<Option<CaughtPanic>>>,
     host_runtime: Mutex<Option<tokio::runtime::Runtime>>,
     host_handle: tokio::runtime::Handle,
     children: Mutex<Vec<std::process::Child>>,
@@ -752,6 +1011,7 @@ impl GuestWorkers {
             conns: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashMap::new()),
             lost: Arc::new(Mutex::new(None)),
+            panicked: Arc::new(Mutex::new(None)),
             host_runtime: Mutex::new(Some(runtime)),
             host_handle: handle,
             children: Mutex::new(Vec::new()),
@@ -784,6 +1044,24 @@ impl GuestWorkers {
     /// The session's loss latch: the `E-RUN-065` message of the first worker lost, if any.
     pub fn lost(&self) -> Option<String> {
         self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Takes the session's host-call panic latch: the error the task in flight fails with, when a
+    /// host call panicked since the latch was last taken.
+    pub(crate) fn take_host_call_panic(&self) -> Option<RuntimeError> {
+        self.panicked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(CaughtPanic::into_error)
+    }
+
+    /// The latched host-call panic, left in the latch.
+    fn host_call_panic(&self) -> Option<CaughtPanic> {
+        self.panicked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -836,6 +1114,7 @@ impl GuestWorkers {
             lost: Mutex::new(None),
             unresponsive: Mutex::new(None),
             session_lost: Arc::clone(&self.lost),
+            session_panic: Arc::clone(&self.panicked),
             worker_cgroup: self.worker_cgroup(kind),
             host_runtime: self.host_handle.clone(),
             #[cfg(test)]
@@ -1119,10 +1398,15 @@ impl GuestWorkers {
     }
 
     /// `error`, a guest call's failure, as the launch reports it: the session's `E-RUN-065` once
-    /// a worker was lost, a worker that could not start as `E-RUN-066`, anything else as itself.
+    /// a worker was lost, the latched host-call panic when one broke the call, a worker that
+    /// could not start as `E-RUN-066`, anything else as itself. The panic stays latched for the
+    /// task's own check to take.
     pub(crate) fn runtime_error(&self, error: String) -> RuntimeError {
         if let Some(lost) = self.lost() {
             return RuntimeError::GuestWorkerLost(lost);
+        }
+        if let Some(panic) = self.host_call_panic() {
+            return panic.into_error();
         }
         if error.contains(" guest worker could not be started: ") {
             return RuntimeError::GuestWorkerStart(error);

@@ -2022,6 +2022,11 @@ pub(crate) const TASK_FAILED_OUTPUT_CAP: &str = "output_cap";
 /// inside the workdir was refused. Always preceded by one `workdir_path_refused` line per refusal.
 pub(crate) const TASK_FAILED_WORKDIR_PATH_REFUSED: &str = "workdir_path_refused";
 
+/// `task_failed.cause` for a task one of whose host calls panicked in the supervisor. The reason
+/// is [`crate::errors::RuntimeError::HostCallPanicked`]'s text: the guest call and the panic's
+/// message, credentials masked.
+pub(crate) const TASK_FAILED_HOST_CALL_PANIC: &str = "host_call_panic";
+
 /// `inference.error_code` when the provider refused the inference credential: it answered `401`
 /// and the gateway's re-read and resend were refused too. The record's `error` is the runtime's
 /// own `E-RUN-027` message, never the provider's body.

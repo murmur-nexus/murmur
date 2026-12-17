@@ -87,6 +87,18 @@ A worker that cannot be started refuses the launch with `E-RUN-066`.
 See [E-RUN-065](../reference/diagnostics.md#e-run-065) and
 [E-RUN-066](../reference/diagnostics.md#e-run-066).
 
+## A panic while `mur` answers a call
+
+When `mur` itself panics while it answers one of these calls, the call fails and so does the task
+that made it. The session and its workers go on, and the next task runs as usual. The task ends
+`failed` with the status message `task failed (host_call_panic): …`, naming the call and the
+panic's message, and the trace carries one [`task_failed`](../reference/observability-schemas.md#task-failed)
+line with cause `host_call_panic`. Every credential value the session holds is replaced with
+`[redacted]` in that message, in the trace, in `out/result.txt` and on `mur`'s standard error.
+
+A panic anywhere else in `mur` ends the process. A worker process that panics is a lost worker,
+and ends the run with `E-RUN-065`.
+
 ## Run under the containment class
 
 Each worker is started the way a shell command is, under the capsule's containment class, and

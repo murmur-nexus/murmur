@@ -59,9 +59,9 @@ use crate::{
         recorded_driver_config, FailedInference, InferenceCallSettings, TraceWriter, WireCapture,
         INFERENCE_ERROR_DRIVER_FAILED, INFERENCE_ERROR_MALFORMED_RESPONSE,
         MAX_TASK_FAILURE_REASON_BYTES, TASK_FAILED_COMPACTION_HOOK,
-        TASK_FAILED_CREDENTIAL_REJECTED, TASK_FAILED_DRIVER_ERROR, TASK_FAILED_INPUT_TIMEOUT,
-        TASK_FAILED_MALFORMED_RESPONSE, TASK_FAILED_OUTPUT_CAP, TASK_FAILED_RUNTIME_ERROR,
-        TASK_FAILED_WORKDIR_PATH_REFUSED,
+        TASK_FAILED_CREDENTIAL_REJECTED, TASK_FAILED_DRIVER_ERROR, TASK_FAILED_HOST_CALL_PANIC,
+        TASK_FAILED_INPUT_TIMEOUT, TASK_FAILED_MALFORMED_RESPONSE, TASK_FAILED_OUTPUT_CAP,
+        TASK_FAILED_RUNTIME_ERROR, TASK_FAILED_WORKDIR_PATH_REFUSED,
     },
     types::ResumeMode,
     workdir_fs::{EntryKind, WorkdirRoot, DEFAULT_FILE_MODE},
@@ -1753,6 +1753,20 @@ pub(crate) async fn run_agent_loop(
             if let Some(lost) = store_state.guest_worker_lost() {
                 return Err(lost);
             }
+            // A host call that panicked under the driver ends the task, never a retry.
+            if let Some(panic) = fail_on_host_call_panic(
+                store_state,
+                hooks,
+                trace,
+                otel,
+                &records_root,
+                ending,
+                turn_u32,
+            )
+            .await?
+            {
+                return Err(panic);
+            }
             // The driver is done writing every call it started, whatever it returned: write the
             // size still held for each, ahead of the cursor removal and of anything else this
             // turn writes.
@@ -2059,6 +2073,19 @@ pub(crate) async fn run_agent_loop(
         // A hooks worker lost while a hook handled the event ends the task and the session.
         if let Some(lost) = store_state.guest_worker_lost() {
             return Err(lost);
+        }
+        if let Some(panic) = fail_on_host_call_panic(
+            store_state,
+            hooks,
+            trace,
+            otel,
+            &records_root,
+            ending,
+            turn_u32,
+        )
+        .await?
+        {
+            return Err(panic);
         }
         // A response that says the call failed is recorded as the failed call it is: no estimate,
         // no wire hash, and no turn counted, the same record every other failed call writes.
@@ -2471,9 +2498,23 @@ pub(crate) async fn run_agent_loop(
                                 .await
                         }
                     };
-                    // A lost guest worker is never handed to the model as a failed tool call.
+                    // A lost guest worker is never handed to the model as a failed tool call, and
+                    // neither is a host call that panicked under the tool.
                     if let Some(lost) = store_state.guest_worker_lost() {
                         return Err(lost);
+                    }
+                    if let Some(panic) = fail_on_host_call_panic(
+                        store_state,
+                        hooks,
+                        trace,
+                        otel,
+                        &records_root,
+                        ending,
+                        turn_u32,
+                    )
+                    .await?
+                    {
+                        return Err(panic);
                     }
                     if tool_name == PULL_ARTIFACT_TOOL || tool_name == REMOVE_ARTIFACT_TOOL {
                         agent_changed |= store_state.installed_generation != generation_before;
@@ -2946,6 +2987,83 @@ pub(crate) async fn fail_on_workdir_refusals(
         .await;
     let _ = trace.flush().await;
     Some((RuntimeError::WorkdirPathRefused { refusal: first }, reason))
+}
+
+/// The host-call panic check of the agent loop: takes the session's host-call panic latch and,
+/// when it held a panic, ends the attempt on it through [`finish_failed_turn`] with cause
+/// [`TASK_FAILED_HOST_CALL_PANIC`]. Returns the error the attempt then returns.
+#[allow(clippy::too_many_arguments)]
+async fn fail_on_host_call_panic(
+    store_state: &CapsuleStoreState,
+    hooks: &mut HookRuntime,
+    trace: &mut TraceWriter,
+    otel: &mut OtelEmitter,
+    records_root: &WorkdirRoot,
+    ending: &mut Option<AttemptEnding>,
+    turn: u32,
+) -> Result<Option<RuntimeError>, RuntimeError> {
+    let Some(panic) = store_state.host_call_panic() else {
+        return Ok(None);
+    };
+    finish_failed_turn(
+        hooks,
+        trace,
+        otel,
+        records_root,
+        ending,
+        turn,
+        TASK_FAILED_HOST_CALL_PANIC,
+        &panic.to_string(),
+        RetryNote::default(),
+    )
+    .await?;
+    Ok(Some(panic))
+}
+
+/// The attempt-end host-call panic checkpoint: fails an attempt a host-call panic broke that
+/// wrote no `task_failed` of its own — one whose loop returned the panic's error from a check
+/// that does not end the attempt itself, or one the panic reached after the loop's last check.
+/// Writes one `task_failed` with cause [`TASK_FAILED_HOST_CALL_PANIC`] and `error: <reason>` as
+/// the attempt's result, and replaces `result` and `ending` with the failure. An attempt that
+/// already wrote its `task_failed`, or that a person canceled, keeps its own outcome.
+pub(crate) async fn settle_host_call_panic(
+    store_state: &CapsuleStoreState,
+    hooks: &HookRuntime,
+    trace: &mut TraceWriter,
+    failures_before: u64,
+    result: &mut Result<AgentLoopExit, RuntimeError>,
+    ending: &mut Option<AttemptEnding>,
+) {
+    let latched = store_state.host_call_panic();
+    if trace.task_failures_written() != failures_before
+        || matches!(result, Ok(AgentLoopExit::Canceled))
+    {
+        return;
+    }
+    let panic = match (latched, &*result) {
+        (Some(panic), _) => panic,
+        (None, Err(RuntimeError::HostCallPanicked { call, message })) => {
+            RuntimeError::HostCallPanicked {
+                call: call.clone(),
+                message: message.clone(),
+            }
+        }
+        (None, _) => return,
+    };
+    let reason = task_failure_reason(&panic.to_string(), RetryNote::default());
+    let _ = trace
+        .write_task_failed(None, TASK_FAILED_HOST_CALL_PANIC, &reason)
+        .await;
+    let _ = record_result(
+        hooks,
+        &store_state.records_root,
+        &format!("error: {reason}"),
+    );
+    *ending = Some(AttemptEnding::failed(failed_status_message(
+        TASK_FAILED_HOST_CALL_PANIC,
+        &reason,
+    )));
+    *result = Err(panic);
 }
 
 /// End one attempt because it failed: the driver call, the response, the compaction hook or the
@@ -3734,6 +3852,10 @@ pub(crate) async fn observe_dispatched_call(
         if let Some(lost) = store_state.guest_worker_lost() {
             return Err(lost);
         }
+        // The attempt-end checkpoint writes this failure's `task_failed`.
+        if let Some(panic) = store_state.host_call_panic() {
+            return Err(panic);
+        }
     }
     let ran = match call.result {
         ObservedResult::Failed(error) | ObservedResult::Refused(error) => {
@@ -3842,6 +3964,10 @@ pub(crate) async fn observe_dispatched_call(
         flush_hook_inference_records(hooks, trace, otel, turn).await;
         if let Some(lost) = store_state.guest_worker_lost() {
             return Err(lost);
+        }
+        // The attempt-end checkpoint writes this failure's `task_failed`.
+        if let Some(panic) = store_state.host_call_panic() {
+            return Err(panic);
         }
         trace
             .write_shell(

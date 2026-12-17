@@ -130,6 +130,9 @@ fn parse_args() -> Result<Args, String> {
 // ── main ──────────────────────────────────────────────────────────────────────
 
 fn main() {
+    // First, before any thread starts: a panic outside a host-call scope ends the process by
+    // `SIGABRT`.
+    capsule_runtime::panic_scope::install_process_policy();
     if let Err(e) = capsule_runtime::security::harden_process_dumpable() {
         capsule_runtime::report_eprintln!(
             "mur-roost: warning: failed to harden process against /proc environ reads: {e}"

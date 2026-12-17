@@ -103,6 +103,8 @@ mod eval_variant;
 mod formation_trace_tasks;
 #[path = "../github_rate_limit.rs"]
 mod github_rate_limit;
+#[path = "../host_call_panic.rs"]
+mod host_call_panic;
 #[path = "../host_paths.rs"]
 mod host_paths;
 #[path = "../index_cmd.rs"]

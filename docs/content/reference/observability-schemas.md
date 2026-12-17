@@ -1496,7 +1496,7 @@ terminal `task_end`
 | Field | Type | Notes |
 |---|---|---|
 | `task_id` | string | The task in progress. Absent for a failure recorded before any `task_start` |
-| `turn` | u32 | The turn that failed, 0-based. Absent when the failure is the task's rather than one turn's: `reopen_budget_exhausted`, `runtime_error` and `workdir_path_refused` |
+| `turn` | u32 | The turn that failed, 0-based. Absent when the failure is the task's rather than one turn's: `reopen_budget_exhausted`, `runtime_error`, `workdir_path_refused`, and a `host_call_panic` noticed only once the attempt ended |
 | `cause` | string | Why the attempt failed, from the table below |
 | `reason` | string | What went wrong, in words: the driver's or provider's error text, the refusal, the runtime error. A `driver_error` or `compaction_hook` reason has every credential value the session holds replaced with `[redacted]`, as `out/result.txt` does. A failed driver call that was [retried](manifest.md#inference-retry), or whose retrying was stopped, ends with ` (<n> attempts; retry stopped: <reason>)`, or the part of it that applies, kept whole within the cap. At most 2,000 bytes; the whole text is in `out/result.txt` in the session's [records directory](workdir.md#records-directory). For a launch that ends `failed`, this is the reason [`E-RUN-040`](diagnostics.md#e-run-040) prints |
 
@@ -1510,6 +1510,7 @@ terminal `task_end`
 | `input_timeout` | A `request-input` wait passed [`lifecycle.input_timeout_secs`](manifest.md#lifecycle-input-timeout-secs) with no answer. The attempt makes no further inference call |
 | `reopen_budget_exhausted` | An `on-task-end` hook still asked to reopen the task after `lifecycle.max_task_reopens` or `inference.max_turns` was spent. The reason names the limit |
 | `runtime_error` | The attempt ended in any other error, for example a [`transport: process`](manifest.md#transport-process) failure (`E-RUN-033`–`E-RUN-036`). The reason is the error's text |
+| `host_call_panic` | `mur` panicked while it answered one of the task's [calls from a guest worker](../concepts/guest-workers.md#a-panic-while-mur-answers-a-call): a model request through the credential gateway, a tool's HTTP request, a hook's `run-inference`, a session process call. The reason is `a host call panicked while serving <call>: <panic message>`, with every credential value the session holds replaced with `[redacted]`. The session goes on |
 | `workdir_path_refused` | The runtime met a symbolic link, or the wrong kind of file, inside the workdir, and refused the write, read, create or removal. Preceded by one [`workdir_path_refused`](#workdir-path-refused) line per refusal. The reason is every refusal's text, joined with `; ` |
 
 Written whatever [`trace.capture`](manifest.md#field-trace) is. A task that ended `ok`,

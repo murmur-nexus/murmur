@@ -582,12 +582,12 @@ fn json_launch_workdir_flag_is_reflected() {
 //
 // `mur run --json` writes one readiness line and the supervisor that asked for it is entitled to
 // stop reading there. The write then fails with `EPIPE`, because Rust leaves `SIGPIPE` at
-// `SIG_IGN`. A bare `println!` panics on that error, and the release profile's `panic = "abort"`
-// turns the panic into `SIGABRT` at the print site — the capsule dies the instant it succeeded.
+// `SIG_IGN`. A bare `println!` panics on that error, and `mur`'s panic policy turns the panic
+// into `SIGABRT` at the print site — the capsule dies the instant it succeeded.
 //
-// `cargo test` builds the `dev` profile, where a panic unwinds instead: the same defect shows up
-// as exit status 101 and `panicked at` on stderr. These tests assert on both shapes — a clean
-// exit code, no terminating signal, and no panic text — so they catch it under either profile.
+// A panic that unwinds would show the same defect as exit status 101 and `panicked at` on
+// stderr. These tests assert on both shapes — a clean exit code, no terminating signal, and no
+// panic text — so they catch it either way.
 
 /// Launch `mur run --json` as a live child with both streams piped. Without a task file the
 /// capsule waits for one at its door.
