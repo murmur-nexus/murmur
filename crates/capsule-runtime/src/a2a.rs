@@ -1733,10 +1733,12 @@ impl TaskRegistry {
             .map(|(_, context_id)| context_id.as_str())
     }
 
-    /// Whether `task_id` still holds the running slot: its loop has not finished it, whatever
+    /// Whether `task_id` still holds a running slot: its loop has not finished it, whatever
     /// state an accepted cancel has already recorded for it.
     pub(crate) fn is_running(&self, task_id: &str) -> bool {
-        matches!(&self.active_slot, TaskSlotState::Running { task_id: running, .. } if running == task_id)
+        self.running
+            .iter()
+            .any(|running| running.task_id == task_id)
     }
 
     /// Whether a task in `context_id` is queued, working or waiting for input.

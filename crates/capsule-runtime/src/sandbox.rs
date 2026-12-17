@@ -12658,6 +12658,7 @@ export UV_CACHE_DIR="$PWD/.uv-cache" UV_PYTHON_DOWNLOADS=never
             &policy,
             &enforcement,
             Some(DetachPolicy {
+                task_id: None,
                 grace: Some(std::time::Duration::ZERO),
                 call_limit: None,
                 tool_offered: true,

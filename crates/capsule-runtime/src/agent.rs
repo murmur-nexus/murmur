@@ -1633,8 +1633,8 @@ pub(crate) async fn run_agent_loop(
         // an `inference_retry` line and waited out; nothing else of it is applied. Every other
         // attempt leaves the loop and is handled below as the call's only one.
         let mut retries_made = 0u32;
-        // Whether the last attempt's own request had its credential refused.
-        let mut credential_refused: bool;
+        // How the last attempt's own request had its credential refused.
+        let mut credential_refusal: Option<crate::gateway_credential::CallRefusal>;
         let (
             admission,
             dispatched,
@@ -1763,7 +1763,7 @@ pub(crate) async fn run_agent_loop(
                 Instant::now(),
             );
             let outcome = gateway_call.outcome();
-            credential_refused = gateway_call.credential_refused();
+            credential_refusal = gateway_call.refusal();
             let gateway_timing = gateway
                 .as_ref()
                 .map(|_| gateway_call.timing().offsets_from(inference_started));
@@ -1782,7 +1782,7 @@ pub(crate) async fn run_agent_loop(
             if !inference_retry::classify(
                 failed.shape,
                 failed.transient,
-                credential_refused,
+                credential_refusal.is_some(),
                 outcome,
             ) {
                 break (
@@ -1914,7 +1914,7 @@ pub(crate) async fn run_agent_loop(
         if !matches!(driver_result.status, Status::Passed) {
             let data = driver_result.data.or(driver_result.summary);
             let (cause, error_text) =
-                match credential_failure(store_state, &choice, credential_refused) {
+                match credential_failure(store_state, &choice, credential_refusal) {
                     Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
                     None => (
                         TASK_FAILED_DRIVER_ERROR,
@@ -2063,7 +2063,7 @@ pub(crate) async fn run_agent_loop(
         // A response that says the call failed is recorded as the failed call it is: no estimate,
         // no wire hash, and no turn counted, the same record every other failed call writes.
         if stop_reason == "error" {
-            let (cause, error) = match credential_failure(store_state, &choice, credential_refused)
+            let (cause, error) = match credential_failure(store_state, &choice, credential_refusal)
             {
                 Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
                 None => {
@@ -6434,26 +6434,24 @@ pub(crate) fn fresh_task_text(runtime_root: &WorkdirRoot, file: &str) -> String 
 pub(crate) const EMPTY_TASK_REFUSAL: &str =
     "the task is empty; nothing was sent to the model (pass --task, put the task in task.md in the workdir before launch, or send a non-empty message)";
 
-/// A credential rejection the gateway recorded for the request a driver just failed, reported as
-/// `E-RUN-027` with its hint, or `None` when there is none. `refused` is whether that call's own
-/// request had its credential refused: a rejection another task's call left pending is not this
-/// call's failure.
+/// The credential refusal of the request a driver just failed, `refusal` from that call's own
+/// record, reported as `E-RUN-027` or `E-RUN-069` with its hint, or `None` when there is none. It
+/// is read from the call, never from what the credential holds pending, so a call of another task
+/// in flight on the same credential cannot take, clear or replace it.
 ///
 /// The rejection is what the driver's error is about, and the operator's fix depends on where the
 /// credential came from — so its message replaces the driver's text rather than sitting beside it.
 fn credential_failure(
     store_state: &CapsuleStoreState,
     choice: &DriverChoice,
-    refused: bool,
+    refusal: Option<crate::gateway_credential::CallRefusal>,
 ) -> Option<String> {
-    if !refused {
-        return None;
-    }
+    let refusal = refusal?;
     store_state
         .gateways
         .inference_for(&choice.driver)
         .and_then(|gateway| gateway.credential())
-        .and_then(|credential| credential.report_rejection())
+        .and_then(|credential| credential.report_refusal(refusal))
 }
 
 /// Record `value` as the in-scope task attempt's result text, then write `out/result.txt`.

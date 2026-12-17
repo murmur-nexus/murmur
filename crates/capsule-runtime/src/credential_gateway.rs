@@ -5,9 +5,9 @@
 //! `MURMUR_INFERENCE_ENDPOINT` too — and builds its request URL from it as it would from the real
 //! upstream. Its request leaves the guest through `wasi:http/outgoing-handler` into the store's
 //! `NetworkPolicyHooks::send_request`, which hands a request addressed to [`GATEWAY_AUTHORITY`] to
-//! [`CredentialGateway::send_for_call`]. The runtime therefore originates the upstream connection — with
-//! TLS for an `https` endpoint — and the response future, body included, goes back to the guest
-//! exactly as wasi-http produced it.
+//! [`CredentialGateway::send_for_call`]. The runtime therefore originates the upstream
+//! connection — with TLS for an `https` endpoint — and the response future, body included, goes
+//! back to the guest exactly as wasi-http produced it.
 //!
 //! The key attached to each request is the credential's value at the moment the request is sent,
 //! so a key rotated in the global config, or injected by a controller, reaches the next request.
@@ -39,7 +39,7 @@ use wasmtime_wasi_http::{Error as WasiHttpError, RequestOptions, WasiBody};
 
 use crate::{
     errors::RuntimeError,
-    gateway_credential::{CredentialRefusalSlot, GatewayCredential},
+    gateway_credential::{CallRefusal, CredentialRefusalSlot, GatewayCredential},
     spend::SpendMeter,
 };
 
@@ -149,7 +149,7 @@ pub(crate) struct GatewayCallRecord(Arc<std::sync::Mutex<CallRecord>>);
 struct CallRecord {
     outcome: Option<UpstreamOutcome>,
     timing: GatewayTiming,
-    credential_refused: bool,
+    refusal: Option<CallRefusal>,
 }
 
 impl GatewayCallRecord {
@@ -169,8 +169,15 @@ impl GatewayCallRecord {
 
     /// Whether the credential was refused for the call's last keyed request: refused locally, or
     /// answered `401` with no other value to resend.
+    #[cfg(test)]
     pub(crate) fn credential_refused(&self) -> bool {
-        self.with(|record| record.credential_refused)
+        self.refusal().is_some()
+    }
+
+    /// How the credential was refused for the call's last keyed request, as the call's own
+    /// failure reports it; `None` when it was not.
+    pub(crate) fn refusal(&self) -> Option<CallRefusal> {
+        self.with(|record| record.refusal)
     }
 }
 
@@ -463,9 +470,9 @@ impl CredentialGateway {
                 record.timing.reached.get_or_insert_with(Instant::now);
             });
         }
-        let refused = |refused: bool| {
+        let refused = |refusal: Option<CallRefusal>| {
             if let Some(call) = call {
-                call.with(|record| record.credential_refused = refused);
+                call.with(|record| record.refusal = refusal);
             }
         };
         let Some(credential) = self.credential.clone() else {
@@ -490,7 +497,7 @@ impl CredentialGateway {
             if let Some(refusals) = &refusals {
                 refusals.record(credential.local_refusal());
             }
-            refused(true);
+            refused(Some(credential.unsent_refusal()));
             return Err(WasiHttpError::InternalError(Some(
                 credential.local_refusal_message(),
             )));
@@ -504,19 +511,19 @@ impl CredentialGateway {
             .await?;
         if response.0.status() != StatusCode::UNAUTHORIZED {
             credential.clear_rejection();
-            refused(false);
+            refused(None);
             return Ok(response);
         }
 
         let reread = credential.reread_after_rejection(&sent).await;
         let Some(reread) = reread.filter(|reread| *reread != sent) else {
-            credential
+            let rejection = credential
                 .record_rejection(StatusCode::UNAUTHORIZED.as_u16(), false)
                 .await;
             if let Some(refusals) = &refusals {
                 refusals.record(credential.standing_rejection());
             }
-            refused(true);
+            refused(Some(CallRefusal::Rejected(rejection)));
             return Ok(response);
         };
         drop(response);
@@ -529,16 +536,16 @@ impl CredentialGateway {
             )
             .await?;
         if resent.0.status() == StatusCode::UNAUTHORIZED {
-            credential
+            let rejection = credential
                 .record_rejection(StatusCode::UNAUTHORIZED.as_u16(), true)
                 .await;
             if let Some(refusals) = &refusals {
                 refusals.record(credential.standing_rejection());
             }
-            refused(true);
+            refused(Some(CallRefusal::Rejected(rejection)));
         } else {
             credential.clear_rejection();
-            refused(false);
+            refused(None);
         }
         Ok(resent)
     }

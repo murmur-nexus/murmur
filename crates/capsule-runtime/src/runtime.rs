@@ -6560,6 +6560,7 @@ fn launch(
                     let mut abandoned: Vec<AbandonedWork> = Vec::new();
                     for work in detached.outstanding() {
                         abandoned.push(AbandonedWork {
+                            task_id: work.task_id,
                             work_id: work.work_id,
                             binary: work.binary,
                             command: work.command,
@@ -6611,6 +6612,7 @@ fn launch(
                                     continue;
                                 }
                                 abandoned.push(AbandonedWork {
+                                    task_id: completion.task_id,
                                     work_id: completion.work_id,
                                     binary: completion.binary,
                                     command: completion.command,
@@ -6643,6 +6645,7 @@ fn launch(
                         for work in &abandoned {
                             let _ = trace
                                 .write_shell_abandoned(
+                                    work.task_id.as_deref(),
                                     &work.work_id,
                                     &work.binary,
                                     &work.command,
@@ -10222,6 +10225,9 @@ impl CapsuleStoreState {
             a2a_task: None,
             input_timeout_secs: self.input_timeout_secs,
             a2a_chunks_emitted: Arc::new(AtomicBool::new(false)),
+            a2a_streamed_text: Arc::new(Mutex::new(String::new())),
+            last_reply: None,
+            delivery_door: self.delivery_door.clone(),
             a2a_tool_calls: Arc::default(),
             registry: Arc::clone(&self.registry),
             source_supply: self.source_supply.clone(),
@@ -12788,6 +12794,7 @@ impl CapsuleStoreState {
             // `command` is filled in by `dispatch_shell_tool`, which is where it is parsed.
             let detach = match (&self.detached, &self.current_context_id) {
                 (Some(registry), Some(context_id)) => Some(DetachPolicy {
+                    task_id: self.current_task_id.clone(),
                     grace: self.shell_grace_secs.map(std::time::Duration::from_secs),
                     // Only a call the bridge serves has a harness waiting on it with a limit of
                     // its own, and only such a call carries an abandon signal.
@@ -17040,6 +17047,7 @@ async fn record_canceled_before_start(
     sse: &Option<(SseBroadcast, Arc<Mutex<SseEventBuffer>>)>,
 ) {
     let residue = crate::cancel::Residue::snapshot(Some(detached), live_delegations);
+    trace.note_task_context(&task.task_id, &task.context_id);
     let _ = trace
         .write_task_canceled(
             &task.task_id,
@@ -26182,6 +26190,7 @@ inference:
                 &policy,
                 &enforcement,
                 Some(DetachPolicy {
+                    task_id: None,
                     grace: Some(std::time::Duration::from_secs(10)),
                     call_limit: None,
                     tool_offered: true,

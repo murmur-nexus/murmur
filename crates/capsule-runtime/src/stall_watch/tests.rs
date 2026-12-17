@@ -598,6 +598,7 @@ fn a_demoted_command_stalled_past_the_stop_is_stopped_as_stalled() {
         &bash_policy(),
         &enforcement,
         Some(DetachPolicy {
+            task_id: None,
             grace: Some(Duration::from_secs(1)),
             call_limit: None,
             tool_offered: true,
@@ -728,6 +729,7 @@ fn a_demoted_stop_writes_its_stopped_line_before_the_completion() {
         &bash_policy(),
         &enforcement,
         Some(DetachPolicy {
+            task_id: None,
             grace: Some(Duration::from_secs(1)),
             call_limit: None,
             tool_offered: true,

@@ -59,13 +59,12 @@ fn held(gate: &'static str, body: String) -> Reply {
     }
 }
 
-/// A `429` whose head goes out at once and whose body waits for `gate`.
-fn rate_limited_until(gate: &'static str) -> Reply {
+/// An error `status` of `error_type` whose head goes out at once and whose body waits for `gate`.
+fn error_until(status: u16, error_type: &str, gate: &'static str) -> Reply {
     Reply {
-        status: 429,
-        body: json!({"type": "error",
-            "error": {"type": "rate_limit_error", "message": "slow down"}})
-        .to_string(),
+        status,
+        body: json!({"type": "error", "error": {"type": error_type, "message": "refused"}})
+            .to_string(),
         gate: Some(gate),
         head_first: true,
     }
@@ -126,10 +125,10 @@ impl HoldingProvider {
                         .filter(|replies| !replies.is_empty())
                         .map(|replies| replies.remove(0))
                         .unwrap_or_else(|| ok(end_turn(99, "unscripted")));
-                    let reason = if reply.status == 429 {
-                        "Too Many Requests"
-                    } else {
-                        "OK"
+                    let reason = match reply.status {
+                        401 => "Unauthorized",
+                        429 => "Too Many Requests",
+                        _ => "OK",
                     };
                     let head = format!(
                         "HTTP/1.1 {} {reason}\r\ncontent-type: application/json\r\n\
@@ -351,6 +350,38 @@ fn line_of(trace: &[Value], event_type: &str, task_id: &str) -> usize {
         .unwrap_or_else(|| panic!("no {event_type} for {task_id}"))
 }
 
+/// Asserts that every line of `trace` but `session_start` and `session_end` names a task and that
+/// task's context: the one its `task_start` names, or, for a task that never started, the one
+/// `unstarted` gives it.
+fn assert_every_line_names_its_task(trace: &[Value], unstarted: &[(&str, &str)]) {
+    let mut contexts: HashMap<String, String> = trace
+        .iter()
+        .filter(|line| line["event_type"] == "task_start")
+        .map(|line| {
+            (
+                line["task_id"].as_str().unwrap().to_string(),
+                line["context_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    for (task, context) in unstarted {
+        contexts.insert(task.to_string(), context.to_string());
+    }
+    for line in trace {
+        let event_type = line["event_type"].as_str().unwrap_or_default();
+        if matches!(event_type, "session_start" | "session_end") {
+            continue;
+        }
+        let task_id = line["task_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no task_id on {line}"));
+        let context = contexts
+            .get(task_id)
+            .unwrap_or_else(|| panic!("{task_id} never started: {line}"));
+        assert_eq!(line["context_id"], context.as_str(), "{line}");
+    }
+}
+
 /// The text of the conversation record of `context` under `home`.
 fn conversation_text(home: &Path, context: &str) -> String {
     fs::read_to_string(
@@ -452,29 +483,7 @@ fn two_contexts_overlap_only_when_max_running_allows() {
             let session_start = &trace[0];
             assert_eq!(session_start["event_type"], "session_start");
             assert_eq!(session_start["max_running"], 2, "{session_start}");
-            let contexts: HashMap<String, String> = trace
-                .iter()
-                .filter(|line| line["event_type"] == "task_start")
-                .map(|line| {
-                    (
-                        line["task_id"].as_str().unwrap().to_string(),
-                        line["context_id"].as_str().unwrap().to_string(),
-                    )
-                })
-                .collect();
-            for line in &trace {
-                let event_type = line["event_type"].as_str().unwrap_or_default();
-                if matches!(event_type, "session_start" | "session_end") {
-                    continue;
-                }
-                let task_id = line["task_id"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("no task_id on {line}"));
-                let context = contexts
-                    .get(task_id)
-                    .unwrap_or_else(|| panic!("{task_id} never started: {line}"));
-                assert_eq!(line["context_id"], context.as_str(), "{line}");
-            }
+            assert_every_line_names_its_task(&trace, &[]);
             let tasks_of = |event_type: &str| -> Vec<&str> {
                 trace
                     .iter()
@@ -519,7 +528,10 @@ fn a_rate_limited_call_is_retried_while_another_context_runs() {
     let provider = HoldingProvider::start();
     provider.script(
         "mark-A1",
-        vec![rate_limited_until("a-body"), ok(end_turn(1, "answer A1"))],
+        vec![
+            error_until(429, "rate_limit_error", "a-body"),
+            ok(end_turn(1, "answer A1")),
+        ],
     );
     provider.script("mark-B1", vec![ok(end_turn(2, "answer B1"))]);
     let home = driver_home();
@@ -551,6 +563,132 @@ fn a_rate_limited_call_is_retried_while_another_context_runs() {
     assert_eq!(retries, 1);
 }
 
+/// The lines a session writes about a task from outside it name that task and its context: the
+/// `shell_completed` of a background command that finished after its task ended, the
+/// `shell_abandoned` of one still running at stop, and the `task_canceled` of a task cancelled
+/// while queued and of one still queued at stop.
+#[test]
+fn lines_about_a_task_written_outside_it_name_the_task() {
+    let provider = HoldingProvider::start();
+    provider.script(
+        "mark-A1",
+        vec![
+            ok(tool_use(1, "call_short", "sleep", json!({"command": "3"}))),
+            ok(end_turn(2, "started")),
+            ok(end_turn(3, "saw the completion")),
+        ],
+    );
+    provider.script(
+        "mark-B1",
+        vec![
+            ok(tool_use(4, "call_long", "sleep", json!({"command": "61"}))),
+            held("b-last", end_turn(5, "answer B1")),
+        ],
+    );
+    let home = driver_home();
+    let project = agent_project(
+        &provider.endpoint,
+        "parallel-agent",
+        "  shell:\n    allow:\n      - sleep\n",
+        &format!("{LIFECYCLE}  max_running: 2\n  shell_grace_secs: 1\n"),
+    );
+    let mut run = MurRun::start(
+        home.path(),
+        &project.path().join("murmur.yaml"),
+        true,
+        &[],
+        &[],
+    );
+    let url = run.url();
+
+    // B1 leaves a command running and is held; B2 and B3 queue behind it in its context.
+    let b1 = send(&url, "ctx-beta", "m-b1", "mark-B1");
+    assert_eq!(provider.next_arrival(), "mark-B1");
+    assert_eq!(provider.next_arrival(), "mark-B1");
+    let b2 = send(&url, "ctx-beta", "m-b2", "mark-B2");
+    let b3 = send(&url, "ctx-beta", "m-b3", "mark-B3");
+    let canceled = rpc(&url, None, "CancelTask", json!({"id": b2}));
+    assert_eq!(canceled.status, 200, "{canceled:?}");
+    wait_state(&url, &b2, "TASK_STATE_CANCELED");
+
+    // A1 ends before its command does; the completion arrives as a task of its context.
+    let a1 = send(&url, "ctx-alpha", "m-a1", "mark-A1");
+    assert_eq!(provider.next_arrival(), "mark-A1");
+    assert_eq!(provider.next_arrival(), "mark-A1");
+    wait_state(&url, &a1, "TASK_STATE_COMPLETED");
+    assert_eq!(provider.next_arrival(), "mark-A1", "the completion task");
+    assert_eq!(state(&url, &b3), "TASK_STATE_SUBMITTED");
+
+    let trace = stop_and_read_trace(home.path(), project.path(), &mut run);
+    provider.release("b-last");
+    let named = |event_type: &str, task: &str| {
+        trace
+            .iter()
+            .any(|line| line["event_type"] == event_type && line["task_id"] == task)
+    };
+    assert!(named("shell_completed", &a1), "A1's command completion");
+    assert!(named("shell_abandoned", &b1), "B1's command left running");
+    assert!(named("task_canceled", &b2), "B2 cancelled while queued");
+    assert!(named("task_canceled", &b3), "B3 still queued at stop");
+    assert_every_line_names_its_task(&trace, &[(&b2, "ctx-beta"), (&b3, "ctx-beta")]);
+}
+
+/// Two tasks whose requests are both refused with `401` while both are in flight each fail as a
+/// credential rejection: one task's report does not use up the other's.
+#[test]
+fn concurrent_credential_rejections_each_fail_their_own_task() {
+    let provider = HoldingProvider::start();
+    provider.script(
+        "mark-A1",
+        vec![error_until(401, "authentication_error", "bodies")],
+    );
+    provider.script(
+        "mark-B1",
+        vec![error_until(401, "authentication_error", "bodies")],
+    );
+    let home = driver_home();
+    let project = queue_project(&provider.endpoint, "  max_running: 2\n");
+    let mut run = MurRun::start(
+        home.path(),
+        &project.path().join("murmur.yaml"),
+        true,
+        &[],
+        &[],
+    );
+    let url = run.url();
+    let records = common::session_records_dir(
+        home.path(),
+        &project.path().join("workdir"),
+        &run.session_id(),
+    );
+
+    let a1 = send(&url, "ctx-alpha", "m-a1", "mark-A1");
+    let b1 = send(&url, "ctx-beta", "m-b1", "mark-B1");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let rejected = common::door_capsule::trace_events(&records)
+            .iter()
+            .filter(|line| {
+                line["event_type"] == "inference_credential" && line["change"] == "rejected"
+            })
+            .count();
+        if rejected == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{rejected} rejections recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    provider.release("bodies");
+    assert_eq!(wait_ended(&url, &a1), "TASK_STATE_FAILED");
+    assert_eq!(wait_ended(&url, &b1), "TASK_STATE_FAILED");
+
+    let trace = stop_and_read_trace(home.path(), project.path(), &mut run);
+    for task in [&a1, &b1] {
+        let failed = &trace[line_of(&trace, "task_failed", task)];
+        assert_eq!(failed["cause"], "credential_rejected", "{failed}");
+    }
+}
+
 /// The `request-input-tool` fixture, published into `home` as `local/request-input-tool`.
 fn publish_request_input_tool(home: &TempDir) {
     let artifacts = tempfile::tempdir().unwrap();
@@ -577,13 +715,8 @@ fn publish_request_input_tool(home: &TempDir) {
 #[test]
 fn a_task_waiting_for_input_does_not_hold_another_context() {
     let provider = HoldingProvider::start();
-    let ask = json!({
-        "id": "msg_ask", "type": "message", "role": "assistant", "model": "test-model",
-        "content": [{"type": "tool_use", "id": "call_1", "name": "request-input-tool",
-            "input": {"data": "which colour?"}}],
-        "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}
-    })
-    .to_string();
+    let question = json!({"data": "which colour?"});
+    let ask = tool_use(1, "call_1", "request-input-tool", question);
     provider.script("mark-A1", vec![ok(ask), ok(end_turn(2, "answer A1"))]);
     provider.script("mark-B1", vec![ok(end_turn(3, "answer B1"))]);
     let home = driver_home();

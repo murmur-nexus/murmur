@@ -1186,6 +1186,10 @@ struct ShellCompletedEvent {
     parent_id: Option<String>,
     session_id: String,
     timestamp: u64,
+    /// The task whose call started the command. Written only in a session running tasks at once,
+    /// where a completion can arrive while another task runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
     work_id: String,
     binary: String,
     command: String,
@@ -1224,6 +1228,7 @@ impl ShellCompletedEvent {
         completion: &crate::detached::DetachedCompletion,
         delivery: crate::detached::Delivery,
         completion_task_id: Option<&str>,
+        task_id: Option<String>,
     ) -> Self {
         Self {
             event_type: "shell_completed",
@@ -1231,6 +1236,7 @@ impl ShellCompletedEvent {
             parent_id,
             session_id,
             timestamp: timestamp_ms(),
+            task_id,
             work_id: completion.work_id.clone(),
             binary: completion.binary.clone(),
             command: completion.command.clone(),
@@ -1450,6 +1456,9 @@ struct ShellAbandonedEvent {
     parent_id: Option<String>,
     session_id: String,
     timestamp: u64,
+    /// As [`ShellCompletedEvent::task_id`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
     work_id: String,
     binary: String,
     command: String,
@@ -4374,6 +4383,7 @@ impl TraceWriter {
             completion,
             crate::detached::Delivery::Task,
             Some(completion_task_id),
+            self.starting_task(completion.task_id.as_deref()),
         );
         self.write_event(&event).await
     }
@@ -4386,6 +4396,7 @@ impl TraceWriter {
     /// one without has neither.
     pub(crate) async fn write_shell_abandoned(
         &mut self,
+        task_id: Option<&str>,
         work_id: &str,
         binary: &str,
         command: &str,
@@ -4398,6 +4409,7 @@ impl TraceWriter {
             parent_id: self.session_parent(),
             session_id: self.session_id.clone(),
             timestamp: timestamp_ms(),
+            task_id: self.starting_task(task_id),
             work_id: work_id.to_string(),
             binary: binary.to_string(),
             command: command.to_string(),
@@ -5796,6 +5808,30 @@ impl TraceWriter {
         self.running_contexts = Some(contexts);
     }
 
+    /// Records that `task_id` belongs to `context_id` in a session running tasks at once, so a
+    /// line about a task that never started, such as its `task_canceled`, finds its context.
+    /// Does nothing in any other session.
+    pub(crate) fn note_task_context(&self, task_id: &str, context_id: &str) {
+        if let Some(contexts) = &self.running_contexts {
+            contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(task_id.to_string())
+                .or_insert_with(|| context_id.to_string());
+        }
+    }
+
+    /// `task_id`, the task that started a background command, as a line about that command
+    /// carries it: only in a session running tasks at once. Every other session's lines keep the
+    /// shape they had, with no `task_id`.
+    fn starting_task(&self, task_id: Option<&str>) -> Option<String> {
+        if self.running_contexts.is_some() || self.stamp.is_some() {
+            task_id.map(str::to_string)
+        } else {
+            None
+        }
+    }
+
     /// A writer for one task of a session that runs tasks at once: the same chain, session node
     /// and session-level config, every per-task field and session total empty, and every line
     /// stamped by `stamp`. It writes blobs through `slot`'s records root, feeds `slot`'s
@@ -6625,6 +6661,7 @@ impl ResourceTraceAppender {
             Some(self.session_event_id.clone()),
             completion,
             crate::detached::Delivery::BackgroundCommand,
+            None,
             None,
         );
         self.append(&event).await;
@@ -7751,6 +7788,7 @@ mod tests {
         let mut writer = make_writer(dir.path()).await;
         writer
             .write_shell_abandoned(
+                None,
                 "wrk_0a1b2c3d4e5f6a7b",
                 "/usr/bin/bash",
                 "sleep 45; echo done",
@@ -7785,6 +7823,7 @@ mod tests {
         let mut writer = make_writer(dir.path()).await;
         writer
             .write_shell_abandoned(
+                None,
                 "wrk_0a1b2c3d4e5f6a7b",
                 "/usr/bin/bash",
                 "sleep 2; echo done",
@@ -11282,6 +11321,7 @@ mod tests {
         .await
         .unwrap();
         let completion = crate::detached::DetachedCompletion {
+            task_id: None,
             work_id: "wrk_0a".to_string(),
             binary: "/usr/bin/bash".to_string(),
             command: "sleep 3".to_string(),

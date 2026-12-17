@@ -313,6 +313,17 @@ pub(crate) struct CredentialRejection {
     pub(crate) retried: bool,
 }
 
+/// How one call's keyed request had its credential refused, kept in that call's own record so its
+/// failure is reported from what happened to it, whatever another call in flight met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallRefusal {
+    /// The provider answered with `status` and no different value was left to resend.
+    Rejected(CredentialRejection),
+    /// Refused before sending, for want of a value: the OAuth credential's reason it had no usable
+    /// token, or `None` for an injected or unresolved credential.
+    Unsent(Option<OAuthUnavailable>),
+}
+
 /// What an `inference_credential` or `gateway_credential` trace event records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CredentialChange {
@@ -882,14 +893,23 @@ impl GatewayCredential {
     }
 
     /// Records that the provider rejected a request carrying this credential, for the failure
-    /// report to pick up, and writes the `rejected` event.
-    pub(crate) async fn record_rejection(&self, status: u16, retried: bool) {
+    /// report to pick up, and writes the `rejected` event. Returns the rejection, for the call's
+    /// own record.
+    pub(crate) async fn record_rejection(&self, status: u16, retried: bool) -> CredentialRejection {
+        let rejection = CredentialRejection { status, retried };
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pending_rejection = Some(CredentialRejection { status, retried });
+            .pending_rejection = Some(rejection);
         self.write_event(CredentialChange::Rejected { status, retried })
             .await;
+        rejection
+    }
+
+    /// The refusal of a keyed request [`Self::current`] just gave no value for, as the call's own
+    /// record keeps it.
+    pub(crate) fn unsent_refusal(&self) -> CallRefusal {
+        CallRefusal::Unsent(self.oauth.as_ref().and(self.pending_refusal()))
     }
 
     /// Forgets a pending rejection once a later request carrying the credential was accepted, so
@@ -908,6 +928,7 @@ impl GatewayCredential {
         state.pending_rejection.is_some() || state.pending_refusal.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn take_rejection(&self) -> Option<CredentialRejection> {
         self.state
             .lock()
@@ -1053,33 +1074,47 @@ impl GatewayCredential {
     ///
     /// An OAuth credential's pending local refusal is reported in its place, as `E-RUN-069`.
     pub(crate) fn report_rejection(&self) -> Option<String> {
-        let refusal = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_refusal
-            .take();
-        if let Some(unavailable) = refusal {
-            self.take_rejection();
-            let message = self.describe_refusal(unavailable);
-            let name = self.source.credential_name().unwrap_or("<NAME>");
-            let host = self
-                .oauth
-                .as_ref()
-                .map_or("", |(token, _)| token.token_host());
-            crate::runtime_err!("error[{E_RUN_069}]: {message}");
-            crate::runtime_err!(
-                "  hint: {} — see {}",
-                unavailable.hint(name, host),
-                murmur_artifact::diagnostic_link("E-RUN-069")
-            );
-            return Some(message);
+        let refusal = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match (state.pending_refusal, state.pending_rejection) {
+                (Some(unavailable), _) => CallRefusal::Unsent(Some(unavailable)),
+                (None, Some(rejection)) => CallRefusal::Rejected(rejection),
+                (None, None) => return None,
+            }
+        };
+        self.report_refusal(refusal)
+    }
+
+    /// Prints `refusal`, one call's own, as `E-RUN-027` (a provider rejection) or `E-RUN-069` (an
+    /// OAuth credential with no usable token) with its hint, to stderr, and returns the message
+    /// for `out/result.txt`; `None` for a refusal with nothing to report, a missing injected value
+    /// the call's own error already names. Clears what is pending, as it has been reported.
+    pub(crate) fn report_refusal(&self, refusal: CallRefusal) -> Option<String> {
+        self.clear_rejection();
+        match refusal {
+            CallRefusal::Unsent(None) => None,
+            CallRefusal::Unsent(Some(unavailable)) => {
+                let message = self.describe_refusal(unavailable);
+                let name = self.source.credential_name().unwrap_or("<NAME>");
+                let host = self
+                    .oauth
+                    .as_ref()
+                    .map_or("", |(token, _)| token.token_host());
+                crate::runtime_err!("error[{E_RUN_069}]: {message}");
+                crate::runtime_err!(
+                    "  hint: {} — see {}",
+                    unavailable.hint(name, host),
+                    murmur_artifact::diagnostic_link("E-RUN-069")
+                );
+                Some(message)
+            }
+            CallRefusal::Rejected(rejection) => {
+                let message = self.rejection_message(rejection);
+                crate::runtime_err!("error[{E_RUN_027}]: {message}");
+                crate::runtime_err!("  hint: {}", self.rejection_hint());
+                Some(message)
+            }
         }
-        let rejection = self.take_rejection()?;
-        let message = self.rejection_message(rejection);
-        crate::runtime_err!("error[{E_RUN_027}]: {message}");
-        crate::runtime_err!("  hint: {}", self.rejection_hint());
-        Some(message)
     }
 
     async fn write_event(&self, change: CredentialChange) {

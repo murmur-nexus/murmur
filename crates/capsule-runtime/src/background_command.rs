@@ -919,6 +919,7 @@ mod tests {
         CommandSnapshot {
             state,
             finished: Some(crate::detached::DetachedCompletion {
+                task_id: None,
                 work_id: "wrk_0a1b".to_string(),
                 binary: "/usr/bin/bash".to_string(),
                 command: "make test".to_string(),

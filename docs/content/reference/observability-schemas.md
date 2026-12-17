@@ -38,14 +38,21 @@ watches, `session-status` calls and background commands write, then or after it 
 |---|---|---|
 | For a task, naming no task or a `null` one | That task's | That task's |
 | For a task, naming a task | Kept | The named task's context |
-| By the session, naming a task | Kept | The named task's context |
+| By the session, naming a task: a background command's `shell_completed` or `shell_abandoned` names the task that started it, and a `task_canceled` the task, started or still queued | Kept | The named task's context |
 | By the session, naming no task | Absent | Absent |
 
-The session's own lines belong to no task: `session_start`, `session_end`, the door's
-`resource_list`, `resource_read` and `peer_handle_redeem`, `control_change`, `control_refused`,
-`inference_credential` and `gateway_credential` (the credential is the session's),
-`deadline_reached`, `formation_ended` and `spawner_ended`. A value a line already carries is never replaced, and a key added this way
-comes after the line's own payload. `parent_id` still hangs each line off its own task's node, so
+The session's own lines belong to no task, and name none:
+
+| When it is written | Lines |
+|---|---|
+| The session's start and end | `session_start`, `session_end`, `token_table_unwritten` |
+| At launch, before the first task | `retention`, `effects_unfinished`, and the `record_check_failed` of a refused [`context.retain.max_messages`](manifest.md#retention) truncation |
+| By the door | `resource_list`, `resource_read`, `peer_handle_redeem`, `control_change`, `control_refused` |
+| For the session's credential | `inference_credential`, `gateway_credential` |
+| As something outside ends the session | `deadline_reached`, `formation_ended`, `spawner_ended` |
+
+A value a line already carries is never replaced, and a key added this way comes after the line's
+own payload. `parent_id` still hangs each line off its own task's node, so
 [`mur trace steps`](cli.md#mur-trace-steps) builds one tree per task.
 
 **The event tree.** `parent_id` makes the file walkable: every non-null `parent_id` names an
@@ -688,6 +695,7 @@ moment it did. Whichever delivery comes first writes the line:
 | `status` | string | `"ok"` \| `"error"`. `"error"` for a non-zero exit, a signal kill, an attributed `resource_limit`, a stall stop, or a wait that itself failed |
 | `delivered_via` | string | `"background_command"` \| `"task"`, as in the table above |
 | `completion_task_id` | string | The `task_id` of the `completion`-origin task this result was queued as, so a reader can join a command to the task that reported it. Present exactly when `delivered_via` is `"task"`. A queued task's own `task_start` or `task_rejected` says whether it ran |
+| `task_id` | string | Only when [`lifecycle.max_running`](manifest.md#lifecycle-max-running) is above `1`. With `delivered_via: "task"`, the task whose call started the command; with `"background_command"`, the task that made the call |
 | `stopped` | string | As on `shell`. Omitted otherwise |
 
 **`shell_stalled`**{ #shell-stalled } — written only when
@@ -746,6 +754,7 @@ down
 | `exit_code` | i32 | As on `shell_completed`. Written only for a command that finished during teardown; absent for one still running |
 | `output_path` | string | As on `shell_completed`. Present exactly when `exit_code` is |
 | `output_bytes` | u64 | As on `shell_completed`. Present exactly when `output_path` is |
+| `task_id` | string | The task whose call started the command. Written only when [`lifecycle.max_running`](manifest.md#lifecycle-max-running) is above `1` |
 
 The last three are omitted rather than written as `null`, so a command still running produces a
 line carrying only the first four fields — `null` would read as a known-absent exit code rather
