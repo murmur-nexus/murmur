@@ -1,8 +1,10 @@
 use crate::common;
+use crate::common::github_release::{write_zip, MockGitHub};
 
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -149,7 +151,7 @@ fn assert_installed_and_pinned(project: &Path, name: &str, version: &str, sha256
 }
 
 /// One unpublished artifact must not discard the other two: both successes are stored *and*
-/// pinned, and the failure is named with its own error line on stdout.
+/// pinned, and the failure is named with its own error line on stderr.
 #[test]
 fn install_partial_failure_pins_successes_and_names_failure() {
     let home = tempfile::tempdir().unwrap();
@@ -170,8 +172,8 @@ fn install_partial_failure_pins_successes_and_names_failure() {
 
     run_install_manifest_deps(&home, project.path())
         .failure()
-        .stdout(predicate::str::contains("partial-missing@2.0.0"))
-        .stdout(predicate::str::contains("error[E-REG-001]:"));
+        .stderr(predicate::str::contains("partial-missing@2.0.0"))
+        .stderr(predicate::str::contains("error[E-REG-001]:"));
 
     assert_installed_and_pinned(project.path(), "partial-a", "1.0.0", &sha_a);
     assert_installed_and_pinned(project.path(), "partial-c", "3.0.0", &sha_c);
@@ -207,14 +209,14 @@ fn install_multi_failure_reports_every_failing_artifact() {
 
     let assert = run_install_manifest_deps(&home, project.path())
         .failure()
-        .stdout(predicate::str::contains("multi-gone-1@1.0.0"))
-        .stdout(predicate::str::contains("multi-gone-3@1.0.0"));
+        .stderr(predicate::str::contains("multi-gone-1@1.0.0"))
+        .stderr(predicate::str::contains("multi-gone-3@1.0.0"));
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert_eq!(
-        stdout.matches("error[E-REG-001]:").count(),
+        stderr.matches("error[E-REG-001]:").count(),
         2,
-        "each failing artifact gets its own error line; got:\n{stdout}"
+        "each failing artifact gets its own error line; got:\n{stderr}"
     );
 
     assert_installed_and_pinned(project.path(), "multi-ok-0", "1.0.0", &sha_0);
@@ -222,7 +224,7 @@ fn install_multi_failure_reports_every_failing_artifact() {
 }
 
 /// When every artifact fails there is nothing to pin and nothing to roll up: no lockfile,
-/// no store entries, no success line — but both failures are still named.
+/// no store entries, no success line — but both failures are still named, on stderr only.
 #[test]
 fn install_total_failure_writes_no_lock_and_names_every_failure() {
     let home = tempfile::tempdir().unwrap();
@@ -234,14 +236,19 @@ fn install_total_failure_writes_no_lock_and_names_every_failure() {
         &[("total-gone-a", "1.0.0"), ("total-gone-b", "2.0.0")],
     );
 
-    run_install_manifest_deps(&home, project.path())
+    let assert = run_install_manifest_deps(&home, project.path())
         .failure()
-        .stdout(predicate::str::contains("total-gone-a@1.0.0"))
-        .stdout(predicate::str::contains("total-gone-b@2.0.0"))
-        .stdout(predicate::str::contains(
+        .stderr(predicate::str::contains("total-gone-a@1.0.0"))
+        .stderr(predicate::str::contains("total-gone-b@2.0.0"))
+        .stderr(predicate::str::contains(
             "2 of 2 artifacts failed to install:",
         ))
+        .stdout(predicate::str::contains("error[").not())
+        .stdout(predicate::str::contains("failed to install").not())
         .stdout(predicate::str::is_match("(?m)^installed ").unwrap().not());
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert_eq!(stderr.matches("error[E-REG-001]:").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("hint: ").count(), 2, "{stderr}");
 
     assert!(
         !project.path().join("murmur.lock").exists(),
@@ -253,6 +260,173 @@ fn install_total_failure_writes_no_lock_and_names_every_failure() {
             .unwrap_or(true),
         "no artifacts should have been stored"
     );
+}
+
+/// `mur install --json` prints one line on stdout, the report naming each stored artifact and
+/// each failure's code, message and hint apart, while every `error[` line goes to stderr.
+#[test]
+fn install_json_reports_installed_and_failed_apart_and_errors_on_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    common::write_no_source_config(home.path());
+    let work = tempfile::tempdir().unwrap();
+    publish_fixture(&work, &home, "json-ok", "1.0.0");
+    struct Case {
+        deps: &'static [(&'static str, &'static str)],
+        installed: &'static [&'static str],
+        failed: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            deps: &[("total-gone-a", "1.0.0"), ("total-gone-b", "2.0.0")],
+            installed: &[],
+            failed: &["local/total-gone-a@1.0.0", "local/total-gone-b@2.0.0"],
+        },
+        Case {
+            deps: &[("json-ok", "1.0.0"), ("json-gone", "2.0.0")],
+            installed: &["local/json-ok@1.0.0"],
+            failed: &["local/json-gone@2.0.0"],
+        },
+    ];
+    for Case {
+        deps,
+        installed,
+        failed,
+    } in cases
+    {
+        let project = tempfile::tempdir().unwrap();
+        write_manifest_with_deps(project.path(), deps);
+
+        let output = run_install_args(&home, project.path(), &["--json"])
+            .code(1)
+            .get_output()
+            .clone();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+        let names: Vec<String> = report["installed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}@{}",
+                    entry["name"].as_str().unwrap(),
+                    entry["version"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(names, installed, "{stdout}");
+
+        let failures = report["failed"].as_array().unwrap();
+        let subjects: Vec<&str> = failures
+            .iter()
+            .map(|entry| entry["subject"].as_str().unwrap())
+            .collect();
+        assert_eq!(subjects, failed, "{stdout}");
+        for entry in failures {
+            assert_eq!(entry["stage"], "install", "{stdout}");
+            assert_eq!(entry["code"], "E-REG-001", "{stdout}");
+            let message = entry["message"].as_str().unwrap();
+            assert!(
+                !message.starts_with("error[") && !message.contains("hint:"),
+                "{message}"
+            );
+            assert!(entry["hint"].is_string(), "{stdout}");
+        }
+        assert_eq!(
+            stderr.matches("error[E-REG-001]:").count(),
+            failed.len(),
+            "{stderr}"
+        );
+    }
+
+    // A lock write refused after the artifact is stored: it is still listed as installed.
+    let project = tempfile::tempdir().unwrap();
+    write_manifest_with_deps(project.path(), &[("json-ok", "1.0.0")]);
+    fs::create_dir_all(project.path().join(".murmur/artifacts")).unwrap();
+    let set_mode = |mode| {
+        fs::set_permissions(project.path(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o555);
+    let assert = run_install_args(&home, project.path(), &["--json"]);
+    set_mode(0o755);
+    let report: serde_json::Value =
+        serde_json::from_slice(&assert.code(1).get_output().stdout).unwrap();
+    assert_eq!(report["installed"][0]["name"], "local/json-ok", "{report}");
+    assert_eq!(report["failed"][0]["subject"], serde_json::Value::Null);
+}
+
+/// A `github:` release lists each failed asset on its own, and a stored asset's failed pinned
+/// download beside it, on stderr and in the `--json` report alike.
+#[test]
+fn a_release_with_a_failed_asset_also_reports_a_stored_assets_failed_download() {
+    let home = tempfile::tempdir().unwrap();
+    common::write_scopes_config(home.path(), &["ana"]);
+    let project = tempfile::tempdir().unwrap();
+    init_project(project.path());
+
+    let platform = murmur_artifact::host_download_platform().unwrap();
+    let pinned = format!(
+        "name: pinned\nversion: 1.0.0\nruntime: tool\nprograms:\n  fixture-prog:\n    \
+         download:\n      {platform}:\n        url: http://127.0.0.1:9/absent.zip\n        \
+         sha256: {}\n",
+        "ab".repeat(32)
+    );
+    let staging = tempfile::tempdir().unwrap();
+    let zip = staging.path().join("pinned-1.0.0.mur.zip");
+    write_zip(
+        &zip,
+        &pinned,
+        &[("tool.wasm", &wat::parse_str("(component)").unwrap())],
+    );
+    let stub = MockGitHub::start();
+    stub.repository("ana/artifacts", 4242);
+    stub.release(
+        "ana/artifacts",
+        "v1",
+        vec![
+            ("broken-1.0.0.mur.zip".to_string(), b"not a zip".to_vec()),
+            ("pinned-1.0.0.mur.zip".to_string(), fs::read(&zip).unwrap()),
+        ],
+    );
+
+    let output = Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", home.path())
+        .env("MUR_GITHUB_API_BASE", &stub.api_base)
+        .env_remove("GITHUB_TOKEN")
+        .current_dir(project.path())
+        .args([
+            "install",
+            "--json",
+            "--no-precompile",
+            "github:ana/artifacts@v1",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    assert_eq!(report["installed"][0]["name"], "ana/pinned", "{report}");
+    let failed: Vec<[&str; 3]> = report["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| ["subject", "stage", "code"].map(|key| entry[key].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            ["broken-1.0.0.mur.zip", "install", "E-IO-003"],
+            ["ana/pinned@1.0.0", "pinned_download", "E-REG-013"],
+        ],
+        "{report}"
+    );
+    assert!(stderr.contains("error[E-REG-013]:"), "{stderr}");
 }
 
 /// `find_project_root` walks up to the directory holding `murmur.yaml`, so a nested CWD
@@ -814,8 +988,8 @@ fn a_manifest_install_refuses_new_bytes_for_the_pinned_version() {
 
     run_install_manifest_deps(&home, project.path())
         .failure()
-        .stdout(predicate::str::contains("error[E-REG-005]:"))
-        .stdout(predicate::str::contains("murmur.lock conflict"))
+        .stderr(predicate::str::contains("error[E-REG-005]:"))
+        .stderr(predicate::str::contains("murmur.lock conflict"))
         .stdout(predicate::str::contains("Updated murmur.lock").not());
 
     assert_eq!(read_lockfile(&lock_path).unwrap(), pinned);
@@ -973,7 +1147,8 @@ fn a_partial_failure_still_updates_the_moved_entry_and_keeps_the_failed_one() {
         1,
         "{stdout}"
     );
-    assert!(stdout.contains("local/tool-b@2.0.0"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("local/tool-b@2.0.0"), "{stderr}");
 
     let after = read_lockfile(&lock_path).unwrap();
     assert_eq!(

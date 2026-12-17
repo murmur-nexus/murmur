@@ -700,13 +700,13 @@ fn a_github_release_install_checks_each_asset() {
         ran.all()
     );
     assert!(
-        ran.stdout
+        ran.stderr
             .contains("1 of 2 assets of github:ana/artifacts@v3 failed to install:"),
         "{}",
         ran.all()
     );
     assert!(
-        ran.stdout.contains(
+        ran.stderr.contains(
             "error[E-REG-016]: ana/tool-bad@1.0.0 from github:ana/artifacts does not match its \
              attestation"
         ),

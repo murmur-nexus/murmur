@@ -16,6 +16,7 @@ use murmur_artifact::{
     W_REG_005, W_REG_006,
 };
 use rayon::prelude::*;
+use serde::Serialize;
 
 use crate::{
     attestation::{self, AttestationState, Expected, ExpectedRepo},
@@ -479,7 +480,7 @@ fn install_github_release(
     store: &LocalRegistry,
     lock_path: Option<&Path>,
     stored: &mut Vec<Stored>,
-) -> Result<(), CliError> {
+) -> Result<(), RefError> {
     let scope = github_scope(owner, repo)?;
     let sources = Sources::load()?;
     sources.check_scope(&scope, &format!("github:{owner}/{repo}@{tag}"))?;
@@ -593,26 +594,29 @@ fn install_github_release(
         return Ok(());
     }
 
-    capsule_runtime::report_println!();
-    capsule_runtime::report_println!(
+    capsule_runtime::report_eprintln!();
+    capsule_runtime::report_eprintln!(
         "{} of {total} assets of github:{owner}/{repo}@{tag} failed to install:",
         failures.len()
     );
     for (file, error) in &failures {
-        capsule_runtime::report_println!();
-        capsule_runtime::report_println!("  {file}");
+        capsule_runtime::report_eprintln!();
+        capsule_runtime::report_eprintln!("  {file}");
         for line in error.to_string().lines() {
-            capsule_runtime::report_println!("    {line}");
+            capsule_runtime::report_eprintln!("    {line}");
         }
     }
-    let (_, first) = &failures[0];
-    Err(CliError::new(
-        first.code,
+    let summary = CliError::new(
+        failures[0].1.code,
         format!(
             "{} of {total} assets of github:{owner}/{repo}@{tag} failed to install",
             failures.len()
         ),
-    ))
+    );
+    Err(RefError::Assets {
+        summary,
+        assets: failures,
+    })
 }
 
 /// The one [`Precompiler`] an install command stores forms with, or `None` under
@@ -698,17 +702,17 @@ fn fetch_pinned_for(stored: &[Stored]) -> Vec<(String, CliError)> {
 
 /// Prints the pinned downloads that failed, each under the artifact it belongs to.
 fn report_pinned_failures(failures: &[(String, CliError)]) {
-    capsule_runtime::report_println!();
-    capsule_runtime::report_println!(
+    capsule_runtime::report_eprintln!();
+    capsule_runtime::report_eprintln!(
         "{} pinned download{} failed:",
         failures.len(),
         if failures.len() == 1 { "" } else { "s" }
     );
     for (artifact, error) in failures {
-        capsule_runtime::report_println!();
-        capsule_runtime::report_println!("  {artifact}");
+        capsule_runtime::report_eprintln!();
+        capsule_runtime::report_eprintln!("  {artifact}");
         for line in error.to_string().lines() {
-            capsule_runtime::report_println!("    {line}");
+            capsule_runtime::report_eprintln!("    {line}");
         }
     }
 }
@@ -791,15 +795,158 @@ pub(crate) fn format_bytes(n: u64) -> String {
     }
 }
 
+/// What `mur install --json` prints, as its one line on stdout.
+#[derive(Debug, Default, Serialize)]
+struct InstallReport {
+    /// Every artifact this command stored, in install order.
+    installed: Vec<InstalledArtifact>,
+    /// Every failure, in the order the text report names them.
+    failed: Vec<FailedInstall>,
+}
+
+/// One stored artifact of an [`InstallReport`].
+#[derive(Debug, Serialize)]
+struct InstalledArtifact {
+    name: String,
+    version: String,
+}
+
+/// One failure of an [`InstallReport`]: the [`CliError`]'s fields, and what it belongs to.
+#[derive(Debug, Serialize)]
+struct FailedInstall {
+    /// `name@version`, the reference as given or a release asset's file name; `None` for a
+    /// refusal of the whole command.
+    subject: Option<String>,
+    stage: FailedStage,
+    code: &'static str,
+    message: String,
+    hint: Option<String>,
+}
+
+/// Which step of an install a [`FailedInstall`] failed at.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailedStage {
+    /// Resolving, fetching, checking or storing the artifact.
+    Install,
+    /// A program download the stored artifact pins.
+    PinnedDownload,
+}
+
+impl InstallReport {
+    fn fail(&mut self, subject: Option<String>, stage: FailedStage, error: &CliError) {
+        self.failed.push(FailedInstall {
+            subject,
+            stage,
+            code: error.code,
+            message: error.message.clone(),
+            hint: error.hint.clone(),
+        });
+    }
+
+    fn stored(&mut self, stored: &[Stored]) {
+        self.installed
+            .extend(stored.iter().map(|item| InstalledArtifact {
+                name: item.name.clone(),
+                version: item.version.clone(),
+            }));
+    }
+
+    fn pinned_failed(&mut self, failures: &[(String, CliError)]) {
+        for (artifact, error) in failures {
+            self.fail(Some(artifact.clone()), FailedStage::PinnedDownload, error);
+        }
+    }
+
+    /// Records the failure of the reference `text`, each failed asset on its own for a `github:`
+    /// release, and returns the one error that names it.
+    fn reference_failed(&mut self, text: &str, error: RefError) -> CliError {
+        match error {
+            RefError::Whole(error) => {
+                self.fail(Some(text.to_string()), FailedStage::Install, &error);
+                error
+            }
+            RefError::Assets { summary, assets } => {
+                for (file, error) in &assets {
+                    self.fail(Some(file.clone()), FailedStage::Install, error);
+                }
+                summary
+            }
+        }
+    }
+}
+
+/// Why one reference failed to install.
+enum RefError {
+    Whole(CliError),
+    /// Assets of a `github:` release failed, each already reported to stderr with its error;
+    /// `summary` counts them.
+    Assets {
+        summary: CliError,
+        assets: Vec<(String, CliError)>,
+    },
+}
+
+impl From<CliError> for RefError {
+    fn from(error: CliError) -> Self {
+        Self::Whole(error)
+    }
+}
+
+/// How an install that got under way ended.
+enum Ended {
+    Installed,
+    /// The failures are reported on stderr already; the process exits 1.
+    Reported,
+    /// One error, which `main` prints.
+    Failed(CliError),
+}
+
 /// `mur install [<ref>...]`: the manifest's artifacts with no reference, else each reference in
 /// the order given. `frozen` holds the manifest install to exactly what `murmur.lock` pins and
-/// never writes the lock; clap accepts it only with no reference and no `-g`.
+/// never writes the lock; clap accepts it only with no reference and no `-g`. With `json`, every
+/// human line goes to stderr and stdout carries the [`InstallReport`] alone, printed on every exit
+/// but a usage error.
 pub(crate) fn run_install(
     artifact_refs: &[String],
     global: bool,
     no_precompile: bool,
     frozen: bool,
+    json: bool,
 ) -> Result<(), CliError> {
+    if json {
+        capsule_runtime::diagnostic::send_stdout_to_stderr();
+    }
+    let mut report = InstallReport::default();
+    let ended = install(artifact_refs, global, no_precompile, frozen, &mut report).unwrap_or_else(
+        |error| {
+            report.fail(None, FailedStage::Install, &error);
+            Ended::Failed(error)
+        },
+    );
+    if json {
+        let mut line = serde_json::to_string(&report)
+            .unwrap_or_else(|error| unreachable!("the install report always serializes: {error}"));
+        line.push('\n');
+        capsule_runtime::diagnostic::document_to_stdout(&line);
+    }
+    match ended {
+        Ended::Installed => Ok(()),
+        Ended::Failed(error) => Err(error),
+        // The report names every failure, which one `CliError` cannot. All I/O is done.
+        Ended::Reported => std::process::exit(1),
+    }
+}
+
+/// [`run_install`]'s work, recording into `report` what it stored and each failure it reports.
+/// An error is a refusal of the whole command, which `report` does not hold yet.
+fn install(
+    artifact_refs: &[String],
+    global: bool,
+    no_precompile: bool,
+    frozen: bool,
+    report: &mut InstallReport,
+) -> Result<Ended, CliError> {
     // Refusals that need no store come first, so a refused install creates nothing: every
     // reference is parsed before any is installed.
     let mut parsed = artifact_refs
@@ -815,7 +962,7 @@ pub(crate) fn run_install(
     let project_root_path = project_root.as_deref();
 
     match parsed.len() {
-        0 => install_manifest_deps(&store, &project_root, no_precompile, frozen),
+        0 => install_manifest_deps(&store, &project_root, no_precompile, frozen, report),
         1 => {
             let mut stored = Vec::new();
             let installed =
@@ -826,73 +973,85 @@ pub(crate) fn run_install(
                 project_root_path,
             );
             let mut pinned_failures = fetch_pinned_for(&stored);
+            report.stored(&stored);
             if let Err(error) = installed {
+                let error = report.reference_failed(&artifact_refs[0], error);
+                // A release with a failed asset still stored the others, whose downloads can fail.
+                report.pinned_failed(&pinned_failures);
+                if !pinned_failures.is_empty() {
+                    report_pinned_failures(&pinned_failures);
+                }
                 print_stored_credential_needs(&stored);
-                return Err(error);
+                return Ok(Ended::Failed(error));
             }
             keep_host_facts(no_precompile, project_root_path);
             keep_token_table(no_precompile);
+            report.pinned_failed(&pinned_failures);
             if pinned_failures.len() > 1 {
                 report_pinned_failures(&pinned_failures);
             }
             print_stored_credential_needs(&stored);
-            match pinned_failures.len() {
-                0 => Ok(()),
-                1 => Err(pinned_failures.remove(0).1),
-                _ => std::process::exit(1),
-            }
+            Ok(match pinned_failures.len() {
+                0 => Ended::Installed,
+                1 => Ended::Failed(pinned_failures.remove(0).1),
+                _ => Ended::Reported,
+            })
         }
-        _ => install_several(
+        _ => Ok(install_several(
             artifact_refs,
             parsed,
             &store,
             project_root_path,
             no_precompile,
-        ),
+            report,
+        )),
     }
 }
 
 /// `mur install <ref> <ref>...`: installs each reference in argument order, one after another,
 /// then compiles every payload they stored as one batch. A reference that fails does not stop the
 /// ones after it; once every other is stored, pinned and compiled, the report names each failed
-/// reference, in argument order, and the process exits 1.
+/// reference, in argument order.
 fn install_several(
     artifact_refs: &[String],
     parsed: Vec<InstallRef>,
     store: &LocalRegistry,
     project_root: Option<&Path>,
     no_precompile: bool,
-) -> Result<(), CliError> {
+    report: &mut InstallReport,
+) -> Ended {
     let mut stored = Vec::new();
     let mut failures = Vec::new();
     for (text, parsed) in artifact_refs.iter().zip(parsed) {
         if let Err(error) = install_single(parsed, store, project_root, &mut stored) {
-            failures.push((text, error));
+            failures.push((text, report.reference_failed(text, error)));
         }
     }
     compile_stored(stored.iter().map(Stored::item), no_precompile, project_root);
     let pinned_failures = fetch_pinned_for(&stored);
+    report.stored(&stored);
+    report.pinned_failed(&pinned_failures);
     if failures.len() < artifact_refs.len() {
         keep_host_facts(no_precompile, project_root);
         keep_token_table(no_precompile);
     }
     if failures.is_empty() && pinned_failures.is_empty() {
         print_stored_credential_needs(&stored);
-        return Ok(());
+        return Ended::Installed;
     }
 
     if !failures.is_empty() {
-        capsule_runtime::report_println!();
-        capsule_runtime::report_println!(
+        capsule_runtime::report_eprintln!();
+        capsule_runtime::report_eprintln!(
             "{} of {} references failed to install:",
             failures.len(),
             artifact_refs.len()
         );
         for (text, error) in &failures {
-            capsule_runtime::report_println!();
-            capsule_runtime::report_println!("  {text}");
+            capsule_runtime::report_eprintln!();
+            capsule_runtime::report_eprintln!("  {text}");
             for line in error.to_string().lines() {
-                capsule_runtime::report_println!("    {line}");
+                capsule_runtime::report_eprintln!("    {line}");
             }
         }
     }
@@ -900,9 +1059,7 @@ fn install_several(
         report_pinned_failures(&pinned_failures);
     }
     print_stored_credential_needs(&stored);
-    // One `CliError` cannot name every failed reference, so the report above does and the process
-    // ends here, as the manifest install's does. All I/O is done.
-    std::process::exit(1);
+    Ended::Reported
 }
 
 /// What `mur install <ref>` names, read from the reference's text alone.
@@ -1001,7 +1158,7 @@ fn install_single(
     store: &LocalRegistry,
     project_root: Option<&Path>,
     stored: &mut Vec<Stored>,
-) -> Result<(), CliError> {
+) -> Result<(), RefError> {
     let lock_path = project_root.map(|r| r.join("murmur.lock"));
     let (name, version) = match parsed {
         InstallRef::File(path) => {
@@ -1047,14 +1204,14 @@ fn install_single(
                     return Ok(());
                 }
                 VersionFit::Unserved(mismatched) => {
-                    return Err(level_mismatch(name.as_str(), version, mismatched));
+                    return Err(level_mismatch(name.as_str(), version, mismatched).into());
                 }
             },
             Err(RegistryError::NotFound { .. }) if name.is_local() => {
-                return Err(local_store_miss(&name, Some(version)));
+                return Err(local_store_miss(&name, Some(version)).into());
             }
             Err(RegistryError::NotFound { .. }) => {}
-            Err(error) => return Err(store_error(error, name.as_str(), version)),
+            Err(error) => return Err(store_error(error, name.as_str(), version).into()),
         }
     }
 
@@ -1176,7 +1333,8 @@ fn install_manifest_deps(
     project_root: &Option<PathBuf>,
     no_precompile: bool,
     frozen: bool,
-) -> Result<(), CliError> {
+    report: &mut InstallReport,
+) -> Result<Ended, CliError> {
     let root = match project_root {
         Some(r) => r.clone(),
         None => find_project_root()?,
@@ -1206,7 +1364,7 @@ fn install_manifest_deps(
 
     if artifacts.is_empty() {
         capsule_runtime::report_println!("No artifacts in manifest.");
-        return Ok(());
+        return Ok(Ended::Installed);
     }
     let check = if frozen {
         check_frozen_lock(lock.as_ref(), &lock_path, &full_names, &artifacts)?;
@@ -1382,13 +1540,20 @@ fn install_manifest_deps(
     // success — including successes whose bytes are already on disk but whose murmur.lock
     // entry would then never be written (`mur run` later fails with E-RUN-003).
     let mut successes: Vec<(usize, FetchOutcome)> = Vec::new();
-    let mut failures: Vec<(usize, CliError)> = Vec::new();
+    let mut failures: Vec<(usize, FailedStage, CliError)> = Vec::new();
     for (i, result) in results.into_iter().enumerate() {
         match result {
             Ok(outcome) => successes.push((i, outcome)),
-            Err(err) => failures.push((i, err)),
+            Err(err) => failures.push((i, FailedStage::Install, err)),
         }
     }
+    // Recorded before the lock write: stored artifacts stay stored when it refuses.
+    report
+        .installed
+        .extend(successes.iter().map(|(i, _)| InstalledArtifact {
+            name: full_names[*i].to_string(),
+            version: artifacts[*i].version.clone(),
+        }));
 
     // Upsert murmur.lock sequentially (not inside the parallel fetch loop) so concurrent
     // fetches never race on the same lockfile write. Every success is pinned regardless of
@@ -1453,10 +1618,18 @@ fn install_manifest_deps(
         );
         pinned_lines.extend(pinned.lines);
         if let Some(failure) = pinned.failure {
-            failures.push((*i, failure));
+            failures.push((*i, FailedStage::PinnedDownload, failure));
         }
     }
-    failures.sort_by_key(|(i, _)| *i);
+    failures.sort_by_key(|(i, _, _)| *i);
+    for (i, stage, error) in &failures {
+        let artifact = artifacts[*i];
+        report.fail(
+            Some(format!("{}@{}", artifact.name, artifact.version)),
+            *stage,
+            error,
+        );
+    }
 
     // Byte/cache accounting covers the successes only — a failed artifact contributed no
     // bytes and is neither "fetched" nor "cached".
@@ -1497,7 +1670,7 @@ fn install_manifest_deps(
         print_lines(&pinned_lines);
         keep_host_facts(no_precompile, Some(&root));
         print_manifest_credential_needs(&successes, &full_names, &artifacts);
-        return Ok(());
+        return Ok(Ended::Installed);
     }
 
     abandon_step(
@@ -1514,23 +1687,23 @@ fn install_manifest_deps(
     }
 
     // Plain report lines rather than indicatif bar text: MultiProgress writes nothing at all
-    // when stdout/stderr is not a terminal, so bar messages are cosmetic-only and would make
-    // the failure report invisible in CI logs and pipes.
-    capsule_runtime::report_println!();
-    capsule_runtime::report_println!(
+    // when stderr is not a terminal, so bar messages are cosmetic-only and would make the
+    // failure report invisible in CI logs and pipes.
+    capsule_runtime::report_eprintln!();
+    capsule_runtime::report_eprintln!(
         "{} of {} artifact{} failed to install:",
         failures.len(),
         n,
         s(n)
     );
-    for (i, err) in &failures {
+    for (i, _, err) in &failures {
         let artifact = artifacts[*i];
-        capsule_runtime::report_println!();
-        capsule_runtime::report_println!("  {}@{}", artifact.name, artifact.version);
+        capsule_runtime::report_eprintln!();
+        capsule_runtime::report_eprintln!("  {}@{}", artifact.name, artifact.version);
         // CliError's Display renders `error[CODE]: message` plus its hint line; keep every
         // failure's full text, indented under the artifact that produced it.
         for line in err.to_string().lines() {
-            capsule_runtime::report_println!("    {line}");
+            capsule_runtime::report_eprintln!("    {line}");
         }
     }
     if !successes.is_empty() {
@@ -1538,11 +1711,7 @@ fn install_manifest_deps(
         capsule_runtime::report_println!("installed {summary_tail}");
     }
     print_manifest_credential_needs(&successes, &full_names, &artifacts);
-
-    // A CliError carries a single code/message/hint and cannot represent "K of N artifacts
-    // failed", so the report is printed above and the process terminates here — same pattern
-    // as `mur doctor`. No destructors run, which is fine: all I/O is done.
-    std::process::exit(1);
+    Ok(Ended::Reported)
 }
 
 /// Prints the credential block of each artifact in `successes` that declares one

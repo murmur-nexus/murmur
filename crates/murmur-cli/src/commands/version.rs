@@ -27,6 +27,7 @@ pub(crate) const MACHINE_COMMANDS: &[(&str, u32)] = &[
     ("doctor --json", 1),
     ("eval diff --run --json", 1),
     ("eval show --json", 1),
+    ("install --json", 1),
     ("precompile --json", 1),
     ("ps --json", 1),
     ("run --explain-scope --json", 3),

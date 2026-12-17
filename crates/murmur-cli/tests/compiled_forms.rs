@@ -1857,25 +1857,26 @@ fn a_failed_reference_stops_none_of_the_others_and_the_report_names_each_in_orde
     let (missing, garbage) = (batch.missing(), batch.garbage());
     let project = BatchProject::new();
 
-    let (stdout, _) = output(
+    let (stdout, stderr) = output(
         project
             .install(&[&t1, &missing, &t2, &garbage, &t3])
             .code(1),
     );
 
-    let mut expected: String = [&t1, &t2, &t3]
+    let installed: String = [&t1, &t2, &t3]
         .map(|reference| single_no_precompile(reference).0)
         .concat();
-    expected.push_str("\n2 of 5 references failed to install:\n");
+    let mut report = String::from("\n2 of 5 references failed to install:\n");
     for failed in [&missing, &garbage] {
         let (single_stdout, single_stderr) = output(BatchProject::new().install(&[failed]).code(1));
         assert_eq!(single_stdout, "");
-        expected.push_str(&format!("\n  {failed}\n"));
+        report.push_str(&format!("\n  {failed}\n"));
         for line in single_stderr.lines() {
-            expected.push_str(&format!("    {line}\n"));
+            report.push_str(&format!("    {line}\n"));
         }
     }
-    assert_eq!(stdout, expected);
+    assert_eq!(stdout, installed);
+    assert_eq!(stderr, report);
 
     checked_forms(&project.compiled(), &batch.tools.iter().collect::<Vec<_>>());
     assert_eq!(forms(&project.compiled()).len(), 3);
@@ -1992,22 +1993,21 @@ fn a_manifest_install_compiles_each_success_and_reports_failures_in_manifest_ord
     ]);
     let no_args: [&str; 0] = [];
 
-    // The failure report, without the roll-up line after it, which says `all cached` once the
-    // project store holds the three.
-    let report = |stdout: &str| -> String {
-        let report = stdout
+    // The failure report on stderr, from its header on.
+    let report = |stderr: &str| -> String {
+        stderr
             .split_once("2 of 5 artifacts failed to install:")
-            .unwrap_or_else(|| panic!("no failure report in:\n{stdout}"))
-            .1;
-        report.split("\ninstalled ").next().unwrap().to_string()
+            .unwrap_or_else(|| panic!("no failure report in:\n{stderr}"))
+            .1
+            .to_string()
     };
-    let (first, _) = output(project.install(&no_args).code(1));
+    let (_, first) = output(project.install(&no_args).code(1));
     let first = report(&first);
     let two = first.find("\n  local/absent-two@0.1.0\n").unwrap();
     let four = first.find("\n  local/absent-four@0.1.0\n").unwrap();
     assert!(two < four, "{first}");
     for _ in 0..2 {
-        assert_eq!(report(&output(project.install(&no_args).code(1)).0), first);
+        assert_eq!(report(&output(project.install(&no_args).code(1)).1), first);
     }
 
     let tool_forms = checked_forms(&project.compiled(), &batch.tools.iter().collect::<Vec<_>>());

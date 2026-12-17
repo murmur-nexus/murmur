@@ -514,11 +514,11 @@ fn s2_a_github_release_installs_its_wasm_tool_and_reports_the_native_one_failed(
         "{stdout}"
     );
     assert!(
-        stdout.contains("1 of 2 assets of github:ana/artifacts@v1 failed to install:"),
-        "{stdout}"
+        stderr.contains("1 of 2 assets of github:ana/artifacts@v1 failed to install:"),
+        "{stderr}"
     );
-    assert_install_refusal(&stdout, "ana");
-    assert!(stderr.contains("error[E-REG-012]"), "{stderr}");
+    assert_install_refusal(&stderr, "ana");
+    assert!(!stdout.contains("error["), "{stdout}");
     let project_store = project.path().join(".murmur").join("artifacts");
     assert!(project_store.join("ana/wasm-tool").is_dir());
     assert!(!project_store.join("ana").join(NAT).exists());
@@ -549,12 +549,14 @@ fn s2_a_manifest_install_installs_its_wasm_tool_and_reports_the_native_one_faile
         .failure();
 
     let stdout = stdout_of(&assert);
-    println!("S2 manifest install:\n{stdout}");
+    let stderr = stderr_of(&assert);
+    println!("S2 manifest install: stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        stdout.contains("1 of 2 artifacts failed to install:"),
-        "{stdout}"
+        stderr.contains("1 of 2 artifacts failed to install:"),
+        "{stderr}"
     );
-    assert_install_refusal(&stdout, "ana");
+    assert_install_refusal(&stderr, "ana");
+    assert!(!stdout.contains("error["), "{stdout}");
     let project_store = project.path().join(".murmur").join("artifacts");
     assert!(project_store.join("ana/wasm-tool").is_dir());
     assert!(!project_store.join("ana").join(NAT).exists());
