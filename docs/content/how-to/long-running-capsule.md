@@ -419,8 +419,8 @@ task tsk_019ed2b1…  ctx-beta  (a2a, event/untrusted, lane bg)
 
 Each task is its own tree, under its context. Whether they overlapped shows in the order of the
 trace's lines: two tasks overlapped when one's `task_start` comes before the other's `task_end`.
-Every line names its `task_id` and `context_id`, and `session_start` carries `max_running`. From
-the session's [records directory](../reference/workdir.md#records-directory):
+Every line a task's work writes names its `task_id` and `context_id`, and `session_start` carries
+`max_running`. From the session's [records directory](../reference/workdir.md#records-directory):
 
 ```bash
 jq -c 'select(.event_type == "task_start" or .event_type == "task_end")

@@ -5725,6 +5725,7 @@ fn launch(
                                 capsule_name.clone(),
                             )),
                             credential_refusals: None,
+                            gateway_call: None,
                         },
                         network_allow_rules,
                         peer_fetch_rules,
@@ -5735,7 +5736,7 @@ fn launch(
                         delegation: delegation_plane,
                         plan_trace,
                         plan_counter: Arc::new(AtomicU64::new(0)),
-        task_input_file: TASK_INPUT_FILE,
+                        task_input_file: TASK_INPUT_FILE,
                         inference_env: all_env,
                         gateways,
                         spend,
@@ -6108,9 +6109,6 @@ fn launch(
                                 system_prompt: &agent_system_prompt,
                                 run_config: &run_config,
                                 sse: (sse_tx.clone(), Arc::clone(&sse_buffer)),
-                                accessible_root: &accessible_root,
-                                runtime_root: &runtime_root,
-                                records_root: &records_root,
                                 capsule_name: &capsule_name,
                                 capsule_version: &capsule_version,
                                 conversation_mode: &conversation_mode,
@@ -6895,6 +6893,7 @@ fn launch(
                 staged.capsule_name.clone(),
             )),
             credential_refusals: None,
+            gateway_call: None,
         },
         network_allow_rules,
         // A script capsule has no peer-handoff surface: `share-file` and `fetch-peer-file` are
@@ -9436,6 +9435,10 @@ pub(crate) struct NetworkPolicyHooks {
     /// credential, which the call's `artifact` frame names. `None` on every store no tool call is
     /// behind: a hook's, a script capsule's own, a driver's.
     pub(crate) credential_refusals: Option<crate::gateway_credential::CredentialRefusalSlot>,
+    /// The driver call's own record of what its requests through the metered inference gateway
+    /// met, read by the call's retry decision. `None` on every store no agent driver call is
+    /// behind.
+    pub(crate) gateway_call: Option<crate::credential_gateway::GatewayCallRecord>,
 }
 
 /// Where [`NetworkPolicyHooks::admit`] lets a request go.
@@ -9678,7 +9681,7 @@ impl WasiHttpHooks for NetworkPolicyHooks {
             }
             // A model call keeps its `inference` line, which is that request's record.
             Ok(Admission::Gateway(gateway)) if gateway.is_metered() => {
-                Box::new(gateway.send(request, options))
+                Box::new(gateway.send_for_call(request, options, None, self.gateway_call.clone()))
             }
             Ok(Admission::Gateway(gateway)) => {
                 let recorder = NetworkRequestRecorder::begin(
@@ -9691,7 +9694,7 @@ impl WasiHttpHooks for NetworkPolicyHooks {
                 );
                 let refusals = self.credential_refusals.clone();
                 Box::new(send_network_recorded(recorder, request, move |request| {
-                    gateway.send_for_call(request, options, refusals)
+                    gateway.send_for_call(request, options, refusals, None)
                 }))
             }
             Ok(Admission::Direct) => {
@@ -10109,13 +10112,27 @@ impl CapsuleStoreState {
         &self,
         task_input_file: &'static str,
     ) -> Result<CapsuleStoreState, RuntimeError> {
+        // The slot's refusals fail only the slot's task: its roots latch on a latch of their own.
+        let accessible_root = self.accessible_root.with_own_latch();
+        let session_status = self
+            .session_status
+            .as_ref()
+            .map(|status| Arc::new(status.fork_for_slot()));
+        let mut shell_enforcement = self.shell_enforcement.clone();
+        if let Some(status) = &session_status {
+            shell_enforcement.stall_watch = shell_enforcement
+                .stall_watch
+                .take()
+                .map(|watch| watch.with_session_status(Arc::clone(status)));
+        }
         Ok(CapsuleStoreState {
             guest_workers: self.guest_workers.clone(),
             code_mode: self.code_mode.clone(),
             limits: self.capability_policy.limits.limiter(),
-            call_deadlines: self.call_deadlines.clone(),
-            member_requests: self.member_requests.clone(),
-            network_requests: self.network_requests.clone(),
+            // The slot's own latches, drained by its task's own trace writer.
+            call_deadlines: CallDeadlines::default(),
+            member_requests: MemberRequests::default(),
+            network_requests: crate::network_request::NetworkRequests::default(),
             table: ResourceTable::new(),
             wasi: build_wasi_ctx(
                 &self.accessible_workdir,
@@ -10136,13 +10153,14 @@ impl CapsuleStoreState {
                 member_requests: self.http_hooks.member_requests.clone(),
                 network_requests: self.http_hooks.network_requests.clone(),
                 credential_refusals: None,
+                gateway_call: None,
             },
             network_allow_rules: self.network_allow_rules.clone(),
             peer_fetch_rules: self.peer_fetch_rules.clone(),
             peer_plane: self.peer_plane.clone(),
             peer_own_audience: self.peer_own_audience.clone(),
             peer_trace: self.peer_trace.clone(),
-            session_status: self.session_status.clone(),
+            session_status,
             delegation: self.delegation.clone(),
             plan_trace: self.plan_trace.clone(),
             plan_counter: Arc::clone(&self.plan_counter),
@@ -10152,10 +10170,10 @@ impl CapsuleStoreState {
             spend: Arc::clone(&self.spend),
             engine: self.engine.clone(),
             accessible_workdir: self.accessible_workdir.clone(),
-            accessible_root: self.accessible_root.clone(),
-            runtime_root: self.runtime_root.clone(),
+            runtime_root: self.runtime_root.sharing_latch_of(&accessible_root),
+            records_root: self.records_root.sharing_latch_of(&accessible_root),
+            accessible_root,
             runtime_dirs: self.runtime_dirs.clone(),
-            records_root: self.records_root.clone(),
             manifest_file_name: self.manifest_file_name.clone(),
             capsule_block_omit: self.capsule_block_omit.clone(),
             murmur_md: self.murmur_md.clone(),
@@ -10181,7 +10199,7 @@ impl CapsuleStoreState {
             capability_policy: self.capability_policy.clone(),
             protected_paths: self.protected_paths.clone(),
             tool_annotations: self.tool_annotations.clone(),
-            shell_enforcement: self.shell_enforcement.clone(),
+            shell_enforcement,
             harness_enforcement: self.harness_enforcement.clone(),
             current_traceparent: None,
             current_task_provenance: None,
@@ -10216,6 +10234,27 @@ impl CapsuleStoreState {
             control: self.control.clone(),
             member_calls: self.member_calls.clone(),
         })
+    }
+
+    /// Gives this slot's state appenders of `session`'s that stamp every line they write with
+    /// `stamp`'s task and context: the resource appender (also the slot's stall watch's) and the
+    /// plan appender. A call the task leaves running keeps its task's appenders.
+    pub(crate) fn stamp_task_appenders(
+        &mut self,
+        session: &CapsuleStoreState,
+        stamp: &crate::trace::TaskStamp,
+    ) {
+        self.peer_trace = session
+            .peer_trace
+            .as_ref()
+            .map(|appender| Arc::new(appender.fork_for_task(stamp.clone())));
+        self.plan_trace = session
+            .plan_trace
+            .as_ref()
+            .map(|appender| Arc::new(appender.fork_for_task(stamp.clone())));
+        if let Some(watch) = self.shell_enforcement.stall_watch.take() {
+            self.shell_enforcement.stall_watch = Some(watch.with_trace(self.peer_trace.clone()));
+        }
     }
 
     /// The provenance the running task's message is fenced on, by every transport. `None`, which
@@ -11143,6 +11182,8 @@ pub(crate) struct ToolInvokeEnv<'a> {
     /// The agent's tool call's own slot, where the store's gateway records a keyed request it
     /// refused because of the credential; `None` for every other call.
     pub(crate) credential_refusals: Option<crate::gateway_credential::CredentialRefusalSlot>,
+    /// The agent's driver call's own record of its gateway requests; `None` for every other call.
+    pub(crate) gateway_call: Option<crate::credential_gateway::GatewayCallRecord>,
 }
 
 /// Per-session A2A wiring registered on a tool linker.
@@ -11303,6 +11344,7 @@ pub(crate) fn prepare_tool_call(
         task_id,
         process,
         credential_refusals,
+        gateway_call,
     } = env;
     let ToolA2aWiring {
         sse: a2a_sse,
@@ -11362,6 +11404,7 @@ pub(crate) fn prepare_tool_call(
                 task_id,
             )),
             credential_refusals,
+            gateway_call,
         },
         events: StreamEventsTarget {
             sse: a2a_sse.clone(),
@@ -11992,6 +12035,7 @@ impl CapsuleStoreState {
         &self,
         choice: &crate::driver_choice::DriverChoice,
         input: murmur::tool::run::ToolInput,
+        call: &crate::credential_gateway::GatewayCallRecord,
     ) -> Result<murmur::tool::run::ToolResult, String> {
         let gateway = self.gateways.inference_for(&choice.driver);
         let env = driver_choice_env(&self.inference_env, choice, gateway);
@@ -12008,6 +12052,7 @@ impl CapsuleStoreState {
                 crate::session_process::unavailable::DRIVER,
             ),
             None,
+            Some(call),
         )
         .await
     }
@@ -12028,6 +12073,7 @@ impl CapsuleStoreState {
             crate::session_process::ProcessAccess::Unavailable(
                 crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
             ),
+            None,
             None,
         )
         .await
@@ -12090,6 +12136,7 @@ impl CapsuleStoreState {
         role: ComponentRole,
         process: crate::session_process::ProcessAccess,
         refusals: Option<&CredentialRefusalSlot>,
+        gateway_call: Option<&crate::credential_gateway::GatewayCallRecord>,
     ) -> Result<murmur::tool::run::ToolResult, String> {
         let Some(component) = self.tool_components.get(name) else {
             return Err(format!("tool '{name}' is not available in this session"));
@@ -12102,6 +12149,7 @@ impl CapsuleStoreState {
             role,
             process,
             refusals,
+            gateway_call,
         )?;
         if let Some(workers) = &self.guest_workers {
             let kind = self.worker_kind_of(name);
@@ -12142,6 +12190,7 @@ impl CapsuleStoreState {
         role: ComponentRole,
         process: crate::session_process::ProcessAccess,
         refusals: Option<&CredentialRefusalSlot>,
+        gateway_call: Option<&crate::credential_gateway::GatewayCallRecord>,
     ) -> Result<(ToolCallSpec, ToolCallHost), String> {
         let extra_roots = self.extra_roots_preopen(name);
         let env = ToolInvokeEnv {
@@ -12166,6 +12215,7 @@ impl CapsuleStoreState {
             task_id: self.current_task_id.clone(),
             process,
             credential_refusals: refusals.cloned(),
+            gateway_call: gateway_call.cloned(),
         };
         let a2a = ToolA2aWiring {
             sse: self.a2a_sse.clone(),
@@ -12254,6 +12304,7 @@ impl CapsuleStoreState {
             ComponentRole::Tool,
             process,
             refusals,
+            None,
         )?;
         let task_id = self
             .session_status
@@ -12884,6 +12935,7 @@ impl CapsuleStoreState {
                         ComponentRole::Tool,
                         process,
                         Some(refusals),
+                        None,
                     )
                     .await
                 }
@@ -16518,9 +16570,8 @@ fn validate_capability_policy(policy: &CapabilityPolicy) -> Result<(), RuntimeEr
 }
 
 /// One slot of a session running tasks at once: the store state, hook runtime and OTel emitter
-/// one running task owns. `index` picks its task file from [`TASK_INPUT_FILES`].
+/// one running task owns.
 struct TaskSlot {
-    index: usize,
     state: CapsuleStoreState,
     hooks: HookRuntime,
     otel: OtelEmitter,
@@ -16533,9 +16584,6 @@ struct SlotShared<'a> {
     system_prompt: &'a Option<String>,
     run_config: &'a agent::AgentRunConfig,
     sse: (SseBroadcast, Arc<Mutex<SseEventBuffer>>),
-    accessible_root: &'a WorkdirRoot,
-    runtime_root: &'a WorkdirRoot,
-    records_root: &'a WorkdirRoot,
     capsule_name: &'a str,
     capsule_version: &'a str,
     conversation_mode: &'a ConversationMode,
@@ -16543,12 +16591,11 @@ struct SlotShared<'a> {
     context_window: u32,
 }
 
-/// What a finished slot task hands back to the loop: its slot, its trace writer, its id, whether
-/// it was the launch's own task, and its result.
+/// What a finished slot task hands back to the loop: its slot, its trace writer, whether it was
+/// the launch's own task, and its result.
 type SlotDone = (
     TaskSlot,
     TraceWriter,
-    String,
     bool,
     Result<AgentLoopExit, RuntimeError>,
 );
@@ -16574,7 +16621,8 @@ struct ParallelLoop<'a> {
 }
 
 /// Run one task on its slot: write its task file, open it, put it in scope and run it, exactly as
-/// the one-at-a-time loop does, then remove the task file.
+/// the one-at-a-time loop does, then remove the task file. Every root the task writes through is
+/// its slot's, so a refusal it causes fails only this task.
 async fn run_slot_task(
     mut slot: TaskSlot,
     mut trace: TraceWriter,
@@ -16583,14 +16631,16 @@ async fn run_slot_task(
     shared: &SlotShared<'_>,
 ) -> SlotDone {
     let task_input_file = slot.state.task_input_file;
-    debug_assert_eq!(task_input_file, TASK_INPUT_FILES[slot.index]);
-    write_task_input(shared.runtime_root, task_input_file, &incoming.message_text);
+    let accessible_root = slot.state.accessible_root.clone();
+    let runtime_root = slot.state.runtime_root.clone();
+    let records_root = slot.state.records_root.clone();
+    write_task_input(&runtime_root, task_input_file, &incoming.message_text);
     let seed = open_task(
         &incoming,
         &mut trace,
         &mut slot.hooks,
         shared.run_config,
-        shared.records_root,
+        &records_root,
         shared.conversation_mode,
         shared.seed_budget_tokens,
         shared.context_window,
@@ -16616,7 +16666,7 @@ async fn run_slot_task(
         &mut trace,
         &mut slot.otel,
         shared.sse.clone(),
-        shared.accessible_root,
+        &accessible_root,
         shared.capsule_name,
         shared.capsule_version,
         shared.conversation_mode.clone(),
@@ -16626,8 +16676,8 @@ async fn run_slot_task(
         cancel,
     ))
     .await;
-    let _ = shared.runtime_root.remove_file(task_input_file);
-    (slot, trace, incoming.task_id, launch_task, result)
+    let _ = runtime_root.remove_file(task_input_file);
+    (slot, trace, launch_task, result)
 }
 
 /// The task loop of a session under `queue` + `sleep` with `lifecycle.max_running` above 1: up to
@@ -16659,23 +16709,31 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
         dispatch_bound,
     } = run;
     let sse = Some(shared.sse.clone());
-    let contexts: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    // Every task started, kept after it ends, so a line written late about a task still finds its
+    // context.
+    let contexts: crate::trace::TaskContexts = Arc::default();
     trace.stamp_running_contexts(Arc::clone(&contexts));
+    if let Some(appender) = &state.peer_trace {
+        appender.stamp_task_contexts(Arc::clone(&contexts));
+    }
 
     // Popped from the back, so slot 0, which reads `task.md`, takes the first task.
     let mut free: Vec<TaskSlot> = Vec::with_capacity(slots);
     for index in (0..slots).rev() {
+        let slot_state = state.fork_for_slot(TASK_INPUT_FILES[index])?;
         let mut otel = OtelEmitter::new(
             otel_endpoint.clone(),
-            shared.records_root,
+            &slot_state.records_root,
             shared.capsule_name.to_string(),
             shared.capsule_version.to_string(),
         );
         otel.defer_session_span();
         free.push(TaskSlot {
-            index,
-            state: state.fork_for_slot(TASK_INPUT_FILES[index])?,
-            hooks: hooks.fork_for_slot(shared.run_config.conversation_root.clone()),
+            hooks: hooks.fork_for_slot(
+                shared.run_config.conversation_root.clone(),
+                &slot_state.records_root,
+            ),
+            state: slot_state,
             otel,
         });
     }
@@ -16739,11 +16797,22 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
             if let Some(effects) = state.unfinished_effects.take() {
                 slot.state.unfinished_effects = Some(effects);
             }
-            let task_trace = trace.fork_for_task(crate::trace::TaskStamp {
+            let stamp = crate::trace::TaskStamp {
                 task_id: incoming.task_id.clone(),
                 context_id: incoming.context_id.clone(),
                 contexts: Arc::clone(&contexts),
-            });
+            };
+            slot.state.stamp_task_appenders(state, &stamp);
+            let task_trace = trace.fork_for_task(
+                stamp,
+                crate::trace::TaskSlotRecords {
+                    records_root: slot.state.records_root.clone(),
+                    session_status: slot.state.session_status.clone(),
+                    call_deadlines: slot.state.call_deadlines.clone(),
+                    member_requests: slot.state.member_requests.clone(),
+                    network_requests: slot.state.network_requests.clone(),
+                },
+            );
             running.push(Box::pin(run_slot_task(
                 slot, task_trace, incoming, cancel, &shared,
             )));
@@ -16783,8 +16852,7 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
             }, if overdue_at.is_some() => continue,
         };
 
-        let (slot, task_trace, task_id, launch_task, result) = done;
-        contexts.lock().unwrap().remove(&task_id);
+        let (slot, task_trace, launch_task, result) = done;
         if terminating.is_canceled() {
             outcome.record_terminated(result, termination_ending.get(), &task_trace, 0);
         } else if launch_task {
@@ -23296,6 +23364,7 @@ inference:
                 member_requests: None,
                 network_requests: None,
                 credential_refusals: None,
+                gateway_call: None,
             },
             network_allow_rules: Vec::new(),
             peer_fetch_rules: Vec::new(),
@@ -27626,6 +27695,7 @@ inference:
             member_requests: None,
             network_requests: None,
             credential_refusals: None,
+            gateway_call: None,
         };
         hooks.admit(&uri.parse().expect("uri parses")).is_ok()
     }
@@ -27716,6 +27786,7 @@ inference:
             member_requests: None,
             network_requests: None,
             credential_refusals: None,
+            gateway_call: None,
         };
         let request = http::Request::builder()
             .uri("http://127.0.0.1:9/")
@@ -28072,6 +28143,7 @@ inference:
                         crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
                     ),
                     credential_refusals: None,
+                    gateway_call: None,
                 },
                 ToolA2aWiring::silent(),
                 "scoped-tool",
@@ -28128,6 +28200,7 @@ inference:
                         crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
                     ),
                     credential_refusals: None,
+                    gateway_call: None,
                 },
                 ToolA2aWiring::silent(),
                 "plain-tool",
@@ -31589,6 +31662,7 @@ inference:
             member_requests: None,
             network_requests: None,
             credential_refusals: None,
+            gateway_call: None,
         }
     }
 
@@ -32144,6 +32218,7 @@ inference:
                         crate::session_process::unavailable::NOT_AGENT_TOOL_CALL,
                     ),
                     credential_refusals: None,
+                    gateway_call: None,
                 },
                 ToolA2aWiring::silent(),
                 "formation-probe",
@@ -33324,6 +33399,33 @@ inference:
             planted.assert_outside_unchanged();
             assert_eq!(only_refusal(&state).refused_at, refused_at);
         }
+    }
+
+    /// Two slots of a session running tasks at once: a refusal one slot's call latches is drained
+    /// only by that slot's checkpoint, while a refusal the session latched between tasks reaches
+    /// the next slot that checks.
+    #[test]
+    fn a_workdir_refusal_fails_only_the_slot_that_latched_it() {
+        let planted = Planted::new();
+        planted.link(&planted.outside, "plans");
+        let session = planted.state();
+        let a = session.fork_for_slot(TASK_INPUT_FILES[0]).unwrap();
+        let b = session.fork_for_slot(TASK_INPUT_FILES[1]).unwrap();
+        let plan = serde_json::json!({"id": "p", "steps": []});
+
+        a.write_plan_file(plan.as_object().unwrap())
+            .expect_err("the plan write is refused");
+        assert!(
+            b.accessible_root.take_refusals().is_empty(),
+            "the other slot's checkpoint drained a refusal it did not cause"
+        );
+        assert_eq!(only_refusal(&a).refused_at, "plans");
+
+        session
+            .write_plan_file(plan.as_object().unwrap())
+            .expect_err("the plan write is refused");
+        assert_eq!(only_refusal(&b).refused_at, "plans");
+        planted.assert_outside_unchanged();
     }
 
     /// A peer that answers every request with `body`, on a fresh port.

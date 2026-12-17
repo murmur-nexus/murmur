@@ -31,18 +31,61 @@ const WAIT: Duration = Duration::from_secs(90);
 const LIFECYCLE: &str = "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n  \
                          queue_depth: 8\n  conversation: threaded\n";
 
+/// One scripted answer: its status, its body, and the gate it waits on.
+struct Reply {
+    status: u16,
+    body: String,
+    /// The gate this answer waits on, until [`HoldingProvider::release`] opens it.
+    gate: Option<&'static str>,
+    /// Whether the head goes out before the gate is waited on, holding back only the body.
+    head_first: bool,
+}
+
+/// Answered at once.
+fn ok(body: String) -> Reply {
+    Reply {
+        status: 200,
+        body,
+        gate: None,
+        head_first: false,
+    }
+}
+
+/// Answered once `gate` opens.
+fn held(gate: &'static str, body: String) -> Reply {
+    Reply {
+        gate: Some(gate),
+        ..ok(body)
+    }
+}
+
+/// A `429` whose head goes out at once and whose body waits for `gate`.
+fn rate_limited_until(gate: &'static str) -> Reply {
+    Reply {
+        status: 429,
+        body: json!({"type": "error",
+            "error": {"type": "rate_limit_error", "message": "slow down"}})
+        .to_string(),
+        gate: Some(gate),
+        head_first: true,
+    }
+}
+
 /// What [`HoldingProvider`] shares with its connection threads.
 #[derive(Default)]
 struct Script {
     /// The markers a request is matched on, each with the replies it is answered with, in order.
-    replies: HashMap<String, Vec<String>>,
-    /// Markers whose next request waits until [`HoldingProvider::release`].
-    held: HashMap<String, bool>,
+    replies: HashMap<String, Vec<Reply>>,
+    /// Every request body each marker matched, in arrival order.
+    requests: HashMap<String, Vec<String>>,
+    /// The gates [`HoldingProvider::release`] opened.
+    open: Vec<&'static str>,
 }
 
 /// A provider that answers each connection on its own thread. A request belongs to the marker
 /// that appears last in its body, which is the newest user message's; its arrival is reported on
-/// [`Self::arrivals`], and when its marker is held it is answered only once the test releases it.
+/// [`Self::arrivals`] once its head is sent or about to be, and a gated reply waits for the test
+/// to release its gate.
 struct HoldingProvider {
     endpoint: String,
     script: Arc<(Mutex<Script>, Condvar)>,
@@ -76,29 +119,45 @@ impl HoldingProvider {
                         .max()
                         .map(|(_, marker)| marker.clone())
                         .unwrap_or_default();
-                    let _ = arrived_tx.send((marker.clone(), Instant::now()));
-                    let deadline = Instant::now() + WAIT;
-                    while guard.held.get(&marker) == Some(&true) && Instant::now() < deadline {
-                        guard = released
-                            .wait_timeout(guard, Duration::from_millis(200))
-                            .unwrap()
-                            .0;
-                    }
+                    guard.requests.entry(marker.clone()).or_default().push(body);
                     let reply = guard
                         .replies
                         .get_mut(&marker)
                         .filter(|replies| !replies.is_empty())
                         .map(|replies| replies.remove(0))
-                        .unwrap_or_else(|| end_turn(99, "unscripted"));
-                    drop(guard);
-                    let _ = stream.write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                             content-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                            reply.len()
-                        )
-                        .as_bytes(),
+                        .unwrap_or_else(|| ok(end_turn(99, "unscripted")));
+                    let reason = if reply.status == 429 {
+                        "Too Many Requests"
+                    } else {
+                        "OK"
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {} {reason}\r\ncontent-type: application/json\r\n\
+                         retry-after-ms: 10\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.status,
+                        reply.body.len()
                     );
+                    if reply.head_first {
+                        drop(guard);
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.flush();
+                        guard = lock.lock().unwrap();
+                    }
+                    let _ = arrived_tx.send((marker, Instant::now()));
+                    let deadline = Instant::now() + WAIT;
+                    while reply.gate.is_some_and(|gate| !guard.open.contains(&gate))
+                        && Instant::now() < deadline
+                    {
+                        guard = released
+                            .wait_timeout(guard, Duration::from_millis(200))
+                            .unwrap()
+                            .0;
+                    }
+                    drop(guard);
+                    if !reply.head_first {
+                        let _ = stream.write_all(head.as_bytes());
+                    }
+                    let _ = stream.write_all(reply.body.as_bytes());
                 });
             }
         });
@@ -109,21 +168,15 @@ impl HoldingProvider {
         }
     }
 
-    /// Answers requests for `marker` with `replies`, in order, holding the first until
-    /// [`Self::release`] when `hold` is set.
-    fn script(&self, marker: &str, replies: Vec<String>, hold: bool) {
+    /// Answers requests for `marker` with `replies`, in order.
+    fn script(&self, marker: &str, replies: Vec<Reply>) {
         let mut guard = self.script.0.lock().unwrap();
         guard.replies.insert(marker.to_string(), replies);
-        guard.held.insert(marker.to_string(), hold);
     }
 
-    fn release(&self, marker: &str) {
-        self.script
-            .0
-            .lock()
-            .unwrap()
-            .held
-            .insert(marker.to_string(), false);
+    /// Opens `gate`: every reply waiting on it, now or later, is sent.
+    fn release(&self, gate: &'static str) {
+        self.script.0.lock().unwrap().open.push(gate);
         self.script.1.notify_all();
     }
 
@@ -134,6 +187,48 @@ impl HoldingProvider {
             .expect("no request reached the provider")
             .0
     }
+
+    /// Every request body `marker` matched so far, in arrival order.
+    fn requests(&self, marker: &str) -> Vec<String> {
+        let guard = self.script.0.lock().unwrap();
+        guard.requests.get(marker).cloned().unwrap_or_default()
+    }
+}
+
+/// An assistant turn calling `name` with `input` as call `id`.
+fn tool_use(n: usize, id: &str, name: &str, input: Value) -> String {
+    json!({
+        "id": format!("msg_{n}"), "type": "message", "role": "assistant", "model": "test-model",
+        "content": [{"type": "tool_use", "id": id, "name": name, "input": input}],
+        "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string()
+}
+
+/// The JSON object the `tool_result` for call `id` in a request `body` carries, inside the fence
+/// that marks it untrusted.
+fn tool_result(body: &str, id: &str) -> Value {
+    fn find<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+        match value {
+            Value::Object(map) if map.get("tool_use_id") == Some(&json!(id)) => map.get("content"),
+            Value::Object(map) => map.values().find_map(|value| find(value, id)),
+            Value::Array(items) => items.iter().find_map(|value| find(value, id)),
+            _ => None,
+        }
+    }
+    let request: Value = serde_json::from_str(body).unwrap();
+    let content = find(&request, id).unwrap_or_else(|| panic!("no result for {id} in {body}"));
+    let text = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks[0]["text"].as_str().unwrap_or_default().to_string(),
+        other => panic!("unexpected result content {other}"),
+    };
+    let object = text
+        .find('{')
+        .zip(text.rfind('}'))
+        .map(|(start, end)| &text[start..=end])
+        .unwrap_or_else(|| panic!("no JSON object in {text}"));
+    serde_json::from_str(object).unwrap_or_else(|error| panic!("{error}: {text}"))
 }
 
 /// `SendMessage` returning once accepted, with `text` in context `context`; returns the task id.
@@ -175,8 +270,23 @@ fn wait_state(url: &str, task_id: &str, wanted: &str) {
     }
 }
 
-/// A project running `LIFECYCLE` plus `extra_lifecycle` against `endpoint`, with `artifacts` and
-/// its `capabilities` additions spliced in.
+/// Polls `GetTask` until `task_id` is completed, failed or canceled, and returns that state.
+fn wait_ended(url: &str, task_id: &str) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let now = state(url, task_id);
+        if matches!(
+            now.as_str(),
+            "TASK_STATE_COMPLETED" | "TASK_STATE_FAILED" | "TASK_STATE_CANCELED"
+        ) {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "{task_id} stayed {now}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A project running `LIFECYCLE` plus `extra_lifecycle` against `endpoint`.
 fn queue_project(endpoint: &str, extra_lifecycle: &str) -> TempDir {
     agent_project(
         endpoint,
@@ -184,6 +294,32 @@ fn queue_project(endpoint: &str, extra_lifecycle: &str) -> TempDir {
         "",
         &format!("{LIFECYCLE}{extra_lifecycle}"),
     )
+}
+
+/// [`queue_project`] that may also call `session-status` and submit a plan whose one step reads
+/// the `notes` skill.
+fn tooled_project(endpoint: &str, extra_lifecycle: &str) -> TempDir {
+    let project = agent_project(
+        endpoint,
+        "parallel-agent",
+        "  plan:\n    submit: true\n  session_status:\n    read: true\n",
+        &format!("{LIFECYCLE}{extra_lifecycle}"),
+    );
+    let skill = project.path().join("skills").join("notes");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: notes\ndescription: Notes for a plan step.\n---\n# Notes\n",
+    )
+    .unwrap();
+    let manifest = project.path().join("murmur.yaml");
+    let yaml = fs::read_to_string(&manifest).unwrap().replacen(
+        "capabilities:",
+        "  - name: notes\n    source: ./skills/notes/SKILL.md\n    runtime: skill\ncapabilities:",
+        1,
+    );
+    fs::write(&manifest, yaml).unwrap();
+    project
 }
 
 /// Stops the session with `mur stop` and returns its trace, once its `session_end` is written.
@@ -228,21 +364,47 @@ fn conversation_text(home: &Path, context: &str) -> String {
 }
 
 /// With `max_running: 2`, a task of a second context reaches the provider while the first
-/// context's task is held, and a second task of the first context waits for the first to end;
-/// every line of that trace names its task and context. Without the key the session stays serial
-/// and its trace keeps the keys it always had.
+/// context's task is held, and a second task of the first context waits for the first to end.
+/// Every line of that trace names its task and context, the lines a `session-status` call and a
+/// plan write included, and the `session-status` a task calls while another runs reports its own
+/// task. Without the key the session stays serial and `session_start` has no `max_running`.
 #[test]
 fn two_contexts_overlap_only_when_max_running_allows() {
     for parallel in [true, false] {
         let provider = HoldingProvider::start();
-        provider.script("mark-A1", vec![end_turn(1, "answer A1")], true);
-        provider.script("mark-B1", vec![end_turn(2, "answer B1")], false);
-        provider.script("mark-A2", vec![end_turn(3, "answer A2")], false);
         let home = driver_home();
-        let project = queue_project(
-            &provider.endpoint,
-            if parallel { "  max_running: 2\n" } else { "" },
-        );
+        let extra = if parallel { "  max_running: 2\n" } else { "" };
+        let project = if parallel {
+            tooled_project(&provider.endpoint, extra)
+        } else {
+            queue_project(&provider.endpoint, extra)
+        };
+        if parallel {
+            let plan = json!({"plan": {"id": "p1", "steps": [{"id": "a", "tool": "notes"}]}});
+            provider.script(
+                "mark-A1",
+                vec![
+                    held(
+                        "a-first",
+                        tool_use(1, "call_status_a", "session-status", json!({})),
+                    ),
+                    ok(tool_use(2, "call_plan_a", "submit-plan", plan)),
+                    held("a-last", end_turn(3, "answer A1")),
+                ],
+            );
+            provider.script(
+                "mark-B1",
+                vec![
+                    ok(tool_use(4, "call_status_b1", "session-status", json!({}))),
+                    ok(tool_use(5, "call_status_b2", "session-status", json!({}))),
+                    held("b-last", end_turn(6, "answer B1")),
+                ],
+            );
+        } else {
+            provider.script("mark-A1", vec![held("a-last", end_turn(1, "answer A1"))]);
+            provider.script("mark-B1", vec![ok(end_turn(2, "answer B1"))]);
+        }
+        provider.script("mark-A2", vec![ok(end_turn(7, "answer A2"))]);
         let mut run = MurRun::start(
             home.path(),
             &project.path().join("murmur.yaml"),
@@ -256,14 +418,27 @@ fn two_contexts_overlap_only_when_max_running_allows() {
         assert_eq!(provider.next_arrival(), "mark-A1");
         let b1 = send(&url, "ctx-beta", "m-b1", "mark-B1");
         if parallel {
-            assert_eq!(provider.next_arrival(), "mark-B1", "B1 waited for A1");
-            wait_state(&url, &b1, "TASK_STATE_COMPLETED");
+            // B1 runs two turns and is held on its third while A1's first request is held.
+            for _ in 0..3 {
+                assert_eq!(provider.next_arrival(), "mark-B1", "B1 waited for A1");
+            }
             assert_eq!(state(&url, &a1), "TASK_STATE_WORKING");
             let a2 = send(&url, "ctx-alpha", "m-a2", "mark-A2");
-            provider.release("mark-A1");
+            // A1 calls session-status and submits a plan while B1 is running.
+            provider.release("a-first");
+            assert_eq!(provider.next_arrival(), "mark-A1");
+            assert_eq!(provider.next_arrival(), "mark-A1");
+            provider.release("b-last");
+            wait_state(&url, &b1, "TASK_STATE_COMPLETED");
+            assert_eq!(state(&url, &a1), "TASK_STATE_WORKING");
+            provider.release("a-last");
             wait_state(&url, &a1, "TASK_STATE_COMPLETED");
             assert_eq!(provider.next_arrival(), "mark-A2");
             wait_state(&url, &a2, "TASK_STATE_COMPLETED");
+
+            let a1_requests = provider.requests("mark-A1");
+            let status = tool_result(&a1_requests[1], "call_status_a");
+            assert_eq!(status["turns"]["used"], 1, "A1's own turns: {status}");
 
             let trace = stop_and_read_trace(home.path(), project.path(), &mut run);
             assert!(
@@ -300,6 +475,20 @@ fn two_contexts_overlap_only_when_max_running_allows() {
                     .unwrap_or_else(|| panic!("{task_id} never started: {line}"));
                 assert_eq!(line["context_id"], context.as_str(), "{line}");
             }
+            let tasks_of = |event_type: &str| -> Vec<&str> {
+                trace
+                    .iter()
+                    .filter(|line| line["event_type"] == event_type)
+                    .filter_map(|line| line["task_id"].as_str())
+                    .collect()
+            };
+            let mut status_tasks = tasks_of("session_status");
+            status_tasks.sort_unstable();
+            let mut expected = vec![a1.as_str(), b1.as_str(), b1.as_str()];
+            expected.sort_unstable();
+            assert_eq!(status_tasks, expected, "session_status lines");
+            let plan_tasks = tasks_of("plan_start");
+            assert_eq!(plan_tasks, [a1.as_str()], "plan_start lines");
             let alpha = conversation_text(home.path(), "ctx-alpha");
             let beta = conversation_text(home.path(), "ctx-beta");
             let a1_at = alpha.find("mark-A1").expect("A1 is in ctx-alpha's record");
@@ -309,7 +498,7 @@ fn two_contexts_overlap_only_when_max_running_allows() {
             assert!(beta.contains("mark-B1"), "B1 is in ctx-beta's record");
             assert!(!beta.contains("mark-A"), "ctx-beta holds an A task");
         } else {
-            provider.release("mark-A1");
+            provider.release("a-last");
             wait_state(&url, &a1, "TASK_STATE_COMPLETED");
             assert_eq!(provider.next_arrival(), "mark-B1");
             wait_state(&url, &b1, "TASK_STATE_COMPLETED");
@@ -321,6 +510,45 @@ fn two_contexts_overlap_only_when_max_running_allows() {
             assert!(trace[0].get("max_running").is_none(), "{}", trace[0]);
         }
     }
+}
+
+/// A call answered `429` is retried on its own outcome, though another context's call went
+/// through the same gateway while it waited for the body.
+#[test]
+fn a_rate_limited_call_is_retried_while_another_context_runs() {
+    let provider = HoldingProvider::start();
+    provider.script(
+        "mark-A1",
+        vec![rate_limited_until("a-body"), ok(end_turn(1, "answer A1"))],
+    );
+    provider.script("mark-B1", vec![ok(end_turn(2, "answer B1"))]);
+    let home = driver_home();
+    let project = queue_project(&provider.endpoint, "  max_running: 2\n");
+    let mut run = MurRun::start(
+        home.path(),
+        &project.path().join("murmur.yaml"),
+        true,
+        &[],
+        &[],
+    );
+    let url = run.url();
+
+    let a1 = send(&url, "ctx-alpha", "m-a1", "mark-A1");
+    assert_eq!(provider.next_arrival(), "mark-A1");
+    let b1 = send(&url, "ctx-beta", "m-b1", "mark-B1");
+    assert_eq!(provider.next_arrival(), "mark-B1");
+    wait_state(&url, &b1, "TASK_STATE_COMPLETED");
+    provider.release("a-body");
+    let ended = wait_ended(&url, &a1);
+    assert_eq!(ended, "TASK_STATE_COMPLETED", "A1's 429 was not retried");
+    assert_eq!(provider.requests("mark-A1").len(), 2);
+
+    let trace = stop_and_read_trace(home.path(), project.path(), &mut run);
+    let retries = trace
+        .iter()
+        .filter(|line| line["event_type"] == "inference_retry" && line["task_id"] == a1.as_str())
+        .count();
+    assert_eq!(retries, 1);
 }
 
 /// The `request-input-tool` fixture, published into `home` as `local/request-input-tool`.
@@ -356,8 +584,8 @@ fn a_task_waiting_for_input_does_not_hold_another_context() {
         "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}
     })
     .to_string();
-    provider.script("mark-A1", vec![ask, end_turn(2, "answer A1")], false);
-    provider.script("mark-B1", vec![end_turn(3, "answer B1")], false);
+    provider.script("mark-A1", vec![ok(ask), ok(end_turn(2, "answer A1"))]);
+    provider.script("mark-B1", vec![ok(end_turn(3, "answer B1"))]);
     let home = driver_home();
     publish_request_input_tool(&home);
     let project = agent_project(
@@ -390,15 +618,15 @@ fn a_task_waiting_for_input_does_not_hold_another_context() {
 }
 
 /// Cancelling one running task ends only that task: the other context's task, running beside
-/// it, still completes.
+/// it, still completes with its own ending and makes no request beyond its scripted one.
 #[test]
 fn cancelling_one_task_leaves_the_other_running() {
     let provider = HoldingProvider::start();
-    provider.script("mark-A1", vec![end_turn(1, "answer A1")], true);
-    provider.script("mark-B1", vec![end_turn(2, "answer B1")], true);
+    provider.script("mark-A1", vec![held("a-last", end_turn(1, "answer A1"))]);
+    provider.script("mark-B1", vec![held("b-last", end_turn(2, "answer B1"))]);
     let home = driver_home();
     let project = queue_project(&provider.endpoint, "  max_running: 2\n");
-    let run = MurRun::start(
+    let mut run = MurRun::start(
         home.path(),
         &project.path().join("murmur.yaml"),
         true,
@@ -417,7 +645,22 @@ fn cancelling_one_task_leaves_the_other_running() {
     assert_eq!(canceled.status, 200, "{canceled:?}");
     wait_state(&url, &a1, "TASK_STATE_CANCELED");
     assert_eq!(state(&url, &b1), "TASK_STATE_WORKING");
-    provider.release("mark-B1");
+    provider.release("b-last");
     wait_state(&url, &b1, "TASK_STATE_COMPLETED");
-    provider.release("mark-A1");
+    provider.release("a-last");
+
+    let trace = stop_and_read_trace(home.path(), project.path(), &mut run);
+    let b1_end = &trace[line_of(&trace, "task_end", &b1)];
+    assert_eq!(b1_end["exit_status"], "ok", "{b1_end}");
+    assert!(
+        !trace
+            .iter()
+            .any(|line| line["event_type"] == "task_canceled" && line["task_id"] == b1.as_str()),
+        "B1 has a cancel line"
+    );
+    assert_eq!(
+        trace[line_of(&trace, "task_end", &a1)]["exit_status"],
+        "canceled"
+    );
+    assert_eq!(provider.requests("mark-B1").len(), 1);
 }

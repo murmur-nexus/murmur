@@ -1455,7 +1455,6 @@ pub(crate) struct RunningTask {
 
 // ── TaskRegistry — multi-task history tracker ─────────────────────────────────
 
-/// Replaces the bare `Arc<Mutex<TaskSlotState>>` at the serve_http boundary.
 /// Tracks all tasks (active + historical) for queue-mode capsules.
 pub(crate) struct TaskRegistry {
     /// The tasks running now, in the order they started. At most one outside

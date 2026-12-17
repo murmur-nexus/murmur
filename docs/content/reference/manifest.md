@@ -3583,9 +3583,9 @@ What running tasks share:
 | The task text | Each running task's text is its own file in the runtime directory: `task.md`, then `task.2.md` to `task.16.md` |
 | `out/result.txt` | Holds the answer of the task that finished last. Each task's own answer is in [`GetTask`](agent-card.md#tasks-get), and in `out/result_<task-id>.txt` under `conversation: threaded` |
 | The conversation record | One per context, so no record has two writers |
-| The driver's credential gateway | One for the session. Each call retries on its own, but while two tasks' calls overlap, a failed call its driver does not mark transient or not is judged, with its `Retry-After`, by the response the gateway saw last, which can be the other task's |
+| The driver's credential gateway | One for the session. Each call's status, `Retry-After` and credential refusal are its own, so each call retries on its own |
 | [`inference.max_session_tokens`](#inference-max-session-tokens) | One ceiling for the session. Each call reserves its input estimate and its output cap before it is sent, so the running tasks together stay under it; once one call is refused, every later call of the session is |
-| The trace | One `trace.jsonl`. Every line but `session_start` and `session_end` names its `task_id` and `context_id`, and `session_start` carries `max_running` — see [`trace.jsonl`](observability-schemas.md#session-trace-tracejsonl) |
+| The trace | One `trace.jsonl`. Every line a task's work writes names its `task_id` and `context_id`; lines that belong to no task, such as `session_start`, `session_end` and the door's resource reads, name none. `session_start` carries `max_running` — see [`trace.jsonl`](observability-schemas.md#session-trace-tracejsonl) |
 
 ### `lifecycle.input_timeout_secs` { #lifecycle-input-timeout-secs }
 

@@ -1621,8 +1621,7 @@ pub(crate) async fn run_agent_loop(
             );
         }
 
-        // The status the gateway receives during each attempt belongs to that attempt; whatever
-        // an earlier request left behind is discarded before it is sent.
+        // What the gateway receives during each attempt is read from that attempt's own record.
         let gateway = store_state.gateways.inference_for(&choice.driver).cloned();
         let retry_policy = RetryPolicy::from(inference.retry);
         let session_deadline = store_state
@@ -1634,6 +1633,8 @@ pub(crate) async fn run_agent_loop(
         // an `inference_retry` line and waited out; nothing else of it is applied. Every other
         // attempt leaves the loop and is handled below as the call's only one.
         let mut retries_made = 0u32;
+        // Whether the last attempt's own request had its credential refused.
+        let mut credential_refused: bool;
         let (
             admission,
             dispatched,
@@ -1685,10 +1686,9 @@ pub(crate) async fn run_agent_loop(
                 }
             };
 
-            if let Some(gateway) = &gateway {
-                gateway.take_upstream_outcome();
-                gateway.take_timing();
-            }
+            // The attempt's own record of its gateway requests: another task's call on the shared
+            // gateway never writes it.
+            let gateway_call = crate::credential_gateway::GatewayCallRecord::default();
             let inference_started = Instant::now();
             // Raced rather than awaited: a cancel must stop the provider call in flight rather
             // than wait it out. Losing the race drops the `call_async` future, which disposes the
@@ -1709,6 +1709,7 @@ pub(crate) async fn run_agent_loop(
                                 ),
                                 log_path: None,
                             },
+                            &gateway_call,
                         ) => Some(dispatched),
                     }
                 }
@@ -1722,6 +1723,7 @@ pub(crate) async fn run_agent_loop(
                                 ),
                                 log_path: None,
                             },
+                            &gateway_call,
                         )
                         .await,
                 ),
@@ -1760,12 +1762,11 @@ pub(crate) async fn run_agent_loop(
                 &store_state.a2a_tool_calls,
                 Instant::now(),
             );
-            let outcome = gateway
-                .as_ref()
-                .and_then(|gateway| gateway.take_upstream_outcome());
+            let outcome = gateway_call.outcome();
+            credential_refused = gateway_call.credential_refused();
             let gateway_timing = gateway
                 .as_ref()
-                .map(|gateway| gateway.take_timing().offsets_from(inference_started));
+                .map(|_| gateway_call.timing().offsets_from(inference_started));
 
             let Some(failed) = FailedAttempt::of(&dispatched) else {
                 break (
@@ -1778,14 +1779,10 @@ pub(crate) async fn run_agent_loop(
                     RetryNote::new(retries_made + 1, None),
                 );
             };
-            let credential_rejected = gateway
-                .as_ref()
-                .and_then(|gateway| gateway.credential())
-                .is_some_and(|credential| credential.rejection_pending());
             if !inference_retry::classify(
                 failed.shape,
                 failed.transient,
-                credential_rejected,
+                credential_refused,
                 outcome,
             ) {
                 break (
@@ -1916,15 +1913,16 @@ pub(crate) async fn run_agent_loop(
 
         if !matches!(driver_result.status, Status::Passed) {
             let data = driver_result.data.or(driver_result.summary);
-            let (cause, error_text) = match credential_failure(store_state, &choice) {
-                Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
-                None => (
-                    TASK_FAILED_DRIVER_ERROR,
-                    store_state
-                        .gateways
-                        .redact(&driver_error_text(data.as_deref())),
-                ),
-            };
+            let (cause, error_text) =
+                match credential_failure(store_state, &choice, credential_refused) {
+                    Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
+                    None => (
+                        TASK_FAILED_DRIVER_ERROR,
+                        store_state
+                            .gateways
+                            .redact(&driver_error_text(data.as_deref())),
+                    ),
+                };
             // A failed call's payload is read only for a `usage` block the provider reported.
             let usage = data
                 .as_deref()
@@ -2065,7 +2063,8 @@ pub(crate) async fn run_agent_loop(
         // A response that says the call failed is recorded as the failed call it is: no estimate,
         // no wire hash, and no turn counted, the same record every other failed call writes.
         if stop_reason == "error" {
-            let (cause, error) = match credential_failure(store_state, &choice) {
+            let (cause, error) = match credential_failure(store_state, &choice, credential_refused)
+            {
                 Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
                 None => {
                     let error = store_state.gateways.redact(
@@ -6436,11 +6435,20 @@ pub(crate) const EMPTY_TASK_REFUSAL: &str =
     "the task is empty; nothing was sent to the model (pass --task, put the task in task.md in the workdir before launch, or send a non-empty message)";
 
 /// A credential rejection the gateway recorded for the request a driver just failed, reported as
-/// `E-RUN-027` with its hint, or `None` when there is none.
+/// `E-RUN-027` with its hint, or `None` when there is none. `refused` is whether that call's own
+/// request had its credential refused: a rejection another task's call left pending is not this
+/// call's failure.
 ///
 /// The rejection is what the driver's error is about, and the operator's fix depends on where the
 /// credential came from — so its message replaces the driver's text rather than sitting beside it.
-fn credential_failure(store_state: &CapsuleStoreState, choice: &DriverChoice) -> Option<String> {
+fn credential_failure(
+    store_state: &CapsuleStoreState,
+    choice: &DriverChoice,
+    refused: bool,
+) -> Option<String> {
+    if !refused {
+        return None;
+    }
     store_state
         .gateways
         .inference_for(&choice.driver)

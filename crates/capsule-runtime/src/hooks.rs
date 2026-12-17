@@ -1168,6 +1168,7 @@ fn hook_network_policy(
             staged.name.clone(),
         )),
         credential_refusals: None,
+        gateway_call: None,
     }
 }
 
@@ -1325,11 +1326,15 @@ impl HookRuntime {
     /// (`lifecycle.max_running` above 1 refuses them): its own task-io and conversation scope,
     /// the session's context and inference backing, and zero totals. [`Self::absorb`] folds the
     /// slot back in.
-    pub(crate) fn fork_for_slot(&self, conversation_root: Option<PathBuf>) -> HookRuntime {
+    pub(crate) fn fork_for_slot(
+        &self,
+        conversation_root: Option<PathBuf>,
+        records_root: &WorkdirRoot,
+    ) -> HookRuntime {
         debug_assert!(self.blocking_hooks.is_empty() && self.async_hooks.is_empty());
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         HookRuntime {
-            records_root: self.records_root.clone(),
+            records_root: records_root.clone(),
             blocking_hooks: Vec::new(),
             async_hooks: Vec::new(),
             fault_tx,
@@ -1337,10 +1342,7 @@ impl HookRuntime {
             context: self.context.clone(),
             inference: self.inference.clone(),
             task_io: Arc::new(TaskIoState::new()),
-            conversation: Arc::new(ConversationState::new(
-                conversation_root,
-                &self.records_root,
-            )),
+            conversation: Arc::new(ConversationState::new(conversation_root, records_root)),
             dispatch_faults: Vec::new(),
             gates_calls: false,
             started: self.started,
@@ -2874,6 +2876,7 @@ pub(crate) async fn guard_probe(
             member_requests: None,
             network_requests: None,
             credential_refusals: None,
+            gateway_call: None,
         })
     };
     let instance = open_instance(
@@ -5793,6 +5796,7 @@ mod tests {
                 member_requests: None,
                 network_requests: None,
                 credential_refusals: None,
+                gateway_call: None,
             }),
             inference_purpose: HookInferencePurpose::Lifecycle,
             call_deadlines: CallDeadlines::default(),

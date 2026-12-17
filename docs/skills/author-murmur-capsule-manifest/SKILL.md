@@ -537,7 +537,7 @@ lifecycle:
 Rules:
 
 - `queue_depth` only matters in queue mode, where it must be `1` or more: `queue_depth: 0` under `task_acceptance: queue` is refused with [`E-MAN-003`](https://docs.murmur.nexus/reference/diagnostics/#e-man-003);
-- a queue capsule holds one running task plus `queue_depth` waiting ones; for a roster member that several members may call, `mur doctor` reports [`W-ROS-001`](https://docs.murmur.nexus/reference/diagnostics/#w-ros-001) with the `queue_depth` that holds every caller;
+- a queue capsule holds one running task plus `queue_depth` waiting ones. Under `after_task: sleep`, [`max_running`](https://docs.murmur.nexus/reference/manifest/#lifecycle-max-running) (`1` to `16`, default `1`) runs up to that many tasks at once, each of a different context, and they share the work folder; above `1` it is refused with [`E-MAN-003`](https://docs.murmur.nexus/reference/diagnostics/#e-man-003) beside `transport: process`, `code_mode`, a hook, `capabilities.install` or a non-empty `capabilities.spawn.allow`; for a roster member that several members may call, `mur doctor` reports [`W-ROS-001`](https://docs.murmur.nexus/reference/diagnostics/#w-ros-001) with the `queue_depth` that holds every caller;
 - `after_task: sleep` is for a capsule intended to remain available;
 - use `conversation: threaded` only when tasks sharing a context should accumulate conversational history;
 - add `input_timeout_secs` only when tools can request human/input replies and indefinite waiting is unacceptable;

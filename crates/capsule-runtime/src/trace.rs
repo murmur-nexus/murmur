@@ -197,7 +197,7 @@ pub(crate) struct TraceWriter {
     stamp: Option<TaskStamp>,
     /// Set by [`Self::stamp_running_contexts`] on the session's own writer in a session running
     /// tasks at once.
-    running_contexts: Option<Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>>,
+    running_contexts: Option<TaskContexts>,
 }
 
 /// What a task's own trace writer stamps on a line that does not name its task or context, in a
@@ -206,10 +206,24 @@ pub(crate) struct TraceWriter {
 pub(crate) struct TaskStamp {
     pub(crate) task_id: String,
     pub(crate) context_id: String,
-    /// The session's running tasks, task id to context id: where a line naming another task
-    /// finds that task's context.
-    pub(crate) contexts: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Every task the session has started, task id to context id: where a line naming another
+    /// task finds that task's context.
+    pub(crate) contexts: TaskContexts,
 }
+
+/// What one slot of a session running tasks at once records into, which its task's writer reads
+/// from ([`TraceWriter::fork_for_task`]): the slot's records root, its session-status and its
+/// latches.
+pub(crate) struct TaskSlotRecords {
+    pub(crate) records_root: WorkdirRoot,
+    pub(crate) session_status: Option<Arc<crate::session_status::SessionStatus>>,
+    pub(crate) call_deadlines: crate::limits::CallDeadlines,
+    pub(crate) member_requests: crate::member_request::MemberRequests,
+    pub(crate) network_requests: crate::network_request::NetworkRequests,
+}
+
+/// Every task a session running tasks at once has started, task id to context id.
+pub(crate) type TaskContexts = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
 
 impl TaskStamp {
     /// `json` with `task_id` set to the stamp's where it is absent or null, and `context_id` set
@@ -226,7 +240,7 @@ impl TaskStamp {
 }
 
 /// `json` stamped as [`TaskStamp::apply`] describes. With `own` `None`, only a line naming a
-/// running task and no context gets that task's context; every other line is kept as it is.
+/// started task and no context gets that task's context; every other line is kept as it is.
 fn stamp_line(
     json: String,
     own: Option<(&str, &str)>,
@@ -5778,22 +5792,21 @@ impl TraceWriter {
 
     /// Has this session's own writer give a line naming a running task, and no context, that
     /// task's context: what a session running tasks at once sets before its first task.
-    pub(crate) fn stamp_running_contexts(
-        &mut self,
-        contexts: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    ) {
+    pub(crate) fn stamp_running_contexts(&mut self, contexts: TaskContexts) {
         self.running_contexts = Some(contexts);
     }
 
-    /// A writer for one task of a session that runs tasks at once: the same chain, blobs,
-    /// session node, session-level config and latches, every per-task field and session total
-    /// empty, and every line stamped by `stamp`. [`Self::absorb`] folds its totals back.
-    pub(crate) fn fork_for_task(&self, stamp: TaskStamp) -> TraceWriter {
+    /// A writer for one task of a session that runs tasks at once: the same chain, session node
+    /// and session-level config, every per-task field and session total empty, and every line
+    /// stamped by `stamp`. It writes blobs through `slot`'s records root, feeds `slot`'s
+    /// session-status and drains `slot`'s latches, so what the task's calls record is written
+    /// under the task. [`Self::absorb`] folds its totals back.
+    pub(crate) fn fork_for_task(&self, stamp: TaskStamp, slot: TaskSlotRecords) -> TraceWriter {
         TraceWriter {
             chain: Arc::clone(&self.chain),
             trace_sync: self.trace_sync,
             trace_records: self.trace_records,
-            records_root: self.records_root.clone(),
+            records_root: slot.records_root.clone(),
             timeline: None,
             first_session_start_ms: self.first_session_start_ms,
             first_task_start_ms: None,
@@ -5806,7 +5819,7 @@ impl TraceWriter {
             capabilities: self.capabilities.clone(),
             effective_grants: self.effective_grants.clone(),
             capture: self.capture,
-            blobs: BlobStore::new(&self.records_root),
+            blobs: BlobStore::new(&slot.records_root),
             system_prompt_source: self.system_prompt_source,
             system_prompt_sha256: self.system_prompt_sha256.clone(),
             capsule_block: self.capsule_block.clone(),
@@ -5851,10 +5864,13 @@ impl TraceWriter {
             last_task_failure: None,
             max_session_tokens: self.max_session_tokens,
             machine_tokens_per_day: self.machine_tokens_per_day,
-            session_status: self.session_status.clone(),
-            call_deadlines: self.call_deadlines.clone(),
-            member_requests: self.member_requests.clone(),
-            network_requests: self.network_requests.clone(),
+            session_status: slot.session_status,
+            call_deadlines: self.call_deadlines.as_ref().map(|_| slot.call_deadlines),
+            member_requests: self.member_requests.as_ref().map(|_| slot.member_requests),
+            network_requests: self
+                .network_requests
+                .as_ref()
+                .map(|_| slot.network_requests),
             max_running: self.max_running,
             stamp: Some(stamp),
             running_contexts: None,
@@ -6217,8 +6233,14 @@ fn credential_change_fields(
 pub struct ResourceTraceAppender {
     /// The trace's chain, shared with [`TraceWriter`]; never held across an `await`.
     chain: Arc<crate::record_seal::InlineChain>,
-    /// Serializes `admit` with the line it admits.
-    admit: std::sync::Mutex<()>,
+    /// Serializes `admit` with the line it admits; shared with every [`Self::fork_for_task`].
+    admit: Arc<std::sync::Mutex<()>>,
+    /// Set on a task's own appender in a session running tasks at once; every line it writes is
+    /// stamped as [`TaskStamp::apply`] describes.
+    stamp: Option<TaskStamp>,
+    /// Set by [`Self::stamp_task_contexts`] on the session's own appender in a session running
+    /// tasks at once: a line naming a task gets that task's context.
+    contexts: std::sync::OnceLock<TaskContexts>,
     session_id: String,
     /// The session node every line this appender writes hangs off — [`TraceWriter`]'s own
     /// [`TraceWriter::session_event_id`], handed over at open time. The plane has no turn or
@@ -6236,10 +6258,40 @@ impl ResourceTraceAppender {
         let chain = crate::record_seal::InlineChain::open(records_root, TRACE_FILE_NAME)?;
         Ok(Self {
             chain,
-            admit: std::sync::Mutex::new(()),
+            admit: Arc::default(),
+            stamp: None,
+            contexts: std::sync::OnceLock::new(),
             session_id,
             session_event_id,
         })
+    }
+
+    /// An appender for one task of a session running tasks at once: the same chain, session node
+    /// and admission lock, with every line stamped by `stamp`.
+    pub(crate) fn fork_for_task(&self, stamp: TaskStamp) -> Self {
+        Self {
+            chain: Arc::clone(&self.chain),
+            admit: Arc::clone(&self.admit),
+            stamp: Some(stamp),
+            contexts: std::sync::OnceLock::new(),
+            session_id: self.session_id.clone(),
+            session_event_id: self.session_event_id.clone(),
+        }
+    }
+
+    /// Gives a line this appender writes naming a task and no context that task's context.
+    pub(crate) fn stamp_task_contexts(&self, contexts: TaskContexts) {
+        let _ = self.contexts.set(contexts);
+    }
+
+    /// `line` as this appender writes it: stamped on a task's own appender, given its task's
+    /// context on a session's appender in a session running tasks at once, else as it is.
+    fn stamped(&self, line: String) -> String {
+        match (&self.stamp, self.contexts.get()) {
+            (Some(stamp), _) => stamp.apply(line),
+            (None, Some(contexts)) => stamp_line(line, None, contexts),
+            (None, None) => line,
+        }
     }
 
     /// Records one `list`. Failures are swallowed: a trace that cannot be written must not turn
@@ -7049,6 +7101,7 @@ impl ResourceTraceAppender {
         let Ok(line) = serde_json::to_string(event) else {
             return admit();
         };
+        let line = self.stamped(line);
         let _held = self.admit.lock().unwrap_or_else(|p| p.into_inner());
         if !admit() {
             return false;
@@ -7307,6 +7360,9 @@ pub(crate) struct PlanEndRecord {
 pub struct PlanTraceAppender {
     /// The trace's chain, shared with [`TraceWriter`] and the resource plane.
     chain: Arc<crate::record_seal::InlineChain>,
+    /// Set on a task's own appender in a session running tasks at once; every line it writes is
+    /// stamped as [`TaskStamp::apply`] describes.
+    stamp: Option<TaskStamp>,
     session_id: String,
     /// The session node a run's `plan_start` hangs off — [`TraceWriter`]'s own
     /// `session_start`, handed over at open time so an appended line names a real parent.
@@ -7322,9 +7378,21 @@ impl PlanTraceAppender {
         let chain = crate::record_seal::InlineChain::open(records_root, TRACE_FILE_NAME)?;
         Ok(Self {
             chain,
+            stamp: None,
             session_id,
             session_event_id,
         })
+    }
+
+    /// An appender for one task of a session running tasks at once: the same chain and session
+    /// node, with every line stamped by `stamp`.
+    pub(crate) fn fork_for_task(&self, stamp: TaskStamp) -> Self {
+        Self {
+            chain: Arc::clone(&self.chain),
+            stamp: Some(stamp),
+            session_id: self.session_id.clone(),
+            session_event_id: self.session_event_id.clone(),
+        }
     }
 
     /// Records the plan's DAG and returns the plan node every later line of this run hangs off.
@@ -7485,7 +7553,13 @@ impl PlanTraceAppender {
     /// [`ResourceTraceAppender::append`] swallows one: a trace that cannot be written must never
     /// turn a step that ran into a step that failed.
     fn append(&self, event: &impl Serialize) {
-        let _ = self.chain.append_event(event);
+        let Some(stamp) = &self.stamp else {
+            let _ = self.chain.append_event(event);
+            return;
+        };
+        if let Ok(line) = serde_json::to_string(event) {
+            let _ = self.chain.append_json(&stamp.apply(line));
+        }
     }
 }
 

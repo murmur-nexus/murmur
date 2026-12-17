@@ -435,19 +435,15 @@ impl HookInferenceCtx {
         Option<GatewayOffsets>,
     ) {
         // What the gateway records during this dispatch belongs to this attempt.
-        if let Some(gateway) = &self.gateway {
-            gateway.take_upstream_outcome();
-            gateway.take_timing();
-        }
-        let result = self.dispatch_driver(payload_json, inference_env).await;
-        let outcome = self
-            .gateway
-            .as_ref()
-            .and_then(|gateway| gateway.take_upstream_outcome());
+        let call = crate::credential_gateway::GatewayCallRecord::default();
+        let result = self
+            .dispatch_driver(payload_json, inference_env, &call)
+            .await;
+        let outcome = call.outcome();
         let timing = self
             .gateway
             .as_ref()
-            .map(|gateway| gateway.take_timing().offsets_from(started));
+            .map(|_| call.timing().offsets_from(started));
         let result = result.map_err(|failed| {
             let DriverFailure {
                 code,
@@ -481,6 +477,7 @@ impl HookInferenceCtx {
         &self,
         payload_json: String,
         inference_env: &[(String, String)],
+        call: &crate::credential_gateway::GatewayCallRecord,
     ) -> Result<(String, String, Option<DriverUsage>), Box<DriverFailure>> {
         let env = ToolInvokeEnv {
             engine: &self.engine,
@@ -507,6 +504,7 @@ impl HookInferenceCtx {
                 crate::session_process::unavailable::DRIVER,
             ),
             credential_refusals: None,
+            gateway_call: Some(call.clone()),
         };
         // A hook's completion is not part of the user-facing turn: it must
         // not stream chunks into the SSE stream or ask the user for input.

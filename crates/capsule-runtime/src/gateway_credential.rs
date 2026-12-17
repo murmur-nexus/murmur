@@ -902,6 +902,7 @@ impl GatewayCredential {
 
     /// Whether a rejection, or an OAuth credential's local refusal, is waiting to be reported,
     /// without taking it.
+    #[cfg(test)]
     pub(crate) fn rejection_pending(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.pending_rejection.is_some() || state.pending_refusal.is_some()

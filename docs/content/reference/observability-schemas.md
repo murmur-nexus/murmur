@@ -30,22 +30,23 @@ Every line also **ends** with `prev_hash`, the hash of the line before it (`"gen
 parses lines as JSON objects ignores it; [Sealed records](#sealed-records) has the format.
 
 **Tasks running at once.** In a session whose [`lifecycle.max_running`](manifest.md#lifecycle-max-running)
-is above `1`, lines of different tasks interleave, and every line except `session_start` and
-`session_end` names the task and context it belongs to:
+is above `1`, lines of different tasks interleave, and every line a task's work writes names the
+task and context it belongs to: its own lines, and the lines its tool calls, plans, shell stall
+watches, `session-status` calls and background commands write, then or after it ends.
 
-| A line written by | `task_id` | `context_id` |
+| A line written | `task_id` | `context_id` |
 |---|---|---|
-| A running task, naming no task or a `null` one | That task's | That task's |
-| A running task, naming a task | Kept | The named task's context while it runs, else the writing task's |
-| The session, between tasks, naming a running task | Kept | That task's context |
+| For a task, naming no task or a `null` one | That task's | That task's |
+| For a task, naming a task | Kept | The named task's context |
+| By the session, naming a task | Kept | The named task's context |
+| By the session, naming no task | Absent | Absent |
 
-A value the line already carries is never replaced, and a key added this way comes after the line's
-own payload. `parent_id` still hangs each line off its own task's node, so
+The session's own lines belong to no task: `session_start`, `session_end`, the door's
+`resource_list`, `resource_read` and `peer_handle_redeem`, `control_change`, `control_refused`,
+`inference_credential` and `gateway_credential` (the credential is the session's),
+`deadline_reached`, `formation_ended` and `spawner_ended`. A value a line already carries is never replaced, and a key added this way
+comes after the line's own payload. `parent_id` still hangs each line off its own task's node, so
 [`mur trace steps`](cli.md#mur-trace-steps) builds one tree per task.
-
-Running tasks share the driver's credential gateway. While two tasks' calls are in flight, an
-`inference` line's `gateway_reached_ms` and `upstream_responded_ms` can describe the other task's
-request, or be `null` for a request that reached the gateway.
 
 **The event tree.** `parent_id` makes the file walkable: every non-null `parent_id` names an
 `event_id` that appears earlier in the same file, and following them upward from any line
