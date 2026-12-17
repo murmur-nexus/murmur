@@ -538,6 +538,7 @@ mod tests {
                     origin: murmur_artifact::LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 }],
             };
             DeclaredEntry::resolved(

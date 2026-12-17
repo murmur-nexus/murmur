@@ -123,6 +123,8 @@ mod install_default_source;
 mod install_grant;
 #[path = "../install_lock.rs"]
 mod install_lock;
+#[path = "../install_locked_payload.rs"]
+mod install_locked_payload;
 #[path = "../install_script.rs"]
 mod install_script;
 #[path = "../installed_manifest_files.rs"]

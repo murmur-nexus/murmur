@@ -228,6 +228,11 @@ fn an_unauthenticated_rate_limit_is_unanswered_and_names_the_token_fix() {
         .failure();
     let stderr = stderr_of(&assert);
     assert_rate_limited_without_a_token(&stderr);
+    let hint = hint_line(&stderr);
+    assert!(
+        hint.contains(&format!("mur install -g {FULL_NAME}@{VERSION}")),
+        "{hint}"
+    );
     assert_nothing_installed(home.path());
 }
 
@@ -299,6 +304,10 @@ fn a_rate_limit_with_a_token_gives_no_token_advice() {
     assert!(!hint.contains("export GITHUB_TOKEN"), "{hint}");
     assert!(!hint.contains("gh auth token"), "{hint}");
     assert!(hint.contains("exhausted"), "{hint}");
+    assert!(
+        hint.contains(&format!("mur install -g {FULL_NAME}@{VERSION}")),
+        "{hint}"
+    );
 
     let authorizations = stub.authorizations();
     assert!(!authorizations.is_empty());
@@ -337,6 +346,7 @@ fn a_saml_refusal_is_unanswered_without_rate_limit_advice() {
         "rate-limited",
         "gh auth token",
         "mur doctor",
+        "mur install -g",
     ] {
         assert!(!stderr.contains(absent), "{absent} present in:\n{stderr}");
     }

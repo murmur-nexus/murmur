@@ -215,6 +215,7 @@ fn write_lock(project_dir: &Path, name: &str, resolved_version: &str, sha256: &s
                 origin: LockOrigin::Operator,
                 owner_id: None,
                 signer: None,
+                download: None,
             }],
         },
     )
@@ -695,6 +696,7 @@ fn mark_pulled_at_runtime(project_dir: &Path, pulls: &[(&str, &str)]) {
         },
         owner_id: None,
         signer: None,
+        download: None,
     });
     write_lockfile_atomic(&lock_path, &lock).unwrap();
 }

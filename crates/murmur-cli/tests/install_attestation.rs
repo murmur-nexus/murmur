@@ -20,7 +20,7 @@ use std::{
 use assert_cmd::Command;
 use common::attestation::{repo_id_for, sha256_hex, signer_for, BundleSpec, Minter};
 use common::github_release::{mur_index, release_assets, wasm_tool_zip, MockGitHub};
-use murmur_artifact::read_lockfile;
+use murmur_artifact::{read_lockfile, write_lockfile_atomic};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -233,6 +233,14 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// A `HOME` with `ana/artifacts` configured and empty stores.
+fn configured_home() -> TempDir {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".murmur")).unwrap();
+    fs::write(home.path().join(".murmur/config.yaml"), ANA_CONFIG).unwrap();
+    home
+}
+
 fn release_signer() -> String {
     signer_for(ANA, "release.yml")
 }
@@ -270,8 +278,14 @@ fn an_attested_artifact_installs_verified_and_keeps_its_bundle() {
         "{raw}"
     );
 
-    // A named install from the source prints it on its `Installed` line.
-    let ran = ok(world.mur(&["install", "--no-precompile", "ana/tool-git@1.0.0"]));
+    // A named install from the source prints it on its `Installed` line. The first install kept
+    // the payload in its HOME's global store, so the source is asked under a HOME without it.
+    let source_home = configured_home();
+    let ran = ok(world.mur_in(
+        source_home.path(),
+        world.project.path(),
+        &["install", "--no-precompile", "ana/tool-git@1.0.0"],
+    ));
     assert!(
         ran.stdout.contains(&format!(
             "Installed ana/tool-git@1.0.0 from github:ana/artifacts, attested by {}",
@@ -280,6 +294,72 @@ fn an_attested_artifact_installs_verified_and_keeps_its_bundle() {
         "{}",
         ran.all()
     );
+
+    // The lock records where the payload and its bundle were downloaded, so another project
+    // pinning it under another HOME asks for those two assets alone and keeps the signer.
+    let home = configured_home();
+    let project = tempfile::tempdir().unwrap();
+    for file in ["murmur.yaml", "murmur.lock"] {
+        fs::copy(world.project.path().join(file), project.path().join(file)).unwrap();
+    }
+    world.stub.clear_requests();
+    let ran = ok(world.mur_in(home.path(), project.path(), &["install", "--no-precompile"]));
+    let mut paths = world.stub.paths();
+    paths.sort();
+    let mut expected = vec![
+        world.stub.asset_path(ANA, "v1", "tool-git-1.0.0.mur.zip"),
+        world
+            .stub
+            .asset_path(ANA, "v1", "tool-git-1.0.0.mur.zip.sigstore.json"),
+    ];
+    expected.sort();
+    assert_eq!(paths, expected, "{}", ran.all());
+    assert!(!ran.all().contains("W-REG-005"), "{}", ran.all());
+    assert!(!ran.all().contains("W-REG-006"), "{}", ran.all());
+    let lock = read_lockfile(&project.path().join("murmur.lock")).unwrap();
+    assert_eq!(
+        lock.artifact_for("ana/tool-git").unwrap().signer.as_deref(),
+        Some(release_signer().as_str())
+    );
+    assert_eq!(
+        fs::read(
+            project
+                .path()
+                .join(".murmur/artifacts/ana/tool-git/1.0.0/tool-git-1.0.0.sigstore.json")
+        )
+        .unwrap(),
+        world.bundle_for("tool-git-1.0.0.mur.zip")
+    );
+
+    // A recorded location that cannot serve the pinned signer's bundle, because that asset is
+    // gone or none is recorded, is looked up again: the signer is kept and the location repaired.
+    let recorded = lock.artifact_for("ana/tool-git").unwrap().download.clone();
+    for stale in [Some(999_999), None] {
+        let home = configured_home();
+        let project = tempfile::tempdir().unwrap();
+        fs::copy(
+            world.project.path().join("murmur.yaml"),
+            project.path().join("murmur.yaml"),
+        )
+        .unwrap();
+        let mut edited = lock.clone();
+        let mut download = recorded.clone().unwrap();
+        download.attestation_asset_id = stale;
+        assert!(edited.set_download("ana/tool-git", Some(download)));
+        write_lockfile_atomic(&project.path().join("murmur.lock"), &edited).unwrap();
+
+        let ran = ok(world.mur_in(home.path(), project.path(), &["install", "--no-precompile"]));
+        assert!(!ran.all().contains("W-REG-006"), "{stale:?}: {}", ran.all());
+        let repaired = read_lockfile(&project.path().join("murmur.lock")).unwrap();
+        assert_eq!(repaired, lock, "{stale:?}");
+        assert!(
+            project
+                .path()
+                .join(".murmur/artifacts/ana/tool-git/1.0.0/tool-git-1.0.0.sigstore.json")
+                .exists(),
+            "{stale:?}"
+        );
+    }
 }
 
 // ─── Scenario 2 ──────────────────────────────────────────────────────────────

@@ -318,6 +318,7 @@ mod tests {
                 origin: artifact.origin.clone(),
                 owner_id: None,
                 signer: None,
+                download: None,
             });
             state.installed_artifacts.push(artifact.clone());
         }
@@ -488,6 +489,7 @@ mod tests {
                     origin: LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 }],
             },
         )

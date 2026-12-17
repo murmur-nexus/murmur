@@ -222,6 +222,7 @@ section that explains it.
 | `W-REG-005` | An artifact was installed, or is held, with no attestation this `mur` verified | [W-REG-005](#w-reg-005) |
 | `W-REG-006` | An artifact's attested signer differs from the `signer` its `murmur.lock` entry records, or an attested artifact came back unattested | [W-REG-006](#w-reg-006) |
 | `W-REG-007` | A declared artifact in a store belongs to a scope `registry.scopes.allow` does not allow | [W-REG-007](#w-reg-007) |
+| `W-REG-008` | A project install could not keep a copy of a downloaded payload in the global store | [W-REG-008](#w-reg-008) |
 | `W-ROS-001` | A roster lets more members call a member than its `lifecycle` holds at once | [W-ROS-001](#w-ros-001) |
 | `W-RUN-001` | A turn stopped at the `inference.max_tokens` output cap | [W-RUN-001](#w-run-001) |
 | `W-RUN-002` | A `transport: process` harness reports a version its process driver was not tested against | [W-RUN-002](#w-run-002) |
@@ -1356,7 +1357,7 @@ it names is at the version the level lists for its package. Two commands refuse 
 
 | Command | Refuses |
 |---|---|
-| `mur install` | A version it resolves by name, before anything is fetched or written: `<scope>/<name>@<version>` and each version `murmur.yaml` pins when run with no argument, whether its payload would come from the project store, the global store or the scope's source |
+| `mur install` | A version it resolves by name, before anything is fetched or written: `<scope>/<name>@<version>` and each version `murmur.yaml` pins when run with no argument, whether its payload would come from the project store, the global store or the scope's source. A payload fetched by its [download location](workdir.md#lock-download) is refused after the download, before it is stored |
 | `mur run`, `mur eval`, `mur new` | A driver, at staging, before any driver runs |
 
 `mur install ./<file>.mur.zip`, `mur install github:<owner>/<repo>@<tag>`, `mur publish` and
@@ -3700,8 +3701,12 @@ returned:
 
 ```text
 error[E-REG-006]: could not look up murmur/driver-anthropic@1.0.0: github:murmur-nexus/murmur-artifacts did not answer — rate limited by GitHub (HTTP 403, x-ratelimit-remaining: 0): API rate limit exceeded for 203.0.113.7. — resets in about 41 minutes
-  hint: set GITHUB_TOKEN to any GitHub token, for example `export GITHUB_TOKEN=$(gh auth token)`, or point the source's `token:` in config.yaml at a variable you already export, such as `token: ${GH_TOKEN}` — GitHub allows 60 unauthenticated API requests an hour and the first artifact of a scope can spend five; see https://docs.murmur.nexus/reference/installing-artifacts/
+  hint: set GITHUB_TOKEN to any GitHub token, for example `export GITHUB_TOKEN=$(gh auth token)`, or point the source's `token:` in config.yaml at a variable you already export, such as `token: ${GH_TOKEN}` — GitHub allows 60 unauthenticated API requests an hour and the first artifact of a scope can spend five; see https://docs.murmur.nexus/reference/installing-artifacts/; to need no GitHub request for it next time, install it once into the global store with `mur install -g murmur/driver-anthropic@1.0.0` after the limit resets, and every project that pins it copies it from there
 ```
+
+On `mur install`, the hint of a rate limit, with or without a token, ends by naming the
+`mur install -g` that installs the artifact once into the global store; `mur deploy run` leaves
+that part out.
 
 The parenthesis after `rate limited` names what identified the rate limit:
 
@@ -3716,8 +3721,8 @@ An explicit `mur install github:<owner>/<repo>@<tag>` reports a rate limit the s
 
 | After `did not answer —` | Meaning | Fix |
 |---|---|---|
-| `rate limited by GitHub`, requests sent without a token | The anonymous limit for this IP address is spent | Export `GITHUB_TOKEN`, or set `token:` on the source — see [Rate limits](installing-artifacts.md#rate-limits) |
-| `rate limited by GitHub`, requests sent with a token | The token's own limit is spent | Retry after the reset the message shows |
+| `rate limited by GitHub`, requests sent without a token | The anonymous limit for this IP address is spent | Export `GITHUB_TOKEN`, or set `token:` on the source — see [Rate limits](installing-artifacts.md#rate-limits). After the reset, install the artifact once with `mur install -g <scope>/<name>@<version>` so projects that pin it need no request |
+| `rate limited by GitHub`, requests sent with a token | The token's own limit is spent | Retry after the reset the message shows, with `mur install -g <scope>/<name>@<version>` to keep the artifact in the global store |
 | `HTTP 401` or `HTTP 403` without `rate limited` | GitHub refused the token — for example, an organization's SAML enforcement, or a revoked token | Authorize or replace the token |
 | `HTTP 5xx`, `request failed: …` | GitHub or the network did not answer | Retry |
 
@@ -4066,6 +4071,20 @@ fetched, so `mur run` still launches it from the store.
 
 **What to do:** add the scope to `registry.scopes.allow`, or remove the artifact from
 `murmur.yaml`.
+
+### W-REG-008 — a payload was not kept in the global store { #w-reg-008 }
+
+```text
+warning[W-REG-008]: could not keep ana/tool-git@1.0.0 in the global store /home/ana/.murmur/artifacts: <reason>
+```
+
+**Fires when** a project `mur install` downloaded a payload from a source and could not also write
+it to the global store `~/.murmur/artifacts/`, for example because that folder is read-only. The
+project store holds the payload and `murmur.lock` pins it, so the install succeeds. See
+[Local artifact cache](installing-artifacts.md#local-artifact-cache).
+
+**What to do:** nothing for this project. The next project that pins the same version asks the
+source again; make `~/.murmur/artifacts/` writable to have it copied from there instead.
 
 ---
 

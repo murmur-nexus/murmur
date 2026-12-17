@@ -650,6 +650,7 @@ mod tests {
                 origin: LockOrigin::Operator,
                 owner_id: None,
                 signer: None,
+                download: None,
             }],
         }
     }

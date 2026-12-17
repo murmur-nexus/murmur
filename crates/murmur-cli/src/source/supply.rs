@@ -146,7 +146,7 @@ impl SourceSupply for CliSourceSupply {
             name,
             &resolved.version,
             &resolved.manifest,
-            resolved.owner_id,
+            Some(resolved.owner_id),
         );
         Ok(SourcedArtifact {
             resolved: ResolvedArtifact {

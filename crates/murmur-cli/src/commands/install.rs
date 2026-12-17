@@ -11,9 +11,9 @@ use murmur_artifact::{
     is_reserved_version, load_manifest_from_artifact_bytes, load_runtime_manifest, read_lockfile,
     resolve_manifest_path, sha256_hex, verify_sha256, version_fit, write_lockfile_atomic,
     ArtifactMeta, ArtifactName, ArtifactRef, ArtifactRefError, FitSubject, LocalRegistry,
-    LockOrigin, LockedSha256, LockfileError, Manifest, MurmurLock, Registry, RegistryError,
-    ResolvedArtifact, VersionFit, LOCAL_SCOPE, LOCK_VERSION, MANIFEST_FILENAME, MURMUR_SCOPE,
-    W_REG_005, W_REG_006,
+    LockOrigin, LockedDownload, LockedSha256, LockfileError, Manifest, MurmurLock, Registry,
+    RegistryError, ResolvedArtifact, VersionFit, LOCAL_SCOPE, LOCK_VERSION, MANIFEST_FILENAME,
+    MURMUR_SCOPE, W_REG_005, W_REG_006, W_REG_008,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -25,9 +25,10 @@ use crate::{
         native_tool_install_error, CliError, E_IO_001, E_IO_003, E_REG_004, E_REG_005, E_REG_006,
     },
     source::{
-        check_owner, check_stored_owner, github::GitHubSource, github_scope, newest_fitting,
-        resolve, select_version, unanswered_hint, ArtifactSource, ExplicitVersion, Resolved,
-        SourceError, Sources, MURMUR_OWNER_ID,
+        check_owner, check_stored_owner, github::GitHubSource, github_scope, install_resolve_error,
+        install_unanswered_hint, newest_fitting, packed_manifest, resolve, select_version,
+        ArtifactSource, ExplicitVersion, ResolveError, Resolved, SourceError, Sources,
+        MURMUR_OWNER_ID,
     },
     wit_level::{index_level_mismatch, level_mismatch},
 };
@@ -178,6 +179,8 @@ fn read_lock_if_any(lock_path: &Path) -> Result<Option<MurmurLock>, CliError> {
 /// `owner_id`, the GitHub owner id of the source that served the payload, is recorded on the
 /// entry when known; an entry keeps the id it has otherwise. `signer` replaces the entry's
 /// `signer` either way: it describes the bytes now pinned, so `None` clears an earlier one.
+/// `download`, where the payload was downloaded, is recorded when given; otherwise the entry keeps
+/// the location an unchanged pin recorded, and a changed pin has none.
 ///
 /// Returns the line announcing the adoption when the entry was a `manage.pull()` pin, for the
 /// caller to print once nothing else is drawing on the terminal.
@@ -188,6 +191,7 @@ fn upsert_lock_entry(
     sha256: LockedSha256,
     owner_id: Option<u64>,
     signer: Option<&str>,
+    download: Option<LockedDownload>,
 ) -> Result<Option<String>, CliError> {
     let mut lock = read_lock_if_any(lock_path)?.unwrap_or_else(|| MurmurLock {
         lock_version: LOCK_VERSION,
@@ -199,6 +203,9 @@ fn upsert_lock_entry(
         lock.set_owner_id(name, owner_id);
     }
     lock.set_signer(name, signer.map(str::to_string));
+    if download.is_some() {
+        lock.set_download(name, download);
+    }
 
     write_lockfile_atomic(lock_path, &lock).map_err(super::lockfile_error_to_cli)?;
     Ok(match previous {
@@ -363,12 +370,12 @@ fn recorded_signer(lock_path: Option<&Path>, name: &str) -> Result<Option<String
 // ─── source helpers ──────────────────────────────────────────────────────────
 
 /// The [`ArtifactMeta`] of a payload a source served as `name@version`, recording the source's
-/// `owner_id`.
+/// `owner_id` when known.
 pub(crate) fn source_meta(
     name: &ArtifactName,
     version: &str,
     manifest: &Manifest,
-    owner_id: u64,
+    owner_id: Option<u64>,
 ) -> ArtifactMeta {
     ArtifactMeta {
         name: name.clone(),
@@ -378,8 +385,47 @@ pub(crate) fn source_meta(
         description: None,
         tags: Vec::new(),
         wit_contracts: None,
-        owner_id: Some(owner_id),
+        owner_id,
         built_at_level: None,
+    }
+}
+
+/// Keep a copy of a payload a project install received from a source in the global store, so the
+/// next project that pins the same version copies it with no request. Skipped when the global
+/// store already holds `meta`'s version or is `written`, the store just written. A copy that
+/// cannot be written fails nothing: it is returned as the `warning[W-REG-008]` line and its link
+/// line, for the caller to print.
+fn keep_in_global_store(
+    written: &LocalRegistry,
+    meta: &ArtifactMeta,
+    bytes: &[u8],
+    sha256: &str,
+    bundle: Option<&[u8]>,
+) -> Vec<String> {
+    let outcome = match LocalRegistry::from_default_home() {
+        Err(error) => Err(format!("~/.murmur/artifacts: {error}")),
+        Ok(global)
+            if global.root() == written.root()
+                || global.artifact_path_for(&meta.name, &meta.version).exists() =>
+        {
+            Ok(())
+        }
+        Ok(global) => global
+            .store_installed_attested(meta.clone(), bytes, sha256, bundle)
+            .map_err(|error| format!("{}: {error}", global.root().display())),
+    };
+    match outcome {
+        Ok(()) => Vec::new(),
+        Err(error) => vec![
+            format!(
+                "warning[{W_REG_008}]: could not keep {}@{} in the global store {error}",
+                meta.name, meta.version
+            ),
+            format!(
+                "  \u{2192} {}",
+                murmur_artifact::registry_warning_link(W_REG_008)
+            ),
+        ],
     }
 }
 
@@ -394,9 +440,9 @@ fn install_resolved(
         name,
         &resolved.version,
         &resolved.manifest,
-        resolved.owner_id,
+        Some(resolved.owner_id),
     );
-    let recorded = store_and_pin(
+    let (recorded, kept) = store_and_pin(
         local_registry,
         meta,
         &resolved.bytes,
@@ -404,6 +450,7 @@ fn install_resolved(
         lock_path,
         &resolved.attestation,
         resolved.bundle.as_deref(),
+        resolved.download,
     )?;
     capsule_runtime::report_println!(
         "Installed {name}@{} from {}{}",
@@ -418,6 +465,7 @@ fn install_resolved(
         &resolved.attestation,
         recorded.as_deref(),
     ));
+    print_warnings(&kept);
     Ok(Stored {
         name: name.to_string(),
         version: resolved.version,
@@ -425,12 +473,16 @@ fn install_resolved(
     })
 }
 
-/// Write `meta`'s payload to `local_registry`, with `bundle` beside it when its attestation
-/// verified, and, when `lock_path` is given, pin it there with the owner id `meta` records and the
-/// signer `attestation` names. A payload of the version `lock_path` pins whose bytes disagree with
-/// the pin is refused with `E-REG-005` before anything is stored; another version re-pins.
+/// Write `meta`'s payload, which a source served, to `local_registry`, with `bundle` beside it
+/// when its attestation verified, and, when `lock_path` is given, pin it there with the owner id
+/// `meta` records, the signer `attestation` names and the `download` location, and keep a copy in
+/// the global store ([`keep_in_global_store`]). A payload of the version `lock_path` pins whose
+/// bytes disagree with the pin is refused with `E-REG-005` before anything is stored; another
+/// version re-pins.
 ///
-/// Returns the `signer` the lock entry recorded before this pin, for the signer-change warning.
+/// Returns the `signer` the lock entry recorded before this pin, for the signer-change warning,
+/// and the warning lines of a copy the global store did not take.
+#[allow(clippy::too_many_arguments)]
 fn store_and_pin(
     local_registry: &LocalRegistry,
     meta: ArtifactMeta,
@@ -439,7 +491,8 @@ fn store_and_pin(
     lock_path: Option<&Path>,
     attestation: &AttestationState,
     bundle: Option<&[u8]>,
-) -> Result<Option<String>, CliError> {
+    download: Option<LockedDownload>,
+) -> Result<(Option<String>, Vec<String>), CliError> {
     let pin = LockedSha256::any(sha256);
     let name = meta.name.to_string();
     let version = meta.version.clone();
@@ -449,8 +502,12 @@ fn store_and_pin(
         check_lock_conflict(lock_path, &name, &version, &pin, LockCheck::PinOnly)?;
     }
     local_registry
-        .store_installed_attested(meta, bytes, sha256, bundle)
+        .store_installed_attested(meta.clone(), bytes, sha256, bundle)
         .map_err(|error| store_error(error, &name, &version))?;
+    let kept = match lock_path {
+        Some(_) => keep_in_global_store(local_registry, &meta, bytes, sha256, bundle),
+        None => Vec::new(),
+    };
     if let Some(lock_path) = lock_path {
         if let Some(adoption) = upsert_lock_entry(
             lock_path,
@@ -459,11 +516,12 @@ fn store_and_pin(
             pin,
             owner_id,
             attestation.signer(),
+            download,
         )? {
             capsule_runtime::report_println!("{adoption}");
         }
     }
-    Ok(recorded)
+    Ok((recorded, kept))
 }
 
 /// `mur install github:<owner>/<repo>@<tag>`: every `.mur.zip` of that release, each filed under
@@ -495,7 +553,7 @@ fn install_github_release(
         SourceError::RateLimited { .. } => CliError::with_hint(
             E_REG_006,
             format!("could not look up {label}: {}", error.reason()),
-            unanswered_hint(&error),
+            install_unanswered_hint(&error, &format!("github:{owner}/{repo}@{tag}")),
         ),
         error => CliError::new(E_IO_003, format!("{label}: {}", error.reason())),
     };
@@ -557,9 +615,20 @@ fn install_github_release(
                         })?
                 }
             };
+            let download = source
+                .asset_id(tag, &payload.file)
+                .map(|asset_id| LockedDownload {
+                    source: label.clone(),
+                    release: tag.to_string(),
+                    file: payload.file.clone(),
+                    asset_id,
+                    attestation_asset_id: bundle
+                        .as_ref()
+                        .and_then(|_| source.asset_id(tag, &bundle_file)),
+                });
             let keep = bundle.filter(|_| matches!(state, AttestationState::Verified { .. }));
-            let meta = source_meta(&name, &version, &manifest, owner_id);
-            let recorded = store_and_pin(
+            let meta = source_meta(&name, &version, &manifest, Some(owner_id));
+            let (recorded, kept) = store_and_pin(
                 store,
                 meta,
                 &payload.bytes,
@@ -567,6 +636,7 @@ fn install_github_release(
                 lock_path,
                 &state,
                 keep.as_deref(),
+                download,
             )?;
             capsule_runtime::report_println!(
                 "Installed {name}@{version} from {label}{}",
@@ -579,6 +649,7 @@ fn install_github_release(
                 &state,
                 recorded.as_deref(),
             ));
+            print_warnings(&kept);
             Ok(Stored {
                 name: name.to_string(),
                 version,
@@ -1224,7 +1295,7 @@ fn install_single(
         ExplicitVersion::FitChecked,
         lock.as_ref(),
     )
-    .map_err(CliError::from)?;
+    .map_err(install_resolve_error)?;
     stored.push(install_resolved(
         store,
         &name,
@@ -1294,6 +1365,7 @@ fn install_from_global_store(
             pin,
             owner_id,
             state.signer(),
+            None,
         )? {
             capsule_runtime::report_println!("{adoption}");
         }
@@ -1389,6 +1461,9 @@ fn install_manifest_deps(
         .par_iter()
         .zip(&full_names)
         .map(|(a, name)| held_payload(name, &a.version, store, &global_store))
+        .zip(&full_names)
+        .zip(&artifacts)
+        .map(|((held, name), a)| locked_payload(held, name, &a.version, lock.as_ref(), &sources))
         .collect();
     check_owners(&full_names, &artifacts, &held, &sources, lock.as_ref())?;
     check_fits(&full_names, &artifacts, &held, &sources)?;
@@ -1567,6 +1642,7 @@ fn install_manifest_deps(
             sha256,
             owner_id,
             signer,
+            download,
         }) = &outcome.lock_upsert
         {
             let previous = lock
@@ -1581,6 +1657,7 @@ fn install_manifest_deps(
                 sha256.clone(),
                 *owner_id,
                 signer.as_deref(),
+                download.clone(),
             )?;
             if let Some(previous) = previous {
                 lock_changes.push(format!(
@@ -1775,6 +1852,8 @@ struct LockUpsert {
     owner_id: Option<u64>,
     /// The signer of a verified attestation; `None` clears the entry's `signer`.
     signer: Option<String>,
+    /// Where a source's payload was downloaded; `None` leaves the entry's `download` as it is.
+    download: Option<LockedDownload>,
 }
 
 impl FetchOutcome {
@@ -1790,6 +1869,7 @@ impl FetchOutcome {
         attestation: AttestationState,
         origin: &str,
         lock: Option<&MurmurLock>,
+        download: Option<LockedDownload>,
     ) -> Self {
         let recorded = lock
             .and_then(|lock| lock.artifact_for(name.as_str()))
@@ -1803,6 +1883,7 @@ impl FetchOutcome {
                 sha256,
                 owner_id,
                 signer: attestation.signer().map(str::to_string),
+                download,
             }),
             payload,
             attestation,
@@ -1812,11 +1893,58 @@ impl FetchOutcome {
 }
 
 /// Where a declared artifact's payload is: already in the project store, in the global store, or
-/// in neither, so its scope's source serves it.
+/// in neither, so its scope's source serves it, either by the asset its `murmur.lock` entry
+/// recorded or by a lookup of the source's index.
 enum Held {
     Project(ResolvedArtifact),
     Global(ResolvedArtifact),
+    Locked(LockedAsset),
     Source,
+}
+
+/// A payload the source of its scope serves by the asset its `murmur.lock` entry recorded.
+struct LockedAsset {
+    source: std::sync::Arc<dyn ArtifactSource>,
+    download: LockedDownload,
+    /// The owner id the lock entry records.
+    owner_id: Option<u64>,
+}
+
+/// `held` as [`Held::Locked`] when it is [`Held::Source`] and `lock`'s entry for `name` pins
+/// `version` with a recorded download location whose source is the one `sources` serves `name`'s
+/// scope from; otherwise `held` unchanged. An entry that pins a `signer` also needs the bundle's
+/// asset recorded: without it only a lookup finds the bundle. Makes no request.
+fn locked_payload(
+    held: Result<Held, CliError>,
+    name: &ArtifactName,
+    version: &str,
+    lock: Option<&MurmurLock>,
+    sources: &Sources,
+) -> Result<Held, CliError> {
+    let held = held?;
+    if !matches!(held, Held::Source) || name.is_local() {
+        return Ok(held);
+    }
+    let Some(entry) = lock
+        .and_then(|lock| lock.artifact_for(name.as_str()))
+        .filter(|entry| entry.resolved_version == version)
+    else {
+        return Ok(held);
+    };
+    let Some(download) = &entry.download else {
+        return Ok(held);
+    };
+    if entry.signer.is_some() && download.attestation_asset_id.is_none() {
+        return Ok(held);
+    }
+    match sources.source_for(name, Some(version)) {
+        Ok(source) if source.label() == download.source => Ok(Held::Locked(LockedAsset {
+            source,
+            download: download.clone(),
+            owner_id: entry.owner_id,
+        })),
+        _ => Ok(held),
+    }
 }
 
 /// Look `name@version` up in the project store, then the global store. Reads no source.
@@ -1874,6 +2002,16 @@ fn check_owners(
                 held.meta.owner_id,
                 lock,
             )?,
+            Ok(Held::Locked(locked)) => {
+                sources.check_scope(name.scope(), &format!("{name}@{}", artifact.version))?;
+                check_stored_owner(
+                    name,
+                    &artifact.version,
+                    &locked.download.source,
+                    locked.owner_id,
+                    lock,
+                )?;
+            }
             Ok(Held::Source) => {
                 if !name.is_local() {
                     sources.check_scope(name.scope(), &format!("{name}@{}", artifact.version))?;
@@ -1949,7 +2087,8 @@ fn check_fits(
                     ));
                 }
             }
-            Err(_) => {}
+            // Read from the payload once it is fetched: the index is not asked for.
+            Ok(Held::Locked(_)) | Err(_) => {}
         }
     }
     Ok(())
@@ -1991,6 +2130,7 @@ fn fetch_and_store(
                 state,
                 "the project store",
                 lock,
+                None,
             ))
         }
         Held::Global(resolved) => {
@@ -2023,41 +2163,173 @@ fn fetch_and_store(
                 state,
                 "the global store",
                 lock,
+                None,
             ))
         }
-        Held::Source => {
-            let source = sources.source_for(name, Some(version))?;
-            let resolved = resolve(
-                &*source,
-                name,
-                Some(version),
-                ExplicitVersion::FitChecked,
-                lock,
-            )
-            .map_err(CliError::from)?;
-            let meta = source_meta(name, version, &resolved.manifest, resolved.owner_id);
-            let pin = LockedSha256::any(&resolved.sha256);
-            check_lock_entry(lock, name.as_str(), version, &pin, check)?;
-            store
-                .store_installed_attested(
-                    meta,
-                    &resolved.bytes,
-                    &resolved.sha256,
-                    resolved.bundle.as_deref(),
-                )
-                .map_err(|error| store_error(error, name.as_str(), version))?;
-            Ok(FetchOutcome::pinned(
-                name,
-                version,
-                pin,
-                Some(resolved.owner_id),
-                resolved.bytes,
-                resolved.attestation,
-                &resolved.source,
-                lock,
-            ))
-        }
+        Held::Locked(locked) => fetch_locked(name, version, locked, sources, lock, store, check),
+        Held::Source => fetch_from_source(name, version, sources, lock, store, check),
     }
+}
+
+/// Look `name@version` up in its scope's source, fetch it, and write it to `store` and the global
+/// store ([`keep_in_global_store`]), held to its entry in `lock` as `check` says before anything is
+/// stored.
+fn fetch_from_source(
+    name: &ArtifactName,
+    version: &str,
+    sources: &Sources,
+    lock: Option<&MurmurLock>,
+    store: &LocalRegistry,
+    check: LockCheck,
+) -> Result<FetchOutcome, CliError> {
+    let source = sources.source_for(name, Some(version))?;
+    let resolved = resolve(
+        &*source,
+        name,
+        Some(version),
+        ExplicitVersion::FitChecked,
+        lock,
+    )
+    .map_err(install_resolve_error)?;
+    let meta = source_meta(name, version, &resolved.manifest, Some(resolved.owner_id));
+    let pin = LockedSha256::any(&resolved.sha256);
+    check_lock_entry(lock, name.as_str(), version, &pin, check)?;
+    let kept = store_received(
+        store,
+        meta,
+        &resolved.bytes,
+        &resolved.sha256,
+        resolved.bundle.as_deref(),
+    )?;
+    let mut outcome = FetchOutcome::pinned(
+        name,
+        version,
+        pin,
+        Some(resolved.owner_id),
+        resolved.bytes,
+        resolved.attestation,
+        &resolved.source,
+        lock,
+        resolved.download,
+    );
+    outcome.warnings.extend(kept);
+    Ok(outcome)
+}
+
+/// Write a payload a source served to `store` and keep a copy in the global store, returning the
+/// warning lines of a copy the global store did not take.
+fn store_received(
+    store: &LocalRegistry,
+    meta: ArtifactMeta,
+    bytes: &[u8],
+    sha256: &str,
+    bundle: Option<&[u8]>,
+) -> Result<Vec<String>, CliError> {
+    store
+        .store_installed_attested(meta.clone(), bytes, sha256, bundle)
+        .map_err(|error| store_error(error, meta.name.as_str(), &meta.version))?;
+    Ok(keep_in_global_store(store, &meta, bytes, sha256, bundle))
+}
+
+/// Fetch `name@version` by the asset its `murmur.lock` entry recorded, with no lookup of the
+/// source's repository, releases or index, and write it to `store` and the global store.
+///
+/// Checked in order, before anything is stored: the bytes against the entry's pin (`E-REG-005`),
+/// the packed `name:` and `version:`, the fit to the WIT level this mur serves, and the
+/// attestation the entry recorded, fetched by its own asset id and verified offline against the
+/// pin and the owner id the scope is held to. A payload or bundle asset the source no longer holds
+/// falls back to [`fetch_from_source`]; any other failure to answer is the error the lookup gives
+/// for it.
+fn fetch_locked(
+    name: &ArtifactName,
+    version: &str,
+    locked: LockedAsset,
+    sources: &Sources,
+    lock: Option<&MurmurLock>,
+    store: &LocalRegistry,
+    check: LockCheck,
+) -> Result<FetchOutcome, CliError> {
+    let LockedAsset {
+        source,
+        download,
+        owner_id,
+    } = locked;
+    let target = format!("{name}@{version}");
+    let unanswered = |error: SourceError| {
+        install_resolve_error(Box::new(ResolveError::Unanswered {
+            source: download.source.clone(),
+            target: target.clone(),
+            error,
+        }))
+    };
+    let bytes = match source.fetch_asset(download.asset_id, true) {
+        Ok(bytes) => bytes,
+        Err(SourceError::NotFound(_)) => {
+            return fetch_from_source(name, version, sources, lock, store, check)
+        }
+        Err(error) => return Err(unanswered(error)),
+    };
+
+    let sha256 = sha256_hex(&bytes);
+    let pin = LockedSha256::any(&sha256);
+    check_lock_entry(lock, name.as_str(), version, &pin, check)?;
+
+    let manifest = packed_manifest(
+        &bytes,
+        name,
+        version,
+        &download.source,
+        &target,
+        &download.file,
+    )
+    .map_err(install_resolve_error)?;
+    let meta = source_meta(name, version, &manifest, owner_id);
+    if let VersionFit::Unserved(mismatched) =
+        version_fit(&FitSubject::stored(&meta, Some(&bytes)), served_wit_level())
+    {
+        return Err(level_mismatch(name.as_str(), version, mismatched));
+    }
+
+    let bundle = match download.attestation_asset_id {
+        None => None,
+        Some(asset_id) => match source.fetch_asset(asset_id, false) {
+            Ok(bundle) => Some(bundle),
+            // A bundle uploaded again has a new id: reading the old one as absent would drop a
+            // pinned signer the release still attests.
+            Err(SourceError::NotFound(_)) => {
+                return fetch_from_source(name, version, sources, lock, store, check)
+            }
+            Err(error) => return Err(unanswered(error)),
+        },
+    };
+    let attestation = match &bundle {
+        None => AttestationState::Absent,
+        Some(bundle) => {
+            let expected = Expected {
+                sha256: &sha256,
+                owner_id: stored_owner_expectation(name, owner_id, lock),
+                repo: None,
+            };
+            attestation::assess(Some(bundle), &expected, attestation::trusted_root()?)
+                .map_err(|reason| attestation::refusal(&target, &download.source, &reason))?
+        }
+    };
+    let bundle = bundle.filter(|_| matches!(attestation, AttestationState::Verified { .. }));
+
+    let kept = store_received(store, meta, &bytes, &sha256, bundle.as_deref())?;
+    let mut outcome = FetchOutcome::pinned(
+        name,
+        version,
+        pin,
+        owner_id,
+        bytes,
+        attestation,
+        &download.source,
+        lock,
+        Some(download.clone()),
+    );
+    outcome.warnings.extend(kept);
+    Ok(outcome)
 }
 
 /// Install a `.mur.zip` sitting on this filesystem into `store`, as `local/<packed name>`, and pin
@@ -2105,9 +2377,15 @@ pub(crate) fn install_from_local_file(
         .store_installed_overwrite(meta, &bytes, &sha256)
         .map_err(|error| store_error(error, name.as_str(), &manifest.version))?;
     if let Some(lock_path) = lock_path {
-        if let Some(adoption) =
-            upsert_lock_entry(lock_path, name.as_str(), &manifest.version, pin, None, None)?
-        {
+        if let Some(adoption) = upsert_lock_entry(
+            lock_path,
+            name.as_str(),
+            &manifest.version,
+            pin,
+            None,
+            None,
+            None,
+        )? {
             capsule_runtime::report_println!("{adoption}");
         }
     }

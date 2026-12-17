@@ -163,6 +163,7 @@ fn write_lock(project_dir: &Path, name: &str, resolved_version: &str, sha256: &s
                 origin: LockOrigin::Operator,
                 owner_id: None,
                 signer: None,
+                download: None,
             }],
         },
     )

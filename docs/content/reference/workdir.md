@@ -815,6 +815,19 @@ artifacts:
       any: "<sha256>"
     origin: runtime
     session: ses_0190a1b2c3d4...
+  - name: ana/other-tool
+    resolved_version: "1.0.0"
+    sha256:
+      any: "<sha256>"
+    origin: operator
+    owner_id: 1111
+    signer: https://github.com/ana/murmur-artifacts/.github/workflows/release.yml
+    download:
+      source: github:ana/murmur-artifacts
+      release: v1.0.0
+      file: other-tool-1.0.0.mur.zip
+      asset_id: 123456789
+      attestation_asset_id: 123456790
   - name: local/some-tool
     resolved_version: "0.4.2"
     sha256:
@@ -833,6 +846,26 @@ covers the pinned payload, for example `https://github.com/ana/artifacts/.github
 | Key | Written | Notes |
 |---|---|---|
 | `signer` | By `mur install`, when the payload's attestation verified | Describes the bytes the entry pins: an install of unattested bytes removes it, and a new pin by any other path drops it. Must not be empty. A change prints [`W-REG-006`](diagnostics.md#w-reg-006) |
+| `download` | By `mur install`, when it downloaded the payload from a source | Where the pinned payload was downloaded, so a later install of the same pin fetches it with no lookup — see [Download location](#lock-download). Dropped when the entry's version or `sha256.any` changes |
+
+### Download location { #lock-download }
+
+| Key | Required | Notes |
+|---|---:|---|
+| `download.source` | yes | The source the payload came from, `github:<owner>/<repo>`. Must not be empty |
+| `download.release` | yes | The release tag the payload is published in. Must not be empty |
+| `download.file` | yes | The payload's asset file name. Must not be empty |
+| `download.asset_id` | yes | GitHub's numeric id of the payload asset |
+| `download.attestation_asset_id` | no | GitHub's numeric id of the attestation published beside the payload. Absent when the release published none |
+
+Only `mur install` with no reference (with or without `--frozen`) reads `download`, and only for an
+entry whose `resolved_version` is the version `murmur.yaml` declares and whose scope is served by
+the source `download.source` names. Such an install fetches the payload by `asset_id`, plus the
+attestation by `attestation_asset_id` when recorded, and checks the bytes against `sha256.any`.
+
+It looks the artifact up as for an entry without `download` when either recorded asset is gone, or
+when the entry has a `signer` and no `attestation_asset_id`. A `mur` release without this key reads
+the lock and drops `download` when it rewrites the file.
 
 Each entry pins one hash, `sha256.any`: the SHA-256 of the one payload every host resolves. An
 entry carrying `sha256.platforms` is refused with `E-RUN-003`, naming the entry; delete that entry

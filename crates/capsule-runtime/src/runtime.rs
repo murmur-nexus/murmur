@@ -23496,6 +23496,7 @@ inference:
                     origin: LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 }],
             },
         )
@@ -23599,6 +23600,7 @@ inference:
                 origin: pinned_origin.clone(),
                 owner_id: None,
                 signer: None,
+                download: None,
             };
             let project = tempfile::tempdir().unwrap();
             let workdir = project.path().join("workdir");
@@ -24245,6 +24247,7 @@ inference:
                     origin: LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 }],
             },
         )

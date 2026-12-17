@@ -17,8 +17,8 @@ use capsule_runtime::served_wit_level;
 use murmur_artifact::{
     artifact_name_format_error, load_manifest_from_artifact_bytes, sha256_hex, version_fit,
     ArtifactError, ArtifactIndex, ArtifactIndexError, ArtifactName, FitSubject, IndexedArtifact,
-    IndexedVersion, Manifest, ManifestError, MurmurLock, RegistryError, UnservedInterface,
-    VersionFit, ARTIFACT_INDEX_FILE_NAME, MURMUR_SCOPE, RESERVED_SCOPES,
+    IndexedVersion, LockedDownload, Manifest, ManifestError, MurmurLock, RegistryError,
+    UnservedInterface, VersionFit, ARTIFACT_INDEX_FILE_NAME, MURMUR_SCOPE, RESERVED_SCOPES,
 };
 
 use crate::attestation::{
@@ -441,6 +441,14 @@ pub(crate) trait ArtifactSource: Send + Sync {
     fn index(&self) -> Result<Arc<PublishedIndex>, SourceError>;
     /// The bytes of the asset `file` of release `release`.
     fn fetch(&self, release: &str, file: &str) -> Result<Bytes, SourceError>;
+    /// The source's id for the asset `file` of release `release`, answered only from a release
+    /// this source already looked up: `None` when it has not, or the release has no such asset.
+    /// Never makes a request.
+    fn asset_id(&self, release: &str, file: &str) -> Option<u64>;
+    /// The bytes of the asset numbered `asset_id`, in exactly one request and with no lookup of
+    /// its release. `progress` streams them through the thread's download progress bar. An asset
+    /// the source no longer holds is [`SourceError::NotFound`].
+    fn fetch_asset(&self, asset_id: u64, progress: bool) -> Result<Bytes, SourceError>;
 }
 
 #[derive(Debug, Clone)]
@@ -554,6 +562,9 @@ pub(crate) struct Resolved {
     pub attestation: AttestationState,
     /// The bundle to keep in the store beside the payload: `Some` only when it verified.
     pub bundle: Option<Bytes>,
+    /// Where the payload was downloaded, for its `murmur.lock` entry: `None` when the source
+    /// cannot name the payload's asset id.
+    pub download: Option<LockedDownload>,
 }
 
 /// Where the owner id a scope is held to was recorded.
@@ -863,37 +874,7 @@ fn resolve_with_root<'r>(
         }));
     }
 
-    let manifest = load_manifest_from_artifact_bytes(&bytes).map_err(|error| match error {
-        ArtifactError::Manifest(ManifestError::NativeTool { field, .. }) => {
-            Box::new(ResolveError::NativeTool {
-                name: name.clone(),
-                version: chosen.version.clone(),
-                field: field.to_string(),
-            })
-        }
-        error => Box::new(ResolveError::Unreadable {
-            source: label.clone(),
-            target: wanted.clone(),
-            file: file.clone(),
-            error: error.to_string(),
-        }),
-    })?;
-    if manifest.name != name.name() {
-        return Err(Box::new(ResolveError::PackedName {
-            name: name.clone(),
-            version: chosen.version.clone(),
-            packed: manifest.name,
-        }));
-    }
-    if manifest.version.trim() != chosen.version {
-        return Err(Box::new(ResolveError::PackedVersion {
-            source: label,
-            file: file.clone(),
-            name: name.clone(),
-            version: chosen.version.clone(),
-            packed: manifest.version,
-        }));
-    }
+    let manifest = packed_manifest(&bytes, name, &chosen.version, &label, &wanted, &file)?;
 
     let bundle_file = format!("{file}{BUNDLE_SUFFIX}");
     let bundle = match source.fetch(&chosen.release, &bundle_file) {
@@ -923,6 +904,17 @@ fn resolve_with_root<'r>(
             })?
         }
     };
+    let download = source
+        .asset_id(&chosen.release, &file)
+        .map(|asset_id| LockedDownload {
+            source: label.clone(),
+            release: chosen.release.clone(),
+            file: file.clone(),
+            asset_id,
+            attestation_asset_id: bundle
+                .as_ref()
+                .and_then(|_| source.asset_id(&chosen.release, &bundle_file)),
+        });
     let bundle = bundle.filter(|_| matches!(attestation, AttestationState::Verified { .. }));
 
     Ok(Resolved {
@@ -934,7 +926,53 @@ fn resolve_with_root<'r>(
         manifest,
         attestation,
         bundle,
+        download,
     })
+}
+
+/// The packed `murmur.yaml` of `bytes`, the payload `file` that `source` served as
+/// `name@version`, refused unless it is a readable non-native artifact packing that `name:` and
+/// `version:`. `target` is what was asked for, for the message.
+pub(crate) fn packed_manifest(
+    bytes: &[u8],
+    name: &ArtifactName,
+    version: &str,
+    source: &str,
+    target: &str,
+    file: &str,
+) -> Result<Manifest, Box<ResolveError>> {
+    let manifest = load_manifest_from_artifact_bytes(bytes).map_err(|error| match error {
+        ArtifactError::Manifest(ManifestError::NativeTool { field, .. }) => {
+            Box::new(ResolveError::NativeTool {
+                name: name.clone(),
+                version: version.to_string(),
+                field: field.to_string(),
+            })
+        }
+        error => Box::new(ResolveError::Unreadable {
+            source: source.to_string(),
+            target: target.to_string(),
+            file: file.to_string(),
+            error: error.to_string(),
+        }),
+    })?;
+    if manifest.name != name.name() {
+        return Err(Box::new(ResolveError::PackedName {
+            name: name.clone(),
+            version: version.to_string(),
+            packed: manifest.name,
+        }));
+    }
+    if manifest.version.trim() != version {
+        return Err(Box::new(ResolveError::PackedVersion {
+            source: source.to_string(),
+            file: file.to_string(),
+            name: name.clone(),
+            version: version.to_string(),
+            packed: manifest.version,
+        }));
+    }
+    Ok(manifest)
 }
 
 /// The owner id `scope` is held to: [`MURMUR_OWNER_ID`] for the [`MURMUR_SCOPE`], else an id
@@ -1069,6 +1107,36 @@ pub(crate) fn unanswered_hint(error: &SourceError) -> &'static str {
         } => TOKEN_RATE_LIMIT_HINT,
         _ => UNANSWERED_HINT,
     }
+}
+
+/// The hint of a `mur install` that did not answer: [`unanswered_hint`], and for a rate limit
+/// also how to install `target` so no project needs a request for it again.
+pub(crate) fn install_unanswered_hint(error: &SourceError, target: &str) -> String {
+    let hint = unanswered_hint(error);
+    match error {
+        SourceError::RateLimited { .. } => format!(
+            "{hint}; to need no GitHub request for it next time, install it once into the global \
+             store with `mur install -g {target}` after the limit resets, and every project that \
+             pins it copies it from there"
+        ),
+        _ => hint.to_string(),
+    }
+}
+
+/// A [`ResolveError`] of `mur install` as its CLI error: the [`CliError`] every command gives,
+/// with an unanswered request's hint from [`install_unanswered_hint`].
+pub(crate) fn install_resolve_error(error: Box<ResolveError>) -> CliError {
+    let hint = match &*error {
+        ResolveError::Unanswered { target, error, .. } => {
+            Some(install_unanswered_hint(error, target))
+        }
+        _ => None,
+    };
+    let mut cli = CliError::from(error);
+    if hint.is_some() {
+        cli.hint = hint;
+    }
+    cli
 }
 
 /// The note `mur search` prints for a version that does not fit: why `full_name@version` does not
@@ -1531,6 +1599,26 @@ pub(crate) mod memory {
                 .push((release.to_string(), file.to_string()));
             Ok(bytes)
         }
+
+        /// A served file's id is its 1-based position among the files served so far.
+        fn asset_id(&self, release: &str, file: &str) -> Option<u64> {
+            let key = (release.to_string(), file.to_string());
+            let position = self.files.keys().position(|served| *served == key)?;
+            Some(position as u64 + 1)
+        }
+
+        fn fetch_asset(&self, asset_id: u64, _progress: bool) -> Result<Bytes, SourceError> {
+            let ((release, file), bytes) = usize::try_from(asset_id)
+                .ok()
+                .and_then(|id| id.checked_sub(1))
+                .and_then(|index| self.files.iter().nth(index))
+                .ok_or_else(|| SourceError::NotFound(format!("no asset {asset_id}")))?;
+            self.fetches
+                .lock()
+                .unwrap()
+                .push((release.clone(), file.clone()));
+            Ok(bytes.clone())
+        }
     }
 }
 
@@ -1746,6 +1834,12 @@ mod tests {
             }
             fn index(&self) -> Result<Arc<PublishedIndex>, SourceError> {
                 self.0.index()
+            }
+            fn asset_id(&self, release: &str, file: &str) -> Option<u64> {
+                self.0.asset_id(release, file)
+            }
+            fn fetch_asset(&self, asset_id: u64, progress: bool) -> Result<Bytes, SourceError> {
+                self.0.fetch_asset(asset_id, progress)
             }
             fn fetch(&self, release: &str, file: &str) -> Result<Bytes, SourceError> {
                 if file.ends_with(BUNDLE_SUFFIX) {

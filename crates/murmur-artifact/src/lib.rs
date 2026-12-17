@@ -72,8 +72,8 @@ pub use docs_url::{diagnostic_link, DOCS_REFERENCE_URL};
 pub use dotenv::{dotenv_variable_names, load_dotenv_non_override, DotenvError};
 pub use fit::{newest_fitting_level, version_fit, FitSubject, VersionFit};
 pub use lockfile::{
-    read_lockfile, write_lockfile_atomic, LockOrigin, LockedArtifact, LockedSha256, LockfileError,
-    MurmurLock, LOCK_VERSION,
+    read_lockfile, write_lockfile_atomic, LockOrigin, LockedArtifact, LockedDownload, LockedSha256,
+    LockfileError, MurmurLock, LOCK_VERSION,
 };
 pub use manifest::{
     authorize_param_key, authorize_param_value, declares_upstream_auth, describe_yaml_shape,
@@ -108,6 +108,7 @@ pub use registry::{
 };
 pub use registry_warnings::{
     registry_warning_link, W_REG_002, W_REG_003, W_REG_004, W_REG_005, W_REG_006, W_REG_007,
+    W_REG_008,
 };
 pub use roster::{
     load_roster, member_name_format_error, resolve_roster_path, ReachabilityRule, Roster,

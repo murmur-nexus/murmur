@@ -510,6 +510,7 @@ fn install_upserts_lock_preserving_existing_entries() {
             origin: LockOrigin::Operator,
             owner_id: None,
             signer: None,
+            download: None,
         }],
     };
     murmur_artifact::write_lockfile_atomic(&lock_path, &preexisting).unwrap();
@@ -687,6 +688,7 @@ fn an_install_keeps_an_existing_entrys_owner_id() {
                 origin: LockOrigin::Operator,
                 owner_id: Some(4242),
                 signer: None,
+                download: None,
             }],
         },
     )
@@ -729,6 +731,7 @@ fn install_rejects_lock_conflict_and_writes_nothing() {
             origin: LockOrigin::Operator,
             owner_id: None,
             signer: None,
+            download: None,
         }],
     };
     murmur_artifact::write_lockfile_atomic(&lock_path, &pinned).unwrap();
@@ -808,6 +811,7 @@ fn installing_a_runtime_pin_adopts_it_as_operator() {
             origin: LockOrigin::Operator,
             owner_id: None,
             signer: None,
+            download: None,
         },
         LockedArtifact {
             name: "local/other-pull".to_string(),
@@ -816,6 +820,7 @@ fn installing_a_runtime_pin_adopts_it_as_operator() {
             origin: pulled_by("ses_other"),
             owner_id: None,
             signer: None,
+            download: None,
         },
     ];
     let mut artifacts = untouched.clone();
@@ -826,6 +831,7 @@ fn installing_a_runtime_pin_adopts_it_as_operator() {
         origin: pulled_by("ses_puller"),
         owner_id: None,
         signer: None,
+        download: None,
     });
     artifacts.push(LockedArtifact {
         name: "local/pulled-dep".to_string(),
@@ -834,6 +840,7 @@ fn installing_a_runtime_pin_adopts_it_as_operator() {
         origin: pulled_by("ses_dep_puller"),
         owner_id: None,
         signer: None,
+        download: None,
     });
     murmur_artifact::write_lockfile_atomic(
         &lock_path,
@@ -982,6 +989,7 @@ fn a_manifest_install_refuses_new_bytes_for_the_pinned_version() {
             origin: LockOrigin::Operator,
             owner_id: None,
             signer: None,
+            download: None,
         }],
     };
     murmur_artifact::write_lockfile_atomic(&lock_path, &pinned).unwrap();

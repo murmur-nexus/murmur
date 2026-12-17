@@ -89,8 +89,8 @@ declares: installing one under a full name whose bare part differs is refused wi
 ## Resolution order
 
 `mur install <scope>/<name>@<version>`, and `mur install` with no argument, check the global store before
-any source, so an artifact you published or installed with `-g` is copied rather than downloaded
-again. `mur run`, `mur doctor` and `mur eval` read the project store, then the global store, and
+any source, so an artifact you published, installed with `-g` or downloaded for another project is
+copied rather than downloaded again. `mur run`, `mur doctor` and `mur eval` read the project store, then the global store, and
 never a source. A scope has one source, and that source answers only for its own scope and only
 while its GitHub owner is the one recorded for it — see
 [Owner identity](../reference/installing-artifacts.md#owner-identity). The order for every form of
