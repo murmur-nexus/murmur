@@ -1405,6 +1405,12 @@ pub struct ScopeReport {
     /// Changes no class and no floor. Set through [`Self::with_manifest_files`] from
     /// [`crate::manifest_files::manifest_file_reports`].
     pub manifest_files: Vec<crate::manifest_files::ManifestFileReport>,
+    /// Every artifact entry whose `gateway:` has an `api_key`, in manifest order: the credential
+    /// it names, whether the operator requires it, and where it resolves from at launch
+    /// (`unresolved` when found nowhere). Always serialized as an array, `[]` when no entry has a
+    /// keyed gateway. Names only, never a value. Set through [`Self::with_gateway_credentials`]
+    /// from [`crate::gateway_credential::gateway_credential_reports`].
+    pub gateway_credentials: Vec<crate::gateway_credential::GatewayCredentialReport>,
     /// The declared `capabilities.resources.cgroup_io_bytes_per_sec` ceiling, and whether it is
     /// actually on this session's cgroup scope.
     ///
@@ -1836,6 +1842,9 @@ impl ScopeReport {
         out.push_str(&crate::manifest_files::render_manifest_files(
             &self.manifest_files,
         ));
+        out.push_str(&crate::gateway_credential::render_gateway_credentials(
+            &self.gateway_credentials,
+        ));
 
         if !self.floor_met {
             out.push_str(
@@ -1955,6 +1964,16 @@ impl ScopeReport {
         programs: &[crate::pinned_programs::ResolvedPinnedProgram],
     ) -> Self {
         self.pinned_programs = programs.iter().map(PinnedProgramReport::from).collect();
+        self
+    }
+
+    /// This report with [`Self::gateway_credentials`] set to `rows`.
+    #[must_use]
+    pub fn with_gateway_credentials(
+        mut self,
+        rows: Vec<crate::gateway_credential::GatewayCredentialReport>,
+    ) -> Self {
+        self.gateway_credentials = rows;
         self
     }
 
@@ -2479,6 +2498,9 @@ pub(crate) fn scope_report_for_tier(
         // Set through `with_manifest_files` by the caller that knows where the manifest's
         // relative paths resolve.
         manifest_files: Vec::new(),
+        // Set through `with_gateway_credentials` by the caller holding the manifest's entries and
+        // the config path staging reads.
+        gateway_credentials: Vec::new(),
         // Established by performing the `io.max` write, never inferred: `prepare_scope` fills it
         // at launch and `cgroup::probe_scope` fills it under `--explain-scope`. Like every field
         // above it, it reaches no class and no floor.

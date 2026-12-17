@@ -11,7 +11,8 @@
 //! file after the write. File metadata never decides whether to read: a same-size in-place write
 //! can leave inode, size and timestamps as they were. A value from the environment or written
 //! literally in the manifest is read once. An injected credential with no value held refuses its
-//! artifact's keyed requests locally, and nothing reaches the upstream.
+//! artifact's keyed requests locally, and nothing reaches the upstream; so does a `${NAME}` the
+//! operator marked `gateway.required: false` that no source held at launch, for the whole session.
 //!
 //! The credentials file is read by the runtime itself; no guest, tool or shell subprocess is handed
 //! its path or its contents. Nothing here writes a value, a hash of one, its length or any prefix to
@@ -103,6 +104,13 @@ pub enum CredentialSource {
         state_path: PathBuf,
         token_host: String,
     },
+    /// A `${name}` the operator marked `gateway.required: false` that resolved at launch from
+    /// none of its sources. `config_path` is the global config looked in, when there was one.
+    /// Holds no value and is never re-read: every keyed request is refused locally.
+    Unresolved {
+        name: String,
+        config_path: Option<PathBuf>,
+    },
 }
 
 impl CredentialSource {
@@ -130,6 +138,10 @@ impl CredentialSource {
                 "oauth.{name}, refreshed at {token_host}, state in {}",
                 state_path.display()
             ),
+            Self::Unresolved { name, config_path } => format!(
+                "{name}, optional and found at launch nowhere it was looked for ({})",
+                places_looked(name, config_path.as_deref())
+            ),
         }
     }
 
@@ -142,6 +154,7 @@ impl CredentialSource {
             Self::ManifestLiteral => "manifest",
             Self::Injected { .. } => "injected",
             Self::OAuth { .. } => "oauth",
+            Self::Unresolved { .. } => UNRESOLVED,
         }
     }
 
@@ -151,10 +164,144 @@ impl CredentialSource {
             Self::Config { name, .. }
             | Self::Environment { name }
             | Self::Injected { name }
-            | Self::OAuth { name, .. } => Some(name),
+            | Self::OAuth { name, .. }
+            | Self::Unresolved { name, .. } => Some(name),
             Self::ManifestLiteral => None,
         }
     }
+}
+
+/// [`CredentialSource::trace_name`] of an optional credential found nowhere at launch.
+const UNRESOLVED: &str = "unresolved";
+
+/// Every place a `${name}` that `stage` found nowhere was looked for, in lookup order, for an
+/// operator: `oauth.NAME` and `credentials.NAME` in the global config at `config_path` (or in the
+/// global config, when there is none), then the environment variable.
+pub(crate) fn places_looked(name: &str, config_path: Option<&Path>) -> String {
+    let config = config_path.map_or_else(
+        || "the global config".to_string(),
+        |path| path.display().to_string(),
+    );
+    format!("oauth.{name} and credentials.{name} in {config}, and the environment variable {name}")
+}
+
+/// One keyed gateway's credential as `--explain-scope` and `session_start.effective_grants`
+/// report it: `ScopeReport::gateway_credentials`. Names and sources only, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GatewayCredentialReport {
+    /// The artifact's full name, as the manifest wrote it.
+    pub artifact: String,
+    /// The `${NAME}` its `gateway.api_key` references; `null` for a key written literally.
+    pub credential: Option<String>,
+    /// `gateway.required` as the operator wrote it, `true` when absent.
+    pub required: bool,
+    /// Where the credential resolves from at launch: `injected`, `oauth`, `config`,
+    /// `environment`, `manifest`, or `unresolved` when it is found nowhere.
+    pub source: &'static str,
+    /// Whether the entry is an `inference.alternates` driver other than the configured one, whose
+    /// missing key stages its choice unavailable rather than refusing. Worded in the text report
+    /// only.
+    #[serde(skip)]
+    pub alternate: bool,
+}
+
+/// The drivers `inference.alternates` names other than the configured `transport: http` driver:
+/// those whose gateway credential found nowhere stages a choice unavailable instead of refusing
+/// the launch. Empty off `transport: http`.
+pub fn alternate_drivers(
+    inference: Option<&murmur_artifact::InferenceConfig>,
+) -> std::collections::HashSet<&str> {
+    let Some(inference) = inference.filter(|inference| inference.transport == "http") else {
+        return std::collections::HashSet::new();
+    };
+    let configured = inference
+        .driver
+        .as_ref()
+        .map(|driver| driver.artifact.as_str());
+    inference
+        .alternates
+        .iter()
+        .map(|alternate| alternate.driver.as_str())
+        .filter(|driver| Some(*driver) != configured)
+        .collect()
+}
+
+/// The `Gateway credentials` block of `--explain-scope`'s text, one line per row; empty when no
+/// entry has a keyed gateway.
+pub(crate) fn render_gateway_credentials(rows: &[GatewayCredentialReport]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\nGateway credentials\n");
+    for row in rows {
+        let credential = row.credential.as_deref().unwrap_or("<literal api_key>");
+        let required = if row.required { "required" } else { "optional" };
+        let consequence = match (row.source, row.required, row.alternate) {
+            (UNRESOLVED, false, _) => {
+                "; found nowhere, so its keyed requests fail with E-RUN-069 (W-RUN-024)"
+            }
+            (UNRESOLVED, true, true) => {
+                "; found nowhere, so its driver choice is unavailable (W-RUN-003)"
+            }
+            (UNRESOLVED, true, false) => {
+                "; found nowhere, so `mur run` refuses to launch with E-MAN-003"
+            }
+            _ => "",
+        };
+        out.push_str(&format!(
+            "  {}: {credential} ({required}) -> {}{consequence}\n",
+            row.artifact, row.source
+        ));
+    }
+    out
+}
+
+/// One row per artifact whose `gateway:` has an `api_key`, in `entries` order, each naming the
+/// source [`GatewayCredential::stage`] would take: a `control.secrets` name, then `oauth.NAME`,
+/// then a non-empty `credentials.NAME` in `credentials_file`, then a non-empty environment
+/// variable. Each of `entries` is an artifact's full name, its gateway, and whether it is one of
+/// [`alternate_drivers`].
+///
+/// Presence checks only: no value is read into the report. `mur run --explain-scope` and staging
+/// both build `effective_grants.gateway_credentials` here, so the two stay the same object.
+#[must_use]
+pub fn gateway_credential_reports<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a murmur_artifact::ArtifactGateway, bool)>,
+    control: Option<&murmur_artifact::ControlConfig>,
+    credentials_file: Option<&Path>,
+) -> Vec<GatewayCredentialReport> {
+    entries
+        .into_iter()
+        .filter_map(|(artifact, gateway, alternate)| {
+            let reference = gateway.api_key.as_ref()?;
+            let (credential, source) = match reference {
+                ApiKeyReference::Literal(_) => (None, "manifest"),
+                ApiKeyReference::Environment(name) => {
+                    let source = if control.is_some_and(|control| control.declares_secret(name)) {
+                        "injected"
+                    } else if credentials_file.is_some_and(|path| config_holds_oauth(path, name)) {
+                        "oauth"
+                    } else if credentials_file
+                        .is_some_and(|path| config_holds_credential(path, name))
+                    {
+                        "config"
+                    } else if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
+                        "environment"
+                    } else {
+                        UNRESOLVED
+                    };
+                    (Some(name.clone()), source)
+                }
+            };
+            Some(GatewayCredentialReport {
+                artifact: artifact.to_string(),
+                credential,
+                required: gateway.required,
+                source,
+                alternate,
+            })
+        })
+        .collect()
 }
 
 /// A provider rejection still waiting for the agent loop or a hook's `run-inference` to report it.
@@ -476,6 +623,20 @@ impl GatewayCredential {
         credential
     }
 
+    /// `artifact`'s optional credential `name`, found at launch in none of its sources. Holds no
+    /// value, so [`Self::current`] gives none and every keyed request is refused locally with
+    /// `E-RUN-069`. `config_path` is the global config that was looked in, named in the refusal.
+    pub(crate) fn unresolved(artifact: &str, name: &str, config_path: Option<&Path>) -> Self {
+        Self::new(
+            artifact,
+            CredentialSource::Unresolved {
+                name: name.to_string(),
+                config_path: config_path.map(Path::to_path_buf),
+            },
+            String::new(),
+        )
+    }
+
     /// `artifact`'s credential `oauth.<NAME>`, whose access token `token` keeps fresh from its
     /// state file. `reach` is where the artifact's capsule can write, so a state directory it
     /// reaches is refused. Nothing is read until the first keyed request.
@@ -556,7 +717,8 @@ impl GatewayCredential {
     /// the file on every call; a value different from the last one read replaces it. An unreadable
     /// file or entry keeps the last value read.
     ///
-    /// `None` only for an injected credential with no value held: the caller sends nothing.
+    /// `None` for an injected credential with no value held, an OAuth credential with no usable
+    /// access token, and an unresolved one: the caller sends nothing.
     pub(crate) async fn current(&self) -> Option<String> {
         self.refresh(false).await
     }
@@ -679,8 +841,10 @@ impl GatewayCredential {
                 }
             };
         }
-        let CredentialSource::Config { path, name } = &self.source else {
-            return (Some(state.value.clone()), None);
+        let (path, name) = match &self.source {
+            CredentialSource::Config { path, name } => (path, name),
+            CredentialSource::Unresolved { .. } => return (None, None),
+            _ => return (Some(state.value.clone()), None),
         };
         // The read happens under the lock, so concurrent requests take values in file order.
         self.count_read();
@@ -788,9 +952,21 @@ impl GatewayCredential {
     }
 
     /// The message a keyed request refused locally carries back to the guest: for want of an
-    /// injected value, or, for an OAuth credential, of a usable access token (`E-RUN-069`, with
-    /// what to run). Names the credential and never a value.
+    /// injected value, or, for an OAuth credential, of a usable access token, or for an optional
+    /// credential found nowhere at launch (both `E-RUN-069`). Names the credential and never a
+    /// value.
     pub(crate) fn local_refusal_message(&self) -> String {
+        if let CredentialSource::Unresolved { name, config_path } = &self.source {
+            return format!(
+                "{E_RUN_069}: gateway credential {name} of artifact '{}' is optional \
+                 (gateway.required: false) and was found at launch nowhere it was looked for ({}), \
+                 so nothing was sent upstream; store the key and relaunch the capsule to use it — \
+                 see {}",
+                self.artifact,
+                places_looked(name, config_path.as_deref()),
+                murmur_artifact::diagnostic_link("E-RUN-069")
+            );
+        }
         let name = self.source.credential_name().unwrap_or("<NAME>");
         if let Some(unavailable) = self.pending_refusal() {
             return format!(
@@ -806,11 +982,13 @@ impl GatewayCredential {
         )
     }
 
-    /// The refusal of a keyed request [`Self::current`] gave no value for. Only an OAuth
-    /// credential ([`E_RUN_069`]) and an injected one ([`E_RUN_071`]) ever give none.
+    /// The refusal of a keyed request [`Self::current`] gave no value for. Only an OAuth or
+    /// unresolved credential ([`E_RUN_069`]) and an injected one ([`E_RUN_071`]) ever give none.
     pub(crate) fn local_refusal(&self) -> CredentialRefusal {
         CredentialRefusal {
-            code: if self.oauth.is_some() {
+            code: if self.oauth.is_some()
+                || matches!(self.source, CredentialSource::Unresolved { .. })
+            {
                 E_RUN_069
             } else {
                 E_RUN_071

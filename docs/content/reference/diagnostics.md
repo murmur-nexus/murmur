@@ -93,7 +93,7 @@ section that explains it.
 | `E-IO-005` | `mur build-cache add` was given a lockfile that is not a regular file, or a source that is not a Cargo target folder, lies inside `~/.murmur` or is larger than the work folder limit (`--workdir-max-bytes`, else the `--manifest`'s `workdir_max_bytes`, else `10737418240`) | [E-IO-005](#e-io-005) |
 | `E-MAN-001` | Missing required manifest field | — |
 | `E-MAN-002` | YAML syntax error in manifest | — |
-| `E-MAN-003` | Field type mismatch in manifest, or a structurally valid value the runtime rejects (artifact entry, inference config, capability config), a removed `inference.endpoint` or `inference.api_key`, a [`gateway.endpoint`](manifest.md#gateway-endpoint-validation) with userinfo, `${` or another rejected shape, a `gateway:` that writes both `api_key` and `keyless: true`, a malformed [`network.authentication`](manifest.md#field-network-authentication), a credential scope that names a retired door method, a `network.authentication` declared beside a non-empty `capabilities.spawn.allow`, a `lifecycle.queue_depth: 0` under `task_acceptance: queue`, a [`lifecycle.shell_stall_secs`](manifest.md#lifecycle-shell-stall-secs) or `lifecycle.shell_stall_stop_secs` of `0`, a `shell_stall_stop_secs` without `shell_stall_secs` or not greater than it, a [`lifecycle.keep_working`](manifest.md#lifecycle-keep-working) block with a missing or blank `message` or a missing or zero `limit`, a [`lifecycle.done_check`](manifest.md#lifecycle-done-check) block with a missing or blank `command`, a `command` whose program `capabilities.shell.allow` does not list, a missing `limit` or a zero `timeout_secs`, a top-level `mur_version`, which is pinned as [`deploy.mur_version`](manifest.md#field-deploy), a `gateway.api_key: ${NAME}` that neither `credentials.NAME` in `~/.murmur/config.yaml` nor the environment variable `NAME` holds, an artifact name that is not `<scope>/<name>` where a full name is required, a scope on a `source:` entry, two `capabilities.spawn.allow` entries with one bare part, or a top-level `registry:` key | [E-MAN-003](#e-man-003) |
+| `E-MAN-003` | Field type mismatch in manifest, or a structurally valid value the runtime rejects (artifact entry, inference config, capability config), a removed `inference.endpoint` or `inference.api_key`, a [`gateway.endpoint`](manifest.md#gateway-endpoint-validation) with userinfo, `${` or another rejected shape, a `gateway:` that writes both `api_key` and `keyless: true`, a malformed [`network.authentication`](manifest.md#field-network-authentication), a credential scope that names a retired door method, a `network.authentication` declared beside a non-empty `capabilities.spawn.allow`, a `lifecycle.queue_depth: 0` under `task_acceptance: queue`, a [`lifecycle.shell_stall_secs`](manifest.md#lifecycle-shell-stall-secs) or `lifecycle.shell_stall_stop_secs` of `0`, a `shell_stall_stop_secs` without `shell_stall_secs` or not greater than it, a [`lifecycle.keep_working`](manifest.md#lifecycle-keep-working) block with a missing or blank `message` or a missing or zero `limit`, a [`lifecycle.done_check`](manifest.md#lifecycle-done-check) block with a missing or blank `command`, a `command` whose program `capabilities.shell.allow` does not list, a missing `limit` or a zero `timeout_secs`, a top-level `mur_version`, which is pinned as [`deploy.mur_version`](manifest.md#field-deploy), a `gateway.api_key: ${NAME}` that no source holds (no `control.secrets` name, `oauth.NAME`, `credentials.NAME` in `~/.murmur/config.yaml` or environment variable `NAME`) on an entry without [`gateway.required: false`](manifest.md#gateway-required), a `gateway.required` that is not a boolean, written beside `keyless: true`, or `false` on a `runtime: driver` entry, an artifact name that is not `<scope>/<name>` where a full name is required, a scope on a `source:` entry, two `capabilities.spawn.allow` entries with one bare part, or a top-level `registry:` key | [E-MAN-003](#e-man-003) |
 | `E-MAN-004` | An invalid [`code_mode`](manifest.md#code-mode) block: a missing, blank or non-string `repl`, a `detach_after_secs` that is not a whole number of seconds, a `tools_visible` that is not `true` or `false`, a `repl` that names no `artifacts` entry or one declared with another runtime, `code_mode` in a script capsule, or a `repl` whose installed package declares a runtime other than `tool` | [E-MAN-004](#e-man-004) |
 | `E-NEW-001` | The generator agent produced no `out/murmur.yaml` | [`mur new`](cli.md#mur-new-task) |
 | `E-NEW-002` | The name given to `mur new --roster`, or a capsule name derived from it, is not an artifact name | [`mur new --roster`](cli.md#mur-new-roster) |
@@ -193,7 +193,7 @@ section that explains it.
 | `E-RUN-066` | A guest worker could not be started, or answered with the wrong protocol | [E-RUN-066](#e-run-066) |
 | `E-RUN-067` | `context.capsule_block.omit` names a trust notice the capsule still needs: it has an input that can carry untrusted content | [E-RUN-067](#e-run-067) |
 | `E-RUN-068` | `inference.model`, an `inference.alternates` entry's `model` or `inference.compaction.model` names a model its driver does not serve: the driver's `models:` table lists other models, and the driver does not declare `serves_only_listed_models: false` | [E-RUN-068](#e-run-068) |
-| `E-RUN-069` | An OAuth credential has no usable access token: it is not signed in, or its refresh failed with no valid token left. The keyed request is refused and nothing is sent upstream | [E-RUN-069](#e-run-069) |
+| `E-RUN-069` | An OAuth credential has no usable access token: it is not signed in, or its refresh failed with no valid token left; or an optional gateway credential was found nowhere at launch. The keyed request is refused and nothing is sent upstream | [E-RUN-069](#e-run-069) |
 | `E-RUN-070` | `inference.effort`, `inference.thinking`, an `inference.alternates` entry's or `inference.compaction`'s sets a value its driver does not declare for the model, or any value where the driver declares none | [E-RUN-070](#e-run-070) |
 | `E-RUN-071` | A tool call's keyed request was refused because its `control.secrets` credential has no injected value. Nothing is sent upstream | [E-RUN-071](#e-run-071) |
 | `E-RUN-072` | A tool call's keyed request was answered `401` by its gateway's upstream, and the rejection stood after the credential was re-read | [E-RUN-072](#e-run-072) |
@@ -249,6 +249,7 @@ section that explains it.
 | `W-RUN-021` | `trace.timeline: true` could not append a session's line to `~/.murmur/records/timeline.jsonl` | [W-RUN-021](#w-run-021) |
 | `W-RUN-022` | `mur build-cache add` stored an entry whose dependency units were compiled from folders the lockfile's project does not read its dependencies from | [W-RUN-022](#w-run-022) |
 | `W-RUN-023` | `mur doctor` found the first `mur` on `PATH` older than another `mur`, or with a version it could not read | [W-RUN-023](#w-run-023) |
+| `W-RUN-024` | A gateway credential the operator marked `gateway.required: false` is found nowhere: the capsule launches and the artifact's keyed requests fail with `E-RUN-069` | [W-RUN-024](#w-run-024) |
 | `W-SEC-001` | No kernel-level subprocess sandbox on this platform | [W-SEC-001](#w-sec-001) |
 | `W-SEC-002` | Linux host without Landlock — filesystem scope and exec unenforced | [W-SEC-002](#w-sec-002) |
 | `W-SEC-003` | `network.allow` doesn't constrain bash's own outbound connections | [W-SEC-003](#w-sec-003) |
@@ -753,12 +754,15 @@ gateway, declares `serves_only_listed_models: false` in the driver's `murmur.yam
 
 A gateway whose `api_key` is `${NAME}` with an [`oauth.NAME`](config.md#oauth) entry carries an
 access token refreshed from `~/.murmur/oauth/NAME.json`. When there is none it can carry, the
-request is refused before anything is sent upstream. The code has two reasons:
+request is refused before anything is sent upstream. A gateway whose credential is
+[optional](manifest.md#gateway-required) and was found nowhere at launch carries none either. The
+code has three reasons:
 
 | Reason | When | Message names |
 |---|---|---|
 | Not signed in | The [state file](config.md#oauth-state-file) is missing, a symlink, open to group or others, not a JSON object, without a `refresh_token`, or marked `needs_sign_in`; the token endpoint answered `invalid_grant`; or the `oauth/` directory is inside a capsule's working or records directory | The credential, the artifact, the reason, and `mur auth login NAME` or `mur auth import NAME` |
 | Token endpoint failed | A refresh failed and no access token that has not expired is held | The credential, the artifact, the token endpoint's host, the reason, and how many seconds until the next attempt |
+| Optional credential found nowhere | The entry writes `gateway.required: false`, and at launch no `control.secrets` name, `oauth.NAME`, non-empty `credentials.NAME` or non-empty environment variable held `NAME`. [`W-RUN-024`](#w-run-024) was printed at launch | The credential, the artifact, and the places looked |
 
 ```text
 error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/calendar' is not signed in (invalid_grant): run `mur auth login GOOGLE_CALENDAR_TOKEN`, or pipe a refresh token into `mur auth import GOOGLE_CALENDAR_TOKEN`; nothing was sent upstream
@@ -770,8 +774,14 @@ error[E-RUN-069]: OAuth credential GOOGLE_CALENDAR_TOKEN of artifact 'local/cale
   hint: check that oauth2.googleapis.com answers and that oauth.GOOGLE_CALENDAR_TOKEN in ~/.murmur/config.yaml names the right token_url, client_id and client_secret; a running capsule retries after the backoff, or at once when ~/.murmur/oauth/GOOGLE_CALENDAR_TOKEN.json changes — see https://docs.murmur.nexus/reference/diagnostics/#e-run-069
 ```
 
+```text
+E-RUN-069: gateway credential GOOGLE_CALENDAR_TOKEN of artifact 'local/calendar' is optional (gateway.required: false) and was found at launch nowhere it was looked for (oauth.GOOGLE_CALENDAR_TOKEN and credentials.GOOGLE_CALENDAR_TOKEN in /home/dev/.murmur/config.yaml, and the environment variable GOOGLE_CALENDAR_TOKEN), so nothing was sent upstream; store the key and relaunch the capsule to use it — see https://docs.murmur.nexus/reference/diagnostics/#e-run-069
+```
+
 Sign in with `mur auth login NAME`, or pipe a refresh token into `mur auth import NAME`.
-`mur auth status NAME` shows the state file's state. See [`mur auth`](cli.md#mur-auth).
+`mur auth status NAME` shows the state file's state. See [`mur auth`](cli.md#mur-auth). An optional
+credential found nowhere is read only at launch: store it with
+`mur config set -g credentials.NAME <key>` or export `NAME`, then relaunch the capsule.
 
 | Artifact | What happens |
 |---|---|
@@ -2519,7 +2529,9 @@ Reported only by [`mur doctor`](cli.md#mur-doctor). A capsule declaring no
 manifest references. What `mur run` does with the same name depends on the key: an unset
 `capabilities.env.allow` name is omitted from the launched environment, and an
 `gateway.api_key` reference it cannot resolve is refused with
-[`E-MAN-003`](#index).
+[`E-MAN-003`](#index). A name whose every reference is an `api_key` on an entry writing
+[`gateway.required: false`](manifest.md#gateway-required) is listed `unset (optional)` with
+[`W-RUN-024`](#w-run-024) instead.
 
 Names only: no value is read into the report or printed. A name set to the empty string counts as
 set, because the runtime copies it through as-is. The matching stdout line is
@@ -4851,6 +4863,29 @@ Fix: remove /home/dev/.local/bin/mur, or put /home/dev/.cargo/bin before /home/d
 
 Nothing is refused: the verdict stays `ready` and the exit status `0`. `mur run` does not print
 this warning.
+
+### W-RUN-024 — an optional gateway credential is found nowhere { #w-run-024 }
+
+```text
+[capsule-runtime] warning[W-RUN-024]: optional gateway credential GOOGLE_CALENDAR_TOKEN of artifact 'local/calendar' was found nowhere (looked in oauth.GOOGLE_CALENDAR_TOKEN and credentials.GOOGLE_CALENDAR_TOKEN in /home/dev/.murmur/config.yaml, and the environment variable GOOGLE_CALENDAR_TOKEN); the capsule launches, and every keyed request of 'local/calendar' fails with E-RUN-069 — see https://docs.murmur.nexus/reference/diagnostics/#w-run-024
+```
+
+**Fires when** an artifact entry's `gateway.api_key: ${NAME}` is on an entry that writes
+[`gateway.required: false`](manifest.md#gateway-required), and no source holds `NAME`: no
+`control.secrets` name, no `oauth.NAME` entry, no non-empty `credentials.NAME` in
+`~/.murmur/config.yaml`, no non-empty environment variable `NAME`.
+
+| Command | What it does |
+|---|---|
+| `mur run` | Prints the line once per such credential at launch, then launches. Every keyed request of the artifact fails with [`E-RUN-069`](#e-run-069) and nothing reaches its upstream; its other requests and every other artifact work as before. [`session_start.gateways[].credential_source`](observability-schemas.md#session-trace-tracejsonl) is `"unresolved"` |
+| `mur doctor` | Lists the variable as `✗ NAME   unset (optional)` and records a warning with `block` `environment` and `subject` `NAME`, instead of [`E-CAP-014`](#e-cap-014). A name also referenced by a required entry or by `capabilities.env.allow` stays `E-CAP-014` |
+
+Nothing is refused, and the verdict and exit status of `mur doctor` do not change.
+
+**Fix:** store the key with `mur config set -g credentials.NAME <key>`, or export `NAME`, and
+relaunch: a credential found nowhere at launch is not looked for again during the session. Or
+leave it, when the artifact is meant to run without it.
+
 ### W-SEC-001 — No kernel sandbox on this platform { #w-sec-001 }
 
 **Fires when:** `capabilities.shell.allow` is non-empty and the host resolves to the

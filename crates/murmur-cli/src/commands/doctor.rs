@@ -32,7 +32,7 @@ use murmur_artifact::{
     ContractDirection, FitSubject, LocalRegistry, LockOrigin, MurmurLock, Registry,
     ResolvedArtifact, RosterReachability, RuntimeManifest, UnservedInterface, VersionFit,
     WitContracts, MANIFEST_FILENAME, ROSTER_FILENAME, W_REG_002, W_REG_003, W_REG_004, W_REG_005,
-    W_REG_006, W_REG_007, W_ROS_001, W_RUN_002, W_RUN_009, W_RUN_013,
+    W_REG_006, W_REG_007, W_ROS_001, W_RUN_002, W_RUN_009, W_RUN_013, W_RUN_024,
 };
 
 use crate::commands::install::find_project_root;
@@ -1577,10 +1577,10 @@ fn print_variables(report: &EnvRequirementsReport, findings: &mut Findings) {
         .max()
         .unwrap_or(0);
     for variable in &report.variables {
-        let (mark, status) = if variable.set {
-            ("\u{2713}", "set")
-        } else {
-            ("\u{2717}", "unset")
+        let (mark, status) = match (variable.set, variable.optional) {
+            (true, _) => ("\u{2713}", "set"),
+            (false, true) => ("\u{2717}", "unset (optional)"),
+            (false, false) => ("\u{2717}", "unset"),
         };
         capsule_runtime::report_println!(
             "    {mark}  {name:<col_width$}   {status:<5}   \u{2014} {declared_by}",
@@ -1589,10 +1589,39 @@ fn print_variables(report: &EnvRequirementsReport, findings: &mut Findings) {
         );
     }
 
+    for variable in report
+        .variables
+        .iter()
+        .filter(|variable| !variable.set && variable.optional)
+    {
+        let message = format!(
+            "optional gateway credential {name} ({declared_by}) is set nowhere this environment \
+             can see; `mur run` launches without it, and the artifact's keyed requests fail with \
+             E-RUN-069",
+            name = variable.name,
+            declared_by = render_sources(variable)
+        );
+        findings.warning(
+            W_RUN_024,
+            DoctorBlock::Environment,
+            Some(variable.name.clone()),
+            &message,
+            format!(
+                "store the key with `mur config set -g credentials.{name} <key>`, or export \
+                 {name}, before launching",
+                name = variable.name
+            ),
+        );
+        capsule_runtime::report_eprintln!(
+            "[mur doctor] warning[{W_RUN_024}]: {message} ({})",
+            murmur_artifact::runtime_warning_link(W_RUN_024)
+        );
+    }
+
     let unset: Vec<&RequiredVariable> = report
         .variables
         .iter()
-        .filter(|variable| !variable.set)
+        .filter(|variable| !variable.set && !variable.optional)
         .collect();
     if unset.is_empty() {
         return;

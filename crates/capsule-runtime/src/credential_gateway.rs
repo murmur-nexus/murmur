@@ -473,8 +473,8 @@ impl CredentialGateway {
             headers: parts.headers,
         };
 
-        // An injected credential no controller has supplied, or an OAuth credential with no
-        // usable access token: refused here, so the upstream never sees a keyless request it
+        // An injected credential no controller has supplied, an OAuth credential with no usable
+        // access token, or an optional credential found nowhere at launch: refused here, so the upstream never sees a keyless request it
         // would answer with a rejection of its own.
         let Some(sent) = credential.current().await else {
             if let Some(refusals) = &refusals {

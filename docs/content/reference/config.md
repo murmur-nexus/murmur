@@ -131,7 +131,7 @@ session records — see [Credential Masking](credential-masking.md).
 | [`oauth.NAME`](#oauth) is an entry in `~/.murmur/config.yaml`, and the manifest's `control.secrets` does not list `NAME` | An access token refreshed from `~/.murmur/oauth/NAME.json`, even when `credentials.NAME` or the variable `NAME` is also set — see [How the gateway uses an entry](#oauth-gateway) | Yes |
 | `credentials.NAME` is a non-empty entry in `~/.murmur/config.yaml` | That entry, even when the environment variable `NAME` is also set | Yes |
 | No entry, and the environment variable `NAME` is set | The variable, with [`W-SEC-027`](diagnostics.md#w-sec-027) | No |
-| Neither | None: `mur run` refuses before any session directory exists, with `E-MAN-003` naming the artifact and both places | — |
+| Neither | None: `mur run` refuses before any session directory exists, with `E-MAN-003` naming the artifact and both places. With [`gateway.required: false`](manifest.md#gateway-required) it launches with `W-RUN-024`, and the artifact's keyed requests fail with `E-RUN-069` | — |
 | `gateway.api_key` is a literal, not `${NAME}` | The literal, with [`W-SEC-027`](diagnostics.md#w-sec-027) | No |
 | No `gateway.api_key` | None | — |
 

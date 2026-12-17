@@ -40,6 +40,11 @@ Pick the requirement:
 | `optional` | Works without one and does more with one |
 | `none` | Needs no credential. The block then has no `methods` key |
 
+`optional` is advice to the people who install the artifact. A capsule still refuses to launch
+when the key is found nowhere, unless the operator writes
+[`required: false`](../reference/manifest.md#gateway-required) in their own `gateway:` entry. Say in
+your artifact's description what it does without the key, so they can decide.
+
 Under `required` and `optional`, list one or more methods. Any one of them satisfies the
 requirement. Pick each method's kind:
 
@@ -260,6 +265,11 @@ They store the key once on each machine that runs the capsule:
 ```bash
 mur config set -g credentials.TAVILY_API_KEY <key>
 ```
+
+For an `optional` artifact, an operator who wants the capsule to run on machines without the key
+adds `required: false` under `gateway:`. Where the key is found nowhere, `mur run` warns
+[`W-RUN-024`](../reference/diagnostics.md#w-run-024) and launches, and the artifact's requests to
+its upstream fail with [`E-RUN-069`](../reference/diagnostics.md#e-run-069).
 
 For the OAuth token, the operator lists the name in `control.secrets`. A name listed there is never
 read from the config or the environment, and `control:` needs an `inference:` block, so the capsule

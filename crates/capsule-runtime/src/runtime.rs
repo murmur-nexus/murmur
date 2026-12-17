@@ -18,9 +18,9 @@ use murmur_artifact::{
     ContextConfig, ConversationMode, DoneCheck, HookBinding, InferenceConfig,
     InterpreterRuntimeGrant, KeepWorking, LifecycleConfig, LockOrigin, LockedSha256, LockfileError,
     MurmurLock, Registry, RegistryError, RuntimeArtifact, RuntimeType, TaskAcceptance,
-    LOCK_VERSION, PACKED_MANIFEST_ENTRY, SKILL_MD_ENTRY, W_RUN_003, W_RUN_008, W_SEC_003,
-    W_SEC_006, W_SEC_007, W_SEC_008, W_SEC_009, W_SEC_011, W_SEC_013, W_SEC_014, W_SEC_016,
-    W_SEC_017, W_SEC_018, W_SEC_023, W_SEC_024, W_SEC_025, W_SEC_027, W_SEC_030,
+    LOCK_VERSION, PACKED_MANIFEST_ENTRY, SKILL_MD_ENTRY, W_RUN_003, W_RUN_008, W_RUN_024,
+    W_SEC_003, W_SEC_006, W_SEC_007, W_SEC_008, W_SEC_009, W_SEC_011, W_SEC_013, W_SEC_014,
+    W_SEC_016, W_SEC_017, W_SEC_018, W_SEC_023, W_SEC_024, W_SEC_025, W_SEC_027, W_SEC_030,
 };
 use serde_norway::Value;
 use wasmtime::{
@@ -3065,7 +3065,25 @@ pub fn stage_session(
                 .as_deref()
                 .map(|source| (artifact.name.as_str(), source))
         }),
-    ));
+    ))
+    // Predicted from the inputs `stage_gateways` resolves, through the function `mur run
+    // --explain-scope` calls; names are still the manifest's full names here.
+    .with_gateway_credentials({
+        let alternates = crate::gateway_credential::alternate_drivers(request.inference.as_ref());
+        crate::gateway_credential::gateway_credential_reports(
+            request.artifacts.iter().filter_map(|artifact| {
+                artifact.gateway.as_ref().map(|gateway| {
+                    (
+                        artifact.name.as_str(),
+                        gateway,
+                        alternates.contains(artifact.name.as_str()),
+                    )
+                })
+            }),
+            request.control.as_ref(),
+            request.credentials_file.as_deref(),
+        )
+    });
     // Asked here, beside the containment floors and before any registry pull or workdir creation:
     // an ephemeral capsule's teardown is what bounds every handle it minted, and `after_task:
     // sleep` withdraws that bound on purpose. Once withdrawn, the declared lifetime is the only
@@ -10288,7 +10306,10 @@ fn gateway_for_store(
 ///
 /// An alternate's driver whose `${NAME}` is found nowhere does not refuse the launch: every other
 /// check is still made, no gateway is staged for it, and it is returned as an
-/// [`UnresolvedCredential`] so its choices are staged unavailable.
+/// [`UnresolvedCredential`] so its choices are staged unavailable. Nor does any other entry's
+/// `${NAME}` found nowhere when the operator's entry says `gateway.required: false`: it prints
+/// `W-RUN-024`, and its gateway is staged with [`GatewayCredential::unresolved`], which refuses
+/// each keyed request locally with `E-RUN-069`.
 ///
 /// A `${NAME}` that `injected` declares resolves to an injected credential reading that store,
 /// and neither `request.credentials_file` nor the environment is consulted for it. Otherwise a
@@ -10325,25 +10346,18 @@ fn stage_gateways(
     } else {
         crate::gateway_credential::OAuthStaging::none()
     };
-    let http_inference = request
+    let inference_driver = request
         .inference
         .as_ref()
-        .filter(|inference| inference.transport == "http");
-    let inference_driver = http_inference
+        .filter(|inference| inference.transport == "http")
         .and_then(|inference| inference.driver.as_ref())
         .map(|driver| driver.artifact.as_str());
-    let alternate_drivers: HashSet<&str> = http_inference
-        .map(|inference| {
-            inference
-                .alternates
-                .iter()
-                .map(|alternate| alternate.driver.as_str())
-                .filter(|driver| Some(*driver) != inference_driver)
-                .collect()
-        })
-        .unwrap_or_default();
+    let alternate_drivers =
+        crate::gateway_credential::alternate_drivers(request.inference.as_ref());
     let mut table = GatewayTable::default();
     let mut unresolved = Vec::new();
+    // Printed once every entry has staged, so a launch refused for a later entry warns of nothing.
+    let mut optional_missing = Vec::new();
     for artifact in &request.artifacts {
         let Some(declared) = artifact.gateway.as_ref() else {
             continue;
@@ -10372,6 +10386,26 @@ fn stage_gateways(
             Ok(credential) => (credential, None),
             Err(RuntimeError::GatewayCredentialNotFound { variable, .. }) if is_alternate => {
                 (None, Some(variable))
+            }
+            // The operator's own entry made this key optional: staged with no value, so each
+            // keyed request is refused locally, and the launch goes on.
+            Err(RuntimeError::GatewayCredentialNotFound { variable, .. }) if !declared.required => {
+                optional_missing.push(format!(
+                    "[capsule-runtime] warning[{W_RUN_024}]: optional gateway credential \
+                     {variable} of artifact '{full_name}' was found nowhere (looked in {}); the \
+                     capsule launches, and every keyed request of '{full_name}' fails with \
+                     E-RUN-069 — see {}",
+                    crate::gateway_credential::places_looked(&variable, credentials_file),
+                    murmur_artifact::runtime_warning_link(W_RUN_024)
+                ));
+                (
+                    Some(Arc::new(GatewayCredential::unresolved(
+                        full_name,
+                        &variable,
+                        credentials_file,
+                    ))),
+                    None,
+                )
             }
             Err(error) => return Err(error),
         };
@@ -10416,6 +10450,9 @@ fn stage_gateways(
         } else {
             table.insert(gateway);
         }
+    }
+    for warning in optional_missing {
+        crate::runtime_err!("{warning}");
     }
     Ok((table, unresolved))
 }
@@ -20945,6 +20982,7 @@ inference:
             endpoint: "https://api.example.com".to_string(),
             api_key: Some(ApiKeyReference::Environment("EXAMPLE_API_KEY".to_string())),
             keyless: false,
+            required: true,
         });
         let request = origin_stage_request(
             project.path(),

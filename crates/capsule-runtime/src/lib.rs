@@ -203,6 +203,11 @@ pub use containment::{
     UnconfinedReport, HOST_PROCESS_MECHANISM, UNCONFINED_APPLIES_TO,
 };
 pub use diagnostic::{diagnostic_workdir, set_diagnostic_workdir, Emitted};
+// `mur run --explain-scope` lists each keyed gateway's credential source through the same
+// prediction staging writes into `session_start.effective_grants`.
+pub use gateway_credential::{
+    alternate_drivers, gateway_credential_reports, GatewayCredentialReport,
+};
 pub use manifest_files::{
     manifest_file_reports, InstalledCapsule, ManifestFileReport, ManifestFiles,
 };

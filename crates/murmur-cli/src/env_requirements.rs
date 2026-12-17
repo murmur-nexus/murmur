@@ -61,6 +61,10 @@ pub(crate) struct RequiredVariable {
     /// deduplicated by the pair.
     pub(crate) sources: Vec<VariableSource>,
     pub(crate) set: bool,
+    /// Every source is the root's own `gateway.api_key` on an entry marked
+    /// `gateway.required: false`: `mur run` launches without it, so an unset one is a `W-RUN-024`
+    /// warning rather than an `E-CAP-014` error.
+    pub(crate) optional: bool,
 }
 
 /// One capsule's reason for needing a variable.
@@ -255,6 +259,7 @@ pub(crate) fn env_requirements_report(
 
         let mut variables = Vec::new();
         merge_references(&mut variables, &unset_references, &root_ref);
+        mark_optional(&mut variables, root, &root_ref);
         return Some(EnvRequirementsReport {
             inspected: vec![CapsuleCoordinate {
                 name: root.name.clone(),
@@ -269,7 +274,28 @@ pub(crate) fn env_requirements_report(
 
     let mut report = walk_spawn_closure(root, project_dir, lock, environment);
     merge_references(&mut report.variables, &unset_references, &root_ref);
+    mark_optional(&mut report.variables, root, &root_ref);
     Some(report)
+}
+
+/// Marks [`RequiredVariable::optional`] on each variable whose every source is the root's
+/// `artifacts.<name>.gateway.api_key` on an entry `root` parsed with `gateway.required: false`.
+/// A name any other source also needs stays required.
+fn mark_optional(variables: &mut [RequiredVariable], root: &RuntimeManifest, root_ref: &str) {
+    let optional_key = |source: &VariableSource| {
+        source.capsule == root_ref
+            && root.artifacts.iter().any(|artifact| {
+                artifact
+                    .gateway
+                    .as_ref()
+                    .is_some_and(|gateway| !gateway.required)
+                    && source.manifest_key == format!("artifacts.{}.gateway.api_key", artifact.name)
+            })
+    };
+    for variable in variables {
+        variable.optional =
+            !variable.sources.is_empty() && variable.sources.iter().all(optional_key);
+    }
 }
 
 /// Fold `references` into `variables`, keyed by variable name: a name already present gains the
@@ -304,6 +330,7 @@ fn merge_references(
                     manifest_key: reference.field.clone(),
                 }],
                 set: false,
+                optional: false,
             }),
         }
     }
@@ -583,6 +610,7 @@ impl Walk<'_> {
                             manifest_key: manifest_key.to_string(),
                         }],
                         set: self.environment.contains(variable),
+                        optional: false,
                     });
                 }
             }

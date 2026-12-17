@@ -188,6 +188,17 @@ pub const W_RUN_022: &str = "W-RUN-022";
 /// it.
 pub const W_RUN_023: &str = "W-RUN-023";
 
+/// An artifact entry's `gateway.api_key` names a credential the operator marked
+/// `gateway.required: false`, and that credential resolved from none of its sources: no
+/// `control.secrets` declaration, no `oauth.NAME`, no non-empty `credentials.NAME`, no non-empty
+/// environment variable. The warning names the credential, the artifact and the places looked.
+///
+/// Nothing is refused: `mur run` launches and stages the gateway with an unresolved credential, so
+/// each of the artifact's keyed requests fails inside the runtime with `E-RUN-069`. Printed by
+/// `mur run` at staging, once per such credential, and recorded by `mur doctor` for a variable
+/// whose every reference is such an optional `api_key`.
+pub const W_RUN_024: &str = "W-RUN-024";
+
 /// Builds the doc link for a `W-RUN-*` code, e.g. `.../diagnostics/#w-run-001`.
 pub fn runtime_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -204,7 +215,7 @@ mod tests {
         let codes = [
             W_RUN_001, W_RUN_002, W_RUN_003, W_RUN_004, W_RUN_007, W_RUN_008, W_RUN_009, W_RUN_010,
             W_RUN_011, W_RUN_012, W_RUN_013, W_RUN_014, W_RUN_015, W_RUN_016, W_RUN_017, W_RUN_018,
-            W_RUN_019, W_RUN_020, W_RUN_021, W_RUN_022, W_RUN_023,
+            W_RUN_019, W_RUN_020, W_RUN_021, W_RUN_022, W_RUN_023, W_RUN_024,
         ];
         for code in codes {
             assert!(code.starts_with("W-RUN-"), "malformed code: {code}");
