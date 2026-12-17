@@ -713,6 +713,30 @@ That entry is the whole of what `report-writer` reaches:
   the capsule ceiling — here to zero, so every request is refused. An artifact holds no raw
   sockets, and has no way to run a command.
 
+### Gateway credentials an artifact holds { #gateway-credentials }
+
+An artifact with a [`gateway:`](manifest.md#artifact-gateway) reaches its upstream with a key the
+runtime holds and the artifact never sees. `mur run --explain-scope` prints a
+`Gateway credentials` block, one line per entry whose `gateway:` has an `api_key`, in manifest
+order:
+
+```text
+Gateway credentials
+  local/calendar: GOOGLE_CALENDAR_TOKEN (optional) -> unresolved; found nowhere, so its keyed requests fail with E-RUN-069 (W-RUN-024)
+  local/web-search: TAVILY_API_KEY (required) -> config
+```
+
+| Part | Values |
+|---|---|
+| Credential | The `${NAME}` name, or `<literal api_key>` |
+| `(required)` / `(optional)` | [`gateway.required`](manifest.md#gateway-required) |
+| After `->` | Where the key resolves from at launch: `injected`, `oauth`, `config`, `environment`, `manifest` or `unresolved` |
+| After `;` on an `unresolved` row | Optional: the artifact's keyed requests fail with `E-RUN-069`. Required: `mur run` refuses to launch with `E-MAN-003`. Required on an [`inference.alternates`](manifest.md#inference-alternates) driver: its driver choice is unavailable (`W-RUN-003`) |
+
+`--explain-scope --json` and `session_start.effective_grants` carry the rows as
+[`gateway_credentials`](observability-schemas.md#session-trace-tracejsonl), `[]` when no entry has a
+keyed gateway. Names only: no key, hash or length is reported.
+
 ### Extra roots: host folders a WASM tool reaches { #wasm-extra-roots }
 
 A WASM tool runs in the `tools` [guest worker](../concepts/guest-workers.md), which the containment

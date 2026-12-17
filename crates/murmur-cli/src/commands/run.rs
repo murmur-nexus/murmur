@@ -781,6 +781,25 @@ pub(crate) fn run_run(
         )
         .with_cgroup_scope(scope_probe.cgroup_scope)
         .with_manifest_files(manifest_file_rows)
+        // Each keyed gateway's credential source, predicted from the config path the launch
+        // hands staging, through the function staging calls.
+        .with_gateway_credentials({
+            let alternates =
+                capsule_runtime::alternate_drivers(runtime_manifest.inference.as_ref());
+            capsule_runtime::gateway_credential_reports(
+                runtime_manifest.artifacts.iter().filter_map(|artifact| {
+                    artifact.gateway.as_ref().map(|gateway| {
+                        (
+                            artifact.name.as_str(),
+                            gateway,
+                            alternates.contains(artifact.name.as_str()),
+                        )
+                    })
+                }),
+                runtime_manifest.control.as_ref(),
+                crate::config::mur_config_path().ok().as_deref(),
+            )
+        })
         // The harness's needs resolved against the manifest and this host, the same way staging
         // resolves them, read-only: `session_start.effective_grants.harness` carries this byte for
         // byte. `null` off process transport.

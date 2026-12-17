@@ -40,6 +40,8 @@ const ROTATED_MARKER: &str = "gwk-2a94f6c1-rotated-marker";
 const DRIVER_MARKER: &str = "gwk-2a94f6c1-driver-marker";
 const CREDENTIAL: &str = "GW_PROBE_KEY";
 const DRIVER_CREDENTIAL: &str = "GW_DRIVER_KEY";
+/// A credential marked `gateway.required: false` that no source holds.
+const OPTIONAL_CREDENTIAL: &str = "GW_OPTIONAL_KEY";
 
 const BEARER_AUTH: &str = "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n";
 const ANTHROPIC_AUTH: &str = "upstream_auth:\n  header: x-api-key\n  value: \"{key}\"\n";
@@ -197,6 +199,7 @@ impl Project {
             .env("HOME", self.home.path())
             .env_remove(CREDENTIAL)
             .env_remove(DRIVER_CREDENTIAL)
+            .env_remove(OPTIONAL_CREDENTIAL)
             .current_dir(self.project.path());
         for (name, value) in env {
             command.env(name, value);
@@ -1412,39 +1415,170 @@ fn removed_inference_fields_are_refused() {
 }
 
 /// A `${NAME}` held neither in the global config nor in the environment refuses the launch,
-/// naming the artifact, the field and the variable, and says how to store it.
+/// naming the artifact, the field and the variable, and says how to store it. Only the operator's
+/// own entry can lift this, with `required: false`: `required: true` does not, and neither does
+/// an artifact's bundled `required: false` or `auth.requirement: optional`.
 #[test]
 fn gateway_credential_not_found_refuses() {
     const UNSET: &str = "GW_UNSET_2A94F6C1";
     let upstream = RecordingUpstream::replying(UPSTREAM_REPLY);
-    let project = Project::new();
+    let entry = tool_entry(&upstream.endpoint).replace(CREDENTIAL, UNSET);
+    let bundled_opt_in = format!(
+        "{BEARER_AUTH}gateway:\n  endpoint: {endpoint}/v1\n  api_key: ${{{UNSET}}}\n  \
+         required: false\nauth:\n  requirement: optional\n  methods:\n    - kind: api_key\n      \
+         credential: {UNSET}\n      endpoint: {endpoint}/v1\n",
+        endpoint = upstream.endpoint
+    );
+    let rows = [
+        ("no required", entry.clone(), BEARER_AUTH.to_string()),
+        (
+            "required: true",
+            format!("{entry}      required: true\n"),
+            BEARER_AUTH.to_string(),
+        ),
+        ("bundled opt-in", entry.clone(), bundled_opt_in),
+    ];
+    for (row, entry, bundled) in rows {
+        let project = Project::new();
+        project.publish_tool(TOOL, &bundled);
+        project.script_manifest(&entry, "");
+
+        let run = project.run(&[], &[]);
+        let context = format!("{row}: {}", run.context());
+        assert!(!run.ok(), "{context}");
+        assert!(run.stderr.contains("E-MAN-003"), "{context}");
+        assert!(
+            run.stderr.contains(&format!(
+                "gateway.api_key on artifact '{}' references ${{{UNSET}}}",
+                TOOL
+            )),
+            "{context}"
+        );
+        assert!(
+            run.stderr
+                .contains(&format!("mur config set -g credentials.{UNSET}")),
+            "{context}"
+        );
+        assert!(run.warning_lines("W-RUN-024").is_empty(), "{context}");
+        assert!(upstream.requests().is_empty(), "{context}");
+        for root in [project.project.path(), project.home.path()] {
+            assert!(
+                session_dirs(root).is_empty(),
+                "{row}: {:?}",
+                session_dirs(root)
+            );
+        }
+    }
+}
+
+/// `required: false` on the operator's entry lets a capsule launch without a credential found
+/// nowhere: one `W-RUN-024`, the other tool keyed as before, every keyed request of this one
+/// refused locally with `E-RUN-069`, and every report naming the credential as optional and
+/// unresolved.
+#[test]
+fn optional_gateway_credential_found_nowhere_launches() {
+    let upstream_a = RecordingUpstream::replying(UPSTREAM_REPLY);
+    let upstream_b = RecordingUpstream::replying(UPSTREAM_REPLY);
+    let mut project = Project::new();
     project.publish_tool(TOOL, BEARER_AUTH);
+    project.publish_tool(TOOL_B, BEARER_AUTH);
+    project.set_credential(CREDENTIAL, MARKER);
     project.script_manifest(
-        &tool_entry(&upstream.endpoint).replace(CREDENTIAL, UNSET),
+        &format!(
+            "{}{}",
+            tool_entry_with(
+                &upstream_a.endpoint,
+                &format!("      api_key: ${{{OPTIONAL_CREDENTIAL}}}\n      required: false\n"),
+            ),
+            tool_entry(&upstream_b.endpoint).replace(TOOL, TOOL_B),
+        ),
         "",
     );
 
     let run = project.run(&[], &[]);
-    assert!(!run.ok(), "{}", run.context());
-    assert!(run.stderr.contains("E-MAN-003"), "{}", run.context());
-    assert!(
-        run.stderr.contains(&format!(
-            "gateway.api_key on artifact '{}' references ${{{UNSET}}}",
-            TOOL
-        )),
-        "{}",
-        run.context()
+    assert!(run.ok(), "{}", run.context());
+    assert!(upstream_a.requests().is_empty(), "{}", run.context());
+    let requests = upstream_b.requests();
+    assert_eq!(requests.len(), 1, "{}", run.context());
+    assert_eq!(
+        requests[0].header_values("authorization"),
+        vec![format!("Bearer {MARKER}").as_str()]
     );
-    assert!(
-        run.stderr
-            .contains(&format!("mur config set -g credentials.{UNSET}")),
-        "{}",
-        run.context()
+    let second = run.published("result-b.txt");
+    assert_eq!(reported(&second, "status"), "200", "{second}");
+    let first = run.published("result.txt");
+    let error = first
+        .split_once("error=")
+        .map(|(_, error)| error)
+        .unwrap_or_else(|| panic!("no error in: {first}"));
+    assert!(error.contains("E-RUN-069"), "{first}");
+    assert!(error.contains(OPTIONAL_CREDENTIAL), "{first}");
+
+    let warnings = run.warning_lines("W-RUN-024");
+    assert_eq!(warnings.len(), 1, "{}", run.context());
+    assert!(warnings[0].contains(OPTIONAL_CREDENTIAL), "{}", warnings[0]);
+    assert!(warnings[0].contains(TOOL), "{}", warnings[0]);
+    assert!(!run.stderr.contains("E-MAN-003"), "{}", run.context());
+
+    let expected = json!([
+        {"artifact": TOOL, "credential": OPTIONAL_CREDENTIAL, "required": false, "source": "unresolved"},
+        {"artifact": TOOL_B, "credential": CREDENTIAL, "required": true, "source": "config"},
+    ]);
+    let trace = run.trace();
+    let session_start = trace
+        .iter()
+        .find(|event| event["event_type"] == "session_start")
+        .unwrap_or_else(|| panic!("no session_start: {trace:?}"));
+    assert_eq!(
+        session_start["effective_grants"]["gateway_credentials"],
+        expected
     );
-    assert!(upstream.requests().is_empty());
-    for root in [project.project.path(), project.home.path()] {
-        assert!(session_dirs(root).is_empty(), "{:?}", session_dirs(root));
-    }
+    let gateway = session_start["gateways"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|gateway| gateway["artifact"] == TOOL)
+        .unwrap_or_else(|| panic!("no gateway row: {session_start}"));
+    assert_eq!(gateway["credential_source"], "unresolved", "{gateway}");
+
+    let manifest = project.project.path().join("murmur.yaml");
+    let explain_json = project
+        .mur(&[])
+        .args([
+            "run",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--explain-scope",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let explain: Value = serde_json::from_slice(&explain_json.stdout).unwrap();
+    assert_eq!(explain["gateway_credentials"], expected);
+
+    let explain = project.explain_scope(&[]);
+    assert!(explain.ok(), "{}", explain.context());
+    let line = explain
+        .stdout
+        .lines()
+        .skip_while(|line| *line != "Gateway credentials")
+        .find(|line| line.trim_start().starts_with(&format!("{TOOL}:")))
+        .unwrap_or_else(|| panic!("no Gateway credentials row: {}", explain.context()));
+    assert!(line.contains(OPTIONAL_CREDENTIAL), "{line}");
+    assert!(line.contains("optional"), "{line}");
+    assert!(line.contains("unresolved"), "{line}");
+
+    let doctor = project.doctor(&[]);
+    let report = format!("{}{}", doctor.stdout, doctor.stderr);
+    let variable = report
+        .lines()
+        .find(|line| line.contains(OPTIONAL_CREDENTIAL) && line.contains("unset"))
+        .unwrap_or_else(|| panic!("no variable line: {report}"));
+    assert!(variable.contains("optional"), "{variable}");
+    assert!(report.contains("W-RUN-024"), "{report}");
+    assert!(!report.contains("E-CAP-014"), "{report}");
+
+    project.assert_key_recorded_nowhere(&run, MARKER);
 }
 
 /// Naming the gateway's upstream in `network.allow` is accepted and warned about once, naming the

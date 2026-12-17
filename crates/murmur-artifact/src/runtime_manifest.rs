@@ -1200,6 +1200,12 @@ pub struct ArtifactGateway {
     /// forwards with no credential header. Exclusive with `api_key`; kept as written in both
     /// secret modes. Never derived from the endpoint's address.
     pub keyless: bool,
+    /// `required:` as the operator wrote it, `true` when absent. `false` lets `mur run` launch
+    /// when the `api_key` reference resolves from none of its sources: the gateway is staged with
+    /// an unresolved credential and its keyed requests are refused locally. Only an operator's
+    /// entry carries it; an artifact's bundled manifest is never read for it. Kept in both secret
+    /// modes; always `true` on a keyless gateway or a `runtime: driver` entry.
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2821,6 +2827,9 @@ struct RawArtifactGateway {
     /// Untyped, so a non-boolean is refused as an invalid declaration naming the field.
     #[serde(default)]
     keyless: Option<serde_norway::Value>,
+    /// Untyped, so a non-boolean is refused as an invalid declaration naming the field.
+    #[serde(default)]
+    required: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3660,7 +3669,7 @@ impl RawBlock for RawArtifact {
 }
 
 impl RawBlock for RawArtifactGateway {
-    const KNOWN_KEYS: &'static [&'static str] = &["endpoint", "api_key", "keyless"];
+    const KNOWN_KEYS: &'static [&'static str] = &["endpoint", "api_key", "keyless", "required"];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown
     }
@@ -7453,19 +7462,23 @@ fn required_inference_field(
 /// is keyed, `keyless: true` with no `api_key` key is keyless, both together is
 /// [`RuntimeManifestError::InvalidArtifact`], and anything else is
 /// [`RuntimeManifestError::GatewayWithoutCredential`]. The endpoint's address plays no part.
+///
+/// `required` is judged after the credential rule, so an entry with no credential is still
+/// refused for that: a keyless gateway may not carry it, and a keyed one takes a boolean.
 fn parse_artifact_gateway(
     index: usize,
     name: &str,
     raw: Option<RawArtifactGateway>,
     secrets: SecretResolution,
 ) -> Result<ArtifactGateway, RuntimeManifestError> {
-    let (endpoint, api_key, keyless) = match raw {
+    let (endpoint, api_key, keyless, required) = match raw {
         Some(raw) => (
             optional_trimmed_string(raw.endpoint),
             raw.api_key,
             raw.keyless,
+            raw.required,
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     let endpoint = endpoint.ok_or_else(|| RuntimeManifestError::InvalidArtifact {
         index,
@@ -7500,10 +7513,20 @@ fn parse_artifact_gateway(
         });
     }
     if keyless {
+        if required.is_some_and(|value| !value.is_null()) {
+            return Err(RuntimeManifestError::InvalidArtifact {
+                index,
+                message: format!(
+                    "artifact '{name}' declares gateway.required with gateway.keyless: true; a \
+                     keyless gateway has no credential to require"
+                ),
+            });
+        }
         return Ok(ArtifactGateway {
             endpoint,
             api_key: None,
             keyless: true,
+            required: true,
         });
     }
 
@@ -7518,6 +7541,19 @@ fn parse_artifact_gateway(
             endpoint,
         });
     };
+    let required = match required {
+        None | Some(serde_norway::Value::Null) => true,
+        Some(serde_norway::Value::Bool(required)) => required,
+        Some(_) => {
+            return Err(RuntimeManifestError::InvalidArtifact {
+                index,
+                message: format!(
+                    "artifact '{name}' declares gateway.required with a value that is not a \
+                     boolean; write required: false to launch when the key is found nowhere"
+                ),
+            })
+        }
+    };
     let api_key = match secrets {
         SecretResolution::Skip => None,
         SecretResolution::Resolve => Some(match parse_env_reference(&written) {
@@ -7530,6 +7566,7 @@ fn parse_artifact_gateway(
         endpoint,
         api_key,
         keyless: false,
+        required,
     })
 }
 
@@ -7677,7 +7714,25 @@ fn validate_driver_gateways(
     }
 
     for (index, artifact) in artifacts.iter().enumerate() {
-        if artifact.runtime != ArtifactRuntime::Driver || artifact.gateway.is_none() {
+        let Some(gateway) = artifact.gateway.as_ref() else {
+            continue;
+        };
+        let is_driver = artifact.runtime == ArtifactRuntime::Driver;
+        // The entry `inference.driver.artifact` names is the driver even where it writes no
+        // `runtime: driver`.
+        if !gateway.required && (is_driver || configured_driver == Some(artifact.name.as_str())) {
+            return Err(RuntimeManifestError::InvalidArtifact {
+                index,
+                message: format!(
+                    "artifact '{}' declares gateway.required: false on a driver's entry; \
+                     the configured driver can do nothing without its key, and an \
+                     inference.alternates driver whose key is missing is already staged \
+                     unavailable",
+                    artifact.name
+                ),
+            });
+        }
+        if !is_driver {
             continue;
         }
         if under_process {
@@ -10838,6 +10893,7 @@ inference:
                 endpoint: "http://127.0.0.1:8080".to_string(),
                 api_key: Some(ApiKeyReference::Literal("literal-key".to_string())),
                 keyless: false,
+                required: true,
             })
         );
         let inference = manifest.inference.expect("inference should exist");
@@ -10881,6 +10937,7 @@ inference:
                 endpoint: "https://api.tavily.com".to_string(),
                 api_key: Some(ApiKeyReference::Environment("TAVILY_API_KEY".to_string())),
                 keyless: false,
+                required: true,
             })
         );
     }
@@ -11100,6 +11157,7 @@ inference:
                     endpoint: "https://api.example.com".to_string(),
                     api_key: None,
                     keyless: true,
+                    required: true,
                 }),
                 "{mode}"
             );
@@ -11189,6 +11247,89 @@ inference:
                 endpoint,
             );
         }
+    }
+
+    /// `gateway.required` as an operator's entry writes it: what it parses to on a tool and a hook
+    /// in both secret modes, and every declaration it refuses, naming the field.
+    #[test]
+    fn gateway_credential_required_rules() {
+        const KEYED: &str =
+            "\n      endpoint: https://api.tavily.com\n      api_key: ${TAVILY_API_KEY}";
+        const LITERAL: &str =
+            "\n      endpoint: https://api.tavily.com\n      api_key: tvly-literal";
+        let accepted = [
+            (KEYED.to_string(), true),
+            (format!("{KEYED}\n      required: ~"), true),
+            (format!("{KEYED}\n      required: true"), true),
+            (format!("{KEYED}\n      required: false"), false),
+            (format!("{LITERAL}\n      required: false"), false),
+        ];
+        for (block, required) in &accepted {
+            let tool = tool_gateway_manifest(block);
+            let hook = tool.replace("runtime: tool", "runtime: hook");
+            for yaml in [&tool, &hook] {
+                for manifest in [
+                    RuntimeManifest::from_yaml_str(yaml).unwrap(),
+                    RuntimeManifest::from_yaml_str_without_secrets(yaml).unwrap(),
+                ] {
+                    let gateway = manifest.artifacts[0].gateway.as_ref().unwrap();
+                    assert_eq!(gateway.required, *required, "{yaml}");
+                    assert!(manifest.unknown_keys.is_empty(), "{yaml}");
+                }
+            }
+        }
+
+        let driver = |entry_extra: &str, alternates: &str| {
+            format!(
+                "name: cap\nversion: 0.0.1\nartifacts:\n  - name: local/drv\n    version: 0.1.0\n    runtime: driver\n    gateway:\n      endpoint: https://api.example.com\n      api_key: ${{DRIVER_KEY}}\n{entry_extra}inference:\n  transport: http\n  model: m\n  driver:\n    artifact: local/drv\n{alternates}"
+            )
+        };
+        let refused = [
+            (tool_gateway_manifest(&format!("{KEYED}\n      required: \"no\"")), "gateway.required"),
+            (tool_gateway_manifest(&format!("{KEYED}\n      required: 1")), "gateway.required"),
+            (
+                tool_gateway_manifest("\n      endpoint: https://api.tavily.com\n      keyless: true\n      required: false"),
+                "gateway.required with gateway.keyless: true",
+            ),
+            (
+                tool_gateway_manifest("\n      endpoint: https://api.tavily.com\n      keyless: true\n      required: true"),
+                "gateway.required with gateway.keyless: true",
+            ),
+            (driver("      required: false\n", ""), "gateway.required: false"),
+            // Named by inference.driver.artifact, with no `runtime: driver` of its own.
+            (
+                driver("      required: false\n", "").replace("    runtime: driver\n", ""),
+                "gateway.required: false",
+            ),
+            (
+                driver(
+                    "  - name: local/alt\n    version: 0.1.0\n    runtime: driver\n    gateway:\n      endpoint: https://alt.example.com\n      api_key: ${ALT_KEY}\n      required: false\n",
+                    "  alternates:\n    - name: gpt\n      model: gpt-5\n      driver:\n        artifact: local/alt\n",
+                ),
+                "gateway.required: false",
+            ),
+        ];
+        for (yaml, field) in &refused {
+            for result in [
+                RuntimeManifest::from_yaml_str(yaml),
+                RuntimeManifest::from_yaml_str_without_secrets(yaml),
+            ] {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, RuntimeManifestError::InvalidArtifact { .. }),
+                    "{yaml}: {error:?}"
+                );
+                assert!(error.to_string().contains(field), "{yaml}: {error}");
+            }
+        }
+
+        // The credential rule is judged first: no key at all is still E-CAP-018.
+        assert_without_credential(
+            gateway_credential_error(
+                "\n      endpoint: https://api.tavily.com\n      required: false",
+            ),
+            "https://api.tavily.com",
+        );
     }
 
     #[test]
