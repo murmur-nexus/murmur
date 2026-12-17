@@ -11,7 +11,7 @@ use crate::a2a::{
     TaskRegistry, TaskState, TaskStatus, DATA_MEDIA_TYPE, INTERNAL_ERROR, INVALID_PARAMS,
     METHOD_NOT_FOUND, TEXT_MEDIA_TYPE,
 };
-use crate::cancel::{Arrival, LiveDelegations, Residue};
+use crate::cancel::{Arrival, CancelSignal, LiveDelegations, Residue};
 use crate::control_plane::{handle_control_request, is_control_path, ControlPlane, ControlRequest};
 use crate::delegation::{COMPLETION_SESSION_HEADER, DELEGATION_ID_HEADER};
 use crate::detached::DetachedRegistry;
@@ -639,6 +639,10 @@ pub(crate) async fn serve_http(
     // `Some` when the manifest declares `network.authentication`: every request but the public
     // card and the two planes with their own authorisers must present one of its tokens.
     gate: Option<Arc<DoorGate>>,
+    // Raised by a `murmur.StopSession` call with `exit: true`, once its answer is written; the
+    // termination routine ends the session on it. `Some` only for a launch that owns its process
+    // and runs that routine.
+    door_exit: Option<CancelSignal>,
 ) {
     let conversation_mode_str = match conversation_mode {
         ConversationMode::Stateless => "stateless",
@@ -669,8 +673,9 @@ pub(crate) async fn serve_http(
                         let live = Arc::clone(&live_delegations);
                         let closing = closing_rx.clone();
                         let gate_for_conn = gate.clone();
+                        let exit_for_conn = door_exit.clone();
                         connections.spawn(async move {
-                            handle_connection(stream, peer_addr, card, registry, tx, acceptance, sse, buf, mode_str, plane, peer, control, session, detached_for_conn, live, forgettable_session, accepts_peer_tasks, gate_for_conn, closing).await;
+                            handle_connection(stream, peer_addr, card, registry, tx, acceptance, sse, buf, mode_str, plane, peer, control, session, detached_for_conn, live, forgettable_session, accepts_peer_tasks, gate_for_conn, exit_for_conn, closing).await;
                         });
                     }
                     Err(e) => {
@@ -762,6 +767,7 @@ pub(crate) async fn serve_test_door_with(
         false,
         accepts_peer_tasks,
         None,
+        None,
     ));
     (addr, shutdown_tx, task_rx)
 }
@@ -803,6 +809,7 @@ async fn handle_connection(
     forgettable_session: bool,
     accepts_peer_tasks: bool,
     gate: Option<Arc<DoorGate>>,
+    door_exit: Option<CancelSignal>,
     closing: watch::Receiver<bool>,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1249,6 +1256,28 @@ async fn handle_connection(
                 .await;
                 return;
             }
+            DoorMethod::StopSession => {
+                let (response, exiting) = handle_stop_session(
+                    req,
+                    &task_registry,
+                    detached.as_ref(),
+                    &live_delegations,
+                    &session_id,
+                    door_exit.is_some(),
+                );
+                let _ = writer_half.write_all(response.as_bytes()).await;
+                let _ = writer_half.shutdown().await;
+                // Only now: the termination closes the door and ends the process, which would
+                // otherwise race the answer out of it. Raised whether or not the write reached
+                // the caller, since the request was authorised and its tasks are already
+                // cancelled.
+                if exiting {
+                    if let Some(door_exit) = &door_exit {
+                        door_exit.cancel();
+                    }
+                }
+                return;
+            }
             DoorMethod::GetExtendedAgentCard => match gate.as_deref() {
                 Some(gate) => JsonRpcResponse::ok(req.id, &gate.extended_card).into_http_response(),
                 None => {
@@ -1262,7 +1291,6 @@ async fn handle_connection(
                 caller,
                 detached.as_ref(),
                 &live_delegations,
-                &session_id,
             ),
         };
         let _ = writer_half.write_all(response.as_bytes()).await;
@@ -2033,7 +2061,6 @@ fn handle_jsonrpc(
     caller: TaskCaller,
     detached: Option<&Arc<DetachedRegistry>>,
     live_delegations: &LiveDelegations,
-    session_id: &str,
 ) -> String {
     let id = req.id;
     match method {
@@ -2047,16 +2074,15 @@ fn handle_jsonrpc(
             detached,
             live_delegations,
         ),
-        DoorMethod::StopSession => {
-            handle_stop_session(id, task_registry, detached, live_delegations, session_id)
-        }
         DoorMethod::SendMessage
         | DoorMethod::SendStreamingMessage
         | DoorMethod::SubscribeToTask
         | DoorMethod::WatchSession
+        | DoorMethod::StopSession
         | DoorMethod::GetExtendedAgentCard => {
             unreachable!(
-                "handle_connection answers SendMessage, the streaming methods and the extended card"
+                "handle_connection answers SendMessage, the streaming methods, murmur.StopSession \
+                 and the extended card"
             )
         }
     }
@@ -2793,43 +2819,73 @@ fn handle_tasks_cancel(
 }
 
 /// `murmur.StopSession`: cancel everything this session still holds and report what it leaves
-/// running. The answer lists the door extension in `A2A-Extensions`: calling a murmur method is
-/// the use of it.
+/// running, and, with `params.exit` `true`, say the session is ending. The answer lists the door
+/// extension in `A2A-Extensions`: calling a murmur method is the use of it.
 ///
 /// The one moment anything can ask a capsule for that account. A detached shell command keeps its
 /// own lifecycle, and a delegated child runs until the cancelled task that started it ends it;
 /// once the process is gone so is the registry that knew about either — so the question is asked
-/// while the door is still up, and ending the process is left to the signal that follows.
+/// while the door is still up.
 ///
 /// Nothing here shuts the door down. A method that killed its own process would be racing its
-/// response out of it.
+/// response out of it, so the second value says whether the exit was taken and the caller raises
+/// the session's exit only once the answer is written.
 ///
-/// Three keys, all three always present. `canceled` lists only the tasks this call moved to
-/// `canceled`, so a second stop answers `[]` rather than an error. `residue` is `[]` when nothing
-/// is running — unlike `CancelTask`, which omits the key: a session stop has to be able to say
-/// "nothing" as a positive fact, because that is the whole answer the operator asked for.
+/// Three keys, all three always present, and `exiting: true` beside them exactly when the exit
+/// was taken. `canceled` lists only the tasks this call moved to `canceled`, so a second stop
+/// answers `[]` rather than an error. `residue` is `[]` when nothing is running — unlike
+/// `CancelTask`, which omits the key: a session stop has to be able to say "nothing" as a
+/// positive fact, because that is the whole answer the operator asked for.
+///
+/// Refused before anything is cancelled: `exit` present and not a boolean with `-32602`, and
+/// `exit: true` with `UnsupportedOperationError` when `can_exit` is `false`, because the launch
+/// shares its process with other work and has no termination routine to end it.
 fn handle_stop_session(
-    id: Value,
+    req: JsonRpcRequest,
     task_registry: &Arc<Mutex<TaskRegistry>>,
     detached: Option<&Arc<DetachedRegistry>>,
     live_delegations: &LiveDelegations,
     session_id: &str,
-) -> String {
+    can_exit: bool,
+) -> (String, bool) {
+    let id = req.id;
+    let exit = match req.params.get("exit") {
+        None => false,
+        Some(Value::Bool(exit)) => *exit,
+        Some(_) => {
+            let response =
+                JsonRpcResponse::err(id, INVALID_PARAMS, "Invalid params: exit must be a boolean");
+            return (response.into_http_response(), false);
+        }
+    };
+    if exit && !can_exit {
+        let response = JsonRpcResponse::a2a_error(
+            id,
+            A2aError::UnsupportedOperation,
+            "this session cannot exit through its door: its process is not its own to end; \
+             call murmur.StopSession without exit",
+            &[],
+        );
+        return (response.into_http_response(), false);
+    }
+
     let canceled = task_registry.lock().unwrap().cancel_every_live(false);
 
     // Read after every cancellation is recorded, so nothing this snapshot names can have been
     // started by a task afterwards.
     let residue = Residue::snapshot(detached, live_delegations).into_json_items();
 
-    JsonRpcResponse::ok(
-        id,
-        serde_json::json!({
-            "session_id": session_id,
-            "canceled": canceled,
-            "residue": residue,
-        }),
-    )
-    .into_http_response_echoing(&[DOOR_EXTENSION_URI])
+    let mut result = serde_json::json!({
+        "session_id": session_id,
+        "canceled": canceled,
+        "residue": residue,
+    });
+    if exit {
+        result["exiting"] = Value::Bool(true);
+    }
+    let response =
+        JsonRpcResponse::ok(id, result).into_http_response_echoing(&[DOOR_EXTENSION_URI]);
+    (response, exit)
 }
 
 #[cfg(test)]

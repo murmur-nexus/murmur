@@ -2087,6 +2087,141 @@ fn stop_session_always_emits_the_residue_key() {
     );
 }
 
+/// `exit: true` from the operator ends a busy capsule through its door alone: the call cancels
+/// the task, answers `exiting`, and the process then tears down as a first `SIGTERM` would, with
+/// no signal sent. Without the option it keeps running, and a token without the method's scope
+/// is refused before anything is cancelled.
+#[test]
+fn stop_session_with_exit_ends_the_capsule_through_the_door() {
+    use common::door_capsule::{
+        agent_project, driver_home, end_turn, message, returning_immediately, rpc, MurRun,
+        AUTHENTICATION_YAML, QUEUE_SLEEP_YAML,
+    };
+    let server = common::ScriptedServer::start_with_delay(
+        vec![end_turn(1, "never delivered")],
+        Duration::from_secs(20),
+    );
+    let home = driver_home();
+    let project = agent_project(
+        &server.endpoint,
+        "session-stop-exit",
+        "",
+        &format!("{QUEUE_SLEEP_YAML}{AUTHENTICATION_YAML}"),
+    );
+    let mut run = MurRun::start(
+        home.path(),
+        &project.path().join("murmur.yaml"),
+        true,
+        &[],
+        &[],
+    );
+    let door = run.url();
+    let session_id = run.session_id();
+    let trace_path =
+        PathBuf::from(run.startup["records_dir"].as_str().unwrap()).join("trace.jsonl");
+    let (operator, watcher) = (run.token("operator"), run.token("watcher"));
+    let operator = Some(operator.as_str());
+
+    // Without the option: today's three keys, and the process keeps answering.
+    for params in [json!({}), json!({"exit": false})] {
+        let stopped = rpc(&door, operator, "murmur.StopSession", params.clone());
+        assert_eq!(stopped.status, 200, "{params}: {stopped:?}");
+        let result = stopped.json()["result"].clone();
+        let mut keys: Vec<&str> = result
+            .as_object()
+            .unwrap_or_else(|| panic!("{params}: {stopped:?}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["canceled", "residue", "session_id"],
+            "{params}: {result}"
+        );
+        assert_eq!(result["canceled"], json!([]), "{params}: {result}");
+    }
+    let listed = rpc(&door, operator, "ListTasks", json!({}));
+    assert_eq!(listed.status, 200, "{listed:?}");
+    assert!(listed.json()["result"].is_object(), "{listed:?}");
+
+    let sent = rpc(
+        &door,
+        operator,
+        "SendMessage",
+        returning_immediately(message("m-held", "hold")),
+    );
+    assert_eq!(sent.status, 200, "{sent:?}");
+    let task_id = sent.json()["result"]["task"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{sent:?}"))
+        .to_string();
+    wait_for_requests(&server, 1, Duration::from_secs(60));
+
+    // The option rides on the method's scope: a token without it is refused and nothing changes.
+    let unscoped = rpc(
+        &door,
+        Some(&watcher),
+        "murmur.StopSession",
+        json!({"exit": true}),
+    );
+    assert_eq!(unscoped.status, 403, "{unscoped:?}");
+    assert!(
+        unscoped
+            .header("www-authenticate")
+            .is_some_and(|challenge| challenge.contains("insufficient_scope")),
+        "{unscoped:?}"
+    );
+    let task = rpc(&door, operator, "GetTask", json!({"id": task_id}));
+    assert_ne!(
+        task.json()["result"]["status"]["state"],
+        "TASK_STATE_CANCELED",
+        "{task:?}"
+    );
+
+    let exiting = rpc(&door, operator, "murmur.StopSession", json!({"exit": true}));
+    assert_eq!(exiting.status, 200, "{exiting:?}");
+    assert_eq!(
+        exiting.header("a2a-extensions"),
+        Some(common::DOOR_EXTENSION_URI)
+    );
+    let result = exiting.json()["result"].clone();
+    assert_eq!(result["session_id"], session_id.as_str(), "{result}");
+    assert_eq!(result["canceled"], json!([task_id]), "{result}");
+    assert_eq!(result["exiting"], true, "{result}");
+
+    // No signal is sent: the door's answer alone ends the process.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = run.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the capsule was still running 30 seconds after murmur.StopSession with exit"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(1), "a cancelled run ends canceled");
+
+    let events = read_trace(&trace_path);
+    assert!(
+        events.iter().any(|event| event["event_type"] == "task_end"
+            && event["task_id"] == task_id.as_str()
+            && event["exit_status"] == "canceled"),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().map(|event| event["event_type"].clone()),
+        Some(json!("session_end")),
+        "{events:?}"
+    );
+    assert!(!record_for(home.path(), &session_id).exists());
+    assert_eq!(ps_stdout(home.path()), "no running capsules\n");
+    assert!(TcpStream::connect(&door).is_err(), "the door is still open");
+    assert_eq!(server.requests().len(), 1);
+}
+
 // ── 16. A session that cannot be ended ────────────────────────────────────────
 
 /// A pid this user may not signal is reported, and its record is kept: the capsule it names is

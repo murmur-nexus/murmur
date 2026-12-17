@@ -1522,7 +1522,7 @@ token.
 | `ListTasks` | Listing the tasks the credential started, a page at a time |
 | `CancelTask` | Cancelling a task the credential started |
 | `SubscribeToTask` | Streaming the rest of a live task the credential started |
-| `murmur.StopSession` | [Cancelling every task](agent-card.md#stop-session) on the session and reporting the residue |
+| `murmur.StopSession` | [Cancelling every task](agent-card.md#stop-session) on the session and reporting the residue, and with `exit`, ending the `mur run` process |
 | `resources/files` | The [operator resource plane](resource-plane.md#operator-plane) under `/resources/files` |
 
 A scope names a method. A declared credential's token reaches only the tasks a request carrying it

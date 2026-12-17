@@ -518,8 +518,8 @@ that went out and a `harness_exit` with `cause: "canceled"`, which `mur trace sh
 ## Ending the session
 
 `murmur.StopSession` cancels every task the session still holds and reports what it leaves running, in
-one answer. The capsule keeps running and keeps answering afterwards — the method cancels and
-reports, and ends nothing. It is one of murmur's own door methods, listed in the agent card's
+one answer. Called with `"params": {}`, as here, the capsule keeps running and keeps answering
+afterwards. It is one of murmur's own door methods, listed in the agent card's
 [door extension](../reference/agent-card.md#stop-session).
 
 ```bash
@@ -559,7 +559,9 @@ not a failure.
 
 To end the capsule itself, use [`mur stop`](../reference/cli.md#mur-stop). It calls this method
 first and signals the process afterwards, so the account of what the session leaves running is read
-while the capsule can still be asked for it.
+while the capsule can still be asked for it. A client with no access to the capsule's machine calls
+the method with `"params": {"exit": true}` instead: the answer adds `"exiting": true`, and the
+`mur run` process then ends as it does on [`SIGTERM`](../reference/cli.md#mur-run-sigterm).
 
 ---
 
@@ -609,5 +611,5 @@ When OTel tracing is configured, the `traceparent` header links the worker capsu
 | Network policy enforcement | Any peer URL not in `network.allow` is rejected before TCP connection |
 | Task ID | Returned by the message call; use it with `GetTask` to poll status and `CancelTask` to stop it |
 | Stopping one task | `CancelTask`, or `mur cancel <session> <task-id>`; the session, its conversation and its queue keep running |
-| Ending the session | `mur stop <session>`, which calls `murmur.StopSession` for the account of what is still running and then signals the process. `murmur.StopSession` on its own cancels and reports without ending anything |
+| Ending the session | `mur stop <session>`, which calls `murmur.StopSession` for the account of what is still running and then signals the process. `murmur.StopSession` on its own cancels and reports, and with `"exit": true` also ends the process |
 | Trace | Both capsules write independent `trace.jsonl` files; `a2a_task_received` appears on the worker capsule side, `a2a_send` on the orchestrator capsule side |

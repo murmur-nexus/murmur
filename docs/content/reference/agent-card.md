@@ -363,6 +363,8 @@ Inside the methods it serves, the door refuses these requests:
 | `SubscribeToTask` naming a task that has ended | [`-32004`](#subscribe-to-task) |
 | A message whose `taskId` names a task that is not in `TASK_STATE_INPUT_REQUIRED` | [`-32004`](#task-id) |
 | `GetExtendedAgentCard` to a public door | [`-32004`](#extended-card) |
+| `murmur.StopSession` with an `exit` that is not a boolean | [`-32602`](#stop-session) |
+| `murmur.StopSession` with `"exit": true` to a session that does not own its process | [`-32004`](#stop-session) |
 
 ### Extensions { #conformance-extensions }
 
@@ -906,7 +908,7 @@ appear in this order:
 | `ListTasks` | Returns one [page](#list-tasks) of the tasks the caller sees | Always |
 | `CancelTask` | Cancels the task named by `params.id`. A task that had already ended is left unchanged and answered [`-32002`](#errors) | Always |
 | `SubscribeToTask` | Streams the rest of the live task named by `params.id` as `text/event-stream` — see [`SubscribeToTask`](#subscribe-to-task) | `lifecycle.task_acceptance` is `single` or `queue` |
-| [`murmur.StopSession`](#stop-session) | Cancels every live task and reports what the session leaves running | Always |
+| [`murmur.StopSession`](#stop-session) | Cancels every live task and reports what the session leaves running. With `"exit": true`, then ends the session and the `mur run` process | Always |
 | `GetExtendedAgentCard` | Returns the [extended card](#extended-card) | The capsule declares [`network.authentication`](manifest.md#field-network-authentication) |
 
 See [`lifecycle.task_acceptance`](manifest.md#lifecycle-task-acceptance). Under `none`, `POST /`
@@ -989,7 +991,11 @@ Every event and frame it can write, and the heartbeat, are under
 #### `murmur.StopSession` { #stop-session }
 
 Cancels every task the session still holds, and reports what the session leaves running, in one
-answer. `params` is `{}`, and is not read.
+answer. With `exit`, it then ends the session and the `mur run` process.
+
+| Param | Type | Required | Notes |
+|---|---|---:|---|
+| `exit` | boolean | no | `true`: once the answer is written, end the session as a first [`SIGTERM`](cli.md#mur-run-sigterm) ends it. Default: `false`, which leaves the capsule running and answering. Any other member of `params` is ignored |
 
 ```bash
 curl -s -X POST http://localhost:41873/ \
@@ -1013,12 +1019,42 @@ A2A-Extensions: https://docs.murmur.nexus/reference/agent-card/#murmur-door-v1
 | `session_id` | string | The session this door answers for |
 | `canceled` | array of strings | The tasks this call moved to `TASK_STATE_CANCELED`, sorted. `[]` when none was live, so a second call answers `[]` |
 | `residue` | array of objects | One [residue item](#residue-items) per thing the session leaves running. `[]` when nothing is |
+| `exiting` | boolean | Always `true`, and present only when the call took the `exit` option |
 
-All three keys are always present. `CancelTask` omits its `residue` artifact when nothing is
+The first three keys are always present. `CancelTask` omits its `residue` artifact when nothing is
 running; `murmur.StopSession` answers `"residue": []`.
 
-`murmur.StopSession` ends no process and does not shut the door: the capsule keeps running and
-answering. [`mur stop`](cli.md#mur-stop) calls it, then signals the process.
+Without `exit`, or with `"exit": false`, `murmur.StopSession` ends no process and leaves the door
+open: the capsule keeps running and answering. [`mur stop`](cli.md#mur-stop) calls it this way,
+then signals the process.
+
+With `"exit": true`, the session ends after the answer is written:
+
+1. No new task is started.
+2. Each cancelled task's `task_end` is written, then the session teardown runs, as under
+   [`SIGTERM`](cli.md#mur-run-sigterm), and the door closes.
+3. `mur run` exits with the status a first `SIGTERM` gives in the same state, under the same
+   20-second bound:
+
+| The session was | `mur run` ends | Exit code |
+|---|---|---|
+| Running a task | `status:  canceled` | `1` |
+| Waiting for a task | `status:  ok` | `0` |
+
+A capsule run by a service unit with `Restart=on-failure` and asked to exit while a task runs exits
+`1`, so its unit starts it again.
+
+An answer to `"exit": true` with no `exiting` key comes from a `mur` that does not read `exit`: that
+capsule keeps running.
+
+The option needs no scope of its own: whoever may call `murmur.StopSession` may end the process. On
+a public door, with no [`network.authentication`](#security), that is any caller that reaches the
+port.
+
+| Request | Answer, before anything is cancelled |
+|---|---|
+| `exit` present and not a boolean | `-32602` |
+| `"exit": true` to a session that shares its process with other work: one run by `mur eval run` or `mur new` | `-32004` `UnsupportedOperationError`, `ErrorInfo.reason` `UNSUPPORTED_OPERATION` |
 
 ##### Residue items { #residue-items }
 

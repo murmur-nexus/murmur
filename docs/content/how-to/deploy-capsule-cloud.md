@@ -792,7 +792,7 @@ the port can:
 - start tasks, which spend your provider key through the capsule and every sub-capsule it delegates
   to
 - read and watch every task
-- cancel any task, and end the capsule's session with `murmur.StopSession`
+- cancel any task, and end the capsule's session and process with `murmur.StopSession`
 
 The cloud firewall of Step 4 is what keeps other callers out:
 

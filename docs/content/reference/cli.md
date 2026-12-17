@@ -2691,6 +2691,10 @@ An agent capsule started with `mur run` that receives `SIGTERM` — from [`mur s
 2. Each cancelled task's `task_end` is written, after its `on-task-end` hooks.
 3. The session teardown runs: `on-session-end`, waiting for asynchronous hooks to finish, `shell_abandoned` records for detached commands, `session_end`, and removal of the [running-capsule record](#running-capsule-records).
 
+[`murmur.StopSession`](agent-card.md#stop-session) with `"exit": true` begins the same termination
+once its answer is written, with the same bounds and exit status. It does not count toward the
+second `SIGTERM`: a `SIGTERM` after it is a first `SIGTERM`.
+
 | Bound | Effect |
 |---|---|
 | A second `SIGTERM` | The process exits at once, with status 143 |
