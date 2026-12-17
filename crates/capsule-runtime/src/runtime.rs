@@ -485,31 +485,36 @@ async fn run_task_with_reopens(
         let failures_before = trace.task_failures_written();
         thread.ending = None;
 
-        // Closed by the checkpoint below: a panic serving a guest call the attempt makes fails it.
-        state.open_host_call_window();
-        let result = agent::run_agent_loop(
-            state,
-            &attempt_inference,
-            inference.max_turns,
-            system_prompt.clone(),
-            run_config.clone(),
-            hooks,
-            trace,
-            otel,
-            Some(task_id.to_string()),
-            sse.clone(),
-            accessible_workdir,
-            capsule_name,
-            capsule_version,
-            mode.clone(),
-            context_id.clone(),
-            // Cloned per attempt rather than moved into the first: an attempt that restarts
-            // from a fresh context applies it, and a continued attempt never reads it.
-            seed.clone(),
-            Some(cancel.clone()),
-            &mut thread,
-            continuation.take(),
-        )
+        // Closed by the checkpoint below, or dropped on any other way out: a panic serving a guest
+        // call made inside it fails this attempt and no other. Boxed: the window's wrapper would
+        // otherwise grow this future by the whole loop's.
+        let window = state.open_host_call_window();
+        let result = Box::pin(crate::guest_worker::run_in_window(
+            window.as_ref().map(crate::guest_worker::AttemptWindow::id),
+            agent::run_agent_loop(
+                state,
+                &attempt_inference,
+                inference.max_turns,
+                system_prompt.clone(),
+                run_config.clone(),
+                hooks,
+                trace,
+                otel,
+                Some(task_id.to_string()),
+                sse.clone(),
+                accessible_workdir,
+                capsule_name,
+                capsule_version,
+                mode.clone(),
+                context_id.clone(),
+                // Cloned per attempt rather than moved into the first: an attempt that restarts
+                // from a fresh context applies it, and a continued attempt never reads it.
+                seed.clone(),
+                Some(cancel.clone()),
+                &mut thread,
+                continuation.take(),
+            ),
+        ))
         .await;
         let declined = state
             .member_calls
@@ -528,6 +533,7 @@ async fn run_task_with_reopens(
         // the loop did not end the attempt on it already.
         agent::settle_host_call_panic(
             state,
+            window,
             hooks,
             trace,
             failures_before,
@@ -7025,13 +7031,16 @@ fn launch(
         };
         // The root's run is the run's one attempt: a panic serving a host call of the root's, or
         // of work the root started, fails it.
-        workers.open_window();
-        let ran = match rt.block_on(workers.run_capsule(
-            &capsule_name,
-            &capsule_component,
-            spec,
-            Arc::clone(&shared),
-            &call_deadlines,
+        let window = workers.open_window();
+        let ran = match rt.block_on(crate::guest_worker::run_in_window(
+            Some(window.id()),
+            workers.run_capsule(
+                &capsule_name,
+                &capsule_component,
+                spec,
+                Arc::clone(&shared),
+                &call_deadlines,
+            ),
         )) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(error.into_runtime()),
@@ -7039,7 +7048,7 @@ fn launch(
         };
         // A worker lost while the root ran fails the run, whatever the root made of it, and so
         // does a host call of the root's that panicked.
-        let ran = match (workers.lost(), workers.close_window()) {
+        let ran = match (workers.lost(), window.close()) {
             (Some(lost), _) => Err(RuntimeError::GuestWorkerLost(lost)),
             (None, Some(panic)) => Err(panic),
             (None, None) => ran,
@@ -12345,7 +12354,10 @@ impl CapsuleStoreState {
         let call_deadlines = self.call_deadlines.clone();
         let settle = Arc::clone(code_mode);
         let call_ticket = ticket.clone();
-        let call = tokio::spawn(async move {
+        // The call runs on a task of its own: it carries the window of the attempt that made it,
+        // so a host-call panic serving it fails that attempt.
+        let window = crate::guest_worker::current_window();
+        let call = tokio::spawn(crate::guest_worker::run_in_window(window, async move {
             let reply = workers
                 .run_session_tool(
                     kind,
@@ -12358,7 +12370,7 @@ impl CapsuleStoreState {
                 )
                 .await;
             settle.finish(&call_ticket, reply).await
-        });
+        }));
         code_mode.set_abort(&ticket, call.abort_handle());
         Ok(StartedCodeModeCall { ticket, call })
     }
@@ -12371,29 +12383,22 @@ impl CapsuleStoreState {
             .map(RuntimeError::GuestWorkerLost)
     }
 
-    /// Takes the host-call panic latched in the open attempt window: the error the attempt in
-    /// flight fails with when the supervisor panicked serving one of its guests' host calls. Never
-    /// retried, and never handed to the model. The window stays open.
+    /// Takes the host-call panic latched in the window of the attempt the caller works for: the
+    /// error that attempt fails with when the supervisor panicked serving a host call of a guest
+    /// call made for it. Never retried, and never handed to the model. The window stays open.
     pub(crate) fn host_call_panic(&self) -> Option<RuntimeError> {
         self.guest_workers
             .as_ref()
             .and_then(|workers| workers.take_host_call_panic())
     }
 
-    /// Opens a task attempt's host-call panic window: a panic serving a guest call registered
-    /// until [`Self::close_host_call_window`] fails the attempt. A no-op without guest workers.
-    pub(crate) fn open_host_call_window(&self) {
-        if let Some(workers) = &self.guest_workers {
-            workers.open_window();
-        }
-    }
-
-    /// Closes the attempt's host-call panic window: the error the attempt fails with when a host
-    /// call it made panicked and no check took the panic already.
-    pub(crate) fn close_host_call_window(&self) -> Option<RuntimeError> {
+    /// Opens a task attempt's host-call panic window: a panic serving a guest call made inside
+    /// [`crate::guest_worker::run_in_window`] with its id fails the attempt. None without guest
+    /// workers.
+    pub(crate) fn open_host_call_window(&self) -> Option<crate::guest_worker::AttemptWindow> {
         self.guest_workers
             .as_ref()
-            .and_then(|workers| workers.close_window())
+            .map(|workers| workers.open_window())
     }
 
     /// The worker that runs tool `name`: the driver worker for a `runtime: driver` artifact, the
@@ -16808,7 +16813,7 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
         }
         while !stop_picking && !free.is_empty() {
             let picked = {
-                let running_contexts = task_registry.lock().unwrap().running_contexts();
+                let running_contexts = crate::a2a::lock_tasks(task_registry).running_contexts();
                 lanes.next_runnable(&running_contexts, free.len())
             };
             let Some((lane, incoming)) = picked else {
@@ -16816,7 +16821,7 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
             };
             // Started under the lock, so the next pick already sees this task's context running.
             let cancel = {
-                let mut reg = task_registry.lock().unwrap();
+                let mut reg = crate::a2a::lock_tasks(task_registry);
                 if reg.is_canceled(&incoming.task_id) {
                     None
                 } else {
@@ -16911,7 +16916,7 @@ async fn run_parallel_task_loop(run: ParallelLoop<'_>) -> Result<Vec<OtelEmitter
             outcome.record_terminated(result, termination_ending.get(), &task_trace, 0);
             if failed {
                 stop_picking = true;
-                let mut reg = task_registry.lock().unwrap();
+                let mut reg = crate::a2a::lock_tasks(task_registry);
                 let still_running: Vec<String> = reg
                     .running
                     .iter()

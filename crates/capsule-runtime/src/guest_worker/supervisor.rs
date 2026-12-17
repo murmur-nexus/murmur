@@ -200,76 +200,124 @@ impl CaughtPanic {
     }
 }
 
-/// Which task attempt a host-call panic fails. A task's attempt opens a window and closes it when
-/// it ends; a guest call is stamped with the window open when it is registered, or with the window
-/// of the call whose host call it was made to answer, and only a panic serving a call stamped with
-/// the open window is latched for the attempt. A call made between attempts (`on-task-start`,
-/// `on-task-end`, a session hook), one that outlives its attempt, and an async hook's call fail
-/// only themselves.
+/// Which task attempt a host-call panic fails. Each task attempt opens a window of its own and
+/// closes it when it ends; several can be open at once, one per task running. A guest call is
+/// stamped with the window of the attempt it is made for ([`current_window`]), and a panic serving
+/// it is latched in that window only. A call made for no attempt (`on-task-start`, `on-task-end`,
+/// a session hook), one whose attempt has ended, and an async hook's call fail only themselves.
 #[derive(Debug, Default)]
 pub(crate) struct PanicLatch {
-    /// The id of the most recent window.
-    window: u64,
-    /// Whether that window is open.
-    open: bool,
-    /// The first panic latched in the open window and not yet taken.
-    caught: Option<CaughtPanic>,
+    /// The id of the most recently opened window; ids start at 1.
+    last: u64,
+    /// The open windows by id, each with the first panic latched in it and not yet taken.
+    open: HashMap<u64, Option<CaughtPanic>>,
 }
 
 impl PanicLatch {
-    /// Starts a new window, dropping any panic left in the last one.
-    fn open_window(&mut self) {
-        self.window += 1;
-        self.open = true;
-        self.caught = None;
+    /// Opens a new window and returns its id. No other window changes.
+    fn open_window(&mut self) -> u64 {
+        self.last += 1;
+        self.open.insert(self.last, None);
+        self.last
     }
 
-    /// Closes the window: the panic latched in it, if any.
-    fn close_window(&mut self) -> Option<CaughtPanic> {
-        self.open = false;
-        self.caught.take()
+    /// Closes window `id`: the panic latched in it, if any.
+    fn close_window(&mut self, id: u64) -> Option<CaughtPanic> {
+        self.open.remove(&id).flatten()
     }
 
-    /// The panic latched in the open window, taken; the window stays open.
-    fn take(&mut self) -> Option<CaughtPanic> {
-        self.caught.take()
+    /// The panic latched in window `id`, taken; the window stays open.
+    fn take(&mut self, id: u64) -> Option<CaughtPanic> {
+        self.open.get_mut(&id).and_then(Option::take)
     }
 
-    /// The window a call registered now is stamped with: the open one, if any.
-    fn stamp(&self) -> Option<u64> {
-        self.open.then_some(self.window)
+    /// The panic latched in window `id`, left there.
+    fn peek(&self, id: u64) -> Option<&CaughtPanic> {
+        self.open.get(&id).and_then(Option::as_ref)
     }
 
-    /// Latches `caught` for the open window when `stamp` is that window and nothing is latched
-    /// yet. Returns whether the panic fails the attempt: whether `stamp` is the open window.
+    /// Latches `caught` in window `stamp` when that window is open and holds no panic yet.
+    /// Returns whether the panic fails an attempt: whether `stamp` names an open window.
     fn latch(&mut self, stamp: Option<u64>, caught: CaughtPanic) -> bool {
-        if stamp.is_none() || stamp != self.stamp() {
+        let Some(slot) = stamp.and_then(|id| self.open.get_mut(&id)) else {
             return false;
-        }
-        if self.caught.is_none() {
-            self.caught = Some(caught);
-        }
+        };
+        slot.get_or_insert(caught);
         true
     }
 }
 
+/// A task attempt's open window in the session's [`PanicLatch`]. Closed by [`Self::close`], or
+/// on drop when the attempt ends any other way.
+#[derive(Debug)]
+pub(crate) struct AttemptWindow {
+    id: u64,
+    latch: Arc<Mutex<PanicLatch>>,
+    closed: bool,
+}
+
+impl AttemptWindow {
+    /// The window's id, which the attempt's guest calls are stamped with inside
+    /// [`run_in_window`].
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Closes the window: the error the attempt fails with, when a host call made for it panicked
+    /// and no check took the panic already.
+    pub(crate) fn close(mut self) -> Option<RuntimeError> {
+        self.closed = true;
+        lock_latch(&self.latch)
+            .close_window(self.id)
+            .map(CaughtPanic::into_error)
+    }
+}
+
+impl Drop for AttemptWindow {
+    fn drop(&mut self) {
+        if !self.closed {
+            lock_latch(&self.latch).close_window(self.id);
+        }
+    }
+}
+
+fn lock_latch(latch: &Mutex<PanicLatch>) -> std::sync::MutexGuard<'_, PanicLatch> {
+    latch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 tokio::task_local! {
-    /// The window stamped on the guest call whose host call this task is serving. A guest call
-    /// made to answer it, a hook's `run-inference` driver call, takes this window, not the open
-    /// one: an async hook's model call fails no task either.
-    static SERVING_WINDOW: Option<u64>;
+    /// The window of the task attempt the code running now works for. Several attempts run as
+    /// futures side by side on one task, so it is scoped per future, not set per thread.
+    static CALL_WINDOW: Option<u64>;
+}
+
+/// Runs `future` for the attempt whose window is `window`: every guest call it registers is
+/// stamped with that window. `None` runs it for no attempt.
+pub(crate) fn run_in_window<F: std::future::Future>(
+    window: Option<u64>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    CALL_WINDOW.scope(window, future)
+}
+
+/// The window of the attempt the code running now works for: none outside [`run_in_window`].
+/// Work moved onto another tokio task carries it there by reading it here before the spawn and
+/// running the spawned future inside it.
+pub(crate) fn current_window() -> Option<u64> {
+    CALL_WINDOW.try_with(|window| *window).ok().flatten()
 }
 
 /// The window a guest call registered now is stamped with: none for a call that never latches,
-/// the window of the call being served when the guest call is made to answer it, else the open
-/// window.
-fn call_window(latch: &PanicLatch, latches: bool) -> Option<u64> {
-    if !latches {
-        return None;
+/// else the window of the attempt the caller works for. A guest call made to answer another's
+/// host call (a hook's `run-inference` driver call) takes the window of the call it answers.
+fn call_window(latches: bool) -> Option<u64> {
+    if latches {
+        current_window()
+    } else {
+        None
     }
-    SERVING_WINDOW
-        .try_with(|window| *window)
-        .unwrap_or_else(|_| latch.stamp())
 }
 
 /// What the guest is told when serving its host call panicked.
@@ -625,7 +673,7 @@ impl WorkerConn {
         let conn = Arc::clone(self);
         let task = self.host_runtime.spawn(async move {
             let replied = AtomicBool::new(false);
-            let served = panic_scope::scoped(SERVING_WINDOW.scope(
+            let served = panic_scope::scoped(run_in_window(
                 entry.window,
                 Arc::clone(&conn).answer(host, call, Arc::clone(&entry), request, &replied),
             ))
@@ -1096,8 +1144,8 @@ pub struct GuestWorkers {
     /// The guests each worker holds, by tool name, with their guest ids.
     loaded: Mutex<LoadedGuests>,
     lost: Arc<Mutex<Option<String>>>,
-    /// The host-call panic latch: the task attempt in flight fails with the panic latched in its
-    /// window, and the session goes on.
+    /// The host-call panic latch: the attempt whose guest call's host call panicked fails with
+    /// the panic latched in its window, and the session goes on.
     panicked: Arc<Mutex<PanicLatch>>,
     host_runtime: Mutex<Option<tokio::runtime::Runtime>>,
     host_handle: tokio::runtime::Handle,
@@ -1168,34 +1216,30 @@ impl GuestWorkers {
     }
 
     fn panic_latch(&self) -> std::sync::MutexGuard<'_, PanicLatch> {
-        self.panicked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_latch(&self.panicked)
     }
 
-    /// Opens the window of a task attempt: a panic serving a guest call registered from now until
-    /// [`Self::close_window`] fails the attempt.
-    pub(crate) fn open_window(&self) {
-        self.panic_latch().open_window();
+    /// Opens a task attempt's window: a panic serving a guest call stamped with it (one made
+    /// inside [`run_in_window`] with its id) fails the attempt when the window closes.
+    pub(crate) fn open_window(&self) -> AttemptWindow {
+        AttemptWindow {
+            id: self.panic_latch().open_window(),
+            latch: Arc::clone(&self.panicked),
+            closed: false,
+        }
     }
 
-    /// Closes the attempt's window: the error the attempt fails with, when a host call it made
-    /// panicked and no check took the panic already.
-    pub(crate) fn close_window(&self) -> Option<RuntimeError> {
-        self.panic_latch()
-            .close_window()
-            .map(CaughtPanic::into_error)
-    }
-
-    /// Takes the panic latched in the open window: the error the attempt in flight fails with.
-    /// The window stays open.
+    /// Takes the panic latched in the current attempt's window ([`current_window`]): the error
+    /// that attempt fails with. The window stays open. None outside a window.
     pub(crate) fn take_host_call_panic(&self) -> Option<RuntimeError> {
-        self.panic_latch().take().map(CaughtPanic::into_error)
+        let window = current_window()?;
+        self.panic_latch().take(window).map(CaughtPanic::into_error)
     }
 
-    /// The panic latched in the open window, left in the latch.
+    /// The panic latched in the current attempt's window, left in the latch.
     fn host_call_panic(&self) -> Option<CaughtPanic> {
-        self.panic_latch().caught.clone()
+        let window = current_window()?;
+        self.panic_latch().peek(window).cloned()
     }
 
     /// Confines every later start of `kind`'s worker process to `sandbox`. Called by staging for
@@ -1477,7 +1521,7 @@ impl GuestWorkers {
     ) -> Result<Reply, String> {
         let req = next_id();
         let mut entry = entry;
-        entry.window = call_window(&self.panic_latch(), entry.latches);
+        entry.window = call_window(entry.latches);
         let entry = Arc::new(entry);
         conn.calls
             .lock()
@@ -1531,9 +1575,9 @@ impl GuestWorkers {
     }
 
     /// `error`, a guest call's failure, as the launch reports it: the session's `E-RUN-065` once
-    /// a worker was lost, the latched host-call panic when one broke the call, a worker that
-    /// could not start as `E-RUN-066`, anything else as itself. The panic stays latched for the
-    /// task's own check to take.
+    /// a worker was lost, the panic latched in the current attempt's window when one broke the
+    /// call, a worker that could not start as `E-RUN-066`, anything else as itself. The panic
+    /// stays latched for the attempt's own check to take.
     pub(crate) fn runtime_error(&self, error: String) -> RuntimeError {
         if let Some(lost) = self.lost() {
             return RuntimeError::GuestWorkerLost(lost);
@@ -2235,40 +2279,39 @@ mod latch_tests {
         }
     }
 
-    /// What the latch hands the attempt that closes its window.
-    fn closed(latch: &mut PanicLatch) -> Option<String> {
-        latch.close_window().map(|panic| panic.message)
+    /// What the latch hands the attempt that closes window `id`.
+    fn closed(latch: &mut PanicLatch, id: u64) -> Option<String> {
+        latch.close_window(id).map(|panic| panic.message)
+    }
+
+    fn taken(latch: &mut PanicLatch, id: u64) -> Option<String> {
+        latch.take(id).map(|panic| panic.message)
     }
 
     #[tokio::test]
-    async fn a_call_made_to_answer_another_takes_its_window() {
+    async fn a_call_is_stamped_with_the_window_it_runs_in() {
         let mut latch = PanicLatch::default();
-        latch.open_window();
-        let open = latch.stamp();
-        assert_eq!(call_window(&latch, true), open);
-        assert_eq!(call_window(&latch, false), None);
-        // An async hook's call carries no window: the driver call its `run-inference` makes
-        // carries none either, though a window is open.
-        let nested = SERVING_WINDOW
-            .scope(None, async { call_window(&latch, true) })
-            .await;
+        let a = latch.open_window();
+        let b = latch.open_window();
+        // Outside every window a call is made for no attempt, though windows are open.
+        assert_eq!(call_window(true), None);
+        let stamped = run_in_window(Some(a), async { call_window(true) }).await;
+        assert_eq!(stamped, Some(a));
+        let stamped = run_in_window(Some(b), async { call_window(true) }).await;
+        assert_eq!(stamped, Some(b));
+        // A call that never latches carries no window inside one either.
+        let stamped = run_in_window(Some(a), async { call_window(false) }).await;
+        assert_eq!(stamped, None);
+        // An async hook's call carries no window: the driver call its `run-inference` makes,
+        // served inside that call's window, carries none either.
+        let nested = run_in_window(Some(a), run_in_window(None, async { call_window(true) })).await;
         assert_eq!(nested, None);
         assert!(!latch.latch(nested, caught("an async hook's model call")));
-        assert_eq!(closed(&mut latch), None);
-        latch.open_window();
-        let open = latch.stamp();
-        let nested = SERVING_WINDOW
-            .scope(open, async { call_window(&latch, true) })
-            .await;
-        assert!(latch.latch(nested, caught("a blocking hook's model call")));
-        assert_eq!(
-            closed(&mut latch).as_deref(),
-            Some("a blocking hook's model call")
-        );
+        assert_eq!(closed(&mut latch, a), None);
     }
 
     #[test]
-    fn only_a_call_stamped_with_the_open_window_latches() {
+    fn a_panic_latches_only_in_the_window_its_call_was_stamped_with() {
         type Case = (
             &'static str,
             fn(&mut PanicLatch) -> Option<String>,
@@ -2276,82 +2319,100 @@ mod latch_tests {
         );
         let cases: Vec<Case> = vec![
             (
-                "stamped with the open window",
+                "stamped with an open window",
                 |latch| {
-                    latch.open_window();
-                    let stamp = latch.stamp();
-                    assert!(latch.latch(stamp, caught("in the window")));
-                    closed(latch)
+                    let a = latch.open_window();
+                    assert!(latch.latch(Some(a), caught("in the window")));
+                    closed(latch, a)
                 },
                 Some("in the window"),
             ),
             (
-                "stamped with an earlier window",
+                "another window opened after it keeps it",
                 |latch| {
-                    latch.open_window();
-                    let earlier = latch.stamp();
-                    closed(latch);
-                    latch.open_window();
-                    assert!(!latch.latch(earlier, caught("from the last attempt")));
-                    closed(latch)
+                    let a = latch.open_window();
+                    assert!(latch.latch(Some(a), caught("for a")));
+                    let b = latch.open_window();
+                    assert_eq!(taken(latch, b), None);
+                    assert_eq!(closed(latch, b), None);
+                    closed(latch, a)
+                },
+                Some("for a"),
+            ),
+            (
+                "another window open before it keeps nothing",
+                |latch| {
+                    let a = latch.open_window();
+                    let b = latch.open_window();
+                    assert!(latch.latch(Some(a), caught("for a")));
+                    assert_eq!(taken(latch, b), None);
+                    assert_eq!(closed(latch, b), None);
+                    taken(latch, a)
+                },
+                Some("for a"),
+            ),
+            (
+                "each window keeps its own",
+                |latch| {
+                    let a = latch.open_window();
+                    let b = latch.open_window();
+                    assert!(latch.latch(Some(b), caught("for b")));
+                    assert!(latch.latch(Some(a), caught("for a")));
+                    assert_eq!(closed(latch, b).as_deref(), Some("for b"));
+                    closed(latch, a)
+                },
+                Some("for a"),
+            ),
+            (
+                "stamped with a closed window",
+                |latch| {
+                    let earlier = latch.open_window();
+                    closed(latch, earlier);
+                    let a = latch.open_window();
+                    assert!(!latch.latch(Some(earlier), caught("from the last attempt")));
+                    assert_eq!(taken(latch, earlier), None);
+                    closed(latch, a)
                 },
                 None,
             ),
             (
                 "stamped with none",
                 |latch| {
-                    latch.open_window();
+                    let a = latch.open_window();
                     assert!(!latch.latch(None, caught("an async hook's")));
-                    closed(latch)
+                    closed(latch, a)
                 },
                 None,
             ),
             (
                 "the first of a window wins",
                 |latch| {
-                    latch.open_window();
-                    let stamp = latch.stamp();
-                    assert!(latch.latch(stamp, caught("first")));
-                    assert!(latch.latch(stamp, caught("second")));
-                    closed(latch)
+                    let a = latch.open_window();
+                    assert!(latch.latch(Some(a), caught("first")));
+                    assert!(latch.latch(Some(a), caught("second")));
+                    closed(latch, a)
                 },
                 Some("first"),
             ),
             (
                 "closing leaves nothing",
                 |latch| {
-                    latch.open_window();
-                    let stamp = latch.stamp();
-                    latch.latch(stamp, caught("taken by the close"));
-                    closed(latch);
-                    closed(latch)
-                },
-                None,
-            ),
-            (
-                "stamped with a closed window",
-                |latch| {
-                    latch.open_window();
-                    let stamp = latch.stamp();
-                    closed(latch);
-                    assert_eq!(latch.stamp(), None);
-                    assert!(!latch.latch(stamp, caught("after the attempt ended")));
-                    latch.take().map(|panic| panic.message)
+                    let a = latch.open_window();
+                    latch.latch(Some(a), caught("taken by the close"));
+                    closed(latch, a);
+                    closed(latch, a)
                 },
                 None,
             ),
             (
                 "a take leaves the window open",
                 |latch| {
-                    latch.open_window();
-                    let stamp = latch.stamp();
-                    latch.latch(stamp, caught("taken by a check"));
-                    assert_eq!(
-                        latch.take().map(|panic| panic.message).as_deref(),
-                        Some("taken by a check")
-                    );
-                    assert!(latch.latch(stamp, caught("after the take")));
-                    closed(latch)
+                    let a = latch.open_window();
+                    latch.latch(Some(a), caught("taken by a check"));
+                    assert_eq!(taken(latch, a).as_deref(), Some("taken by a check"));
+                    assert_eq!(latch.peek(a).map(|panic| panic.message.as_str()), None);
+                    assert!(latch.latch(Some(a), caught("after the take")));
+                    closed(latch, a)
                 },
                 Some("after the take"),
             ),

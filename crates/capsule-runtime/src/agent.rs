@@ -3029,13 +3029,14 @@ async fn fail_on_host_call_panic(
 /// already wrote its `task_failed`, or that a person canceled, keeps its own outcome.
 pub(crate) async fn settle_host_call_panic(
     store_state: &CapsuleStoreState,
+    window: Option<crate::guest_worker::AttemptWindow>,
     hooks: &HookRuntime,
     trace: &mut TraceWriter,
     failures_before: u64,
     result: &mut Result<AgentLoopExit, RuntimeError>,
     ending: &mut Option<AttemptEnding>,
 ) {
-    let latched = store_state.close_host_call_window();
+    let latched = window.and_then(crate::guest_worker::AttemptWindow::close);
     if trace.task_failures_written() != failures_before
         || matches!(result, Ok(AgentLoopExit::Canceled))
     {
