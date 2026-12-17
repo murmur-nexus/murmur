@@ -1112,7 +1112,7 @@ async fn run_harness(
     let (task, _fence_source) = match continuation {
         Some(continuation) => continuation.into_payload(provenance),
         None => super::fence_task_payload(
-            provenance,
+            store_state.task_message_provenance(),
             super::fresh_task_text(&store_state.runtime_root),
         ),
     };

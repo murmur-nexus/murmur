@@ -6837,6 +6837,7 @@ murmur-cli::delegation	a_parent_with_only_a_wasm_tool_gets_both_answers_in_its_c
 murmur-cli::delegation	a_parents_command_cannot_list_its_childs_records	isolation	e2e	beta-all	false
 murmur-cli::delegation	a_plan_step_that_completes_closes_its_own_delegation	isolation	e2e	beta-all	false
 murmur-cli::delegation	a_plan_steps_cut_answer_is_marked_and_kept_whole	isolation	e2e	beta-all	false
+murmur-cli::delegation	a_process_harness_is_handed_a_dispatched_outcome_fenced_once	isolation	e2e	beta-all	false
 murmur-cli::delegation	a_referee_refusal_names_the_axis_and_the_entry	isolation	e2e	beta-all	false
 murmur-cli::delegation	a_task_crosses_to_a_sub_capsule_and_its_answer_comes_back	isolation	e2e	beta-all	false
 murmur-cli::delegation	a_task_with_no_turn_left_ends_its_sub_capsules	isolation	e2e	beta-all	false

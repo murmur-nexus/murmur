@@ -6101,10 +6101,6 @@ fn launch(
                                         effective_lifecycle.can_receive_background_tasks();
 
                                     loop {
-                                        // Detached shell commands that finished are turned into
-                                        // tasks first, so a completion delivered while the previous
-                                        // task was running is in its lane before anything is chosen
-                                        // — behind everything a person or a peer is waiting for.
                                         // A dispatched delegation no outcome reached within
                                         // its bound is ended, and reported as a task the same
                                         // way an outcome is.
@@ -6117,6 +6113,10 @@ fn launch(
                                             )
                                             .await;
                                         }
+                                        // Detached shell commands that finished are turned into
+                                        // tasks first, so a completion delivered while the previous
+                                        // task was running is in its lane before anything is chosen
+                                        // — behind everything a person or a peer is waiting for.
                                         while let Ok(report) = completion_rx.try_recv() {
                                             enqueue_detached_report(
                                                 report,
@@ -9879,8 +9879,8 @@ pub(crate) struct CapsuleStoreState {
     /// `current_task_provenance`. A fresh attempt's task message carries them after its text.
     pub(crate) current_task_images: Vec<crate::images::CheckedImage>,
     /// Whether the task now in scope carries a message the runtime composed with every untrusted
-    /// part already fenced under its own source, so the task message is sent as written whatever
-    /// the task's trust. Set beside `current_task_provenance` at every task-activation site.
+    /// part already fenced under its own source. Set beside `current_task_provenance` at every
+    /// task-activation site, and read through [`Self::task_message_provenance`].
     pub(crate) current_task_prefenced: bool,
     /// The conversation the task now in scope runs under, set beside `current_task_provenance`
     /// at every task-activation site. A demoted command's completion is enqueued under this id,
@@ -9975,6 +9975,16 @@ pub(crate) struct CapsuleStoreState {
     /// for a formation member the roster lets call another, which is exactly the session that has
     /// the tool.
     pub(crate) member_calls: Option<Arc<crate::member_call::MemberCalls>>,
+}
+
+impl CapsuleStoreState {
+    /// The provenance the running task's message is fenced on, by every transport. `None`, which
+    /// sends the message as written, for one the runtime composed already fenced: fencing it again
+    /// would neutralise the fences inside it.
+    pub(crate) fn task_message_provenance(&self) -> Option<TaskProvenance> {
+        self.current_task_provenance
+            .filter(|_| !self.current_task_prefenced)
+    }
 }
 
 impl CapsuleStoreState {

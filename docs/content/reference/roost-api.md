@@ -475,8 +475,8 @@ and usually well under a second per level. With the default [`--max-depth`](#the
 | Ending | Effect on a `delegate-task` child | Effect on a [`dispatch-task`](#dispatch-task) child |
 |---|---|---|
 | The parent's process is killed | The child winds down | The child winds down |
-| The delegating task is cancelled by `CancelTask` | The task ends the child before it ends, and records it `terminated` | None: the child runs on |
-| The session winds down — [`murmur.StopSession`](agent-card.md#stop-session), `SIGTERM` or lifeline EOF | The task ends the child before it ends, and records it `terminated` | The session ends the child before `session_end`, and records it `terminated` |
+| The delegating task is cancelled — `CancelTask`, or [`murmur.StopSession`](agent-card.md#stop-session) without `exit` | The task ends the child before it ends, and records it `terminated` | None: the child runs on |
+| The session ends — `murmur.StopSession` with `exit: true`, `SIGTERM` or lifeline EOF | The task ends the child before it ends, and records it `terminated` | The session ends the child before `session_end`, and records it `terminated` |
 | The delegating task ends any other way while the child is still running | The task ends the child, and records it `terminated` | None: the child runs on |
 | The [delegation deadline](#bounds) passes | The child is ended, and the task continues with a `terminated` outcome | The child is ended, and its `terminated` outcome arrives as a new task |
 

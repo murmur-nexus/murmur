@@ -67,6 +67,8 @@ Create a folder `assistant/` and a `murmur.yaml` file in it:
 ```yaml
 name: assistant
 version: "0.1.0"
+runtime: capsule
+execution: static
 
 artifacts:
   - name: murmur/driver-anthropic
@@ -105,11 +107,22 @@ lifecycle:
 | `conversation: threaded` | The outcome's task continues the conversation, so the model knows what it dispatched and why |
 | `delegation_deadline_secs: 900` | A researcher still running after 15 minutes is ended, and that `terminated` outcome arrives instead |
 
-Install the driver:
+Store the provider key in the global config, where the capsule, its sub-capsule and `mur-roost`
+each read it:
+
+```bash
+mur config set -g credentials.ANTHROPIC_API_KEY <your key>
+```
+
+Install the driver, then build the capsule and install it into the global store, where it is
+`local/assistant`. `mur-roost` reads the capsule's grants from that copy, so build and install it
+again after you change `capabilities`:
 
 ```bash
 cd assistant
 mur install
+mur build
+mur install -g ./assistant-0.1.0.mur.zip
 ```
 
 --8<-- "includes/mur-pull-info.md"
@@ -181,21 +194,24 @@ either; only the end of the session does.
 
 ## Step 5 — read the outcome
 
-When the researcher finishes, the capsule runs a new task in `ctx-001`. List the conversation's
-tasks:
+When the researcher finishes, the capsule runs a new task in `ctx-001`. Watch the session from its
+start with [`murmur.WatchSession`](../reference/streaming-protocol.md):
 
 ```bash
-curl -s -X POST http://localhost:$PORT \
+curl -s -N -X POST http://localhost:$PORT \
   -H "Content-Type: application/json" \
   -H "A2A-Version: 1.0" \
-  -d '{"jsonrpc": "2.0", "id": 3, "method": "ListTasks", "params": {"contextId": "ctx-001"}}'
+  -H "Last-Event-ID: 0" \
+  -d '{"jsonrpc": "2.0", "id": 3, "method": "murmur.WatchSession", "params": {}}'
 ```
 
-The third task is the outcome's. Its first status message names the delegation:
+The third task in the stream is the outcome's. Its first status message names the delegation:
 
 ```text
 delegation dlg_019ed2b0c4a17e53b2d1f0a9e8c7b6a5 to researcher@0.1.0 ended ok
 ```
+
+Press `Ctrl-C` to stop watching.
 
 The model reads the researcher's answer as one message opening
 `[dispatch-task] delegation dlg_… to researcher@0.1.0 ended ok:`, with the answer under `result:`,

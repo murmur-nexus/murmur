@@ -87,6 +87,8 @@ const LONG_STAYING_WORKER: &str = "long-staying-worker";
 /// The sub-capsule that answers when its case says so: its model is a queue the case pushes into,
 /// so until it does the child is still running.
 const GATED_WORKER: &str = "gated-worker";
+/// The driver of the `transport: process` parent.
+const PROCESS_DRIVER: &str = "local/fixture-process-driver";
 /// The parent whose envelope grants a few commands, so its own commands can read what its
 /// runtime directory holds and try what its children's records hold.
 const READING_PARENT: &str = "reading-delegator";
@@ -613,6 +615,17 @@ fn suite() -> &'static Suite {
         let registry = home.path().join(".murmur").join("artifacts");
         std::fs::create_dir_all(&registry).unwrap();
         publish_driver(&registry);
+        common::publish_to_store(
+            &registry,
+            PROCESS_DRIVER,
+            DRIVER_VERSION,
+            "driver",
+            "runtime: driver\n",
+            Some((
+                "tool.wasm",
+                &common::fixture_path("process-driver/tool/process-driver.wasm"),
+            )),
+        );
 
         // The daemon's own list gates a top-level registrant, which every parent here is.
         let roost = RecordingRoost::start(
@@ -945,6 +958,9 @@ struct ParentConfig {
     /// `lifecycle.conversation: threaded`, so each task's request carries its context's earlier
     /// turns.
     threaded: bool,
+    /// The `inference.command` of a `transport: process` parent; `None` is the `http` transport
+    /// against the parent's scripted model.
+    harness: Option<PathBuf>,
 }
 
 impl Default for ParentConfig {
@@ -958,6 +974,7 @@ impl Default for ParentConfig {
             extra_artifacts: String::new(),
             declared_floor: None,
             threaded: false,
+            harness: None,
         }
     }
 }
@@ -1048,6 +1065,21 @@ impl Parent {
             lifecycle = config.lifecycle_yaml(),
             extra_artifacts = config.extra_artifacts,
         );
+        let manifest_body = match &config.harness {
+            None => manifest_body,
+            Some(harness) => format!(
+                "name: {name}\nversion: {VERSION}\n\
+                 artifacts:\n  - name: {PROCESS_DRIVER}\n    version: {DRIVER_VERSION}\n    \
+                 runtime: driver\n\
+                 capabilities:\n  network:\n    allow: [127.0.0.1]\n  \
+                 env:\n    allow: [HOME, PATH, FIXTURE_HARNESS_PROFILE, {PROVIDER_KEY_VAR}]\n{spawn_yaml}\
+                 {lifecycle}\
+                 inference:\n  transport: process\n  driver:\n    artifact: {PROCESS_DRIVER}\n  \
+                 command: {harness}\n",
+                lifecycle = config.lifecycle_yaml(),
+                harness = harness.display(),
+            ),
+        };
         let manifest_path = project.join("murmur.yaml");
         std::fs::write(&manifest_path, manifest_body).unwrap();
         let runtime_manifest = load_runtime_manifest(&manifest_path).unwrap();
@@ -3045,6 +3077,101 @@ fn a_dispatched_sub_capsule_outlives_its_task_and_its_outcome_arrives_as_a_new_t
 
     assert_eq!(parent.task_state(&task_a), "TASK_STATE_COMPLETED");
     assert_eq!(parent.server.requests().len(), 4);
+}
+
+/// A harness that appends each prompt it is handed to `prompts.log` in its work folder, and on
+/// the first one dispatches [`WORKER`] through the tool bridge, using the fake harness's own
+/// bridge call.
+fn write_dispatching_harness(folder: &Path) -> PathBuf {
+    let fixture =
+        std::fs::read_to_string(common::fixture_path("process-driver/fake-harness")).unwrap();
+    let start = fixture.find("call_bridge() {").unwrap();
+    let end = start + fixture[start..].find("\n}\n").unwrap() + 3;
+    let call_bridge = &fixture[start..end];
+    let script = format!(
+        r#"#!/bin/bash
+if [ "${{1:-}}" = "auth" ]; then echo '{{"loggedIn": true}}'; exit 0; fi
+if [ "${{1:-}}" = "--version" ]; then echo "fixture-harness 1.0.0"; exit 0; fi
+{call_bridge}
+prompt=""
+while IFS= read -r -t 1 line; do prompt="$prompt$line
+"; done
+printf '=====PROMPT\n%s' "$prompt" >> prompts.log
+echo "started fixture-session-1"
+case "$prompt" in
+  *'[dispatch-task] delegation '*) ;;
+  *) call_bridge dispatch-task '{{"capsule":"{WORKER}","version":"{VERSION}","task":"go"}}' ;;
+esac
+echo "text done"
+echo "end done"
+"#
+    );
+    let path = folder.join("harness.sh");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(
+        &path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .unwrap();
+    path
+}
+
+/// The prompts [`write_dispatching_harness`] has logged under `project`, oldest first.
+fn logged_prompts(project: &Path) -> Vec<String> {
+    let mut folders = vec![project.to_path_buf()];
+    let mut prompts = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+            } else if entry.file_name() == "prompts.log" {
+                let log = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                prompts.extend(log.split("=====PROMPT\n").skip(1).map(str::to_string));
+            }
+        }
+    }
+    prompts
+}
+
+/// A `transport: process` parent is handed a dispatched outcome as the `http` one is: fenced under
+/// the sub-capsule alone, although the task that dispatched it was untrusted and its own message
+/// was fenced on that.
+#[test]
+fn a_process_harness_is_handed_a_dispatched_outcome_fenced_once() {
+    if common::skip_without_host_support(
+        "a_process_harness_is_handed_a_dispatched_outcome_fenced_once",
+    ) {
+        return;
+    }
+    let project = common::scratch_off_tmp().keep();
+    let harness = write_dispatching_harness(&project);
+    let parent = Parent::launch_configured(
+        project.clone(),
+        PARENT,
+        DISPATCH_YAML,
+        None,
+        None,
+        ParentConfig {
+            harness: Some(harness),
+            ..ParentConfig::default()
+        },
+    );
+
+    parent.submit("msg-dispatch-process", "dispatch it");
+    let start = await_dispatched_outcome_task(&parent, Duration::from_secs(240));
+    let task_id = start["task_id"].as_str().unwrap_or_default().to_string();
+    parent.await_task(&task_id, Duration::from_secs(120));
+
+    let prompts = logged_prompts(&project);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].contains("source=task:"), "{}", prompts[0]);
+    assert!(prompts[1].starts_with(DISPATCHED_OPENING), "{}", prompts[1]);
+    assert!(
+        prompts[1].contains(&format!("<untrusted-content source=delegation:{WORKER}>")),
+        "{}",
+        prompts[1]
+    );
+    assert!(!prompts[1].contains("source=task:"), "{}", prompts[1]);
 }
 
 /// Cancelling the task that dispatched a sub-capsule answers at once and leaves the sub-capsule
