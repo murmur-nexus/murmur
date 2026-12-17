@@ -14,6 +14,8 @@ section that explains it.
 | `E-AUTH-004` | The provider refused or did not complete the sign in | [E-AUTH-004](#e-auth-004) |
 | `E-AUTH-005` | `mur auth import` input is not one refresh token | [E-AUTH-005](#e-auth-005) |
 | `E-AUTH-006` | `mur auth login --artifact` finds no sign-in declaration it can use | [E-AUTH-006](#e-auth-006) |
+| `E-AUTH-007` | `mur auth configure` input is not one whole, valid `oauth:` entry | [E-AUTH-007](#e-auth-007) |
+| `E-AUTH-008` | `mur auth configure` found an `oauth.NAME` entry already | [E-AUTH-008](#e-auth-008) |
 | `E-BLD-001` | Manifest `name:` is not a valid artifact identifier, or carries a scope | [E-BLD-001](#e-bld-001) |
 | `E-BLD-002` | `requires_files:` entry is unsafe (absolute, `..`, symlink) or collides inside the archive, or a skill folder holds a symlink or a root `murmur-build.json` | [E-BLD-002](#e-bld-002) |
 | `E-BLD-003` | Packed entry set is not a launchable wasm payload | [E-BLD-003](#e-bld-003) |
@@ -3420,6 +3422,37 @@ error[E-AUTH-006]: local/calendar@0.1.0 cannot supply oauth.NOPE_TOKEN: its auth
 | `its packed murmur.yaml cannot be read`, `its murmur.yaml has no auth: block`, `its auth: block is malformed` | Ask the publisher for a version that declares the sign in |
 | `its auth: block has no oauth2 method with credential: NAME and supplied_by: gateway` | Check `NAME` against the block `mur install` printed; a method with `supplied_by: controller` or none has no sign in to adopt |
 | `it declares auth.methods[<i>].<field>, which an oauth: entry does not accept` | The declared value breaks an [`oauth:`](config.md#oauth) rule, such as a scope holding a space. Write the entry yourself with `mur config set -g oauth.NAME.<field> <value>` and run `mur auth login NAME` |
+
+### E-AUTH-007 — `mur auth configure` input is not one whole, valid entry { #e-auth-007 }
+
+```text
+error[E-AUTH-007]: oauth.GOOGLE_CALENDAR_TOKEN.client_id: is required; nothing was written
+  hint: give `mur auth configure GOOGLE_CALENDAR_TOKEN` at least --token-url and --client-id, and the client secret only as the name of a credential (--client-secret-ref NAME) that holds it under credentials.NAME or in the environment; or pipe one JSON object with those keys into --stdin — see https://docs.murmur.nexus/reference/diagnostics/#e-auth-007
+```
+
+[`mur auth configure`](cli.md#mur-auth-configure) checks the whole entry with the
+[`oauth:` rules](config.md#oauth) before it writes anything. The message names the field and the
+reason, never the value given, and the config file is left as it was:
+
+| Message names | Fix |
+|---|---|
+| `oauth.NAME.token_url: is required`, `oauth.NAME.client_id: is required` | Give `--token-url` and `--client-id`, or both keys on standard input |
+| `oauth.NAME.<field>:` with a rule, such as `must be an https URL` | Give a value the rule in the [`oauth:` table](config.md#oauth) accepts |
+| `oauth.NAME.client_secret: must be a ${NAME} reference` | Store the secret with `mur config set -g credentials.NAME '<secret>'` and give `--client-secret-ref NAME`, or `"client_secret": "${NAME}"` on standard input |
+| `oauth.NAME.authorize_params: an --authorize-param is not KEY=VALUE`, `oauth.NAME.authorize_params.<key>: --authorize-param gives this key more than once` | Give each parameter once, as `KEY=VALUE` |
+| `oauth.NAME.<key>: unknown key` | Keep standard input to the six keys of an entry |
+| `standard input is not JSON (line <l>, column <c>)`, `is not one JSON object`, `holds more than 64 KiB` | Pipe one JSON object of at most 64 KiB |
+
+### E-AUTH-008 — `mur auth configure` found an entry already { #e-auth-008 }
+
+```text
+error[E-AUTH-008]: ~/.murmur/config.yaml already has an oauth.GOOGLE_CALENDAR_TOKEN entry; nothing was written
+  hint: add --force to replace the whole entry with the one given, or change one field with `mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.<field> <value>` — see https://docs.murmur.nexus/reference/diagnostics/#e-auth-008
+```
+
+`mur auth configure NAME` never changes an existing `oauth.NAME`, well formed or not, without
+`--force`. With `--force` the whole entry is replaced by the one given: a field not given is
+removed. To change one field and keep the rest, use `mur config set -g oauth.NAME.<field>`.
 
 ---
 

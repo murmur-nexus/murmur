@@ -708,8 +708,8 @@ enum Commands {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Sign in to an OAuth credential declared under oauth.NAME in ~/.murmur/config.yaml, show
-    /// whether it is signed in, and sign out. The state lives in ~/.murmur/oauth/NAME.json
+    /// Write an OAuth credential's oauth.NAME entry into ~/.murmur/config.yaml, sign in to it,
+    /// show whether it is signed in, and sign out. The state lives in ~/.murmur/oauth/NAME.json
     Auth {
         #[command(subcommand)]
         command: AuthCommand,

@@ -1,5 +1,9 @@
-//! `mur auth`: sign in to an OAuth credential declared under `oauth.NAME` in
-//! `~/.murmur/config.yaml`, see whether it is signed in, and sign out.
+//! `mur auth`: write an OAuth credential's `oauth.NAME` entry in `~/.murmur/config.yaml`, sign in
+//! to it, see whether it is signed in, and sign out.
+//!
+//! `configure` writes a whole entry in one [`save_mur_config`] write, after the entry and the
+//! section it lands in have passed the loader's checks, so no reader of the config sees an entry
+//! that is half written.
 //!
 //! A sign in ends in `~/.murmur/oauth/NAME.json`, written through
 //! [`capsule_runtime::oauth_state`] under the lock the runtime's refresh takes, so a running `mur`
@@ -29,7 +33,7 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use capsule_runtime::{
-    oauth_config::{self, is_valid_oauth_name, OAuthCredential},
+    oauth_config::{self, is_valid_oauth_name, OAuthCredential, ENTRY_KEYS},
     oauth_state::{self, AccessToken, SignIn, SignInState},
 };
 use clap::Subcommand;
@@ -45,18 +49,26 @@ use url::Url;
 
 use crate::{
     config::{
-        load_mur_config_if_exists, mur_config_path, oauth_credentials, save_mur_config, MurConfig,
+        is_valid_credential_name, load_mur_config_if_exists, mur_config_path, oauth_credentials,
+        save_mur_config, MurConfig,
     },
     error::{
-        CliError, E_AUTH_001, E_AUTH_002, E_AUTH_003, E_AUTH_004, E_AUTH_005, E_AUTH_006, E_IO_003,
+        CliError, E_AUTH_001, E_AUTH_002, E_AUTH_003, E_AUTH_004, E_AUTH_005, E_AUTH_006,
+        E_AUTH_007, E_AUTH_008, E_IO_003,
     },
     stores::FallbackRegistry,
 };
 
-use super::{config_cmd::oauth_section, search::terminal_text};
+use super::{
+    config_cmd::{oauth_not_a_map, oauth_section},
+    search::terminal_text,
+};
 
 /// The longest refresh token `import` takes, after one trailing line end is removed.
 const MAX_IMPORT: u64 = 16 * 1024;
+
+/// The most `configure --stdin` reads.
+const MAX_CONFIGURE_STDIN: u64 = 64 * 1024;
 
 /// The path of the redirect URI on the loopback listener.
 const CALLBACK_PATH: &str = "/callback";
@@ -79,6 +91,44 @@ const MAX_TOKEN_RESPONSE: u64 = 64 * 1024;
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
+    /// Write a whole oauth.NAME entry into ~/.murmur/config.yaml in one write, from the flags or
+    /// from one JSON object on stdin. Never prints a value
+    Configure {
+        /// Credential name: the NAME of the oauth.NAME entry to write
+        name: String,
+        /// Token endpoint: https, or http to localhost, 127.0.0.0/8 or ::1. Required
+        #[arg(long, value_name = "URL")]
+        token_url: Option<String>,
+        /// The client id the provider gave when you registered an app with it. Required
+        #[arg(long, value_name = "ID")]
+        client_id: Option<String>,
+        /// The credential that holds the client secret, as NAME or ${NAME}: written as
+        /// client_secret: ${NAME}; the secret stays under credentials.NAME or in the environment
+        #[arg(long, value_name = "CREDENTIAL")]
+        client_secret_ref: Option<String>,
+        /// A scope to request; repeat for each
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// The provider's sign-in page, for mur auth login
+        #[arg(long, value_name = "URL")]
+        authorize_url: Option<String>,
+        /// An extra query parameter of the authorize request; repeat for each
+        #[arg(long = "authorize-param", value_name = "KEY=VALUE")]
+        authorize_params: Vec<String>,
+        /// Read the entry from stdin: one JSON object with the keys token_url, client_id and
+        /// optionally client_secret ("${NAME}"), scopes, authorize_url and authorize_params
+        #[arg(long, conflicts_with_all = [
+            "token_url", "client_id", "client_secret_ref", "scopes", "authorize_url",
+            "authorize_params",
+        ])]
+        stdin: bool,
+        /// Replace an existing oauth.NAME entry whole; fields not given are removed
+        #[arg(long)]
+        force: bool,
+        /// Print one JSON object: {"name", "replaced", "config"}
+        #[arg(long)]
+        json: bool,
+    },
     /// Store a refresh token for an oauth: credential, read from stdin (echo off on a terminal).
     /// The runtime mints an access token from it on first use
     Import {
@@ -131,6 +181,36 @@ pub enum AuthCommand {
 
 pub fn run_auth(command: &AuthCommand) -> Result<(), CliError> {
     match command {
+        AuthCommand::Configure {
+            name,
+            token_url,
+            client_id,
+            client_secret_ref,
+            scopes,
+            authorize_url,
+            authorize_params,
+            stdin,
+            force,
+            json,
+        } => {
+            let name = checked_name(name)?;
+            let entry = if *stdin {
+                stdin_entry(name)?
+            } else {
+                flag_entry(
+                    name,
+                    EntryFlags {
+                        token_url: token_url.as_deref(),
+                        client_id: client_id.as_deref(),
+                        client_secret_ref: client_secret_ref.as_deref(),
+                        scopes,
+                        authorize_url: authorize_url.as_deref(),
+                        authorize_params,
+                    },
+                )?
+            };
+            run_configure(name, entry, *force, *json)
+        }
         AuthCommand::Import { name } => run_import(name),
         AuthCommand::Login {
             name,
@@ -210,6 +290,225 @@ fn state_failure(name: &str, error: &oauth_state::StateError) -> CliError {
         E_IO_003,
         format!("~/.murmur/oauth/{name}.json could not be changed: {error}"),
     )
+}
+
+// ── configure ────────────────────────────────────────────────────────────────
+
+/// The field flags of `configure`, as given.
+struct EntryFlags<'a> {
+    token_url: Option<&'a str>,
+    client_id: Option<&'a str>,
+    client_secret_ref: Option<&'a str>,
+    scopes: &'a [String],
+    authorize_url: Option<&'a str>,
+    authorize_params: &'a [String],
+}
+
+/// `E-AUTH-007`: `what` is why the input is not one whole `oauth.name` entry. `what` never holds
+/// a value the caller gave.
+fn not_an_entry(name: &str, what: &str) -> CliError {
+    CliError::with_hint(
+        E_AUTH_007,
+        format!("{what}; nothing was written"),
+        format!(
+            "give `mur auth configure {name}` at least --token-url and --client-id, and the client \
+             secret only as the name of a credential (--client-secret-ref NAME) that holds it \
+             under credentials.NAME or in the environment; or pipe one JSON object with those \
+             keys into --stdin — see {}",
+            link("E-AUTH-007")
+        ),
+    )
+}
+
+/// The entry the field flags describe, keys in [`ENTRY_KEYS`] order, absent ones left out.
+/// A `--client-secret-ref` that is a credential name becomes `${NAME}`. Anything else may be the
+/// secret itself: it is registered with the mask and kept as given for [`run_configure`]'s check
+/// to refuse. A credential name is never registered, since masking it would rewrite the output
+/// wherever it occurs. `--authorize-param` splits at its first `=`; one without `=`, or a key given twice, is
+/// `E-AUTH-007`.
+fn flag_entry(name: &str, flags: EntryFlags<'_>) -> Result<serde_norway::Mapping, CliError> {
+    use serde_norway::Value as Yaml;
+    let text = |value: &str| Yaml::String(value.to_string());
+    let mut entry = serde_norway::Mapping::new();
+    if let Some(token_url) = flags.token_url {
+        entry.insert(text("token_url"), text(token_url));
+    }
+    if let Some(client_id) = flags.client_id {
+        entry.insert(text("client_id"), text(client_id));
+    }
+    if let Some(reference) = flags.client_secret_ref {
+        let value = if is_valid_credential_name(reference) {
+            format!("${{{reference}}}")
+        } else {
+            capsule_runtime::secret_mask::register(reference);
+            reference.to_string()
+        };
+        entry.insert(text("client_secret"), Yaml::String(value));
+    }
+    if !flags.scopes.is_empty() {
+        entry.insert(
+            text("scopes"),
+            Yaml::Sequence(flags.scopes.iter().map(|scope| text(scope)).collect()),
+        );
+    }
+    if let Some(authorize_url) = flags.authorize_url {
+        entry.insert(text("authorize_url"), text(authorize_url));
+    }
+    if !flags.authorize_params.is_empty() {
+        let mut params = serde_norway::Mapping::new();
+        for param in flags.authorize_params {
+            let Some((key, value)) = param.split_once('=') else {
+                return Err(not_an_entry(
+                    name,
+                    &format!(
+                        "oauth.{name}.authorize_params: an --authorize-param is not KEY=VALUE"
+                    ),
+                ));
+            };
+            if params.insert(text(key), text(value)).is_some() {
+                return Err(not_an_entry(
+                    name,
+                    &format!(
+                        "oauth.{name}.authorize_params.{}: --authorize-param gives this key more \
+                         than once",
+                        key.escape_debug()
+                    ),
+                ));
+            }
+        }
+        entry.insert(text("authorize_params"), Yaml::Mapping(params));
+    }
+    Ok(entry)
+}
+
+/// The entry in one JSON object read from stdin, at most [`MAX_CONFIGURE_STDIN`]: its keys in
+/// [`ENTRY_KEYS`] order, then any other key for [`run_configure`]'s check to refuse. A string
+/// `client_secret` is registered with the mask before anything looks at it. `E-AUTH-007` for
+/// input that is too long, not JSON (naming only the line and column) or not an object.
+fn stdin_entry(name: &str) -> Result<serde_norway::Mapping, CliError> {
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_CONFIGURE_STDIN + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| {
+            CliError::new(
+                E_IO_003,
+                format!("mur auth configure could not read standard input: {error}"),
+            )
+        })?;
+    if raw.len() as u64 > MAX_CONFIGURE_STDIN {
+        return Err(not_an_entry(name, "standard input holds more than 64 KiB"));
+    }
+    let json = serde_json::from_slice::<Value>(&raw).map_err(|error| {
+        not_an_entry(
+            name,
+            &format!(
+                "standard input is not JSON (line {}, column {})",
+                error.line(),
+                error.column()
+            ),
+        )
+    })?;
+    let Value::Object(mut object) = json else {
+        return Err(not_an_entry(name, "standard input is not one JSON object"));
+    };
+    if let Some(Value::String(secret)) = object.get("client_secret") {
+        capsule_runtime::secret_mask::register(secret);
+    }
+    let mut entry = serde_norway::Mapping::new();
+    let mut ordered: Vec<(String, Value)> = ENTRY_KEYS
+        .iter()
+        .filter_map(|key| object.remove_entry(*key))
+        .collect();
+    ordered.extend(object);
+    for (key, value) in ordered {
+        let value = serde_norway::to_value(&value).expect("a JSON value always converts to YAML");
+        entry.insert(serde_norway::Value::String(key), value);
+    }
+    Ok(entry)
+}
+
+/// Writes `entry` as `oauth.name` in `~/.murmur/config.yaml`, in exactly one [`save_mur_config`]
+/// call made after every check:
+///
+/// 1. the entry alone passes the loader's rule (`E-AUTH-007` naming the field, never the value);
+/// 2. the file reads (`E-IO-003`) and its `oauth:` is a map, null or absent (`E-CFG-007`);
+/// 3. there is no `oauth.name` yet, or `force` (`E-AUTH-008`); `force` replaces the whole entry,
+///    malformed or not, in its place;
+/// 4. the section with the entry in place passes the loader's check, so every reader loads the
+///    file written (`E-CFG-007` naming another malformed entry).
+///
+/// On any refusal the file is left as it was. The output names the entry and the file, never a
+/// value.
+fn run_configure(
+    name: &str,
+    entry: serde_norway::Mapping,
+    force: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    use serde_norway::Value as Yaml;
+    let key = Yaml::String(name.to_string());
+    let alone = serde_norway::Mapping::from_iter([(key.clone(), Yaml::Mapping(entry.clone()))]);
+    oauth_config::parse_oauth_section(Some(&Yaml::Mapping(alone)))
+        .map_err(|refusal| not_an_entry(name, &refusal.to_string()))?;
+    // A null field reads as absent; it is left out of the file.
+    let entry = Yaml::Mapping(
+        entry
+            .into_iter()
+            .filter(|(_, value)| !value.is_null())
+            .collect(),
+    );
+
+    let mut config = load_mur_config_if_exists()?.unwrap_or_default();
+    let path = mur_config_path()?;
+    let Some(section) = oauth_section(&mut config) else {
+        return Err(oauth_not_a_map(
+            "mur auth configure cannot write an entry",
+            None,
+            None,
+        )?);
+    };
+    let replaced = section.contains_key(&key);
+    if replaced && !force {
+        return Err(CliError::with_hint(
+            E_AUTH_008,
+            format!("~/.murmur/config.yaml already has an oauth.{name} entry; nothing was written"),
+            format!(
+                "add --force to replace the whole entry with the one given, or change one field \
+                 with `mur config set -g oauth.{name}.<field> <value>` — see {}",
+                link("E-AUTH-008")
+            ),
+        ));
+    }
+    section.insert(key, entry);
+    oauth_credentials(&config)?;
+    save_mur_config(&config)?;
+
+    if json {
+        let report = ConfigureReport {
+            name,
+            replaced,
+            config: &path.to_string_lossy(),
+        };
+        let text =
+            serde_json::to_string_pretty(&report).expect("a configure report always serializes");
+        capsule_runtime::report_println!("{text}");
+    } else if replaced {
+        capsule_runtime::report_println!("Replaced oauth.{name} in ~/.murmur/config.yaml");
+    } else {
+        capsule_runtime::report_println!("Wrote oauth.{name} to ~/.murmur/config.yaml");
+    }
+    Ok(())
+}
+
+/// The `mur auth configure --json` object.
+#[derive(Serialize)]
+struct ConfigureReport<'a> {
+    name: &'a str,
+    replaced: bool,
+    /// The absolute path of the global config written.
+    config: &'a str,
 }
 
 // ── import ───────────────────────────────────────────────────────────────────

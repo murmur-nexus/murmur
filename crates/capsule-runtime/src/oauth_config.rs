@@ -31,8 +31,8 @@ use murmur_artifact::{is_loopback_url_host, parse_env_reference};
 use serde_norway::Value;
 use url::Url;
 
-/// The keys an entry may hold.
-const ENTRY_KEYS: [&str; 6] = [
+/// The keys an entry may hold, in the order `mur auth configure` writes them.
+pub const ENTRY_KEYS: [&str; 6] = [
     "token_url",
     "client_id",
     "client_secret",

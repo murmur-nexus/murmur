@@ -311,6 +311,8 @@ pub const E_AUTH_003: &str = "E-AUTH-003"; // no sign-in callback arrived before
 pub const E_AUTH_004: &str = "E-AUTH-004"; // the provider refused or did not complete the sign in: error on the callback, no code, the token endpoint refused or could not be reached, or returned no access or refresh token
 pub const E_AUTH_005: &str = "E-AUTH-005"; // mur auth import input is not one refresh token
 pub const E_AUTH_006: &str = "E-AUTH-006"; // mur auth login --artifact finds no sign-in declaration
+pub const E_AUTH_007: &str = "E-AUTH-007"; // mur auth configure input is not one whole, valid oauth: entry: a missing token_url or client_id, a value the section refuses, a client secret that is not a credential name, a malformed --authorize-param, or stdin that is not one JSON object of at most 64 KiB; nothing was written
+pub const E_AUTH_008: &str = "E-AUTH-008"; // mur auth configure found an oauth.NAME entry already in ~/.murmur/config.yaml; nothing was written, --force replaces it
 
 #[derive(Debug, Clone)]
 pub struct CliError {
