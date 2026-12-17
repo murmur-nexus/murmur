@@ -29,6 +29,7 @@ use crate::{
     detached::DetachedDispatchInfo,
     driver_choice::{DriverChoice, DriverChoices},
     errors::{RuntimeError, E_RUN_033, E_RUN_034, E_RUN_035, E_RUN_036},
+    gateway_credential::CredentialRefusalSlot,
     hooks::{
         CallDecision, DispatchFault, HookArtifact, HookEvent, HookRuntime, HookSeed, ResolvedCall,
         FAULT_ARM_SEED_REJECTED,
@@ -2393,6 +2394,10 @@ pub(crate) async fn run_agent_loop(
                     // Set once the call is journaled, which is exactly when it is dispatched: a
                     // required-field refusal dispatches nothing and writes no intent.
                     let mut effect_id: Option<String> = None;
+                    // The call's last keyed request refused because of its gateway credential. Only
+                    // the frame reads it: the message, the trace and the hooks see the refusal as
+                    // the tool reported it.
+                    let refusals = CredentialRefusalSlot::default();
                     let dispatched = match refused {
                         Some(refusal) => Err(refusal),
                         None => {
@@ -2440,6 +2445,7 @@ pub(crate) async fn run_agent_loop(
                                     Some(&mut gate),
                                     cancel.as_ref(),
                                     Some(frame),
+                                    &refusals,
                                 )
                                 .await
                         }
@@ -2465,9 +2471,6 @@ pub(crate) async fn run_agent_loop(
                             // Set by the dispatch on exactly the branch that fenced the result,
                             // so it is `None` only for an operator-pinned skill.
                             let fence_source = outcome.fence_source.take();
-                            // Reaches the frame alone: the message, the trace and the hooks
-                            // already see the refusal as the tool reported it.
-                            let credential_refusal = outcome.credential_refusal.take();
                             let is_error = !matches!(outcome.result.status, Status::Passed);
                             // Read the tool's self-declared state effect and resource identity
                             // before the result's owned fields are consumed below.
@@ -2565,7 +2568,7 @@ pub(crate) async fn run_agent_loop(
                                             truncated,
                                         )
                                         .with_attachments(stream_attachments)
-                                        .with_refusal(credential_refusal),
+                                        .with_refusal(refusals.take()),
                                     ),
                                 );
                             }
@@ -2607,22 +2610,26 @@ pub(crate) async fn run_agent_loop(
                             .await?;
                             // Emit artifact event for error tool call too
                             if let Some(task) = &stream_task {
-                                // The runtime's own text about a call that never reached a
-                                // tool: no source to name, no subprocess and no tool
-                                // declaration of truncation.
+                                // The runtime's own text about a call that returned no result:
+                                // no source to name, no subprocess and no tool declaration of
+                                // truncation. A tool that trapped or ran out of time may still
+                                // have had a request refused.
                                 emit_frame(
                                     &sse,
                                     task,
-                                    MurmurFrame::Artifact(StreamArtifact::tool_call(
-                                        tool_name.clone(),
-                                        error.clone(),
-                                        None,
-                                        &tool_call_id,
-                                        true,
-                                        duration_ms,
-                                        None,
-                                        false,
-                                    )),
+                                    MurmurFrame::Artifact(
+                                        StreamArtifact::tool_call(
+                                            tool_name.clone(),
+                                            error.clone(),
+                                            None,
+                                            &tool_call_id,
+                                            true,
+                                            duration_ms,
+                                            None,
+                                            false,
+                                        )
+                                        .with_refusal(refusals.take()),
+                                    ),
                                 );
                             }
                             (true, error, None, Vec::new())

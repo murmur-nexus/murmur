@@ -513,8 +513,9 @@ impl BridgeHandle {
     ///
     /// `reports` gets one [`CallReport`] per dispatched call whose tool named an attachment, whose
     /// result was fenced or that had a keyed request refused because of its gateway credential,
-    /// sent before that call's answer is written. A call refused at the
-    /// decision point or at the in-flight bound, and one whose dispatch failed, sends none.
+    /// sent before that call's answer is written. A call whose dispatch failed sends one only
+    /// for such a refusal. A call refused at the decision point or at the in-flight bound sends
+    /// none.
     pub(super) async fn serve(
         &self,
         store: &CapsuleStoreState,
@@ -739,8 +740,7 @@ impl BridgeHandle {
     /// `abandon` is raised by the caller if the harness goes away; see
     /// [`CapsuleStoreState::dispatch_bridged_tool_async`].
     ///
-    /// Returns the result with the [`CallReport`] of a dispatched call whose tool named an
-    /// attachment or whose result was fenced, and the demotion of a shell command the call moved
+    /// Returns the result with the call's [`CallReport`], when it has one, and the demotion of a shell command the call moved
     /// to the background.
     async fn dispatch_tool_call(
         &self,
@@ -773,6 +773,7 @@ impl BridgeHandle {
                 gate.send(GateAsk::Process(request)).is_ok()
             })
         };
+        let refusals = crate::gateway_credential::CredentialRefusalSlot::default();
         match store
             .dispatch_bridged_tool_async(
                 name,
@@ -782,6 +783,7 @@ impl BridgeHandle {
                 },
                 abandon,
                 process_gate,
+                &refusals,
             )
             .await
         {
@@ -790,7 +792,6 @@ impl BridgeHandle {
                 let is_error = !matches!(outcome.result.status, Status::Passed);
                 let attachments = std::mem::take(&mut outcome.result.attachments);
                 let fence_source = outcome.fence_source.take();
-                let credential_refusal = outcome.credential_refusal.take();
                 // `outcome.fatal` is deliberately not acted on here: this bridge is a tool server
                 // for an external harness process and owns no murmur session to end. The
                 // failure still reaches the caller in full — `result.data` carries the same named
@@ -808,17 +809,30 @@ impl BridgeHandle {
                     is_error,
                     &attachments,
                     fence_source,
-                    credential_refusal,
+                    refusals.take(),
                 );
                 (result, report, detached)
             }
-            Err(err) => (
-                error_result(format!("tool '{name}' failed: {err}")),
-                None,
-                None,
-            ),
+            Err(err) => {
+                let report = refusals.take().map(|refusal| CallReport {
+                    tool_name: name.to_string(),
+                    input_json,
+                    trace: Vec::new(),
+                    images: Vec::new(),
+                    fence_source: None,
+                    credential_refusal: Some(refusal),
+                });
+                let text = format!("{}{err}", dispatch_failure_prefix(name));
+                (error_result(text), report, None)
+            }
         }
     }
+}
+
+/// What heads the answer to a call of `name` whose dispatch failed, by which the event sink knows
+/// the harness's report of it.
+pub(super) fn dispatch_failure_prefix(name: &str) -> String {
+    format!("tool '{name}' failed: ")
 }
 
 /// The result of a dispatched call whose tool returned `text`, and its [`CallReport`] when the

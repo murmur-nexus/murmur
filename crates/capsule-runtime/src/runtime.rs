@@ -12000,8 +12000,18 @@ impl CapsuleStoreState {
         gate: Option<&mut crate::agent::CallGate<'_>>,
         cancel: Option<&crate::cancel::CancelSignal>,
     ) -> Result<DispatchOutcome, String> {
-        self.dispatch_fenced(name, input, gate, None, cancel.cloned(), None, None)
-            .await
+        let refusals = CredentialRefusalSlot::default();
+        self.dispatch_fenced(
+            name,
+            input,
+            gate,
+            None,
+            cancel.cloned(),
+            None,
+            None,
+            &refusals,
+        )
+        .await
     }
 
     /// [`Self::dispatch_agent_tool_async`] for a call the process-transport tool bridge serves,
@@ -12021,6 +12031,7 @@ impl CapsuleStoreState {
         input: murmur::tool::run::ToolInput,
         abandon: crate::detached::AbandonSignal,
         process_gate: crate::session_process::GateSender,
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         self.dispatch_fenced(
             name,
@@ -12030,6 +12041,7 @@ impl CapsuleStoreState {
             None,
             Some(process_gate),
             None,
+            refusals,
         )
         .await
     }
@@ -12052,6 +12064,7 @@ impl CapsuleStoreState {
         canceled: Option<crate::cancel::CancelSignal>,
         process_gate: Option<crate::session_process::GateSender>,
         frame: Option<crate::bus::BusFrame<'_>>,
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         let mut outcome = self
             .dispatch_agent_tool_unfenced(
@@ -12064,6 +12077,7 @@ impl CapsuleStoreState {
                 true,
                 &crate::bus::CallOrigin::Model,
                 frame,
+                refusals,
             )
             .await?;
         fence_and_label(name, &self.artifact_origin(name), &mut outcome);
@@ -12145,6 +12159,7 @@ impl CapsuleStoreState {
         detachable: bool,
         origin: &crate::bus::CallOrigin,
         frame: Option<crate::bus::BusFrame<'_>>,
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         // The two runtime-provided peer-handoff tools, intercepted ahead of every other path.
         // They have no artifact, no binary and no component: the manifests under
@@ -12303,7 +12318,7 @@ impl CapsuleStoreState {
                 "tool '{name}' is not declared in manifest allowlist"
             ));
         }
-        self.dispatch_agent_wasm_tool(name, input, gate, process_gate, detachable, frame)
+        self.dispatch_agent_wasm_tool(name, input, gate, process_gate, detachable, frame, refusals)
             .await
     }
 
@@ -12324,18 +12339,14 @@ impl CapsuleStoreState {
         process_gate: Option<crate::session_process::GateSender>,
         detachable: bool,
         frame: Option<crate::bus::BusFrame<'_>>,
+        // Held by the caller, so a call that fails after a refused request still names it.
+        refusals: &CredentialRefusalSlot,
     ) -> Result<DispatchOutcome, String> {
         use crate::session_process::{
             GateRoute, GateSender, ProcessAccess, ProcessCallCtx, ProcessGateRequest,
             ProcessRefusal,
         };
         let gateway = self.gateways.for_artifact(name);
-        // This call's own record of a keyed request its store had refused, put on its outcome.
-        let refusals = CredentialRefusalSlot::default();
-        let refused = |mut outcome: DispatchOutcome| {
-            outcome.credential_refusal = refusals.take();
-            outcome
-        };
         let code_mode = self
             .code_mode
             .as_ref()
@@ -12345,10 +12356,9 @@ impl CapsuleStoreState {
         let gate = match (code_mode, frame, gate) {
             (Some(code_mode), Some(frame), Some(gate)) => {
                 return Box::pin(self.dispatch_code_mode_framed(
-                    code_mode, name, input, gateway, gate, frame, &refusals,
+                    code_mode, name, input, gateway, gate, frame, refusals,
                 ))
-                .await
-                .map(refused);
+                .await;
             }
             (_, _, gate) => gate,
         };
@@ -12360,7 +12370,6 @@ impl CapsuleStoreState {
             },
             turn: gate.as_deref().map_or(0, crate::agent::CallGate::turn),
         };
-        let refusals_ref = &refusals;
         let component_call = |input: murmur::tool::run::ToolInput, process: ProcessAccess| async move {
             match code_mode {
                 Some(code_mode) => {
@@ -12372,7 +12381,7 @@ impl CapsuleStoreState {
                         process,
                         detachable,
                         unanswered,
-                        Some(refusals_ref),
+                        Some(refusals),
                     ))
                     .await
                 }
@@ -12385,7 +12394,7 @@ impl CapsuleStoreState {
                         None,
                         ComponentRole::Tool,
                         process,
-                        Some(refusals_ref),
+                        Some(refusals),
                     )
                     .await
                 }
@@ -12397,8 +12406,7 @@ impl CapsuleStoreState {
                 ProcessAccess::Unavailable(crate::session_process::unavailable::NO_REGISTRY),
             )
             .await
-            .map(DispatchOutcome::tool)
-            .map(refused);
+            .map(DispatchOutcome::tool);
         };
         let mut gate = gate;
         let mut requests = None;
@@ -12461,7 +12469,7 @@ impl CapsuleStoreState {
             .take_sealed_failure()
             .map(|detail| crate::errors::RuntimeError::SealedRootConstructionFailed { detail });
         match (result, fatal) {
-            (result, None) => result.map(DispatchOutcome::tool).map(refused),
+            (result, None) => result.map(DispatchOutcome::tool),
             (result, Some(fatal)) => {
                 let tool_result = result.unwrap_or_else(|error| murmur::tool::run::ToolResult {
                     status: murmur::tool::run::Status::Error,
@@ -12472,10 +12480,10 @@ impl CapsuleStoreState {
                     metadata: Vec::new(),
                     attachments: Vec::new(),
                 });
-                Ok(refused(DispatchOutcome {
+                Ok(DispatchOutcome {
                     fatal: Some(fatal),
                     ..DispatchOutcome::tool(tool_result)
-                }))
+                })
             }
         }
     }
@@ -13728,6 +13736,7 @@ impl CapsuleStoreState {
                     false,
                     &crate::bus::CallOrigin::Model,
                     None,
+                    &CredentialRefusalSlot::default(),
                 ))
                 .await
                 .map(|outcome| outcome.result);
@@ -17275,6 +17284,7 @@ mod tests {
                 },
                 crate::detached::AbandonSignal::new(),
                 Arc::new(|_| true),
+                &Default::default(),
             )
             .await
     }

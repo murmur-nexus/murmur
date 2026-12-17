@@ -456,6 +456,8 @@ impl CapsuleStoreState {
                     false,
                     &origin,
                     None,
+                    // A program's operation has no `artifact` frame to name a refusal.
+                    &CredentialRefusalSlot::default(),
                 )
                 .await;
             if let Ok(outcome) = result.as_mut() {

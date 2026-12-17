@@ -51,12 +51,13 @@ pub(crate) const E_RUN_072: &str = "E-RUN-072";
 /// Why one keyed request was refused because of its gateway credential: the code an `artifact`
 /// frame carries as `code`, and the credential's name as the `gateway_credential` event writes
 /// it. Never carries a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CredentialRefusal {
     /// [`E_RUN_069`] for an OAuth credential with no usable access token, [`E_RUN_071`] for an
     /// injected credential with no value, [`E_RUN_072`] for a standing `401`.
     pub(crate) code: &'static str,
-    /// [`CredentialSource::credential_name`]: `None` for a key written literally in the manifest.
+    /// [`CredentialSource::credential_name`]: `None`, serialized as `null`, for a key written
+    /// literally in the manifest.
     pub(crate) credential: Option<String>,
 }
 

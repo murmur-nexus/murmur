@@ -341,8 +341,8 @@ and upstream, plus:
 
 A `change: "rejected"` here fails nothing: the `401` went back to the artifact as its response.
 
-When the refused request was a tool call's, the call's `artifact` frame names the refusal as `code`
-and this event's `credential`: see [Credential refusal](streaming-protocol.md#credential-refusal).
+When the refused request was a tool call's that has an `artifact` frame, the frame names the refusal
+as `code` and this event's `credential`: see [Credential refusal](streaming-protocol.md#credential-refusal).
 
 For a name in [`control.secrets`](manifest.md#field-control), `source` is `"injected"`, and
 `change: "unreadable"` carries `reason: "not_injected"`: a keyed request found no value a controller

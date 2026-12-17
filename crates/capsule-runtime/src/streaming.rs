@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::gateway_credential::CredentialRefusal;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -160,26 +161,7 @@ pub(crate) struct StreamArtifact {
     /// Why a keyed request of this call was refused because of its gateway credential, written
     /// after `attachments` as `code` and `credential`; neither key is written when none was.
     #[serde(flatten)]
-    pub refusal: Option<RefusalKeys>,
-}
-
-/// An `artifact` frame's `code` and `credential`: the diagnostic code of the call's last keyed
-/// request its gateway refused because of the credential, and that credential's name as the
-/// `gateway_credential` trace event writes it. Never a value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct RefusalKeys {
-    pub code: String,
-    /// `null` for a key written literally in the manifest, which has no name.
-    pub credential: Option<String>,
-}
-
-impl From<crate::gateway_credential::CredentialRefusal> for RefusalKeys {
-    fn from(refusal: crate::gateway_credential::CredentialRefusal) -> Self {
-        Self {
-            code: refusal.code.to_string(),
-            credential: refusal.credential,
-        }
-    }
+    pub refusal: Option<CredentialRefusal>,
 }
 
 /// One image an `artifact` frame's call returned: what it is, and where the door serves its bytes.
@@ -233,11 +215,8 @@ impl StreamArtifact {
 
     /// This frame naming `refusal`, the call's last keyed request refused because of its gateway
     /// credential, or nothing for `None`.
-    pub(crate) fn with_refusal(
-        mut self,
-        refusal: Option<crate::gateway_credential::CredentialRefusal>,
-    ) -> Self {
-        self.refusal = refusal.map(RefusalKeys::from);
+    pub(crate) fn with_refusal(mut self, refusal: Option<CredentialRefusal>) -> Self {
+        self.refusal = refusal;
         self
     }
 
@@ -927,7 +906,6 @@ mod tests {
     /// with no refusal has neither key.
     #[test]
     fn tool_call_frame_names_a_refusal_after_attachments_and_only_then() {
-        use crate::gateway_credential::CredentialRefusal;
         let frame = |refusal| {
             artifact_json(
                 StreamArtifact::tool_call(

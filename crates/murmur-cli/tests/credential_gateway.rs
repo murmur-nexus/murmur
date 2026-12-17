@@ -11,7 +11,7 @@ use crate::common;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -1756,11 +1756,31 @@ struct RefusalRow {
     content: &'static str,
     /// Whether the refused request reached the tool upstream.
     sent: bool,
+    /// The tool is stopped at its deadline after the refusal, so the call returns no result.
+    stopped: bool,
+}
+
+/// A tool upstream that sends a `401`'s head and never the body its `content-length` promises, so
+/// the tool reading it is still waiting when its deadline passes.
+fn stalled_rejection() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut open = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0u8; 4096];
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 64\r\n\r\n");
+            open.push(stream);
+        }
+    });
+    endpoint
 }
 
 /// A refused keyed request names its credential and the refusal's code on the call's `artifact`
 /// frame, the same name the trace's `gateway_credential` event writes, while the frame's
-/// `content` and `isError` stay what the tool returned and no key reaches the stream.
+/// `content` and `isError` stay what the call came to, a result or a deadline, and no key reaches
+/// the stream.
 #[test]
 fn a_refused_call_names_its_credential_on_the_artifact_frame() {
     let rows = [
@@ -1776,6 +1796,7 @@ fn a_refused_call_names_its_credential_on_the_artifact_frame() {
             code: "E-RUN-069",
             content: "E-RUN-069:",
             sent: false,
+            stopped: false,
         },
         RefusalRow {
             name: "refresh_failed",
@@ -1789,6 +1810,7 @@ fn a_refused_call_names_its_credential_on_the_artifact_frame() {
             code: "E-RUN-069",
             content: "E-RUN-069:",
             sent: false,
+            stopped: false,
         },
         RefusalRow {
             name: "not_injected",
@@ -1802,6 +1824,7 @@ fn a_refused_call_names_its_credential_on_the_artifact_frame() {
             code: "E-RUN-071",
             content: "has not been injected",
             sent: false,
+            stopped: false,
         },
         RefusalRow {
             name: "rejected",
@@ -1815,6 +1838,21 @@ fn a_refused_call_names_its_credential_on_the_artifact_frame() {
             code: "E-RUN-072",
             content: "status=401",
             sent: true,
+            stopped: false,
+        },
+        RefusalRow {
+            name: "rejected_then_stopped",
+            oauth: false,
+            refresh_token: false,
+            injected: false,
+            upstream_status: 401,
+            token_status: 200,
+            change: "rejected",
+            detail: ("status", json!(401)),
+            code: "E-RUN-072",
+            content: "execution deadline",
+            sent: true,
+            stopped: true,
         },
     ];
     for row in rows {
@@ -1838,7 +1876,11 @@ fn a_refused_call_names_its_credential_on_the_artifact_frame() {
                 _ => end_turn(),
             })
         });
-        let mut project = agent_project(&provider, &upstream);
+        let mut project = if row.stopped {
+            agent_project_with(&provider, &tool_entry(&stalled_rejection()))
+        } else {
+            agent_project(&provider, &upstream)
+        };
         project.set_credential(CREDENTIAL, &key);
         project.set_credential(DRIVER_CREDENTIAL, &driver_key);
         if row.oauth {
@@ -1851,6 +1893,11 @@ fn a_refused_call_names_its_credential_on_the_artifact_frame() {
         if row.injected {
             let mut text = fs::read_to_string(&manifest).unwrap();
             text.push_str(&format!("control:\n  secrets: [{CREDENTIAL}]\n"));
+            fs::write(&manifest, text).unwrap();
+        }
+        if row.stopped {
+            let mut text = fs::read_to_string(&manifest).unwrap();
+            text.push_str("capabilities:\n  limits:\n    deadline_seconds: 10\n");
             fs::write(&manifest, text).unwrap();
         }
 
@@ -1874,15 +1921,14 @@ fn a_refused_call_names_its_credential_on_the_artifact_frame() {
         assert_eq!(frame["toolName"], tool_name_of(TOOL), "{context}");
         assert_eq!(frame["code"], row.code, "{context}");
         assert_eq!(frame["credential"], CREDENTIAL, "{context}");
-        assert_eq!(
-            frame["isError"], false,
-            "the probe reports a refusal as passed"
-        );
+        // The probe reports a refusal as passed; only the stopped call is an error.
+        assert_eq!(frame["isError"], row.stopped, "{context}");
         let content = frame["content"].as_str().unwrap();
         assert!(content.contains(row.content), "{}: {content}", row.name);
+        // The stalled upstream stands in for the recording one.
         assert_eq!(
             upstream.requests().len(),
-            usize::from(row.sent),
+            usize::from(row.sent && !row.stopped),
             "{context}"
         );
 

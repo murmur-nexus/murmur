@@ -46,7 +46,8 @@
 //! result it fenced or that had a keyed request refused because of its gateway credential, and the
 //! sink queues it until the harness's `tool-result` closes a call with the same bare name and
 //! arguments. The `tool_call` record of that call then carries the report's `attachments`, its
-//! `artifact` frame the refusal's `code` and `credential`, and every verbatim occurrence of a base64 image the bridge sent is
+//! `artifact` frame the refusal's `code` and `credential`, and every verbatim occurrence of a
+//! base64 image the bridge sent is
 //! replaced in the recorded output by [`SentImage::placeholder`], so no image bytes reach the
 //! trace, a hook or a frame. The only text searched is the base64 the bridge itself produced.
 //!
@@ -406,6 +407,10 @@ impl<'a> ProcessEventSink<'a> {
                     .fence_source
                     .as_deref()
                     .is_some_and(|source| carries_fence(output, source))
+                // A failed dispatch fences nothing: its answer's own heading stands for it.
+                || (queued.report.fence_source.is_none()
+                    && queued.report.credential_refusal.is_some()
+                    && output.contains(&super::claude_bridge::dispatch_failure_prefix(name)))
         };
         let index = self
             .reports
@@ -3773,6 +3778,41 @@ mod tests {
         let calls = h.of_type("tool_call").await;
         assert!(calls.iter().all(|call| call.get("attachments").is_none()));
         assert_eq!(calls[1]["output"], fenced);
+    }
+
+    /// A call whose dispatch failed after a refused request is reported unfenced: its report is
+    /// claimed by the result headed as that failure, and by no other result of the same call.
+    #[tokio::test]
+    async fn a_failed_calls_refusal_lands_on_the_result_reporting_the_failure() {
+        let mut h = Harness::new(10).await;
+        let failed = CallReport {
+            fence_source: None,
+            credential_refusal: Some(crate::gateway_credential::CredentialRefusal {
+                code: "E-RUN-072",
+                credential: Some("PARTNER_KEY".to_string()),
+            }),
+            ..fence_report("t", "{}", "tool:t")
+        };
+        let failure = format!(
+            "{}stopped at its deadline",
+            crate::agent::claude_bridge::dispatch_failure_prefix("t")
+        );
+        h.feed_with_reports(
+            vec![failed],
+            vec![
+                call_with("c1", "t", "{}"),
+                call_with("c2", "t", "{}"),
+                result_with("c1", "Refused: not allowed."),
+                result_with("c2", &failure),
+                Event::TurnEnd(String::new()),
+            ],
+        )
+        .await;
+        let frames = h.frames();
+        let artifacts = data_of(&frames, "artifact");
+        assert!(artifacts[0].get("code").is_none(), "{}", artifacts[0]);
+        assert_eq!(artifacts[1]["code"], "E-RUN-072");
+        assert_eq!(artifacts[1]["credential"], "PARTNER_KEY");
     }
 
     /// The paths a `tool_call` record's `attachments` name, or `None` when it has no such key.

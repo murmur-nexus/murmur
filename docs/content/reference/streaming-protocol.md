@@ -385,7 +385,7 @@ On a process capsule the harness runs the turn, so its `artifact` frames differ 
 | `content` | The harness's report of the result, with each image the tool server returned replaced by `[image: <media_type>, <n> bytes, sha256 <hex>]` | Image bytes never reach a frame |
 | `fenceSource` | The source murmur's tool server fenced the result under, as on an http capsule, when the harness's report of the result still holds that fence's opening marker. `null` for a call the tool server refused or could not dispatch, an operator-pinned skill, a result whose tool name and arguments match no tool-server call, a report that dropped the fence, and the harness's own built-in tools. So `content` can be fenced while `fenceSource` is `null` | The harness reports a result with no reference to the tool-server call, so the runtime matches the two by tool name and arguments |
 | `exitCode`, `truncated` | Always `null` and `false` | A process driver reports no exit status or truncation flag |
-| `code`, `credential` | Present when the result is matched to a tool-server call, by the same tool name and arguments `fenceSource` is matched by, that had a [credential refusal](#credential-refusal). Absent on a result matched to no call | The harness reports a result with no reference to the tool-server call |
+| `code`, `credential` | Present when the result is matched to a tool-server call that had a [credential refusal](#credential-refusal): by tool name and arguments, and by the report still holding the fence's opening marker or, for a call that failed, the tool server's `tool '<name>' failed:` heading. Absent on a result matched to no call | The harness reports a result with no reference to the tool-server call |
 | `attachments` | Always `[]` | Nothing is stored, so there is no address to fetch an image from |
 
 A provider retry writes no event on either transport; the driver reports it to the trace as
@@ -576,11 +576,11 @@ successful call whatever its exit status, so `bash` reports `"isError":false` be
 
 ### Credential refusal { #credential-refusal }
 
-A keyed request is refused because of its credential when the tool's
-[gateway](manifest.md#artifact-gateway) did not answer it with the upstream's acceptance. The
-call's frame names the last such request of the call as `code` and `credential`, whatever
-`isError` says: a tool can turn a refused request into a `passed` result. `content` and `isError`
-are the same as on a call with no refusal.
+A tool's keyed request goes through its [gateway](manifest.md#artifact-gateway), and is refused
+because of its credential in the cases below. The call's frame names the last refused request of
+the call as `code` and `credential`, whatever `isError` says: a tool can turn a refused request
+into a `passed` result, and a tool that traps or passes its deadline after one still names it. A
+refusal changes neither `content` nor `isError`.
 
 | Refusal | [`gateway_credential`](observability-schemas.md#gateway-credential) event | What the tool receives | `code` |
 |---|---|---|---|
@@ -594,10 +594,17 @@ event carried. A `rotated`, `refreshed` or `refresh_token_rotated` event, an `un
 entry whose last good key is still sent, and a `refresh_failed` while a valid access token is held
 are not refusals.
 
-Two calls of one tool in flight each name only their own refusal. A hook's keyed requests, a
-script capsule's own requests and a plan step's have no `artifact` frame, so their refusals are in
-the trace only. The inference driver's credential writes `inference_credential` and reaches no
-frame.
+Two calls of one tool in flight each name only their own refusal. The inference driver's
+credential writes `inference_credential` and reaches no frame.
+
+These requests have no `artifact` frame to name them, so their refusals are in the trace only:
+
+- a hook's
+- a script capsule's own
+- a plan step's
+- a call a code mode program makes to another tool
+- a tool another tool invokes
+- a code mode call's, once the call has moved to the background
 
 ### Attachment bytes { #attachment-bytes }
 
