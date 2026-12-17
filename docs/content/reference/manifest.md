@@ -1239,9 +1239,15 @@ Rules:
   grants nothing.
 - The tool's description and input schema come from the folder's `murmur.yaml`, as an installed
   tool's come from its packed one.
-- [`mur doctor`](cli.md#mur-doctor) packs the folder the same way, without compiling it, and
-  prints `✓  <name>@local   local source`, or a `✗` line with the code `mur run` would refuse it
-  with.
+- [`mur doctor`](cli.md#mur-doctor) packs the folder the same way and prints
+  `✓  <name>@local   local source`, or a `✗` line with the code `mur run` would refuse it with.
+  It does not compile the component, so a [WIT level](wit-levels.md) refusal shows only at
+  `mur run`.
+- A [`programs:` block](#artifact-programs) in the folder's `murmur.yaml` applies at launch, with
+  two differences from an installed tool:
+    - A pinned `download:` is never fetched, because `mur install` skips the entry. The program
+      comes from the host, or from a copy the program store already holds.
+    - `mur run --explain-scope` and `mur doctor` do not list the block's needs or downloads.
 - A relative `source` in an installed capsule (`mur run --capsule`) is refused: a package holds
   files, not a folder to pack. Run the capsule from its project with `--manifest`, or install the
   tool and name it by version.

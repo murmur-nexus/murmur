@@ -1095,9 +1095,10 @@ pub struct RuntimeArtifact {
     pub runtime: ArtifactRuntime,
     /// Optional local source path. When set, the runtime resolves the artifact directly from
     /// this path instead of from the registry — no `.mur.zip`, no publish. For a skill the path
-    /// names a `SKILL.md` file or a directory holding one, spelled exactly so.
+    /// names a `SKILL.md` file or a directory holding one, spelled exactly so; for a tool, a
+    /// directory `mur build` would pack.
     /// Relative paths resolve against the directory containing `murmur.yaml`.
-    /// Only permitted when `local_source` is true.
+    /// Only permitted on a skill or a tool, and only when `local_source` is true.
     pub source: Option<String>,
     /// Whether this artifact may be resolved from a local `source:` path. Declared via
     /// `local_source:` in the project manifest's artifact entry; when absent it defaults to

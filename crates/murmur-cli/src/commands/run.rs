@@ -1429,7 +1429,7 @@ fn run_status_for(error: &RuntimeError) -> RunStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ArtifactPresence {
     /// Declared with a local `source:` path — resolved from the filesystem at stage
-    /// time, never from a registry, so there is nothing to check.
+    /// time, never from a registry, so there is nothing to look up in a store.
     LocalSource,
     /// Resolved from the project store or the global store. Carries the artifact that
     /// was resolved, so a caller that wants to inspect the bytes (e.g. `mur doctor`

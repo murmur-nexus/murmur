@@ -8716,7 +8716,6 @@ struct ArtifactPayload {
 
 /// Resolve a registry artifact at the version its lock entry pins, or at the requested version
 /// without a lockfile, and check the bytes against the registry's hash and the lock's.
-#[inline(never)]
 fn resolve_registry_payload(
     registry: &dyn Registry,
     artifact: &ArtifactRequest,
@@ -8795,7 +8794,6 @@ fn resolve_registry_payload(
 
 /// Pack a local-source tool's folder. Its version is the entry's (`local`) and its origin the
 /// operator's; nothing pins it, so the bytes are hashed here for the compiled-form cache.
-#[inline(never)]
 fn local_tool_payload(
     manifest_files: &ManifestFiles,
     artifact: &ArtifactRequest,
