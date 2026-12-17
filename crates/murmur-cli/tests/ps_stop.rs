@@ -172,11 +172,22 @@ fn start_agent_with_env(
 /// Starts `mur run` on the manifest in `project`, which other capsules may be launched from too:
 /// each launch is its own session under the project's `workdir/`.
 fn start_in_project(home: &Arc<TempDir>, project: Arc<TempDir>, env: &[(&str, &str)]) -> Capsule {
+    start_in_project_with(home, project, env, &[])
+}
+
+/// [`start_in_project`], with `args` added to the `mur run` command line.
+fn start_in_project_with(
+    home: &Arc<TempDir>,
+    project: Arc<TempDir>,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Capsule {
     let manifest = project.path().join("murmur.yaml");
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
         .args(["run", "--manifest"])
         .arg(&manifest)
         .arg("--json")
+        .args(args)
         .current_dir(project.path())
         .env("HOME", home.path())
         .envs(env.iter().copied())
@@ -1288,6 +1299,222 @@ fn an_idle_capsule_ends_cleanly_on_sigterm() {
     );
     assert!(!record_for(home.path(), &session_id).exists());
     assert_eq!(ps_stdout(home.path()), "no running capsules\n");
+}
+
+/// The process a test names with `--parent-pid`: `sh` blocked reading a stdin only the test holds,
+/// which exits 0 once that stdin closes.
+struct Launcher {
+    child: Child,
+}
+
+impl Launcher {
+    fn start() -> Self {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "read x; exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("sh should start");
+        Self { child }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How a case ends the launcher.
+#[derive(Debug, Clone, Copy)]
+enum LauncherEnd {
+    /// `SIGKILL`, while a task is in flight.
+    KilledMidTask,
+    /// A normal exit (status 0), while the capsule is idle.
+    ExitsWhileIdle,
+}
+
+/// `mur run --parent-pid` ends with the process it names, however that process ends: every live
+/// task is cancelled and recorded, the session is ended, its record removed and its door closed.
+#[test]
+fn a_capsule_ends_when_its_launcher_dies() {
+    for end in [LauncherEnd::KilledMidTask, LauncherEnd::ExitsWhileIdle] {
+        let server = common::ScriptedServer::start_with_delay(
+            vec![
+                tool_call_response("msg_1", "toolu_1", "no-such-tool", json!({})),
+                end_turn_response("msg_2", "a turn that must never be asked for"),
+            ],
+            Duration::from_secs(20),
+        );
+        let home = driver_home();
+        let mut launcher = Launcher::start();
+        let project = Arc::new(agent_project(&server.endpoint, "launcher-ends", ""));
+        let pid = launcher.pid().to_string();
+        let mut capsule = start_in_project_with(&home, project, &[], &["--parent-pid", &pid]);
+        let trace_path = capsule.trace_path();
+        let session_id = capsule.session_id();
+        let door = capsule.url();
+
+        let task_id = match end {
+            LauncherEnd::KilledMidTask => {
+                let task_id = submit(&door, "msg-1", "start something slow");
+                wait_for_requests(&server, 1, Duration::from_secs(60));
+                launcher.child.kill().unwrap();
+                launcher.child.wait().unwrap();
+                Some(task_id)
+            }
+            LauncherEnd::ExitsWhileIdle => {
+                drop(launcher.child.stdin.take());
+                assert!(launcher.child.wait().unwrap().success(), "{end:?}");
+                None
+            }
+        };
+
+        assert!(
+            exited_within(&mut capsule, Duration::from_secs(10)),
+            "{end:?}: the capsule was still running 10 seconds after its launcher ended"
+        );
+        let expected_exit = if task_id.is_some() { 1 } else { 0 };
+        assert_eq!(
+            capsule.child.wait().unwrap().code(),
+            Some(expected_exit),
+            "{end:?}"
+        );
+
+        let events = read_trace(&trace_path);
+        let session_end = position_of(&events, |event| event["event_type"] == "session_end")
+            .unwrap_or_else(|| panic!("{end:?}: no session_end: {events:?}"));
+        assert_eq!(session_end, events.len() - 1, "{end:?}: {events:?}");
+        match &task_id {
+            Some(task_id) => {
+                let canceled = position_of(&events, |event| {
+                    event["event_type"] == "task_canceled" && event["task_id"] == task_id.as_str()
+                })
+                .unwrap_or_else(|| panic!("no task_canceled for {task_id}: {events:?}"));
+                let ended = position_of(&events, |event| {
+                    event["event_type"] == "task_end"
+                        && event["task_id"] == task_id.as_str()
+                        && event["exit_status"] == "canceled"
+                })
+                .unwrap_or_else(|| panic!("no canceled task_end for {task_id}: {events:?}"));
+                assert!(
+                    canceled < ended && ended < session_end,
+                    "records out of order: {events:?}"
+                );
+            }
+            None => assert!(
+                !events.iter().any(|event| event["event_type"] == "task_end"),
+                "{events:?}"
+            ),
+        }
+        assert!(
+            !record_for(home.path(), &session_id).exists(),
+            "{end:?}: the teardown must remove the running record"
+        );
+        assert!(
+            TcpStream::connect(&door).is_err(),
+            "{end:?}: the door at {door} still accepts connections"
+        );
+        assert_eq!(
+            server.requests().len(),
+            usize::from(task_id.is_some()),
+            "{end:?}: the loop asked the provider again after the launcher ended"
+        );
+        if task_id.is_none() {
+            assert_eq!(ps_stdout(home.path()), "no running capsules\n");
+        }
+    }
+}
+
+/// A launcher that ends while `mur run` is still launching ends it there, however long the launch
+/// would have taken. The manifest is a FIFO nothing is written to, so the launch cannot finish.
+#[test]
+fn a_launcher_that_dies_during_the_launch_ends_it() {
+    let project = tempfile::tempdir().unwrap();
+    let manifest = project.path().join("murmur.yaml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&manifest)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let home = tempfile::tempdir().unwrap();
+    let mut launcher = Launcher::start();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["run", "--manifest"])
+        .arg(&manifest)
+        .args(["--parent-pid", &launcher.pid().to_string(), "--json"])
+        .current_dir(project.path())
+        .env("HOME", home.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Opening for writing returns once `mur run` has opened the manifest, which is after it has
+    // pinned the launcher.
+    let (opened, on_opened) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = opened.send(fs::OpenOptions::new().write(true).open(manifest));
+    });
+    let held = on_opened.recv_timeout(Duration::from_secs(60));
+    launcher.child.kill().unwrap();
+    launcher.child.wait().unwrap();
+
+    exited_within_secs(&mut child, 10);
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(held.is_ok(), "mur run never opened the manifest: {stderr}");
+    assert_eq!(output.status.code(), Some(143), "{stderr}");
+}
+
+/// A `--parent-pid` no running process holds is refused before anything is staged.
+#[test]
+fn a_launch_whose_launcher_is_already_gone_is_refused() {
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let pid = gone.id().to_string();
+
+    let server = common::ScriptedServer::start(vec![]);
+    let home = driver_home();
+    let project = agent_project(&server.endpoint, "launcher-gone", "");
+    let output = mur(home.path())
+        .current_dir(project.path())
+        .args(["run", "--manifest"])
+        .arg(project.path().join("murmur.yaml"))
+        .args(["--parent-pid", &pid, "--json"])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("E-RUN-073"), "{stderr}");
+    assert!(
+        stderr
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|number| number == pid),
+        "the refusal does not name pid {pid}: {stderr}"
+    );
+    let workdir = project.path().join("workdir");
+    assert!(
+        fs::read_dir(&workdir).map_or(true, |mut entries| entries.next().is_none()),
+        "a session folder was made under {}",
+        workdir.display()
+    );
+    assert!(
+        common::find_file(&common::records_root(home.path()), "trace.jsonl").is_none(),
+        "a records directory was written"
+    );
+    assert!(
+        fs::read_dir(running_dir(home.path())).map_or(true, |mut entries| entries.next().is_none()),
+        "a running record was written"
+    );
+    assert!(server.requests().is_empty());
 }
 
 /// A capsule too slow to record its ending inside the wait, killed with no grace, is reported as
@@ -3640,6 +3867,11 @@ fn ps_json_on_an_empty_machine_an_unreadable_one_and_with_verbose() {
 /// A `capsule-sleep-long` script capsule, `mur run` in the background under `home`: a capsule with
 /// no door, which sleeps 8 s and returns.
 fn start_sleeping_script(home: &Path, project: &Path) -> Child {
+    start_sleeping_script_with(home, project, &[])
+}
+
+/// [`start_sleeping_script`], with `args` added to the `mur run` command line.
+fn start_sleeping_script_with(home: &Path, project: &Path, args: &[&str]) -> Child {
     fs::write(
         project.join("murmur.yaml"),
         "name: capsule\nversion: 0.0.1\nartifacts: []\n",
@@ -3655,6 +3887,7 @@ fn start_sleeping_script(home: &Path, project: &Path) -> Child {
         .env("HOME", home)
         .args(["run", "--manifest"])
         .arg(project.join("murmur.yaml"))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3715,6 +3948,29 @@ fn ps_lists_a_running_script_capsule_with_no_url() {
     let trace = read_trace(&records_dir.join("trace.jsonl"));
     assert_eq!(trace[0]["event_type"], "session_start");
     assert_eq!(trace.last().unwrap()["exit_status"], "ok");
+}
+
+/// A script capsule ends with the process `--parent-pid` names, as a `SIGTERM` ends it: status 143.
+#[test]
+fn a_script_capsule_ends_when_its_launcher_dies() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let mut launcher = Launcher::start();
+    let pid = launcher.pid().to_string();
+    let mut child =
+        start_sleeping_script_with(home.path(), project.path(), &["--parent-pid", &pid]);
+    let listed = wait_for_listed_capsule(home.path());
+    assert_eq!(listed["outlives_launcher"], false, "{listed}");
+
+    launcher.child.kill().unwrap();
+    launcher.child.wait().unwrap();
+
+    assert!(
+        exited_within_secs(&mut child, 5),
+        "the script capsule is still running"
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert_eq!(ps_stdout(home.path()), "no running capsules\n");
 }
 
 /// `mur watch` and `mur cancel` have no door to connect to on a script capsule, and say so;

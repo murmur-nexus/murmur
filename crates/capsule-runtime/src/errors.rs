@@ -906,6 +906,18 @@ pub enum RuntimeError {
     )]
     SpawnerLifelineUnreadable { reason: String },
 
+    /// `mur run --parent-pid <PID>` named a process the session cannot be tied to: nothing holds
+    /// the pid, its holder is a zombie, its start time cannot be read, or the launch cannot honour
+    /// a launcher watch (a caller that does not own its process, or a watcher thread that would
+    /// not start).
+    ///
+    /// `pid` is the pid as given; `reason` names what is wrong.
+    #[error(
+        "--parent-pid {pid} cannot be watched: {reason}; a capsule that cannot see that process \
+         end would outlive it, so the launch is refused"
+    )]
+    LauncherUnwatchable { pid: u32, reason: String },
+
     /// A session staged with a `mur run --deadline` was launched where the deadline cannot be
     /// enforced: by a caller that does not own its process, for a script capsule, or on a platform
     /// without the termination routine.

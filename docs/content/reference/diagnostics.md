@@ -197,6 +197,7 @@ section that explains it.
 | `E-RUN-070` | `inference.effort`, `inference.thinking`, an `inference.alternates` entry's or `inference.compaction`'s sets a value its driver does not declare for the model, or any value where the driver declares none | [E-RUN-070](#e-run-070) |
 | `E-RUN-071` | A tool call's keyed request was refused because its `control.secrets` credential has no injected value. Nothing is sent upstream | [E-RUN-071](#e-run-071) |
 | `E-RUN-072` | A tool call's keyed request was answered `401` by its gateway's upstream, and the rejection stood after the credential was re-read | [E-RUN-072](#e-run-072) |
+| `E-RUN-073` | `mur run --parent-pid <PID>` names no process that can be watched: nothing holds the pid, it is a zombie, or its start time cannot be read. Nothing is staged | [E-RUN-073](#e-run-073) |
 | `E-TOP-001` | Tempo endpoint unreachable, or invalid `--window` format | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-002` | Tempo HTTP query failed (search or trace fetch) | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-003` | Tempo response JSON parse failure | [`mur topology`](cli.md#mur-topology) |
@@ -851,6 +852,25 @@ Replace the key where it comes from:
 | A `control.secrets` name | Inject a valid value with `mur control secret NAME`; the gateway uses it on its next request |
 | An `oauth.<NAME>` entry | Sign in again with `mur auth login NAME`, or pipe a refresh token into `mur auth import NAME` |
 | The environment, or a literal `gateway.api_key` | Restart the capsule with a valid key, or store it as `credentials.<NAME>` |
+
+### E-RUN-073 — `--parent-pid` names no process that can be watched { #e-run-073 }
+
+[`mur run --parent-pid <PID>`](cli.md#mur-run-parent-pid) ties the session to a process by its pid
+and start time, read when `mur run` starts. The launch is refused, with exit code `1`, before
+anything is staged — no session folder, no records directory, no running-capsule record — when
+that process cannot be watched:
+
+| Reason in the message | Cause |
+|---|---|
+| `no process holds pid <PID>` | The process has already ended, or the pid was mistyped. A zombie, ended but not yet reaped by its parent, reads the same |
+| `pid <PID>'s start time could not be read` | The process exists, but its start time cannot be read (`/proc/<pid>/stat` on Linux, `proc_pidinfo` on macOS) |
+
+```text
+error[E-RUN-073]: --parent-pid 48213 cannot be watched: no process holds pid 48213; a capsule that cannot see that process end would outlive it, so the launch is refused
+  hint: pass the pid of a running process, normally the app that launches mur run, or drop --parent-pid (https://docs.murmur.nexus/reference/diagnostics/#e-run-073)
+```
+
+Pass the pid of a process that is running when `mur run` starts, normally the app that launches it.
 
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 

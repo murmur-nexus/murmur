@@ -927,6 +927,11 @@ pub struct StagedSession {
     /// [`Self::formation_lifeline`].
     #[cfg(unix)]
     pub(crate) spawner_lifeline: Option<crate::lifeline::SpawnerLifeline>,
+    /// The process this session ends with, attached after staging by
+    /// [`StagedSession::attach_launcher_watch`]. A process property on the same terms as
+    /// [`Self::formation_lifeline`].
+    #[cfg(unix)]
+    pub(crate) launcher_watch: Option<crate::launcher_watch::LauncherWatch>,
     /// [`StageRequest::session_deadline`], carried to the launch that enforces it.
     pub(crate) session_deadline: Option<crate::session_status::SessionDeadline>,
     /// [`crate::runtime::token_demand`] of the request, for the agent loop's
@@ -1009,6 +1014,16 @@ impl StagedSession {
     #[cfg(unix)]
     pub fn attach_spawner_lifeline(&mut self, lifeline: crate::lifeline::SpawnerLifeline) {
         self.spawner_lifeline = Some(lifeline);
+    }
+
+    /// Tie this session to the process `watch` was pinned to: when that process ends, the session
+    /// ends as a first `SIGTERM` ends it. Honoured only by
+    /// [`crate::launch_session_handling_sigterm`], for an agent and a script capsule alike: every
+    /// other launch of a session holding one is refused with
+    /// [`crate::RuntimeError::LauncherUnwatchable`] before anything is instantiated.
+    #[cfg(unix)]
+    pub fn attach_launcher_watch(&mut self, watch: crate::launcher_watch::LauncherWatch) {
+        self.launcher_watch = Some(watch);
     }
 }
 
