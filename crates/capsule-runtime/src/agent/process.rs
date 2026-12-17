@@ -1113,7 +1113,7 @@ async fn run_harness(
         Some(continuation) => continuation.into_payload(provenance),
         None => super::fence_task_payload(
             store_state.task_message_provenance(),
-            super::fresh_task_text(&store_state.runtime_root),
+            super::fresh_task_text(&store_state.runtime_root, store_state.task_input_file),
         ),
     };
     let task = prompt_with_unfinished_effects(unfinished_effects.as_ref(), task);

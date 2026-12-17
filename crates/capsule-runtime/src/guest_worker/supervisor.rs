@@ -96,6 +96,7 @@ impl CallEntry {
                 member_requests: None,
                 network_requests: None,
                 credential_refusals: None,
+                gateway_call: None,
             })),
             events: StreamEventsTarget {
                 sse: None,

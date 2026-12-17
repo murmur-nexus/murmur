@@ -1,14 +1,15 @@
 //! Which queued task runs next.
 //!
-//! A capsule runs one task at a time. Tasks that arrive while one is running wait, and the
-//! order they wait in is decided here: by lane first, by arrival second. A lane is read off the
+//! A capsule runs one task at a time, or under `lifecycle.max_running` one task per context up to
+//! that many. Tasks that arrive while no slot is free wait, and the order they wait in is decided
+//! here: by lane first, by arrival second. A lane is read off the
 //! task's own [`TaskOrigin`], so nothing declares a lane and nothing can be filed in one its
 //! origin does not name.
 //!
 //! A capsule with a single source of tasks sees every task land in the same lane and come back
 //! out in arrival order. Lanes decide something only where two sources are in flight at once.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::{a2a::IncomingTask, origin::TaskOrigin};
 
@@ -94,6 +95,32 @@ impl LaneQueue {
         for lane in [TaskLane::User, TaskLane::Peer, TaskLane::Bg] {
             if let Some(task) = self.lane_mut(lane).pop_front() {
                 return Some((lane, task));
+            }
+        }
+        None
+    }
+
+    /// Take the first task, in [`TaskLane::User`], [`TaskLane::Peer`], [`TaskLane::Bg`] order and
+    /// front to back within a lane, whose context is not in `running_contexts`, with the lane it
+    /// came from. `None` when `free` is 0 or no task qualifies. Skipped tasks keep their places.
+    ///
+    /// Every task of one context is skipped or eligible together, so the tasks of a context leave
+    /// in exactly the order [`Self::next`] would give them.
+    pub(crate) fn next_runnable(
+        &mut self,
+        running_contexts: &HashSet<String>,
+        free: usize,
+    ) -> Option<(TaskLane, IncomingTask)> {
+        if free == 0 {
+            return None;
+        }
+        for lane in [TaskLane::User, TaskLane::Peer, TaskLane::Bg] {
+            let queue = self.lane_mut(lane);
+            if let Some(index) = queue
+                .iter()
+                .position(|task| !running_contexts.contains(&task.context_id))
+            {
+                return queue.remove(index).map(|task| (lane, task));
             }
         }
         None
@@ -272,6 +299,93 @@ mod tests {
                     "the refused {queued:?} task must still be queued afterwards"
                 );
             }
+        }
+    }
+
+    /// A [`next_runnable_takes_the_first_task_of_a_context_not_running`] row.
+    type NextRunnableRow = (
+        &'static str,
+        &'static [(&'static str, TaskOrigin)],
+        &'static [&'static str],
+        usize,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+
+    /// Each row: the tasks queued as `<context>-<n>` with an origin, the running contexts, the
+    /// free slot count, and the task ids `next_runnable` yields until it yields nothing, with the
+    /// queue's leftovers drained by `next` afterwards.
+    #[test]
+    fn next_runnable_takes_the_first_task_of_a_context_not_running() {
+        use TaskOrigin::{Completion as Bg, Peer, User};
+        let rows: [NextRunnableRow; 6] = [
+            ("no slot free", &[("a-1", User)], &[], 0, &[], &["a-1"]),
+            (
+                "lane order across contexts",
+                &[("a-1", Bg), ("b-1", Peer), ("c-1", User)],
+                &[],
+                3,
+                &["c-1", "b-1", "a-1"],
+                &[],
+            ),
+            (
+                "a running context is skipped, its tasks keep their places",
+                &[("a-1", User), ("b-1", User), ("a-2", User), ("b-2", User)],
+                &["ctx_a"],
+                1,
+                &["b-1", "b-2"],
+                &["a-1", "a-2"],
+            ),
+            (
+                "a skipped higher lane does not hold a lower one",
+                &[("a-1", User), ("b-1", Bg)],
+                &["ctx_a"],
+                1,
+                &["b-1"],
+                &["a-1"],
+            ),
+            (
+                "every context running yields nothing",
+                &[("a-1", User), ("b-1", Peer)],
+                &["ctx_a", "ctx_b"],
+                2,
+                &[],
+                &["a-1", "b-1"],
+            ),
+            (
+                "one context leaves in lane order",
+                &[("a-1", Bg), ("a-2", User), ("a-3", Peer)],
+                &[],
+                1,
+                &["a-2", "a-3", "a-1"],
+                &[],
+            ),
+        ];
+        for (label, queued, running, free, yielded, left) in rows {
+            let mut queue = LaneQueue::new();
+            for (id, origin) in queued {
+                let context = id.split('-').next().unwrap_or(id);
+                queue.push(IncomingTask {
+                    context_id: format!("ctx_{context}"),
+                    ..task(id, *origin)
+                });
+            }
+            let running: HashSet<String> = running.iter().map(|c| c.to_string()).collect();
+            let mut got = Vec::new();
+            while let Some((lane, next)) = queue.next_runnable(&running, free) {
+                assert_eq!(
+                    lane,
+                    TaskLane::for_origin(next.provenance.origin()),
+                    "{label}"
+                );
+                got.push(next.task_id);
+            }
+            assert_eq!(got, yielded, "{label}");
+            let mut rest = Vec::new();
+            while let Some((_, next)) = queue.next(None) {
+                rest.push(next.task_id);
+            }
+            assert_eq!(rest, left, "{label}");
         }
     }
 }

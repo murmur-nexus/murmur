@@ -10,6 +10,7 @@ The relevant manifest options are:
 | [lifecycle.after_task](../reference/manifest.md#lifecycle-after-task) | What the capsule does after a task completes |
 | [lifecycle.queue_depth](../reference/manifest.md#field-lifecycle) | How many tasks can be buffered while one is running |
 | [lifecycle.conversation](../reference/manifest.md#lifecycle-conversation) | Whether tasks with the same contextId accumulate conversation history |
+| [lifecycle.max_running](../reference/manifest.md#lifecycle-max-running) | How many tasks of different contexts run at once |
 
 ---
 
@@ -347,14 +348,103 @@ This is useful for running the same capsule in both ephemeral mode (CI) and pers
 
 ---
 
+## Step 9 — run tasks of different contexts at the same time
+
+By default the capsule runs one task at a time, whatever its `contextId`. Set
+[`lifecycle.max_running`](../reference/manifest.md#lifecycle-max-running) to let tasks of different
+contexts run side by side. Tasks of one context still run one after another, so each conversation
+stays in order.
+
+Add `max_running` to the `lifecycle:` block in `murmur.yaml`:
+
+```yaml
+lifecycle:
+  task_acceptance: queue
+  after_task: sleep
+  queue_depth: 4
+  conversation: threaded
+  max_running: 2
+```
+
+`max_running` takes `1` to `16`. It is refused beside hooks, `transport: process`, `code_mode`,
+`capabilities.install` and a non-empty `capabilities.spawn.allow`; the
+[reference](../reference/manifest.md#lifecycle-max-running) lists why.
+
+Restart the capsule, then send two tasks with different `contextId`s, one right after the other:
+
+```bash
+for ctx in ctx-alpha ctx-beta; do
+  curl -s -X POST http://localhost:$PORT \
+    -H "Content-Type: application/json" \
+    -H "A2A-Version: 1.0" \
+    -d '{
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "SendMessage",
+      "params": {
+        "message": {
+          "messageId": "msg-'$ctx'",
+          "contextId": "'$ctx'",
+          "role": "ROLE_USER",
+          "parts": [{"text": "Summarize the file notes/'$ctx'.md in three lines."}]
+        },
+        "configuration": {"returnImmediately": true}
+      }
+    }'
+done
+```
+
+Both tasks start without waiting for each other. A third message in `ctx-alpha` would wait until the
+first `ctx-alpha` task ends.
+
+Every running task works in the same work folder. Tell the agent, in its system prompt or task
+text, to write under a folder named for its context, such as `ctx-alpha/`, so two tasks never
+write the same file.
+
+List the session's steps:
+
+```bash
+mur trace steps
+```
+
+```
+Session ses_019ed2af53da75c2aefee84ee10c34af  (2 tasks, 2 turns)
+
+task tsk_019ed2b0…  ctx-alpha  (a2a, event/untrusted, lane bg)
+  turn 0  end_turn  gateway 9ms  responded 2104ms
+
+task tsk_019ed2b1…  ctx-beta  (a2a, event/untrusted, lane bg)
+  turn 0  end_turn  gateway 11ms  responded 1630ms
+```
+
+Each task is its own tree, under its context. Whether they overlapped shows in the order of the
+trace's lines: two tasks overlapped when one's `task_start` comes before the other's `task_end`.
+Every line a task's work writes names its `task_id` and `context_id`, and `session_start` carries
+`max_running`. From the session's [records directory](../reference/workdir.md#records-directory):
+
+```bash
+jq -c 'select(.event_type == "task_start" or .event_type == "task_end")
+  | [.event_type, .context_id]' trace.jsonl
+```
+
+```
+["task_start","ctx-alpha"]
+["task_start","ctx-beta"]
+["task_end","ctx-beta"]
+["task_end","ctx-alpha"]
+```
+
+---
+
 ## Summary
 
 | Manifest setting | Effect |
 |---|---|
-| `task_acceptance: queue` + `after_task: sleep` | Capsule persists, processes tasks from an mpsc channel one at a time, loops back to wait after each task |
+| `task_acceptance: queue` + `after_task: sleep` | Capsule persists, processes tasks one at a time unless `max_running` is set, loops back to wait after each task |
 | `queue_depth: N` | Buffers up to N pending tasks; any positive integer — tasks beyond the limit are rejected immediately |
 | `conversation: threaded` | Tasks sharing a `contextId` accumulate history — each task sees the full prior exchange for that thread |
 | `conversation: stateless` | Every task starts with a blank context regardless of `contextId`, and nothing is written under `~/.murmur/conversations/` unless `context.record: on` is declared or a hook is granted `capabilities.conversation.read` — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) |
 | `conversation` absent | Every task starts with a blank context, as under `stateless`, and the conversation record is kept |
 | Shutdown | External only — host closes the task channel, the process receives `SIGTERM`, or a client calls `murmur.StopSession` with `"exit": true`; no idle self-exit |
 | `GetTask` + task ID | Look up any task — current or historical — from the `TaskRegistry` |
+| `max_running: N` | Runs up to N tasks at once, each of a different `contextId`; tasks of one context still run in order |

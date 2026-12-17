@@ -557,7 +557,7 @@ it accepts over its lifetime:
 |---|---|---|
 | `none` | `exit` | Runs the launch's own task — `--task`, or a `task.md` in the workdir — if it has one, then exits. The door starts no task — see [`lifecycle.task_acceptance`](../reference/manifest.md#lifecycle-task-acceptance). |
 | `single` (default) | `exit` (default) | Runs one task — the launch's own, or else the first [A2A task](formations.md) — then exits. Classic ephemeral capsule. |
-| `queue` | `sleep` | Accepts a queue of tasks, processes them serially, sleeps between tasks; the host decides when to shut it down on idle. |
+| `queue` | `sleep` | Accepts a queue of tasks, runs them one at a time, or one per context under [`lifecycle.max_running`](../reference/manifest.md#lifecycle-max-running), and sleeps when none wait; the host decides when to shut it down on idle. |
 
 `queue+sleep` is the canonical mode for persistent capsules — it parks between tasks rather
 than holding an OS thread. `session-start`/`session-end` still fire once per capsule launch,

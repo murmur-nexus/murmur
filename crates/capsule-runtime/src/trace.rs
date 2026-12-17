@@ -189,6 +189,105 @@ pub(crate) struct TraceWriter {
     /// into `network_request` lines right after [`Self::member_requests`]. Set by
     /// [`Self::set_network_requests`]; `None` drains nothing.
     network_requests: Option<crate::network_request::NetworkRequests>,
+    /// `lifecycle.max_running` when it is above 1, written on `session_start`.
+    max_running: Option<usize>,
+    /// Set on a task's own writer in a session running tasks at once
+    /// ([`Self::fork_for_task`]); `None` on every other writer, which writes each line as it
+    /// serializes.
+    stamp: Option<TaskStamp>,
+    /// Set by [`Self::stamp_running_contexts`] on the session's own writer in a session running
+    /// tasks at once.
+    running_contexts: Option<TaskContexts>,
+}
+
+/// What a task's own trace writer stamps on a line that does not name its task or context, in a
+/// session that runs tasks of different contexts at once.
+#[derive(Debug, Clone)]
+pub(crate) struct TaskStamp {
+    pub(crate) task_id: String,
+    pub(crate) context_id: String,
+    /// Every task the session has started, task id to context id: where a line naming another
+    /// task finds that task's context.
+    pub(crate) contexts: TaskContexts,
+}
+
+/// What one slot of a session running tasks at once records into, which its task's writer reads
+/// from ([`TraceWriter::fork_for_task`]): the slot's records root, its session-status and its
+/// latches.
+pub(crate) struct TaskSlotRecords {
+    pub(crate) records_root: WorkdirRoot,
+    pub(crate) session_status: Option<Arc<crate::session_status::SessionStatus>>,
+    pub(crate) call_deadlines: crate::limits::CallDeadlines,
+    pub(crate) member_requests: crate::member_request::MemberRequests,
+    pub(crate) network_requests: crate::network_request::NetworkRequests,
+}
+
+/// Every task a session running tasks at once has started, task id to context id.
+pub(crate) type TaskContexts = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+
+impl TaskStamp {
+    /// `json` with `task_id` set to the stamp's where it is absent or null, and `context_id` set
+    /// where it is absent or null to the context of the line's own task, else the stamp's.
+    /// Present values are kept, and so is the order of every key already there; an added key
+    /// goes last.
+    fn apply(&self, json: String) -> String {
+        stamp_line(
+            json,
+            Some((self.task_id.as_str(), self.context_id.as_str())),
+            &self.contexts,
+        )
+    }
+}
+
+/// `json` stamped as [`TaskStamp::apply`] describes. With `own` `None`, only a line naming a
+/// started task and no context gets that task's context; every other line is kept as it is.
+fn stamp_line(
+    json: String,
+    own: Option<(&str, &str)>,
+    contexts: &std::sync::Mutex<std::collections::HashMap<String, String>>,
+) -> String {
+    let Ok(Value::Object(line)) = serde_json::from_str::<Value>(&json) else {
+        return json;
+    };
+    let named = match line.get("task_id") {
+        Some(Value::String(task_id)) => Some(task_id.clone()),
+        _ => None,
+    };
+    let Some(task_id) = named.or_else(|| own.map(|(task, _)| task.to_string())) else {
+        return json;
+    };
+    let running = contexts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&task_id)
+        .cloned();
+    let Some(context_id) = running.or_else(|| own.map(|(_, context)| context.to_string())) else {
+        return json;
+    };
+    let mut json = json;
+    for (key, value) in [("task_id", task_id), ("context_id", context_id)] {
+        let quoted = Value::String(value).to_string();
+        match line.get(key) {
+            Some(Value::Null) => {
+                // A top-level field serializes before any later field's nested object, so
+                // the first `"key":null` is the line's own.
+                let null = format!("\"{key}\":null");
+                json = json.replacen(&null, &format!("\"{key}\":{quoted}"), 1);
+            }
+            None => {
+                let body = json.trim_end();
+                let open = &body[..body.len() - 1];
+                let comma = if open.trim_end().ends_with('{') {
+                    ""
+                } else {
+                    ","
+                };
+                json = format!("{open}{comma}\"{key}\":{quoted}}}");
+            }
+            Some(_) => {}
+        }
+    }
+    json
 }
 
 /// Provenance of an inference record that did **not** come from the agent
@@ -375,6 +474,10 @@ struct SessionStartEvent {
     /// `spend.machine_tokens_per_day` when this session keeps the machine ledger. Always written,
     /// `null` when the machine ceiling does not cover this session.
     machine_tokens_per_day: Option<u64>,
+    /// `lifecycle.max_running` when the session runs more than one task at once; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_running: Option<usize>,
     /// The deadline this session runs under: the earliest of its own `mur run --deadline` and the
     /// one it inherited. Always written, `null` when it has neither.
     deadline: Option<SessionStartDeadline>,
@@ -1083,6 +1186,10 @@ struct ShellCompletedEvent {
     parent_id: Option<String>,
     session_id: String,
     timestamp: u64,
+    /// The task whose call started the command. Written only in a session running tasks at once,
+    /// where a completion can arrive while another task runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
     work_id: String,
     binary: String,
     command: String,
@@ -1121,6 +1228,7 @@ impl ShellCompletedEvent {
         completion: &crate::detached::DetachedCompletion,
         delivery: crate::detached::Delivery,
         completion_task_id: Option<&str>,
+        task_id: Option<String>,
     ) -> Self {
         Self {
             event_type: "shell_completed",
@@ -1128,6 +1236,7 @@ impl ShellCompletedEvent {
             parent_id,
             session_id,
             timestamp: timestamp_ms(),
+            task_id,
             work_id: completion.work_id.clone(),
             binary: completion.binary.clone(),
             command: completion.command.clone(),
@@ -1347,6 +1456,9 @@ struct ShellAbandonedEvent {
     parent_id: Option<String>,
     session_id: String,
     timestamp: u64,
+    /// As [`ShellCompletedEvent::task_id`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
     work_id: String,
     binary: String,
     command: String,
@@ -3197,6 +3309,9 @@ impl TraceWriter {
             call_deadlines: None,
             member_requests: None,
             network_requests: None,
+            max_running: None,
+            stamp: None,
+            running_contexts: None,
         })
     }
 
@@ -3505,6 +3620,7 @@ impl TraceWriter {
             model_limits,
             max_session_tokens: self.max_session_tokens,
             machine_tokens_per_day: self.machine_tokens_per_day,
+            max_running: self.max_running,
             deadline: self.session_status.as_ref().and_then(|status| {
                 status.deadline().map(|deadline| SessionStartDeadline {
                     at: deadline.at_rfc3339(),
@@ -4267,6 +4383,7 @@ impl TraceWriter {
             completion,
             crate::detached::Delivery::Task,
             Some(completion_task_id),
+            self.starting_task(completion.task_id.as_deref()),
         );
         self.write_event(&event).await
     }
@@ -4279,6 +4396,7 @@ impl TraceWriter {
     /// one without has neither.
     pub(crate) async fn write_shell_abandoned(
         &mut self,
+        task_id: Option<&str>,
         work_id: &str,
         binary: &str,
         command: &str,
@@ -4291,6 +4409,7 @@ impl TraceWriter {
             parent_id: self.session_parent(),
             session_id: self.session_id.clone(),
             timestamp: timestamp_ms(),
+            task_id: self.starting_task(task_id),
             work_id: work_id.to_string(),
             binary: binary.to_string(),
             command: command.to_string(),
@@ -5670,7 +5789,158 @@ impl TraceWriter {
     /// which every other appender of this `trace.jsonl` shares: each line ends with the hash of
     /// the line before it, and lands with one `write_all`.
     async fn write_line(&mut self, event: &impl Serialize) -> std::io::Result<()> {
-        self.chain.append_event(event)
+        match (&self.stamp, &self.running_contexts) {
+            (None, None) => self.chain.append_event(event),
+            (Some(stamp), _) => {
+                let json = serde_json::to_string(event).map_err(std::io::Error::other)?;
+                self.chain.append_json(&stamp.apply(json))
+            }
+            (None, Some(contexts)) => {
+                let json = serde_json::to_string(event).map_err(std::io::Error::other)?;
+                self.chain.append_json(&stamp_line(json, None, contexts))
+            }
+        }
+    }
+
+    /// Has this session's own writer give a line naming a running task, and no context, that
+    /// task's context: what a session running tasks at once sets before its first task.
+    pub(crate) fn stamp_running_contexts(&mut self, contexts: TaskContexts) {
+        self.running_contexts = Some(contexts);
+    }
+
+    /// Records that `task_id` belongs to `context_id` in a session running tasks at once, so a
+    /// line about a task that never started, such as its `task_canceled`, finds its context.
+    /// Does nothing in any other session.
+    pub(crate) fn note_task_context(&self, task_id: &str, context_id: &str) {
+        if let Some(contexts) = &self.running_contexts {
+            contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(task_id.to_string())
+                .or_insert_with(|| context_id.to_string());
+        }
+    }
+
+    /// `task_id`, the task that started a background command, as a line about that command
+    /// carries it: only in a session running tasks at once. Every other session's lines keep the
+    /// shape they had, with no `task_id`.
+    fn starting_task(&self, task_id: Option<&str>) -> Option<String> {
+        if self.running_contexts.is_some() || self.stamp.is_some() {
+            task_id.map(str::to_string)
+        } else {
+            None
+        }
+    }
+
+    /// A writer for one task of a session that runs tasks at once: the same chain, session node
+    /// and session-level config, every per-task field and session total empty, and every line
+    /// stamped by `stamp`. It writes blobs through `slot`'s records root, feeds `slot`'s
+    /// session-status and drains `slot`'s latches, so what the task's calls record is written
+    /// under the task. [`Self::absorb`] folds its totals back.
+    pub(crate) fn fork_for_task(&self, stamp: TaskStamp, slot: TaskSlotRecords) -> TraceWriter {
+        TraceWriter {
+            chain: Arc::clone(&self.chain),
+            trace_sync: self.trace_sync,
+            trace_records: self.trace_records,
+            records_root: slot.records_root.clone(),
+            timeline: None,
+            first_session_start_ms: self.first_session_start_ms,
+            first_task_start_ms: None,
+            last_task_end_ms: None,
+            sealed_head: None,
+            session_id: self.session_id.clone(),
+            capsule_name: self.capsule_name.clone(),
+            capsule_version: self.capsule_version.clone(),
+            model: self.model.clone(),
+            capabilities: self.capabilities.clone(),
+            effective_grants: self.effective_grants.clone(),
+            capture: self.capture,
+            blobs: BlobStore::new(&slot.records_root),
+            system_prompt_source: self.system_prompt_source,
+            system_prompt_sha256: self.system_prompt_sha256.clone(),
+            capsule_block: self.capsule_block.clone(),
+            credential_source: self.credential_source,
+            gateways: self.gateways.clone(),
+            control: self.control.clone(),
+            inference_choices: self.inference_choices.clone(),
+            tool_refresh: self.tool_refresh,
+            runtime_artifacts: self.runtime_artifacts.clone(),
+            host_facts: self.host_facts.clone(),
+            instruction_files: self.instruction_files.clone(),
+            build_cache: self.build_cache.clone(),
+            resumed_from: self.resumed_from.clone(),
+            context_id: self.context_id.clone(),
+            spawned_by: self.spawned_by.clone(),
+            spawn_delegation_id: self.spawn_delegation_id.clone(),
+            formation_id: self.formation_id.clone(),
+            formation_member: self.formation_member.clone(),
+            session_start_time: self.session_start_time,
+            session_event_id: self.session_event_id.clone(),
+            session_started: true,
+            session_ended: false,
+            task_event_id: None,
+            turn_event_id: None,
+            total_turns: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_tool_calls: 0,
+            total_shell_calls: 0,
+            task_turns: 0,
+            task_input_tokens: 0,
+            task_output_tokens: 0,
+            task_tool_calls: 0,
+            task_shell_calls: 0,
+            task_agent_turns: 0,
+            task_hook_inferences: 0,
+            task_capped_turns: 0,
+            task_max_turns_stop: None,
+            task_start_instant: None,
+            active_task_id: None,
+            task_failures_written: 0,
+            last_task_failure: None,
+            max_session_tokens: self.max_session_tokens,
+            machine_tokens_per_day: self.machine_tokens_per_day,
+            session_status: slot.session_status,
+            call_deadlines: self.call_deadlines.as_ref().map(|_| slot.call_deadlines),
+            member_requests: self.member_requests.as_ref().map(|_| slot.member_requests),
+            network_requests: self
+                .network_requests
+                .as_ref()
+                .map(|_| slot.network_requests),
+            max_running: self.max_running,
+            stamp: Some(stamp),
+            running_contexts: None,
+        }
+    }
+
+    /// Folds a [`Self::fork_for_task`] writer's session totals into this one: everything
+    /// `session_end`, the launch timeline and the launch's failure reason read.
+    pub(crate) fn absorb(&mut self, task: TraceWriter) {
+        self.total_turns = self.total_turns.saturating_add(task.total_turns);
+        self.total_input_tokens = self
+            .total_input_tokens
+            .saturating_add(task.total_input_tokens);
+        self.total_output_tokens = self
+            .total_output_tokens
+            .saturating_add(task.total_output_tokens);
+        self.total_tool_calls = self.total_tool_calls.saturating_add(task.total_tool_calls);
+        self.total_shell_calls = self
+            .total_shell_calls
+            .saturating_add(task.total_shell_calls);
+        self.first_task_start_ms = match (self.first_task_start_ms, task.first_task_start_ms) {
+            (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
+            (ours, theirs) => ours.or(theirs),
+        };
+        self.last_task_end_ms = self.last_task_end_ms.max(task.last_task_end_ms);
+        self.task_failures_written += task.task_failures_written;
+        if task.last_task_failure.is_some() {
+            self.last_task_failure = task.last_task_failure;
+        }
+    }
+
+    /// Records `lifecycle.max_running` for `session_start`; `None` below 2.
+    pub(crate) fn set_max_running(&mut self, max_running: usize) {
+        self.max_running = (max_running > 1).then_some(max_running);
     }
 }
 
@@ -5999,8 +6269,14 @@ fn credential_change_fields(
 pub struct ResourceTraceAppender {
     /// The trace's chain, shared with [`TraceWriter`]; never held across an `await`.
     chain: Arc<crate::record_seal::InlineChain>,
-    /// Serializes `admit` with the line it admits.
-    admit: std::sync::Mutex<()>,
+    /// Serializes `admit` with the line it admits; shared with every [`Self::fork_for_task`].
+    admit: Arc<std::sync::Mutex<()>>,
+    /// Set on a task's own appender in a session running tasks at once; every line it writes is
+    /// stamped as [`TaskStamp::apply`] describes.
+    stamp: Option<TaskStamp>,
+    /// Set by [`Self::stamp_task_contexts`] on the session's own appender in a session running
+    /// tasks at once: a line naming a task gets that task's context.
+    contexts: std::sync::OnceLock<TaskContexts>,
     session_id: String,
     /// The session node every line this appender writes hangs off — [`TraceWriter`]'s own
     /// [`TraceWriter::session_event_id`], handed over at open time. The plane has no turn or
@@ -6018,10 +6294,40 @@ impl ResourceTraceAppender {
         let chain = crate::record_seal::InlineChain::open(records_root, TRACE_FILE_NAME)?;
         Ok(Self {
             chain,
-            admit: std::sync::Mutex::new(()),
+            admit: Arc::default(),
+            stamp: None,
+            contexts: std::sync::OnceLock::new(),
             session_id,
             session_event_id,
         })
+    }
+
+    /// An appender for one task of a session running tasks at once: the same chain, session node
+    /// and admission lock, with every line stamped by `stamp`.
+    pub(crate) fn fork_for_task(&self, stamp: TaskStamp) -> Self {
+        Self {
+            chain: Arc::clone(&self.chain),
+            admit: Arc::clone(&self.admit),
+            stamp: Some(stamp),
+            contexts: std::sync::OnceLock::new(),
+            session_id: self.session_id.clone(),
+            session_event_id: self.session_event_id.clone(),
+        }
+    }
+
+    /// Gives a line this appender writes naming a task and no context that task's context.
+    pub(crate) fn stamp_task_contexts(&self, contexts: TaskContexts) {
+        let _ = self.contexts.set(contexts);
+    }
+
+    /// `line` as this appender writes it: stamped on a task's own appender, given its task's
+    /// context on a session's appender in a session running tasks at once, else as it is.
+    fn stamped(&self, line: String) -> String {
+        match (&self.stamp, self.contexts.get()) {
+            (Some(stamp), _) => stamp.apply(line),
+            (None, Some(contexts)) => stamp_line(line, None, contexts),
+            (None, None) => line,
+        }
     }
 
     /// Records one `list`. Failures are swallowed: a trace that cannot be written must not turn
@@ -6355,6 +6661,7 @@ impl ResourceTraceAppender {
             Some(self.session_event_id.clone()),
             completion,
             crate::detached::Delivery::BackgroundCommand,
+            None,
             None,
         );
         self.append(&event).await;
@@ -6831,6 +7138,7 @@ impl ResourceTraceAppender {
         let Ok(line) = serde_json::to_string(event) else {
             return admit();
         };
+        let line = self.stamped(line);
         let _held = self.admit.lock().unwrap_or_else(|p| p.into_inner());
         if !admit() {
             return false;
@@ -7089,6 +7397,9 @@ pub(crate) struct PlanEndRecord {
 pub struct PlanTraceAppender {
     /// The trace's chain, shared with [`TraceWriter`] and the resource plane.
     chain: Arc<crate::record_seal::InlineChain>,
+    /// Set on a task's own appender in a session running tasks at once; every line it writes is
+    /// stamped as [`TaskStamp::apply`] describes.
+    stamp: Option<TaskStamp>,
     session_id: String,
     /// The session node a run's `plan_start` hangs off — [`TraceWriter`]'s own
     /// `session_start`, handed over at open time so an appended line names a real parent.
@@ -7104,9 +7415,21 @@ impl PlanTraceAppender {
         let chain = crate::record_seal::InlineChain::open(records_root, TRACE_FILE_NAME)?;
         Ok(Self {
             chain,
+            stamp: None,
             session_id,
             session_event_id,
         })
+    }
+
+    /// An appender for one task of a session running tasks at once: the same chain and session
+    /// node, with every line stamped by `stamp`.
+    pub(crate) fn fork_for_task(&self, stamp: TaskStamp) -> Self {
+        Self {
+            chain: Arc::clone(&self.chain),
+            stamp: Some(stamp),
+            session_id: self.session_id.clone(),
+            session_event_id: self.session_event_id.clone(),
+        }
     }
 
     /// Records the plan's DAG and returns the plan node every later line of this run hangs off.
@@ -7267,7 +7590,13 @@ impl PlanTraceAppender {
     /// [`ResourceTraceAppender::append`] swallows one: a trace that cannot be written must never
     /// turn a step that ran into a step that failed.
     fn append(&self, event: &impl Serialize) {
-        let _ = self.chain.append_event(event);
+        let Some(stamp) = &self.stamp else {
+            let _ = self.chain.append_event(event);
+            return;
+        };
+        if let Ok(line) = serde_json::to_string(event) {
+            let _ = self.chain.append_json(&stamp.apply(line));
+        }
     }
 }
 
@@ -7459,6 +7788,7 @@ mod tests {
         let mut writer = make_writer(dir.path()).await;
         writer
             .write_shell_abandoned(
+                None,
                 "wrk_0a1b2c3d4e5f6a7b",
                 "/usr/bin/bash",
                 "sleep 45; echo done",
@@ -7493,6 +7823,7 @@ mod tests {
         let mut writer = make_writer(dir.path()).await;
         writer
             .write_shell_abandoned(
+                None,
                 "wrk_0a1b2c3d4e5f6a7b",
                 "/usr/bin/bash",
                 "sleep 2; echo done",
@@ -10990,6 +11321,7 @@ mod tests {
         .await
         .unwrap();
         let completion = crate::detached::DetachedCompletion {
+            task_id: None,
             work_id: "wrk_0a".to_string(),
             binary: "/usr/bin/bash".to_string(),
             command: "sleep 3".to_string(),

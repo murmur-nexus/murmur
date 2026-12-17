@@ -1441,28 +1441,27 @@ pub(crate) enum CancelOutcome {
     Unknown,
 }
 
-// ── Task slot state machine ───────────────────────────────────────────────────
+// ── Running tasks ─────────────────────────────────────────────────────────────
 
+/// A task the task loop has started and not yet finished.
 #[derive(Debug, Clone)]
-pub(crate) enum TaskSlotState {
-    Empty,
-    Running {
-        task_id: String,
-        context_id: String,
-        /// The lane the queue chose this task out of. Set and cleared with the rest of the
-        /// variant, so it cannot name a lane no task is running in.
-        lane: TaskLane,
-    },
-    /// The last task that ran has ended.
-    Done,
+pub(crate) struct RunningTask {
+    pub(crate) task_id: String,
+    pub(crate) context_id: String,
+    /// The lane the queue chose this task out of. Added and removed with the task, so it cannot
+    /// name a lane no task is running in.
+    pub(crate) lane: TaskLane,
 }
 
 // ── TaskRegistry — multi-task history tracker ─────────────────────────────────
 
-/// Replaces the bare `Arc<Mutex<TaskSlotState>>` at the serve_http boundary.
 /// Tracks all tasks (active + historical) for queue-mode capsules.
 pub(crate) struct TaskRegistry {
-    pub(crate) active_slot: TaskSlotState,
+    /// The tasks running now, in the order they started. At most one outside
+    /// `lifecycle.max_running` above 1, and never two of one context.
+    pub(crate) running: Vec<RunningTask>,
+    /// Whether any task has started here; what keeps `single` refusing after its one task.
+    pub(crate) ran_any: bool,
     /// All tasks ever enqueued: task_id → (state, context_id)
     pub(crate) history: HashMap<String, (TaskState, String)>,
     pub(crate) pending_count: usize,
@@ -1541,7 +1540,8 @@ pub(crate) const REJECTED_BUSY_MESSAGE: &str = "task rejected: capsule is busy";
 impl TaskRegistry {
     pub(crate) fn new(queue_depth: usize, task_acceptance: TaskAcceptance) -> Self {
         Self {
-            active_slot: TaskSlotState::Empty,
+            running: Vec::new(),
+            ran_any: false,
             history: HashMap::new(),
             pending_count: 0,
             queue_depth,
@@ -1627,7 +1627,7 @@ impl TaskRegistry {
         match self.task_acceptance {
             TaskAcceptance::None => false,
             TaskAcceptance::Single => {
-                matches!(self.active_slot, TaskSlotState::Empty) && self.pending_count == 0
+                !self.ran_any && self.running.is_empty() && self.pending_count == 0
             }
             TaskAcceptance::Queue => self.pending_count < self.queue_depth,
         }
@@ -1733,10 +1733,12 @@ impl TaskRegistry {
             .map(|(_, context_id)| context_id.as_str())
     }
 
-    /// Whether `task_id` still holds the running slot: its loop has not finished it, whatever
+    /// Whether `task_id` still holds a running slot: its loop has not finished it, whatever
     /// state an accepted cancel has already recorded for it.
     pub(crate) fn is_running(&self, task_id: &str) -> bool {
-        matches!(&self.active_slot, TaskSlotState::Running { task_id: running, .. } if running == task_id)
+        self.running
+            .iter()
+            .any(|running| running.task_id == task_id)
     }
 
     /// Whether a task in `context_id` is queued, working or waiting for input.
@@ -1756,37 +1758,63 @@ impl TaskRegistry {
         debug_assert!(self.pending_count > 0);
         self.pending_count -= 1;
         self.record_state(&task_id, TaskState::Working, context_id.clone());
-        self.active_slot = TaskSlotState::Running {
+        self.ran_any = true;
+        self.running.push(RunningTask {
             task_id,
             context_id,
             lane,
-        };
+        });
     }
 
-    /// The lane of the task the capsule is running, or `None` when no task is running.
+    /// The lane of the first running task, or `None` when no task is running.
     ///
-    /// `Some` is what stops the lane queue yielding anything, so a `Done` or `Empty` slot must
-    /// answer `None`.
+    /// `Some` is what stops [`LaneQueue::next`](crate::lanes::LaneQueue::next) yielding
+    /// anything, so a registry with nothing running must answer `None`.
     pub(crate) fn active_lane(&self) -> Option<TaskLane> {
-        match self.active_slot {
-            TaskSlotState::Running { lane, .. } => Some(lane),
-            TaskSlotState::Empty | TaskSlotState::Done => None,
-        }
+        self.running.first().map(|task| task.lane)
     }
 
-    /// End the running task in `final_state`, and return the state actually recorded: an
-    /// accepted cancel already in the history wins over whatever is passed. `None` when no task
-    /// is running, which records nothing.
+    /// How many tasks are running.
+    pub(crate) fn running_count(&self) -> usize {
+        self.running.len()
+    }
+
+    /// The contexts of the running tasks: the ones the lane queue must not start another task of.
+    pub(crate) fn running_contexts(&self) -> HashSet<String> {
+        self.running
+            .iter()
+            .map(|task| task.context_id.clone())
+            .collect()
+    }
+
+    /// End the only running task in `final_state`; see [`Self::finish_running_task`]. `None`, and
+    /// nothing recorded, when no task or more than one is running.
+    #[cfg(test)]
     pub(crate) fn finish_task(&mut self, final_state: TaskState) -> Option<TaskState> {
-        let TaskSlotState::Running {
-            ref task_id,
-            ref context_id,
-            ..
-        } = self.active_slot
-        else {
+        let [only] = self.running.as_slice() else {
             return None;
         };
-        let (tid, cid) = (task_id.clone(), context_id.clone());
+        let task_id = only.task_id.clone();
+        self.finish_running_task(&task_id, final_state)
+    }
+
+    /// End the running task `task_id` in `final_state`, and return the state actually recorded:
+    /// an accepted cancel already in the history wins over whatever is passed. `None` when
+    /// `task_id` is not running, which records nothing.
+    pub(crate) fn finish_running_task(
+        &mut self,
+        task_id: &str,
+        final_state: TaskState,
+    ) -> Option<TaskState> {
+        let index = self
+            .running
+            .iter()
+            .position(|task| task.task_id == task_id)?;
+        let RunningTask {
+            task_id: tid,
+            context_id: cid,
+            ..
+        } = self.running.remove(index);
         self.input_waiters.remove(&tid);
         self.input_timeouts.remove(&tid);
         self.cancels.remove(&tid);
@@ -1801,7 +1829,6 @@ impl TaskRegistry {
             _ => final_state,
         };
         self.record_state(&tid, final_state.clone(), cid);
-        self.active_slot = TaskSlotState::Done;
         Some(final_state)
     }
 
@@ -1832,11 +1859,8 @@ impl TaskRegistry {
         prompt: String,
         tx: oneshot::Sender<String>,
     ) -> Result<(), &'static str> {
-        match &self.active_slot {
-            TaskSlotState::Running {
-                task_id: active_id, ..
-            } if active_id == task_id => {}
-            _ => return Err("task is not the active running task"),
+        if !self.running.iter().any(|task| task.task_id == task_id) {
+            return Err("task is not a running task");
         }
         let state = self.history.get(task_id).map(|(s, _)| s);
         if !matches!(state, Some(TaskState::Working)) {
@@ -3177,25 +3201,36 @@ mod tests {
     #[test]
     fn tasks_held_at_once_matches_what_the_registry_accepts() {
         const SAFETY_CAP: usize = 64;
-        for (mode, depth, expected) in [
-            (TaskAcceptance::None, 1, 0),
-            (TaskAcceptance::Single, 1, 1),
-            (TaskAcceptance::Queue, 1, 2),
-            (TaskAcceptance::Queue, 3, 4),
+        // `finish` ends the first task before filling on: `single` holds one task over the
+        // session's life, not one at a time.
+        for (mode, depth, max_running, finish, expected) in [
+            (TaskAcceptance::None, 1, 1, false, 0),
+            (TaskAcceptance::Single, 1, 1, false, 1),
+            (TaskAcceptance::Single, 1, 1, true, 1),
+            (TaskAcceptance::Queue, 1, 1, false, 2),
+            (TaskAcceptance::Queue, 3, 1, false, 4),
+            (TaskAcceptance::Queue, 1, 2, false, 3),
+            (TaskAcceptance::Queue, 3, 4, false, 7),
         ] {
             let mut r = TaskRegistry::new(depth, mode.clone());
             let mut accepted = 0;
             while r.can_accept() && accepted < SAFETY_CAP {
                 let task_id = format!("tsk_{accepted}");
-                r.enqueue(&task_id, "ctx_001");
-                if accepted == 0 {
-                    r.start_task(task_id, "ctx_001".to_string(), TaskLane::Peer);
+                let context_id = format!("ctx_{accepted}");
+                r.enqueue(&task_id, &context_id);
+                if accepted < max_running {
+                    r.start_task(task_id.clone(), context_id, TaskLane::Peer);
+                    if finish {
+                        r.finish_running_task(&task_id, TaskState::Completed);
+                    }
                 }
                 accepted += 1;
             }
             let lifecycle = murmur_artifact::LifecycleConfig {
                 task_acceptance: mode.clone(),
+                after_task: murmur_artifact::AfterTask::Sleep,
                 queue_depth: depth,
+                max_running,
                 ..Default::default()
             };
             assert_eq!(accepted, expected, "{mode:?} at depth {depth}");

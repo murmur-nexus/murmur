@@ -192,7 +192,16 @@ impl EntryKind {
 #[derive(Clone)]
 pub struct WorkdirRoot {
     anchor: Arc<Anchor>,
-    latch: Arc<Mutex<Vec<WorkdirRefusal>>>,
+    latch: Latch,
+}
+
+/// Where a root's refusals are latched.
+#[derive(Clone, Default)]
+struct Latch {
+    own: Arc<Mutex<Vec<WorkdirRefusal>>>,
+    /// The latch of the root this one was split from by [`WorkdirRoot::with_own_latch`]: drained
+    /// after [`Self::own`], never latched to.
+    split_from: Option<Arc<Mutex<Vec<WorkdirRefusal>>>>,
 }
 
 struct Anchor {
@@ -305,7 +314,7 @@ impl WorkdirRoot {
                 prefix: String::new(),
                 origin: Origin::Path,
             }),
-            latch: Arc::new(Mutex::new(Vec::new())),
+            latch: Latch::default(),
         })
     }
 
@@ -330,7 +339,7 @@ impl WorkdirRoot {
                     rel: rel.to_string(),
                 },
             }),
-            latch: Arc::clone(&self.latch),
+            latch: self.latch.clone(),
         }))
     }
 
@@ -341,7 +350,7 @@ impl WorkdirRoot {
         let opened = Self::open(path)?;
         Ok(Self {
             anchor: opened.anchor,
-            latch: Arc::clone(&latch_of.latch),
+            latch: latch_of.latch.clone(),
         })
     }
 
@@ -360,7 +369,7 @@ impl WorkdirRoot {
                 prefix: path.display().to_string(),
                 origin: Origin::Path,
             }),
-            latch: Arc::clone(&latch_of.latch),
+            latch: latch_of.latch.clone(),
         })
     }
 
@@ -442,9 +451,40 @@ impl WorkdirRoot {
         Ok((stat.st_uid, stat.st_gid))
     }
 
-    /// Every refusal latched since the last call, on any clone of either root, oldest first.
+    /// Every refusal latched since the last call, on any clone of either root, oldest first;
+    /// then, for a root [`Self::with_own_latch`] split off, every refusal latched on the root it
+    /// was split from.
     pub fn take_refusals(&self) -> Vec<WorkdirRefusal> {
-        std::mem::take(&mut *self.latch.lock().unwrap_or_else(|e| e.into_inner()))
+        let take = |latch: &Mutex<Vec<WorkdirRefusal>>| {
+            std::mem::take(&mut *latch.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let mut refusals = take(&self.latch.own);
+        if let Some(split_from) = &self.latch.split_from {
+            refusals.extend(take(split_from));
+        }
+        refusals
+    }
+
+    /// This root with a refusal latch of its own, for one slot of a session running tasks at
+    /// once: a refusal on it, or on any root [`Self::sharing_latch_of`] it, is latched only here,
+    /// so it fails only the task of the slot that caused it. [`Self::take_refusals`] still drains
+    /// this root's latch afterwards, so a refusal no slot caused reaches the next one that checks.
+    pub fn with_own_latch(&self) -> Self {
+        Self {
+            anchor: Arc::clone(&self.anchor),
+            latch: Latch {
+                own: Arc::default(),
+                split_from: Some(Arc::clone(&self.latch.own)),
+            },
+        }
+    }
+
+    /// This root, the same directory, latching where `latch_of` latches.
+    pub fn sharing_latch_of(&self, latch_of: &WorkdirRoot) -> Self {
+        Self {
+            anchor: Arc::clone(&self.anchor),
+            latch: latch_of.latch.clone(),
+        }
     }
 
     /// Writes `bytes` to `rel` through a same-directory temporary file renamed over it.
@@ -1242,6 +1282,7 @@ impl WorkdirRoot {
             reason,
         };
         self.latch
+            .own
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(refusal.clone());

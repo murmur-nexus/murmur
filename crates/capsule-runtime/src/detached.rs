@@ -89,6 +89,8 @@ pub(crate) struct DetachedWork {
     /// When the command was spawned, not when it was demoted — the foreground grace period counts
     /// as running time, so this lines up with the `duration_ms` a completion carries.
     pub started_at_ms: u64,
+    /// The task whose call started the command; `None` outside a task.
+    pub task_id: Option<String>,
 }
 
 /// What a demoted command left behind when it finished.
@@ -117,6 +119,8 @@ pub(crate) struct DetachedCompletion {
     /// The conversation the command was started from. The completion task runs under this id, so
     /// the result joins the thread that asked for it rather than opening a new one.
     pub context_id: String,
+    /// As [`DetachedWork::task_id`].
+    pub task_id: Option<String>,
     /// Stamped [`TaskOrigin::Completion`] with the starting task's trust inherited.
     pub provenance: TaskProvenance,
     /// Some only when the wait itself failed — distinct from the command exiting non-zero.
@@ -946,6 +950,8 @@ pub(crate) struct DetachPolicy {
     /// the caller that knows what was asked for supplies it here.
     pub command: String,
     pub context_id: String,
+    /// The task whose call started the command; `None` outside a task.
+    pub task_id: Option<String>,
     /// The provenance of the task that started the command. The completion is stamped
     /// `TaskProvenance::derive(TaskOrigin::Completion, Some(that trust))`, so untrust survives
     /// the round trip instead of being reset by the runtime enqueuing its own task.
@@ -1048,6 +1054,8 @@ pub(crate) struct AbandonedWork {
     /// As [`DetachedWork::command`] — the text the model wrote, which the operator needs to know
     /// what was actually left running.
     pub command: String,
+    /// As [`DetachedWork::task_id`].
+    pub task_id: Option<String>,
     pub disposition: AbandonedDisposition,
 }
 
@@ -1349,6 +1357,7 @@ mod tests {
             &bash_policy(),
             enforcement,
             Some(DetachPolicy {
+                task_id: None,
                 grace: grace.into(),
                 call_limit: None,
                 tool_offered: true,
@@ -1411,6 +1420,7 @@ mod tests {
             delivery_error: None,
         };
         let completion = DetachedCompletion {
+            task_id: None,
             work_id: "wrk_0001".to_string(),
             binary: "bash".to_string(),
             command: "sleep 3".to_string(),
@@ -1458,6 +1468,7 @@ mod tests {
     #[test]
     fn a_completion_names_its_limit_in_the_shared_wording() {
         let completion = DetachedCompletion {
+            task_id: None,
             work_id: "wrk_0001".to_string(),
             binary: "bash".to_string(),
             command: "make -j64".to_string(),
@@ -1493,6 +1504,7 @@ mod tests {
     #[test]
     fn a_completion_names_the_work_id_and_not_the_command() {
         let completion = DetachedCompletion {
+            task_id: None,
             work_id: "wrk_0001".to_string(),
             binary: "/usr/bin/bash".to_string(),
             command: "make -j64".to_string(),
@@ -2121,6 +2133,7 @@ mod tests {
         let (registry, _receiver) = DetachedRegistry::new();
         registry.register(
             DetachedWork {
+                task_id: None,
                 work_id: work_id.to_string(),
                 binary: "/usr/bin/bash".to_string(),
                 command: "sleep 3".to_string(),
@@ -2142,6 +2155,7 @@ mod tests {
 
     fn completion_of(work_id: &str) -> DetachedCompletion {
         DetachedCompletion {
+            task_id: None,
             work_id: work_id.to_string(),
             binary: "/usr/bin/bash".to_string(),
             command: "sleep 3".to_string(),
@@ -2461,6 +2475,7 @@ mod tests {
 
     fn still_running(work_id: &str, running_ms: u64) -> AbandonedWork {
         AbandonedWork {
+            task_id: None,
             work_id: work_id.to_string(),
             binary: "/usr/bin/bash".to_string(),
             command: "sleep 45; echo done".to_string(),
@@ -2480,6 +2495,7 @@ mod tests {
         work_id: &str,
     ) -> AbandonedWork {
         AbandonedWork {
+            task_id: None,
             work_id: work_id.to_string(),
             binary: "/usr/bin/bash".to_string(),
             command: "sleep 2; echo done".to_string(),

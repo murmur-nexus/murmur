@@ -953,7 +953,9 @@ pub(crate) async fn run_agent_loop(
     // user message. The raw text is checked, because an untrusted task's fence is never empty.
     let blank_task = continuation.is_none()
         && store_state.current_task_images.is_empty()
-        && fresh_task_text(&store_state.runtime_root).trim().is_empty();
+        && fresh_task_text(&store_state.runtime_root, store_state.task_input_file)
+            .trim()
+            .is_empty();
     // The attempt-start checkpoint, on both transports: a `task.md` that is a link reads as blank
     // and is refused, and the refusal, not the blank task, is what ends the attempt.
     if let Some((error, reason)) = fail_on_workdir_refusals(store_state, trace).await {
@@ -1297,7 +1299,7 @@ pub(crate) async fn run_agent_loop(
             }
             let mut task = task_user_message(
                 store_state.task_message_provenance(),
-                fresh_task_text(&store_state.runtime_root),
+                fresh_task_text(&store_state.runtime_root, store_state.task_input_file),
             );
             if !store_state.current_task_images.is_empty() {
                 attach_task_images(
@@ -1619,8 +1621,7 @@ pub(crate) async fn run_agent_loop(
             );
         }
 
-        // The status the gateway receives during each attempt belongs to that attempt; whatever
-        // an earlier request left behind is discarded before it is sent.
+        // What the gateway receives during each attempt is read from that attempt's own record.
         let gateway = store_state.gateways.inference_for(&choice.driver).cloned();
         let retry_policy = RetryPolicy::from(inference.retry);
         let session_deadline = store_state
@@ -1632,6 +1633,8 @@ pub(crate) async fn run_agent_loop(
         // an `inference_retry` line and waited out; nothing else of it is applied. Every other
         // attempt leaves the loop and is handled below as the call's only one.
         let mut retries_made = 0u32;
+        // How the last attempt's own request had its credential refused.
+        let mut credential_refusal: Option<crate::gateway_credential::CallRefusal>;
         let (
             admission,
             dispatched,
@@ -1683,10 +1686,9 @@ pub(crate) async fn run_agent_loop(
                 }
             };
 
-            if let Some(gateway) = &gateway {
-                gateway.take_upstream_outcome();
-                gateway.take_timing();
-            }
+            // The attempt's own record of its gateway requests: another task's call on the shared
+            // gateway never writes it.
+            let gateway_call = crate::credential_gateway::GatewayCallRecord::default();
             let inference_started = Instant::now();
             // Raced rather than awaited: a cancel must stop the provider call in flight rather
             // than wait it out. Losing the race drops the `call_async` future, which disposes the
@@ -1707,6 +1709,7 @@ pub(crate) async fn run_agent_loop(
                                 ),
                                 log_path: None,
                             },
+                            &gateway_call,
                         ) => Some(dispatched),
                     }
                 }
@@ -1720,6 +1723,7 @@ pub(crate) async fn run_agent_loop(
                                 ),
                                 log_path: None,
                             },
+                            &gateway_call,
                         )
                         .await,
                 ),
@@ -1758,12 +1762,11 @@ pub(crate) async fn run_agent_loop(
                 &store_state.a2a_tool_calls,
                 Instant::now(),
             );
-            let outcome = gateway
-                .as_ref()
-                .and_then(|gateway| gateway.take_upstream_outcome());
+            let outcome = gateway_call.outcome();
+            credential_refusal = gateway_call.refusal();
             let gateway_timing = gateway
                 .as_ref()
-                .map(|gateway| gateway.take_timing().offsets_from(inference_started));
+                .map(|_| gateway_call.timing().offsets_from(inference_started));
 
             let Some(failed) = FailedAttempt::of(&dispatched) else {
                 break (
@@ -1776,14 +1779,10 @@ pub(crate) async fn run_agent_loop(
                     RetryNote::new(retries_made + 1, None),
                 );
             };
-            let credential_rejected = gateway
-                .as_ref()
-                .and_then(|gateway| gateway.credential())
-                .is_some_and(|credential| credential.rejection_pending());
             if !inference_retry::classify(
                 failed.shape,
                 failed.transient,
-                credential_rejected,
+                credential_refusal.is_some(),
                 outcome,
             ) {
                 break (
@@ -1914,15 +1913,16 @@ pub(crate) async fn run_agent_loop(
 
         if !matches!(driver_result.status, Status::Passed) {
             let data = driver_result.data.or(driver_result.summary);
-            let (cause, error_text) = match credential_failure(store_state, &choice) {
-                Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
-                None => (
-                    TASK_FAILED_DRIVER_ERROR,
-                    store_state
-                        .gateways
-                        .redact(&driver_error_text(data.as_deref())),
-                ),
-            };
+            let (cause, error_text) =
+                match credential_failure(store_state, &choice, credential_refusal) {
+                    Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
+                    None => (
+                        TASK_FAILED_DRIVER_ERROR,
+                        store_state
+                            .gateways
+                            .redact(&driver_error_text(data.as_deref())),
+                    ),
+                };
             // A failed call's payload is read only for a `usage` block the provider reported.
             let usage = data
                 .as_deref()
@@ -2063,7 +2063,8 @@ pub(crate) async fn run_agent_loop(
         // A response that says the call failed is recorded as the failed call it is: no estimate,
         // no wire hash, and no turn counted, the same record every other failed call writes.
         if stop_reason == "error" {
-            let (cause, error) = match credential_failure(store_state, &choice) {
+            let (cause, error) = match credential_failure(store_state, &choice, credential_refusal)
+            {
                 Some(message) => (TASK_FAILED_CREDENTIAL_REJECTED, message),
                 None => {
                     let error = store_state.gateways.redact(
@@ -6414,15 +6415,16 @@ pub(crate) fn fence_task_payload(
     }
 }
 
-/// The task text a fresh attempt would send, read from the runtime directory's `task.md` and
-/// unfenced, or `""` when there is none.
+/// The task text a fresh attempt would send, read from the runtime directory's `file` (the
+/// running task's, [`CapsuleStoreState::task_input_file`]) and unfenced, or `""` when there is
+/// none.
 ///
 /// This is the one reader of task text for both transports, so the check that refuses a blank
 /// task and the message a transport sends can never read different files. The workdir's own
 /// `task.md` or `input.txt` reaches it only through the import at session start.
-pub(crate) fn fresh_task_text(runtime_root: &WorkdirRoot) -> String {
+pub(crate) fn fresh_task_text(runtime_root: &WorkdirRoot, file: &str) -> String {
     runtime_root
-        .read_to_string(crate::runtime::TASK_INPUT_FILE)
+        .read_to_string(file)
         .ok()
         .flatten()
         .unwrap_or_default()
@@ -6432,17 +6434,24 @@ pub(crate) fn fresh_task_text(runtime_root: &WorkdirRoot) -> String {
 pub(crate) const EMPTY_TASK_REFUSAL: &str =
     "the task is empty; nothing was sent to the model (pass --task, put the task in task.md in the workdir before launch, or send a non-empty message)";
 
-/// A credential rejection the gateway recorded for the request a driver just failed, reported as
-/// `E-RUN-027` with its hint, or `None` when there is none.
+/// The credential refusal of the request a driver just failed, `refusal` from that call's own
+/// record, reported as `E-RUN-027` or `E-RUN-069` with its hint, or `None` when there is none. It
+/// is read from the call, never from what the credential holds pending, so a call of another task
+/// in flight on the same credential cannot take, clear or replace it.
 ///
 /// The rejection is what the driver's error is about, and the operator's fix depends on where the
 /// credential came from — so its message replaces the driver's text rather than sitting beside it.
-fn credential_failure(store_state: &CapsuleStoreState, choice: &DriverChoice) -> Option<String> {
+fn credential_failure(
+    store_state: &CapsuleStoreState,
+    choice: &DriverChoice,
+    refusal: Option<crate::gateway_credential::CallRefusal>,
+) -> Option<String> {
+    let refusal = refusal?;
     store_state
         .gateways
         .inference_for(&choice.driver)
         .and_then(|gateway| gateway.credential())
-        .and_then(|credential| credential.report_rejection())
+        .and_then(|credential| credential.report_refusal(refusal))
 }
 
 /// Record `value` as the in-scope task attempt's result text, then write `out/result.txt`.
@@ -9715,20 +9724,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap();
         fs::write(dir.path().join("input.txt"), "from input.txt").unwrap();
-        assert_eq!(fresh_task_text(&root), "");
+        assert_eq!(fresh_task_text(&root, crate::runtime::TASK_INPUT_FILE), "");
         fs::write(dir.path().join("task.md"), "from task.md").unwrap();
-        assert_eq!(fresh_task_text(&root), "from task.md");
+        assert_eq!(
+            fresh_task_text(&root, crate::runtime::TASK_INPUT_FILE),
+            "from task.md"
+        );
     }
 
     #[test]
     fn fresh_task_text_that_is_only_whitespace_trims_to_blank() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("task.md"), "  \n\t \n").unwrap();
-        assert!(
-            fresh_task_text(&crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap())
-                .trim()
-                .is_empty()
-        );
+        assert!(fresh_task_text(
+            &crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap(),
+            crate::runtime::TASK_INPUT_FILE
+        )
+        .trim()
+        .is_empty());
     }
 
     /// Measurement harness, not a check: prints the runtime's own count of the tools and system

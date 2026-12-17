@@ -10,7 +10,7 @@
 //! call returns agrees with the trace written before it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -238,9 +238,9 @@ struct ContextReading {
     measured_by: OccupancyBasis,
 }
 
-/// What the funnels have fed so far.
+/// What the funnels have fed so far about the task in scope.
 #[derive(Debug, Default)]
-struct Fed {
+struct TaskFed {
     /// The active task and when its `task_start` was written.
     task: Option<(String, Instant)>,
     /// `TraceWriter::task_turns` as of the last `inference` record.
@@ -251,19 +251,29 @@ struct Fed {
     /// The active task's `lifecycle.done_check` reopens, as of its last reopening `done_check`
     /// record.
     done_check_reopens: u32,
+    /// The occupancy of the conversation the task in scope runs in.
+    context: Option<ContextReading>,
+}
+
+/// What the funnels have fed so far about the whole session.
+#[derive(Debug, Default)]
+struct Fed {
     input: Option<u64>,
     output: Option<u64>,
     cached: Option<u64>,
     cache_write: Option<u64>,
     /// `inference` records that carried no token count.
     unreported_calls: u64,
-    context: Option<ContextReading>,
     /// The latest subscription window the harness reported under each name, in the order the
     /// names were first reported.
     quota: Vec<QuotaWindow>,
 }
 
 /// One session's standing, shared by the store, the trace writer and the agent loop.
+///
+/// The session's totals, spend and deadline are one for the whole session. What it says of the
+/// task in scope is this value's own: each slot of a session running tasks at once holds a
+/// [`Self::fork_for_slot`], which shares the totals and reads its own task.
 #[derive(Debug)]
 pub(crate) struct SessionStatus {
     started: Instant,
@@ -278,8 +288,9 @@ pub(crate) struct SessionStatus {
     keep_working_limit: Option<u32>,
     /// `lifecycle.done_check.limit`; `None` when the option is off.
     done_check_limit: Option<u32>,
-    notice_taken: AtomicBool,
-    fed: Mutex<Fed>,
+    notice_taken: Arc<AtomicBool>,
+    fed: Arc<Mutex<Fed>>,
+    task: Mutex<TaskFed>,
 }
 
 impl SessionStatus {
@@ -304,14 +315,38 @@ impl SessionStatus {
             notice_secs,
             keep_working_limit,
             done_check_limit,
-            notice_taken: AtomicBool::new(false),
-            fed: Mutex::new(Fed::default()),
+            notice_taken: Arc::new(AtomicBool::new(false)),
+            fed: Arc::default(),
+            task: Mutex::default(),
+        }
+    }
+
+    /// The status one slot of a session running tasks at once reads and feeds: the same session
+    /// totals, deadline and notice, and a task in scope of its own, none yet.
+    pub(crate) fn fork_for_slot(&self) -> Self {
+        Self {
+            started: self.started,
+            harness_transport: self.harness_transport,
+            turn_cap: self.turn_cap,
+            deadline: self.deadline,
+            notice_secs: self.notice_secs,
+            keep_working_limit: self.keep_working_limit,
+            done_check_limit: self.done_check_limit,
+            notice_taken: Arc::clone(&self.notice_taken),
+            fed: Arc::clone(&self.fed),
+            task: Mutex::default(),
         }
     }
 
     fn fed(&self) -> std::sync::MutexGuard<'_, Fed> {
         // Every update under the lock is a handful of assignments that cannot panic midway.
         self.fed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn task(&self) -> std::sync::MutexGuard<'_, TaskFed> {
+        self.task
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -328,32 +363,32 @@ impl SessionStatus {
 
     /// Fed by `TraceWriter::write_task_start`.
     pub(crate) fn task_started(&self, task_id: &str, at: Instant) {
-        let mut fed = self.fed();
-        fed.task = Some((task_id.to_string(), at));
-        fed.task_turns = 0;
-        fed.keep_working_used = 0;
-        fed.done_check_reopens = 0;
+        let mut task = self.task();
+        task.task = Some((task_id.to_string(), at));
+        task.task_turns = 0;
+        task.keep_working_used = 0;
+        task.done_check_reopens = 0;
     }
 
     /// Fed by `TraceWriter::write_keep_working` with the continuation's 1-based `number`.
     pub(crate) fn keep_working_sent(&self, number: u32) {
-        self.fed().keep_working_used = number;
+        self.task().keep_working_used = number;
     }
 
     /// Fed by `TraceWriter::write_done_check` with the task's reopens so far, when a run reopened
     /// it.
     pub(crate) fn done_check_reopened(&self, reopens: u32) {
-        self.fed().done_check_reopens = reopens;
+        self.task().done_check_reopens = reopens;
     }
 
     /// Fed by `TraceWriter::write_task_end`.
     pub(crate) fn task_ended(&self) {
-        self.fed().task = None;
+        self.task().task = None;
     }
 
     /// The active task, for the records a call writes.
     pub(crate) fn task_id(&self) -> Option<String> {
-        self.fed().task.as_ref().map(|(id, _)| id.clone())
+        self.task().task.as_ref().map(|(id, _)| id.clone())
     }
 
     /// Fed by `TraceWriter::write_inference_event` with each `inference` record's counts, after
@@ -379,9 +414,9 @@ impl SessionStatus {
         };
         let cached = usage.and_then(|u| u.cached_tokens);
         let cache_write = usage.and_then(|u| u.cache_write_tokens);
+        self.task().task_turns = task_turns;
         let mut guard = self.fed();
         let fed = &mut *guard;
-        fed.task_turns = task_turns;
         if [input, output, cached, cache_write]
             .iter()
             .all(Option::is_none)
@@ -425,7 +460,7 @@ impl SessionStatus {
         budget: Option<InputBudget>,
         measured_by: OccupancyBasis,
     ) {
-        self.fed().context = Some(ContextReading {
+        self.task().context = Some(ContextReading {
             used_tokens,
             window_tokens,
             budget_tokens: budget.map(|budget| budget.tokens),
@@ -442,10 +477,11 @@ impl SessionStatus {
     /// The `session-status` result as it stands at `now`.
     pub(crate) fn snapshot_at(&self, now: Instant, spend: SpendReading) -> StatusReport {
         let fed = self.fed();
+        let task = self.task();
         let whole_secs = |since: Instant| now.saturating_duration_since(since).as_secs();
         let time = TimeReport {
             elapsed_secs: whole_secs(self.started),
-            task_elapsed_secs: fed.task.as_ref().map_or_else(
+            task_elapsed_secs: task.task.as_ref().map_or_else(
                 || Value::from(UNKNOWN),
                 |(_, at)| Value::from(whole_secs(*at)),
             ),
@@ -459,7 +495,7 @@ impl SessionStatus {
                 },
             ),
         };
-        let context = match (self.harness_transport, fed.context) {
+        let context = match (self.harness_transport, task.context) {
             (false, Some(reading)) => serde_json::json!({
                 "used_tokens": reading.used_tokens,
                 "window_tokens": or_none(reading.window_tokens),
@@ -472,15 +508,15 @@ impl SessionStatus {
         StatusReport {
             time,
             turns: TurnsReport {
-                used: fed.task_turns,
+                used: task.task_turns,
                 cap: or_none(self.turn_cap),
             },
             keep_working: self.keep_working_limit.map_or_else(
                 || Value::from(NONE),
                 |limit| {
                     serde_json::json!({
-                        "used": fed.keep_working_used,
-                        "left": limit.saturating_sub(fed.keep_working_used),
+                        "used": task.keep_working_used,
+                        "left": limit.saturating_sub(task.keep_working_used),
                     })
                 },
             ),
@@ -488,8 +524,8 @@ impl SessionStatus {
                 || Value::from(NONE),
                 |limit| {
                     serde_json::json!({
-                        "used": fed.done_check_reopens,
-                        "left": limit.saturating_sub(fed.done_check_reopens),
+                        "used": task.done_check_reopens,
+                        "left": limit.saturating_sub(task.done_check_reopens),
                     })
                 },
             ),

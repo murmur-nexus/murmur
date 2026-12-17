@@ -2140,6 +2140,7 @@ link or not a regular file, the disk is full, the line is too long — prints
 | `lifecycle.task_acceptance` | `none \| single \| queue` | no | Default: `single`. How the capsule accepts incoming A2A tasks — see [`lifecycle.task_acceptance`](#lifecycle-task-acceptance). |
 | `lifecycle.after_task` | `exit \| sleep` | no | Default: `exit`. What the capsule does after completing a task — see [`lifecycle.after_task`](#lifecycle-after-task). |
 | `lifecycle.queue_depth` | integer | no | Default: `1`. Maximum number of pending, not-yet-started tasks the capsule holds under `task_acceptance: queue`, where it is at least `1`: `0` there is refused with [`E-MAN-003`](diagnostics.md#e-man-003). Under `single` and `none` it has no effect. A task beyond this limit is answered in [`TASK_STATE_REJECTED`](agent-card.md#task-states). For a [roster](roster.md) member, [`W-ROS-001`](diagnostics.md#w-ros-001) warns when more members may call it than it holds at once. |
+| `lifecycle.max_running` | integer | no | Default: `1`. How many tasks run at once, each of a different context, under `task_acceptance: queue` with `after_task: sleep`. `1` to `16` — see [`lifecycle.max_running`](#lifecycle-max-running). |
 | `lifecycle.input_timeout_secs` | integer | no | Maximum seconds to wait for a `SendMessage` reply after a tool component calls `request-input`, or to a driver's [safety checks](wit-interfaces.md#safety-checks) on a tool call. Absent means wait indefinitely — see [`lifecycle.input_timeout_secs`](#lifecycle-input-timeout-secs). |
 | `lifecycle.conversation` | `stateless \| threaded` | no | Absent: every task starts fresh and the record is kept. Whether tasks sharing a `contextId` accumulate history, and whether a declared `stateless` keeps the conversation record — see [`lifecycle.conversation`](#lifecycle-conversation). |
 | `lifecycle.max_task_reopens` | integer | no | Default: `1`. Maximum times an `on-task-end` hook (`commit_policy: reopen-task`) may reopen a single task. `0` is a valid explicit value and disables reopening. Reopening never grants turns past `inference.max_turns`; see [Task reopening](../concepts/session-loop.md#task-reopening-commit_policy-reopen-task). |
@@ -3491,6 +3492,7 @@ lifecycle:
   task_acceptance: single
   after_task: exit
   queue_depth: 1
+  max_running: 1
   # conversation: absent — every task starts fresh and the record is kept; see lifecycle.conversation
   max_task_reopens: 1
   # shell_grace_secs: absent, so a shell command runs in the foreground until it exits
@@ -3507,7 +3509,7 @@ lifecycle:
 |---|---|
 | `none` | Capsule runs the launch's own task — `--task`, or a `task.md` or `input.txt` in the workdir — if it has one, then exits. The door answers `SendMessage` with JSON-RPC error `-32601`, and `SendStreamingMessage` and `SubscribeToTask` with `-32004` — see [Agent Card: Errors](agent-card.md#errors). |
 | `single` (default) | Capsule runs one task — the launch's own, or else the first A2A task — then exits. A message while a task is queued or active, the launch's own task included, is answered with a task in [`TASK_STATE_REJECTED`](agent-card.md#task-states): `task rejected: capsule is busy`. |
-| `queue` | Capsule accepts up to `queue_depth` pending tasks simultaneously. Tasks are processed serially; new tasks are accepted as soon as the pending queue drops below `queue_depth`. Under `after_task: exit`, a task still queued when the session ends is never started: it ends `TASK_STATE_REJECTED` — see [Tasks queued when the session ends](#queued-tasks-at-session-end). |
+| `queue` | Capsule accepts up to `queue_depth` pending tasks simultaneously. Tasks run one at a time, or one per context up to [`max_running`](#lifecycle-max-running) at once; new tasks are accepted as soon as the pending queue drops below `queue_depth`. Under `after_task: exit`, a task still queued when the session ends is never started: it ends `TASK_STATE_REJECTED` — see [Tasks queued when the session ends](#queued-tasks-at-session-end). |
 
 ### `lifecycle.after_task` { #lifecycle-after-task }
 
@@ -3531,6 +3533,59 @@ not run: running it would contradict `after_task: exit`.
 A refused task does not change the session's own outcome: `session_end.exit_status`, the
 `on-session-end` hook's `exit_status` and the `mur run` exit code are what the tasks that ran make
 them. To have queued work run, declare `task_acceptance: queue` with `after_task: sleep`.
+
+### `lifecycle.max_running` { #lifecycle-max-running }
+
+How many tasks a capsule under `task_acceptance: queue` with `after_task: sleep` runs at once. With
+a value above `1`, up to that many tasks run side by side, each of a different `contextId`.
+
+```yaml
+lifecycle:
+  task_acceptance: queue
+  after_task: sleep
+  queue_depth: 8
+  max_running: 4
+```
+
+| Rule | Behaviour |
+|---|---|
+| Default | `1`: one task at a time, as every other lifecycle runs |
+| Range | `1` to `16`. `0` or a larger value is refused with [`E-MAN-003`](diagnostics.md#e-man-003) |
+| Lifecycle | Above `1` only beside `task_acceptance: queue` and `after_task: sleep`. A `--lifecycle-*` flag that resolves to any other pair runs one task at a time |
+| Order within a context | Tasks of one context run one after another, in [lane](../concepts/session-loop.md#queue-lanes) order. A task starts only when no task of its context is running |
+| Order across contexts | The first waiting task in lane order whose context is not running takes the next free slot |
+| A task waiting for input | A task in `TASK_STATE_INPUT_REQUIRED` holds only its own context; the other contexts keep running |
+| Cancel | `CancelTask` ends only the task it names |
+| Tasks held at once | `queue_depth` waiting plus `max_running` running. A running task never counts against `queue_depth` |
+
+Above `1`, a manifest that also declares anything whose state is held for one task at a time is
+refused at load with [`E-MAN-003`](diagnostics.md#e-man-003), naming both:
+
+| Declared beside it | Why |
+|---|---|
+| `task_acceptance: single` or `none` | Only a queue holds tasks to run side by side |
+| `after_task: exit` | The session ends after its first task |
+| No `inference:` block (a script capsule) | A script capsule runs one task at a time |
+| `inference.transport: process` | A harness process holds one conversation at a time |
+| A `code_mode` block | Its REPL holds one task's state |
+| An artifact with `runtime: hook` | Hooks hold one task in scope |
+| `capabilities.install` | A runtime pull changes the tool inventory under every running task |
+| A non-empty `capabilities.spawn.allow` | A delegation is watched for one task at a time |
+
+A [roster](roster.md) member that runs more than one task at once is refused at staging with
+[`E-RUN-075`](diagnostics.md#e-run-075).
+
+What running tasks share:
+
+| Resource | Shared how |
+|---|---|
+| The work folder | Every running task works in the same folder. Have the agent write under a folder named for its context |
+| The task text | Each running task's text is its own file in the runtime directory: `task.md`, then `task.2.md` to `task.16.md` |
+| `out/result.txt` | Holds the answer of the task that finished last. Each task's own answer is in [`GetTask`](agent-card.md#tasks-get), and in `out/result_<task-id>.txt` under `conversation: threaded` |
+| The conversation record | One per context, so no record has two writers |
+| The driver's credential gateway | One for the session. Each call's status, `Retry-After` and credential refusal are its own, so each call retries on its own, and a task whose request was refused fails with that refusal as its cause whatever another task's call met |
+| [`inference.max_session_tokens`](#inference-max-session-tokens) | One ceiling for the session. Each call reserves its input estimate and its output cap before it is sent, so the running tasks together stay under it; once one call is refused, every later call of the session is |
+| The trace | One `trace.jsonl`. Every line a task's work writes names its `task_id` and `context_id`; lines that belong to no task, such as `session_start`, `session_end` and the door's resource reads, name none. `session_start` carries `max_running` — see [`trace.jsonl`](observability-schemas.md#session-trace-tracejsonl) |
 
 ### `lifecycle.input_timeout_secs` { #lifecycle-input-timeout-secs }
 

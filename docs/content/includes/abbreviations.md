@@ -55,6 +55,7 @@
 *[lifecycle.after_task]: exit: stop after task · default | sleep: wait for next task · use with queue
 
 *[lifecycle.queue_depth]: integer · pending task buffer · default 1 · excess tasks rejected
+*[lifecycle.max_running]: integer 1–16 · tasks run at once · one per context · default 1 · queue + sleep only
 
 *[mur_version]: the deploy.mur_version pin — the mur release mur deploy installs on the target · omit to use the running version
 

@@ -5,9 +5,9 @@
 //! `MURMUR_INFERENCE_ENDPOINT` too — and builds its request URL from it as it would from the real
 //! upstream. Its request leaves the guest through `wasi:http/outgoing-handler` into the store's
 //! `NetworkPolicyHooks::send_request`, which hands a request addressed to [`GATEWAY_AUTHORITY`] to
-//! [`CredentialGateway::send`]. The runtime therefore originates the upstream connection — with
-//! TLS for an `https` endpoint — and the response future, body included, goes back to the guest
-//! exactly as wasi-http produced it.
+//! [`CredentialGateway::send_for_call`]. The runtime therefore originates the upstream
+//! connection — with TLS for an `https` endpoint — and the response future, body included, goes
+//! back to the guest exactly as wasi-http produced it.
 //!
 //! The key attached to each request is the credential's value at the moment the request is sent,
 //! so a key rotated in the global config, or injected by a controller, reaches the next request.
@@ -39,7 +39,7 @@ use wasmtime_wasi_http::{Error as WasiHttpError, RequestOptions, WasiBody};
 
 use crate::{
     errors::RuntimeError,
-    gateway_credential::{CredentialRefusalSlot, GatewayCredential},
+    gateway_credential::{CallRefusal, CredentialRefusalSlot, GatewayCredential},
     spend::SpendMeter,
 };
 
@@ -124,22 +124,61 @@ pub(crate) struct CredentialGateway {
     /// `gateway.api_key`, resolved at staging. `None` attaches nothing.
     credential: Option<Arc<GatewayCredential>>,
     pub(crate) metering: GatewayMetering,
-    /// What became of the last request [`Self::send`] sent upstream, until
-    /// [`Self::take_upstream_outcome`] takes it.
-    last_outcome: std::sync::Mutex<Option<UpstreamOutcome>>,
-    /// When requests reached [`Self::send`] and responses came back, until
-    /// [`Self::take_timing`] takes it.
-    timing: std::sync::Mutex<GatewayTiming>,
 }
 
-/// When the requests a gateway handled since the last take reached it and were answered.
+/// When one call's requests through a gateway reached it and were answered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct GatewayTiming {
-    /// When the first request entered [`CredentialGateway::send`], whether it was then sent,
-    /// failed to connect or was refused before sending.
+    /// When the call's first request entered [`CredentialGateway::send_for_call`], whether it was
+    /// then sent, failed to connect or was refused before sending.
     pub(crate) reached: Option<Instant>,
     /// When the last response head arrived from the upstream.
     pub(crate) responded: Option<Instant>,
+}
+
+/// One driver call's record of what its requests through the gateway met: the upstream's answer
+/// to the last of them, when they reached the gateway and were answered, and whether the
+/// credential was refused for one of them.
+///
+/// Belongs to the call, never to the shared [`CredentialGateway`], so calls of different tasks in
+/// flight on one gateway at once each read their own outcome. Clones share the record.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GatewayCallRecord(Arc<std::sync::Mutex<CallRecord>>);
+
+#[derive(Debug, Default)]
+struct CallRecord {
+    outcome: Option<UpstreamOutcome>,
+    timing: GatewayTiming,
+    refusal: Option<CallRefusal>,
+}
+
+impl GatewayCallRecord {
+    fn with<T>(&self, f: impl FnOnce(&mut CallRecord) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// What became of the last request the call sent upstream — the resend's, when the gateway
+    /// resent — or `None` when nothing was sent, including a request refused before sending.
+    pub(crate) fn outcome(&self) -> Option<UpstreamOutcome> {
+        self.with(|record| record.outcome)
+    }
+
+    pub(crate) fn timing(&self) -> GatewayTiming {
+        self.with(|record| record.timing)
+    }
+
+    /// Whether the credential was refused for the call's last keyed request: refused locally, or
+    /// answered `401` with no other value to resend.
+    #[cfg(test)]
+    pub(crate) fn credential_refused(&self) -> bool {
+        self.refusal().is_some()
+    }
+
+    /// How the credential was refused for the call's last keyed request, as the call's own
+    /// failure reports it; `None` when it was not.
+    pub(crate) fn refusal(&self) -> Option<CallRefusal> {
+        self.with(|record| record.refusal)
+    }
 }
 
 impl GatewayTiming {
@@ -324,8 +363,6 @@ impl CredentialGateway {
             auth,
             credential,
             metering,
-            last_outcome: std::sync::Mutex::new(None),
-            timing: std::sync::Mutex::new(GatewayTiming::default()),
         })
     }
 
@@ -334,53 +371,17 @@ impl CredentialGateway {
         self.credential.as_ref()
     }
 
-    /// Takes what became of the last request this gateway sent upstream — the resend's, when it
-    /// resent — leaving `None`: the response's status and requested wait, or the connection
-    /// failure that came instead of a response. `None` when nothing was sent upstream since the
-    /// last take, including a request refused before it was sent.
-    ///
-    /// A caller takes (and discards) it immediately before dispatching an attempt and takes it
-    /// again after, so the value belongs to that attempt. The gateway is shared, so a request
-    /// another call sends in between — an async hook's `run-inference` on the inference gateway —
-    /// can replace it: the last request wins, as it does for a pending credential rejection.
-    pub(crate) fn take_upstream_outcome(&self) -> Option<UpstreamOutcome> {
-        self.last_outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-
-    /// Takes when a request first reached this gateway and when the last response head arrived
-    /// since the last take, leaving neither.
-    ///
-    /// Taken with the same discipline as [`Self::take_upstream_outcome`], immediately before an
-    /// attempt and again after, and with the same caveat: a request another call sends on the
-    /// shared gateway in between counts toward it, and the last response wins.
-    pub(crate) fn take_timing(&self) -> GatewayTiming {
-        std::mem::take(&mut *self.timing.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// [`Self::take_upstream_outcome`]'s status alone: `None` for a connection failure as for
-    /// nothing recorded.
-    #[cfg(test)]
-    pub(crate) fn take_upstream_status(&self) -> Option<u16> {
-        self.take_upstream_outcome()
-            .and_then(UpstreamOutcome::status)
-    }
-
-    /// [`send_direct`], recording what became of the request.
+    /// [`send_direct`], recording what became of the request in the call's record.
     async fn send_recorded(
         &self,
         request: http::Request<WasiBody>,
         options: Option<RequestOptions>,
+        call: Option<&GatewayCallRecord>,
     ) -> Result<(http::Response<WasiBody>, ConnectionIo), WasiHttpError> {
         let sent = send_direct(request, options).await;
-        if sent.is_ok() {
-            self.timing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .responded = Some(Instant::now());
-        }
+        let Some(call) = call else {
+            return sent;
+        };
         let outcome = match &sent {
             Ok((response, _)) => UpstreamOutcome::Response {
                 status: response.status().as_u16(),
@@ -393,7 +394,12 @@ impl CredentialGateway {
                 transient: crate::inference_retry::transient_connection_error(error),
             },
         };
-        *self.last_outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        call.with(|record| {
+            if sent.is_ok() {
+                record.timing.responded = Some(Instant::now());
+            }
+            record.outcome = Some(outcome);
+        });
         sent
     }
 
@@ -428,6 +434,16 @@ impl CredentialGateway {
             && uri.authority().map(|authority| authority.as_str()) == Some(GATEWAY_AUTHORITY)
     }
 
+    /// [`Self::send_for_call`] with neither a refusal slot nor a call record.
+    #[cfg(test)]
+    pub(crate) async fn send(
+        self: Arc<Self>,
+        request: http::Request<WasiBody>,
+        options: Option<RequestOptions>,
+    ) -> Result<(http::Response<WasiBody>, ConnectionIo), WasiHttpError> {
+        self.send_for_call(request, options, None, None).await
+    }
+
     /// Sends one guest request to the upstream and returns the upstream's response unbuffered.
     ///
     /// The request carries the credential's current value. When the provider answers `401`, the
@@ -437,30 +453,31 @@ impl CredentialGateway {
     /// cannot get a different answer — and the `401` is recorded as a rejection, as is a `401` to
     /// the resend. No other status is looked at; a rejection's response goes back to the guest as
     /// it is.
-    pub(crate) async fn send(
-        self: Arc<Self>,
-        request: http::Request<WasiBody>,
-        options: Option<RequestOptions>,
-    ) -> Result<(http::Response<WasiBody>, ConnectionIo), WasiHttpError> {
-        self.send_for_call(request, options, None).await
-    }
-
-    /// [`Self::send`] for a request a tool call's store made: a local refusal and a standing `401`
-    /// are also recorded in `refusals`, the call's own slot, at the point the request is refused.
+    ///
+    /// A tool call's local refusal and standing `401` are also recorded in `refusals`, the call's
+    /// own slot, at the point the request is refused; a driver call's outcome, timing and
+    /// credential refusal are recorded in `call`, its own record.
     pub(crate) async fn send_for_call(
         self: Arc<Self>,
         request: http::Request<WasiBody>,
         options: Option<RequestOptions>,
         refusals: Option<CredentialRefusalSlot>,
+        call: Option<GatewayCallRecord>,
     ) -> Result<(http::Response<WasiBody>, ConnectionIo), WasiHttpError> {
-        self.timing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reached
-            .get_or_insert_with(Instant::now);
+        let call = call.as_ref();
+        if let Some(call) = call {
+            call.with(|record| {
+                record.timing.reached.get_or_insert_with(Instant::now);
+            });
+        }
+        let refused = |refusal: Option<CallRefusal>| {
+            if let Some(call) = call {
+                call.with(|record| record.refusal = refusal);
+            }
+        };
         let Some(credential) = self.credential.clone() else {
             return self
-                .send_recorded(self.rewrite(request, None)?, options)
+                .send_recorded(self.rewrite(request, None)?, options, call)
                 .await;
         };
 
@@ -480,6 +497,7 @@ impl CredentialGateway {
             if let Some(refusals) = &refusals {
                 refusals.record(credential.local_refusal());
             }
+            refused(Some(credential.unsent_refusal()));
             return Err(WasiHttpError::InternalError(Some(
                 credential.local_refusal_message(),
             )));
@@ -488,37 +506,46 @@ impl CredentialGateway {
             .send_recorded(
                 self.rewrite(head.request(body.clone()), Some(&sent))?,
                 options,
+                call,
             )
             .await?;
         if response.0.status() != StatusCode::UNAUTHORIZED {
             credential.clear_rejection();
+            refused(None);
             return Ok(response);
         }
 
         let reread = credential.reread_after_rejection(&sent).await;
         let Some(reread) = reread.filter(|reread| *reread != sent) else {
-            credential
+            let rejection = credential
                 .record_rejection(StatusCode::UNAUTHORIZED.as_u16(), false)
                 .await;
             if let Some(refusals) = &refusals {
                 refusals.record(credential.standing_rejection());
             }
+            refused(Some(CallRefusal::Rejected(rejection)));
             return Ok(response);
         };
         drop(response);
 
         let resent = self
-            .send_recorded(self.rewrite(head.request(body), Some(&reread))?, options)
+            .send_recorded(
+                self.rewrite(head.request(body), Some(&reread))?,
+                options,
+                call,
+            )
             .await?;
         if resent.0.status() == StatusCode::UNAUTHORIZED {
-            credential
+            let rejection = credential
                 .record_rejection(StatusCode::UNAUTHORIZED.as_u16(), true)
                 .await;
             if let Some(refusals) = &refusals {
                 refusals.record(credential.standing_rejection());
             }
+            refused(Some(CallRefusal::Rejected(rejection)));
         } else {
             credential.clear_rejection();
+            refused(None);
         }
         Ok(resent)
     }
@@ -813,20 +840,21 @@ mod tests {
             between_bytes_timeout: Some(Duration::from_secs(5)),
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let call = GatewayCallRecord::default();
         let status = rt.block_on(async {
             let (response, _io) = Arc::clone(&gateway)
-                .send(request("http://127.0.0.1:9/v1/probe", &[]), Some(options))
+                .send_for_call(
+                    request("http://127.0.0.1:9/v1/probe", &[]),
+                    Some(options),
+                    None,
+                    Some(call.clone()),
+                )
                 .await
                 .unwrap();
             response.status()
         });
         assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
-        assert_eq!(gateway.take_upstream_status(), Some(307));
-        assert_eq!(
-            gateway.take_upstream_status(),
-            None,
-            "a take leaves nothing"
-        );
+        assert_eq!(call.outcome().and_then(UpstreamOutcome::status), Some(307));
 
         let head = first.join().unwrap();
         assert!(head.contains(&format!("x-api-key: {KEY}")), "{head}");
@@ -870,17 +898,24 @@ mod tests {
             .unwrap(),
         );
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let call = GatewayCallRecord::default();
         let refused = rt.block_on(async {
             Arc::clone(&gateway)
-                .send(request("http://127.0.0.1:9/v1/messages", &[]), None)
+                .send_for_call(
+                    request("http://127.0.0.1:9/v1/messages", &[]),
+                    None,
+                    None,
+                    Some(call.clone()),
+                )
                 .await
         });
         let Err(WasiHttpError::InternalError(Some(message))) = refused else {
             panic!("an uninjected credential refuses the request");
         };
         assert!(message.contains("has not been injected"), "{message}");
-        assert_eq!(gateway.take_upstream_status(), None);
-        let timing = gateway.take_timing();
+        assert_eq!(call.outcome(), None);
+        assert!(call.credential_refused());
+        let timing = call.timing();
         assert!(
             timing.reached.is_some(),
             "a refused request still reached the gateway"
@@ -890,8 +925,9 @@ mod tests {
         assert!(upstream.accept().is_err(), "nothing reached the upstream");
     }
 
-    /// Two calls in flight on one gateway each have their own slot: the call whose `401` stood
-    /// holds `E-RUN-072`, the call the upstream accepted holds nothing.
+    /// Two calls in flight on one gateway each have their own slot and record: the call whose
+    /// `401` stood holds `E-RUN-072` and its own status, the call the upstream accepted holds no
+    /// refusal and its `200`, whichever answer arrived last.
     #[test]
     fn a_standing_rejection_reaches_only_the_refused_calls_slot() {
         use std::io::{Read, Write};
@@ -927,6 +963,8 @@ mod tests {
             CredentialRefusalSlot::default(),
             CredentialRefusalSlot::default(),
         );
+        let (refused_record, accepted_record) =
+            (GatewayCallRecord::default(), GatewayCallRecord::default());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (refused, accepted) = rt.block_on(async {
             tokio::join!(
@@ -934,11 +972,13 @@ mod tests {
                     request("http://127.0.0.1:9/refused", &[]),
                     None,
                     Some(refused_call.clone()),
+                    Some(refused_record.clone()),
                 ),
                 Arc::clone(&gateway).send_for_call(
                     request("http://127.0.0.1:9/accepted", &[]),
                     None,
                     Some(accepted_call.clone()),
+                    Some(accepted_record.clone()),
                 ),
             )
         });
@@ -954,10 +994,19 @@ mod tests {
             "a literal key has no name"
         );
         assert_eq!(accepted_call.take(), None);
+        assert!(refused_record.credential_refused());
+        assert_eq!(
+            refused_record.outcome().and_then(UpstreamOutcome::status),
+            Some(401)
+        );
+        assert!(!accepted_record.credential_refused());
+        assert_eq!(
+            accepted_record.outcome().and_then(UpstreamOutcome::status),
+            Some(200)
+        );
     }
 
-    /// A `429`'s `retry-after` is recorded with its status, and taking the outcome leaves
-    /// nothing.
+    /// A `429`'s `retry-after` is recorded with its status in the call's record.
     #[test]
     fn gateway_records_a_status_with_its_retry_after() {
         use std::io::{Read, Write};
@@ -984,33 +1033,34 @@ mod tests {
         });
         let gateway = Arc::new(gateway(&endpoint, auth("x-api-key", "{key}"), Some(KEY)));
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let call = GatewayCallRecord::default();
         let status = rt.block_on(async {
             let (response, _io) = Arc::clone(&gateway)
-                .send(request("http://127.0.0.1:9/v1/messages", &[]), None)
+                .send_for_call(
+                    request("http://127.0.0.1:9/v1/messages", &[]),
+                    None,
+                    None,
+                    Some(call.clone()),
+                )
                 .await
                 .unwrap();
             response.status()
         });
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         server.join().unwrap();
-        let timing = gateway.take_timing();
+        let timing = call.timing();
         let (Some(reached), Some(responded)) = (timing.reached, timing.responded) else {
             panic!("an answered request records both instants: {timing:?}");
         };
         assert!(reached <= responded);
         assert_eq!(
-            gateway.take_timing(),
-            GatewayTiming::default(),
-            "a take clears both"
-        );
-        assert_eq!(
-            gateway.take_upstream_outcome(),
+            call.outcome(),
             Some(UpstreamOutcome::Response {
                 status: 429,
                 retry_after: Some(Duration::from_secs(7)),
             })
         );
-        assert_eq!(gateway.take_upstream_outcome(), None);
+        assert!(!call.credential_refused());
     }
 
     /// A refused connection is recorded as a connection failure that is not transient, on the
@@ -1025,26 +1075,26 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         for key in [Some(KEY), None] {
             let gateway = Arc::new(gateway(&endpoint, auth("x-api-key", "{key}"), key));
+            let call = GatewayCallRecord::default();
             let sent = rt.block_on(async {
                 Arc::clone(&gateway)
-                    .send(request("http://127.0.0.1:9/v1/messages", &[]), None)
+                    .send_for_call(
+                        request("http://127.0.0.1:9/v1/messages", &[]),
+                        None,
+                        None,
+                        Some(call.clone()),
+                    )
                     .await
             });
             assert!(sent.is_err());
             assert_eq!(
-                gateway.take_upstream_outcome(),
+                call.outcome(),
                 Some(UpstreamOutcome::ConnectionFailed { transient: false }),
                 "key {key:?}"
             );
-            let timing = gateway.take_timing();
+            let timing = call.timing();
             assert!(timing.reached.is_some(), "key {key:?}");
             assert_eq!(timing.responded, None, "no response head arrived");
-            let _ = rt.block_on(async {
-                Arc::clone(&gateway)
-                    .send(request("http://127.0.0.1:9/v1/messages", &[]), None)
-                    .await
-            });
-            assert_eq!(gateway.take_upstream_status(), None);
         }
     }
 

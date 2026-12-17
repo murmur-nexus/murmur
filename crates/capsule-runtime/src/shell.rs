@@ -1312,6 +1312,7 @@ fn demote(
 
     context.policy.registry.register(
         crate::detached::DetachedWork {
+            task_id: context.policy.task_id.clone(),
             work_id: work_id.clone(),
             binary: context.resolved_binary.clone(),
             command: context.policy.command.clone(),
@@ -1418,6 +1419,7 @@ fn demote(
         policy
             .registry
             .complete(crate::detached::DetachedCompletion {
+                task_id: policy.task_id.clone(),
                 work_id,
                 binary: resolved_binary,
                 command: policy.command.clone(),
@@ -3514,6 +3516,7 @@ mod tests {
             &ShellEnforcement::environment_only()
                 .with_runtime_dir(crate::sandbox::test_runtime_dir(runtime.path()), None),
             Some(DetachPolicy {
+                task_id: None,
                 grace,
                 call_limit: None,
                 tool_offered: true,
@@ -3565,6 +3568,7 @@ mod tests {
     ) -> crate::detached::DetachPolicy {
         use crate::origin::{TaskOrigin, TaskProvenance};
         crate::detached::DetachPolicy {
+            task_id: None,
             grace,
             call_limit: None,
             tool_offered: true,
@@ -3991,6 +3995,7 @@ mod tests {
                 &ShellEnforcement::environment_only()
                     .with_runtime_dir(crate::sandbox::test_runtime_dir(&runtime_base), None),
                 Some(DetachPolicy {
+                    task_id: None,
                     grace: Some(Duration::from_secs(5)),
                     call_limit: None,
                     tool_offered: true,
@@ -4113,6 +4118,7 @@ mod tests {
             &ShellEnforcement::environment_only()
                 .with_runtime_dir(crate::sandbox::test_runtime_dir(runtime.path()), None),
             Some(DetachPolicy {
+                task_id: None,
                 grace: Some(Duration::from_secs(5)),
                 call_limit: None,
                 tool_offered: true,
@@ -4171,6 +4177,7 @@ mod tests {
                 &ShellEnforcement::environment_only()
                     .with_runtime_dir(crate::sandbox::test_runtime_dir(&runtime_base), None),
                 Some(DetachPolicy {
+                    task_id: None,
                     grace: Some(Duration::from_secs(5)),
                     call_limit: None,
                     tool_offered: true,

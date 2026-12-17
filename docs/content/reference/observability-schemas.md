@@ -29,6 +29,32 @@ Every line also **ends** with `prev_hash`, the hash of the line before it (`"gen
 1), which chains the file so a changed, inserted or removed line is detectable. A reader that
 parses lines as JSON objects ignores it; [Sealed records](#sealed-records) has the format.
 
+**Tasks running at once.** In a session whose [`lifecycle.max_running`](manifest.md#lifecycle-max-running)
+is above `1`, lines of different tasks interleave, and every line a task's work writes names the
+task and context it belongs to: its own lines, and the lines its tool calls, plans, shell stall
+watches, `session-status` calls and background commands write, then or after it ends.
+
+| A line written | `task_id` | `context_id` |
+|---|---|---|
+| For a task, naming no task or a `null` one | That task's | That task's |
+| For a task, naming a task | Kept | The named task's context |
+| By the session, naming a task: a background command's `shell_completed` or `shell_abandoned` names the task that started it, and a `task_canceled` the task, started or still queued | Kept | The named task's context |
+| By the session, naming no task | Absent | Absent |
+
+The session's own lines belong to no task, and name none:
+
+| When it is written | Lines |
+|---|---|
+| The session's start and end | `session_start`, `session_end`, `token_table_unwritten` |
+| At launch, before the first task | `retention`, `effects_unfinished`, and the `record_check_failed` of a refused [`context.retain.max_messages`](manifest.md#retention) truncation |
+| By the door | `resource_list`, `resource_read`, `peer_handle_redeem`, `control_change`, `control_refused` |
+| For the session's credential | `inference_credential`, `gateway_credential` |
+| As something outside ends the session | `deadline_reached`, `formation_ended`, `spawner_ended` |
+
+A value a line already carries is never replaced, and a key added this way comes after the line's
+own payload. `parent_id` still hangs each line off its own task's node, so
+[`mur trace steps`](cli.md#mur-trace-steps) builds one tree per task.
+
 **The event tree.** `parent_id` makes the file walkable: every non-null `parent_id` names an
 `event_id` that appears earlier in the same file, and following them upward from any line
 terminates at `session_start`. The tree is session → task → turn → the turn's own events:
@@ -68,6 +94,7 @@ before the first task begins
 | `model_limits` | object \| null | The primary driver choice's [output cap, context window, input ceiling and input budget](manifest.md#inference-max-tokens), keys below. Always present; `null` under `transport: process` |
 | `max_session_tokens` | u64 \| null | [`inference.max_session_tokens`](manifest.md#inference-max-session-tokens). Always present; `null` when no session ceiling applies |
 | `machine_tokens_per_day` | u64 \| null | [`spend.machine_tokens_per_day`](config.md#spend) when this session is counted against it. Always present; `null` when no machine ceiling was in effect, and under `transport: process` |
+| `max_running` | u64 | [`lifecycle.max_running`](manifest.md#lifecycle-max-running). Present only when it is above `1` and the session runs `task_acceptance: queue` with `after_task: sleep` |
 | `deadline` | object \| null | The [deadline](cli.md#mur-run-deadline) this session runs under, the earliest placed on it: `at` (string, RFC 3339 UTC, when the runtime ends the session), `secs` (u64, seconds from `mur run`'s start to `at`: the `--deadline` value, or for an inherited deadline the seconds left at the start, rounded up, `0` once passed), `notice_secs` (u64, the [notice](runtime-provided-tools.md#deadline-notice) margin in force; `0` sends none) and `source` (string, `"own"` for the session's own `--deadline`, `"inherited"` for the formation's or its parent's). Every key is always present; `null` when the session has no deadline |
 | `capabilities` | string[] | The capability categories the manifest granted anything under: `"network"`, `"filesystem"`, `"shell"` |
 | `tools_declared` | string[] | Names of the tools offered to the model: each artifact's bare name, the part of its full name after the `/` |
@@ -668,6 +695,7 @@ moment it did. Whichever delivery comes first writes the line:
 | `status` | string | `"ok"` \| `"error"`. `"error"` for a non-zero exit, a signal kill, an attributed `resource_limit`, a stall stop, or a wait that itself failed |
 | `delivered_via` | string | `"background_command"` \| `"task"`, as in the table above |
 | `completion_task_id` | string | The `task_id` of the `completion`-origin task this result was queued as, so a reader can join a command to the task that reported it. Present exactly when `delivered_via` is `"task"`. A queued task's own `task_start` or `task_rejected` says whether it ran |
+| `task_id` | string | Only when [`lifecycle.max_running`](manifest.md#lifecycle-max-running) is above `1`. With `delivered_via: "task"`, the task whose call started the command; with `"background_command"`, the task that made the call |
 | `stopped` | string | As on `shell`. Omitted otherwise |
 
 **`shell_stalled`**{ #shell-stalled } — written only when
@@ -726,6 +754,7 @@ down
 | `exit_code` | i32 | As on `shell_completed`. Written only for a command that finished during teardown; absent for one still running |
 | `output_path` | string | As on `shell_completed`. Present exactly when `exit_code` is |
 | `output_bytes` | u64 | As on `shell_completed`. Present exactly when `output_path` is |
+| `task_id` | string | The task whose call started the command. Written only when [`lifecycle.max_running`](manifest.md#lifecycle-max-running) is above `1` |
 
 The last three are omitted rather than written as `null`, so a command still running produces a
 line carrying only the first four fields — `null` would read as a known-absent exit code rather

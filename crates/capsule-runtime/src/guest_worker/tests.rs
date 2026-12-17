@@ -685,6 +685,7 @@ fn test_host() -> crate::runtime::ToolCallHost {
             member_requests: None,
             network_requests: None,
             credential_refusals: None,
+            gateway_call: None,
         },
         events: crate::stream_events::StreamEventsTarget {
             sse: None,
@@ -817,6 +818,7 @@ fn no_credential() {
                 crate::session_process::unavailable::DRIVER,
             ),
             credential_refusals: None,
+            gateway_call: None,
         },
         crate::runtime::ToolA2aWiring::silent(),
         "driver-probe",
