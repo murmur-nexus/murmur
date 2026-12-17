@@ -5806,7 +5806,7 @@ warning[W-SEC-032]: the door is bound to 0.0.0.0 and network.authentication is n
 ```
 
 **Why it matters:** a public door answers every caller that reaches the port. Anyone on the network
-can start tasks, read and watch every task, and cancel every task at once and end the process with
+can start tasks, read and watch every task, cancel every task at once, and end the process with
 [`murmur.StopSession`](agent-card.md#stop-session), and the [agent card](agent-card.md) tells them
 the session id, the tools, and whether the capsule holds shell and network grants. The methods and
 the disclosure in the line are read from the manifest.

@@ -203,7 +203,8 @@ the session:
 
 `murmur.WatchSession` and `murmur.StopSession` are the session's own methods. A credential holding either
 reaches every task through it, whatever that credential started: `murmur.WatchSession` carries every
-task's events, and `murmur.StopSession` cancels every live task.
+task's events, and `murmur.StopSession` cancels every live task and, with `"exit": true`, ends the
+`mur run` process.
 
 ### The public card of an authenticated door { #authenticated-public-card }
 
