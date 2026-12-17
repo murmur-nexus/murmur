@@ -7,7 +7,6 @@ use crate::common;
 
 use std::{
     fs,
-    io::Write,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Command,
@@ -218,29 +217,14 @@ fn a_panic_outside_a_host_call_still_aborts_the_process() {
 
 /// Publishes the `gateway-probe` fixture tool into `home`, its upstream key read from a gateway.
 fn publish_probe(home: &TempDir, artifacts: &Path) {
-    use zip::{
-        write::{FileOptions, SimpleFileOptions},
-        CompressionMethod, ZipWriter,
-    };
-    let wasm = fs::read(common::fixture_path(
-        "gateway-probe/tool/gateway-probe.wasm",
-    ))
-    .unwrap();
-    let name = murmur_artifact::tool_name_of(PROBE);
-    let manifest = format!(
-        "name: {name}\nversion: {PROBE_VERSION}\nruntime: wasm\nupstream_auth:\n  header: \
-         Authorization\n  value: \"Bearer {{key}}\"\n"
+    let artifact = common::create_tool_artifact_with_auth(
+        artifacts,
+        PROBE,
+        PROBE_VERSION,
+        &common::fixture_path("gateway-probe/tool/gateway-probe.wasm"),
+        "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n",
     );
-    let path = artifacts.join(format!("{name}-{PROBE_VERSION}.mur.zip"));
-    let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
-    let options: SimpleFileOptions =
-        FileOptions::default().compression_method(CompressionMethod::Deflated);
-    zip.start_file("murmur.yaml", options).unwrap();
-    zip.write_all(manifest.as_bytes()).unwrap();
-    zip.start_file("tool.wasm", options).unwrap();
-    zip.write_all(&wasm).unwrap();
-    zip.finish().unwrap();
-    common::publish_local(home, &path).success();
+    common::publish_local(home, &artifact).success();
 }
 
 /// A tool's `wasi:http` request panics in `mur`: the task fails on it, and the model is never
