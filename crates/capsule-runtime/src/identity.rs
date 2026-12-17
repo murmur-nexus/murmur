@@ -11,7 +11,7 @@ use crate::a2a::{
     TaskRegistry, TaskState, TaskStatus, DATA_MEDIA_TYPE, INTERNAL_ERROR, INVALID_PARAMS,
     METHOD_NOT_FOUND, TEXT_MEDIA_TYPE,
 };
-use crate::cancel::{Arrival, CancelSignal, LiveDelegations, Residue};
+use crate::cancel::{Arrival, CancelSignal, DispatchedDelegations, LiveDelegations, Residue};
 use crate::control_plane::{handle_control_request, is_control_path, ControlPlane, ControlRequest};
 use crate::delegation::{COMPLETION_SESSION_HEADER, DELEGATION_ID_HEADER};
 use crate::detached::DetachedRegistry;
@@ -630,6 +630,9 @@ pub(crate) async fn serve_http(
     // delegation set is also where every completion is handed.
     detached: Option<Arc<DetachedRegistry>>,
     live_delegations: Arc<LiveDelegations>,
+    // The session's `dispatch-task` delegations, consulted for a completion no running task is
+    // waiting for. An arrival is reported to the task loop through `detached`.
+    dispatched: Arc<DispatchedDelegations>,
     // Whether this capsule has a harness session to forget, which is the one thing a message's
     // `forgetSession` field needs to know about the transport behind the door.
     forgettable_session: bool,
@@ -671,11 +674,12 @@ pub(crate) async fn serve_http(
                         let session = session_id.clone();
                         let detached_for_conn = detached.clone();
                         let live = Arc::clone(&live_delegations);
+                        let dispatched_for_conn = Arc::clone(&dispatched);
                         let closing = closing_rx.clone();
                         let gate_for_conn = gate.clone();
                         let exit_for_conn = door_exit.clone();
                         connections.spawn(async move {
-                            handle_connection(stream, peer_addr, card, registry, tx, acceptance, sse, buf, mode_str, plane, peer, control, session, detached_for_conn, live, forgettable_session, accepts_peer_tasks, gate_for_conn, exit_for_conn, closing).await;
+                            handle_connection(stream, peer_addr, card, registry, tx, acceptance, sse, buf, mode_str, plane, peer, control, session, detached_for_conn, live, dispatched_for_conn, forgettable_session, accepts_peer_tasks, gate_for_conn, exit_for_conn, closing).await;
                         });
                     }
                     Err(e) => {
@@ -723,6 +727,27 @@ pub(crate) async fn serve_test_door_with(
     live_delegations: Arc<LiveDelegations>,
     accepts_peer_tasks: bool,
 ) -> (String, oneshot::Sender<()>, mpsc::Receiver<IncomingTask>) {
+    serve_test_door_dispatching(
+        acceptance,
+        task_registry,
+        live_delegations,
+        Arc::new(DispatchedDelegations::new()),
+        None,
+        accepts_peer_tasks,
+    )
+    .await
+}
+
+/// [`serve_test_door_with`], also over the given dispatched set, reporting arrivals to `detached`.
+#[cfg(test)]
+pub(crate) async fn serve_test_door_dispatching(
+    acceptance: TaskAcceptance,
+    task_registry: Arc<Mutex<TaskRegistry>>,
+    live_delegations: Arc<LiveDelegations>,
+    dispatched: Arc<DispatchedDelegations>,
+    detached: Option<Arc<DetachedRegistry>>,
+    accepts_peer_tasks: bool,
+) -> (String, oneshot::Sender<()>, mpsc::Receiver<IncomingTask>) {
     use std::sync::atomic::AtomicU64;
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -762,8 +787,9 @@ pub(crate) async fn serve_test_door_with(
         )),
         Arc::new(ControlPlane::undeclared(session_id.clone())),
         session_id,
-        None,
+        detached,
         live_delegations,
+        dispatched,
         false,
         accepts_peer_tasks,
         None,
@@ -806,6 +832,7 @@ async fn handle_connection(
     session_id: String,
     detached: Option<Arc<DetachedRegistry>>,
     live_delegations: Arc<LiveDelegations>,
+    dispatched: Arc<DispatchedDelegations>,
     forgettable_session: bool,
     accepts_peer_tasks: bool,
     gate: Option<Arc<DoorGate>>,
@@ -1105,7 +1132,13 @@ async fn handle_connection(
         // which serves no `SendMessage` under `task_acceptance: none`, and ahead of the task
         // registry, which refuses a second task under `single`.
         if is_completion {
-            let response = handle_completion(req, delegation_id.as_deref(), &live_delegations);
+            let response = handle_completion(
+                req,
+                delegation_id.as_deref(),
+                &live_delegations,
+                &dispatched,
+                detached.as_deref(),
+            );
             let _ = writer_half.write_all(response.as_bytes()).await;
             return;
         }
@@ -1980,6 +2013,9 @@ async fn handle_watch_session(
 ///
 /// Success for a delegation the running task started and has not accounted for, and for one
 /// whose outcome already arrived — a repeat is the watcher retrying a post it could not confirm.
+/// A delegation no running task holds is looked up among the session's `dispatch-task`
+/// delegations, and its first arrival is reported to the task loop through `detached`, which
+/// turns it into a task of its own.
 /// Anything else is [`MurmurError::CompletionNotAwaited`] naming the delegation, whose message the
 /// child records as its `delivery_error`. The outcome itself is read from the child's
 /// `completion.json` by the task that receives it, never from this message.
@@ -1987,6 +2023,8 @@ fn handle_completion(
     req: JsonRpcRequest,
     delegation_id: Option<&str>,
     live_delegations: &LiveDelegations,
+    dispatched: &DispatchedDelegations,
+    detached: Option<&DetachedRegistry>,
 ) -> String {
     if req.method != DoorMethod::SendMessage.wire_name() {
         return JsonRpcResponse::err(
@@ -2020,7 +2058,21 @@ fn handle_completion(
         )
         .into_http_response()
     };
-    match live_delegations.arrive(delegation_id) {
+    let arrival = match live_delegations.arrive(delegation_id) {
+        Arrival::NotOutstanding => {
+            let arrival = dispatched.arrive(delegation_id);
+            if arrival == Arrival::Delivered {
+                if let Some(detached) = detached {
+                    detached.report(crate::detached::DetachedReport::Delegated(
+                        delegation_id.to_string(),
+                    ));
+                }
+            }
+            arrival
+        }
+        arrival => arrival,
+    };
+    match arrival {
         Arrival::Delivered | Arrival::AlreadyDelivered => JsonRpcResponse::ok(
             req.id.clone(),
             serde_json::json!({ "message": completion_received(&req.params, delegation_id) }),
@@ -2310,6 +2362,7 @@ fn start_task(
         reference_task_ids: message.reference_task_ids,
         part_kinds,
         images,
+        working_note: None,
     };
     // Capacity was checked under this lock, so the channel has room; a failure is unexpected and
     // takes the task back out of the registry.
@@ -6572,7 +6625,8 @@ mod tests {
     /// Under every acceptance mode, and with a `single` task busy, a completion for the running
     /// task's delegation is received into the delegation set and starts no task; a repeat is
     /// answered as the success the first post was; and one nobody is waiting for is refused,
-    /// naming the delegation, still starting no task.
+    /// naming the delegation, still starting no task. A `dispatch-task` delegation's completion
+    /// is received too, and reported to the task loop exactly once.
     #[tokio::test]
     async fn a_completion_is_handed_to_the_delegation_set_and_never_becomes_a_task() {
         for acceptance in ACCEPTANCES {
@@ -6590,10 +6644,26 @@ mod tests {
             let live = Arc::new(LiveDelegations::new());
             let _scope = live.scope_task("tsk_running");
             assert!(live.register("dlg_waited".to_string(), outstanding("tsk_running")));
-            let (addr, _shutdown, mut task_rx) = serve_test_door_with(
+            // One `dispatch-task` delegation whose task has already ended.
+            let dispatched = Arc::new(DispatchedDelegations::new());
+            dispatched.register(
+                "dlg_dispatched".to_string(),
+                crate::cancel::DispatchedDelegation {
+                    delegation: outstanding("tsk_ended"),
+                    context_id: "ctx_parent".to_string(),
+                    provenance: crate::origin::TaskProvenance::derive(
+                        crate::origin::TaskOrigin::Completion,
+                        None,
+                    ),
+                },
+            );
+            let (detached, mut reports) = DetachedRegistry::new();
+            let (addr, _shutdown, mut task_rx) = serve_test_door_dispatching(
                 acceptance.clone(),
                 Arc::clone(&registry),
                 Arc::clone(&live),
+                Arc::clone(&dispatched),
+                Some(detached),
                 false,
             )
             .await;
@@ -6613,6 +6683,33 @@ mod tests {
                 refused.contains("dlg_nobody") && refused.contains("no task"),
                 "{acceptance:?}: {refused}"
             );
+
+            // A dispatched delegation's outcome is received, reported to the task loop once
+            // however often it is posted, and still never becomes a task at the door.
+            for _ in 0..2 {
+                post_completion(&addr, "dlg_dispatched")
+                    .await
+                    .unwrap_or_else(|error| panic!("{acceptance:?}: dispatched: {error}"));
+            }
+            assert!(
+                matches!(
+                    reports.try_recv(),
+                    Ok(crate::detached::DetachedReport::Delegated(id)) if id == "dlg_dispatched"
+                ),
+                "{acceptance:?}"
+            );
+            assert!(
+                reports.try_recv().is_err(),
+                "{acceptance:?}: reported twice"
+            );
+            assert!(
+                dispatched.take_arrived("dlg_dispatched").is_some(),
+                "{acceptance:?}"
+            );
+            post_completion(&addr, "dlg_dispatched")
+                .await
+                .unwrap_or_else(|error| panic!("{acceptance:?}: after delivery: {error}"));
+            assert_eq!(live.counts(), (0, 1), "{acceptance:?}");
 
             assert!(
                 task_rx.try_recv().is_err(),

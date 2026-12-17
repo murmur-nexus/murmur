@@ -580,8 +580,9 @@ async fn run_task_with_reopens(
                         record_member_calls(state, task_id, &round.answers, true).await;
                         let mut notices = round.ended;
                         for (delegation_id, delegation) in round.arrived {
-                            notices
-                                .push(deliver_delegation(state, delegation_id, delegation).await);
+                            notices.push(
+                                deliver_delegation(state, delegation_id, delegation, None).await,
+                            );
                         }
                         notices.sort_by(|a, b| a.delegation_id.cmp(&b.delegation_id));
                         let mut messages = Vec::new();
@@ -1614,6 +1615,15 @@ const DELEGATING_TASK_CANCELED_REASON: &str = "the delegating task was cancelled
 const DELEGATING_TASK_NO_TURN_REASON: &str =
     "the delegating task had no inference turn left to read this outcome";
 
+/// How a delegation tool's launch ended for the call that asked for it.
+enum LaunchRace {
+    /// The plane answered.
+    Joined(Box<crate::delegation_plane::StartedDelegation>),
+    /// The running task was cancelled first. Names every delegation the launch announced, each
+    /// already recorded with its `delegation_start`; the plane's thread ends its child.
+    Canceled(Vec<String>),
+}
+
 /// One round of handed-off work, gathered once nothing the task handed off is still outstanding.
 struct Round {
     /// Every `call-member` outcome, in arrival order.
@@ -1794,10 +1804,14 @@ async fn end_child(child: Option<crate::child_launch::LaunchedChild>) {
 /// be read still closes the row — a delegation left permanently in flight in the trace is a worse
 /// record than one whose outcome is stated as unknown. The answer is read through the child's
 /// directories ([`ChildDirs`]), never through the `result_path` the record names.
+///
+/// `outcome_task_id` is the task a `dispatch-task` outcome is handed over as, written on the
+/// terminal line; `None` for every other delivery.
 async fn deliver_delegation(
     state: &CapsuleStoreState,
     delegation_id: String,
     mut delegation: crate::cancel::LiveDelegation,
+    outcome_task_id: Option<&str>,
 ) -> crate::delegation::OutcomeNotice {
     let child = delegation.child.take();
     let held = child.as_ref().map(ChildDirs::held);
@@ -1818,6 +1832,7 @@ async fn deliver_delegation(
                 outcome.duration_ms,
                 outcome.status.as_str(),
                 outcome.detail.clone(),
+                outcome_task_id,
             )
             .await;
             crate::delegation::OutcomeNotice::recorded(
@@ -1841,6 +1856,7 @@ async fn deliver_delegation(
                 crate::member_call::elapsed_ms(delegation.started),
                 "unknown",
                 Some(reason.clone()),
+                outcome_task_id,
             )
             .await;
             crate::delegation::OutcomeNotice {
@@ -1907,8 +1923,24 @@ impl ChildDirs {
 async fn end_overdue_delegation(
     state: &CapsuleStoreState,
     delegation_id: String,
-    mut delegation: crate::cancel::LiveDelegation,
+    delegation: crate::cancel::LiveDelegation,
     bound: std::time::Duration,
+) -> crate::delegation::OutcomeNotice {
+    let reason = format!(
+        "no outcome reached the delegating task within {}s of this sub-capsule starting",
+        bound.as_secs()
+    );
+    end_unreported_delegation(state, delegation_id, delegation, reason, None).await
+}
+
+/// End one delegation whose outcome never came, write its terminal line `terminated` with
+/// `reason`, and build the outcome the runtime reports in place of the missing one.
+async fn end_unreported_delegation(
+    state: &CapsuleStoreState,
+    delegation_id: String,
+    mut delegation: crate::cancel::LiveDelegation,
+    reason: String,
+    outcome_task_id: Option<&str>,
 ) -> crate::delegation::OutcomeNotice {
     let child = delegation.child.take();
     let held = child.as_ref().map(ChildDirs::held);
@@ -1916,10 +1948,6 @@ async fn end_overdue_delegation(
     let result = held
         .unwrap_or_else(|| ChildDirs::opened(state, &delegation))
         .result_block(state, &delegation_id);
-    let reason = format!(
-        "no outcome reached the delegating task within {}s of this sub-capsule starting",
-        bound.as_secs()
-    );
     let duration_ms = crate::member_call::elapsed_ms(delegation.started);
     write_delegation_end(
         state,
@@ -1929,6 +1957,7 @@ async fn end_overdue_delegation(
         duration_ms,
         crate::delegation::DelegationStatus::Terminated.as_str(),
         Some(reason.clone()),
+        outcome_task_id,
     )
     .await;
     let outcome = crate::delegation::DelegationOutcome {
@@ -1963,7 +1992,7 @@ async fn account_for_left_delegation(
     reason: &str,
 ) {
     if delegation.arrived {
-        let _ = deliver_delegation(state, delegation_id, delegation).await;
+        let _ = deliver_delegation(state, delegation_id, delegation, None).await;
         return;
     }
     end_child(delegation.child.take()).await;
@@ -1975,12 +2004,14 @@ async fn account_for_left_delegation(
         crate::member_call::elapsed_ms(delegation.started),
         crate::delegation::DelegationStatus::Terminated.as_str(),
         Some(reason.to_string()),
+        None,
     )
     .await;
 }
 
 /// The terminal `delegation` line for one started delegation, joined to its `delegation_start` by
 /// the `dlg_` id both carry.
+#[allow(clippy::too_many_arguments)]
 async fn write_delegation_end(
     state: &CapsuleStoreState,
     delegation_id: &str,
@@ -1989,6 +2020,7 @@ async fn write_delegation_end(
     duration_ms: u64,
     outcome: &str,
     reason: Option<String>,
+    outcome_task_id: Option<&str>,
 ) {
     let Some(trace) = &state.peer_trace else {
         return;
@@ -2003,6 +2035,7 @@ async fn write_delegation_end(
             outcome,
             reason,
             delegation.repl_call_id.as_deref(),
+            outcome_task_id,
         )
         .await;
 }
@@ -3097,6 +3130,9 @@ pub fn stage_session(
     // way such a lifecycle still reaches here, and `launch_session` cannot size its task channel
     // for it.
     check_queue_has_room(&launch_lifecycle)?;
+    // `dispatch-task`'s outcome arrives as a task of its own once the dispatching task is over,
+    // so the grant is refused on any launch that would not take that task.
+    check_dispatch_lifecycle(request.capability_policy.spawn_dispatch, &launch_lifecycle)?;
     // A second, independent floor question, deliberately asked right here next to the first: not
     // "can this host back what was declared?" but "did the capsule declare enough for what it
     // asks for?". A `staged_runtime` grant needs a composed root to be staged into, and one is
@@ -4094,6 +4130,13 @@ pub fn stage_session(
         &runtime_root,
         &request.capability_policy.spawn_allow,
         &request.capability_policy.spawn_workdir_snapshot,
+    )?;
+    // And `dispatch-task`, only beside that grant and `capabilities.spawn.dispatch: true`.
+    write_dispatch_task_tool_manifest(
+        &runtime_root,
+        &request.capability_policy.spawn_allow,
+        &request.capability_policy.spawn_workdir_snapshot,
+        request.capability_policy.spawn_dispatch,
     )?;
 
     // And the member-call tool, whose grant is the roster: written only for a formation member
@@ -5161,6 +5204,9 @@ fn launch(
         // Delegations in flight. Built here rather than with the store state because the A2A door
         // reads it too: a cancel names every child still running, and the door is spawned first.
         let live_delegations = Arc::new(crate::cancel::LiveDelegations::new());
+        // `dispatch-task` delegations, which no task holds: the door hands their outcomes to the
+        // task loop, which turns each into a task.
+        let dispatched_delegations = Arc::new(crate::cancel::DispatchedDelegations::new());
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -5560,6 +5606,7 @@ fn launch(
                             session_id.clone(),
                             Some(Arc::clone(&detached)),
                             Arc::clone(&live_delegations),
+                            Arc::clone(&dispatched_delegations),
                             forgettable_session,
                             accepts_peer_tasks,
                             door_gate,
@@ -5701,9 +5748,11 @@ fn launch(
                             .map(|context| context.images)
                             .unwrap_or_default(),
                         current_task_images: Vec::new(),
+                        current_task_prefenced: false,
                         current_context_id: None,
                         current_forget_harness_session: None,
                         live_delegations: Arc::clone(&live_delegations),
+                        dispatched_delegations: Arc::clone(&dispatched_delegations),
                         detached: Some(Arc::clone(&detached)),
                         session_processes: Some(session_processes),
                         shell_grace_secs: effective_lifecycle.shell_grace_secs,
@@ -5936,6 +5985,7 @@ fn launch(
                         {
                             enqueue_detached_report(
                                 DetachedReport::Lost(report),
+                                &state,
                                 &detached,
                                 &task_registry,
                                 &mut lanes,
@@ -5999,6 +6049,15 @@ fn launch(
                         }
                     }
 
+                    // How long a `dispatch-task` delegation may go without an outcome before the
+                    // loop ends it: the bound a waiting task gives a `delegate-task` one. `None`
+                    // for a session not granted the tool.
+                    let dispatch_bound = state
+                        .delegation
+                        .as_ref()
+                        .filter(|_| state.capability_policy.spawn_dispatch)
+                        .map(|plane| plane.result_timeout() + DELEGATION_ARRIVAL_GRACE);
+
                     // ── LOOP BODY STARTS HERE ──────────────────────────────
                     // Each iteration processes one task. Every lifecycle but queue+sleep ends
                     // after its first task; queue+sleep iterates until the channel closes.
@@ -6046,9 +6105,22 @@ fn launch(
                                         // tasks first, so a completion delivered while the previous
                                         // task was running is in its lane before anything is chosen
                                         // — behind everything a person or a peer is waiting for.
+                                        // A dispatched delegation no outcome reached within
+                                        // its bound is ended, and reported as a task the same
+                                        // way an outcome is.
+                                        if let Some(bound) = dispatch_bound {
+                                            enqueue_overdue_dispatched(
+                                                &state,
+                                                bound,
+                                                &task_registry,
+                                                &mut lanes,
+                                            )
+                                            .await;
+                                        }
                                         while let Ok(report) = completion_rx.try_recv() {
                                             enqueue_detached_report(
                                                 report,
+                                                &state,
                                                 &detached,
                                                 &task_registry,
                                                 &mut lanes,
@@ -6085,8 +6157,23 @@ fn launch(
                                             // the indefinite wait covers both channels. The
                                             // completion sender lives as long as the registry does,
                                             // so only `task_rx` can close, and it still ends the
-                                            // loop when it does.
+                                            // loop when it does. A dispatched delegation passing
+                                            // its bound is a third.
+                                            let overdue_at = dispatch_bound.and_then(|bound| {
+                                                state.dispatched_delegations.next_overdue(bound)
+                                            });
                                             tokio::select! {
+                                                () = async {
+                                                    match overdue_at {
+                                                        Some(at) => {
+                                                            tokio::time::sleep_until(
+                                                                tokio::time::Instant::from_std(at),
+                                                            )
+                                                            .await;
+                                                        }
+                                                        None => std::future::pending().await,
+                                                    }
+                                                } => continue,
                                                 () = terminating.canceled() => break 'task_loop,
                                                 arrived = task_rx.recv() => match arrived {
                                                     Some(task) => task,
@@ -6095,6 +6182,7 @@ fn launch(
                                                 Some(report) = completion_rx.recv() => {
                                                     enqueue_detached_report(
                                                         report,
+                                                        &state,
                                                         &detached,
                                                         &task_registry,
                                                         &mut lanes,
@@ -6133,6 +6221,7 @@ fn launch(
                                                 Ok(Woke::Report(report)) => {
                                                     enqueue_detached_report(
                                                         report,
+                                                        &state,
                                                         &detached,
                                                         &task_registry,
                                                         &mut lanes,
@@ -6275,6 +6364,8 @@ fn launch(
                         state.current_task_id = Some(incoming.task_id.clone());
                         state.current_task_images =
                             incoming.images.iter().map(|(_, image)| image.clone()).collect();
+                        state.current_task_prefenced =
+                            incoming.source == crate::a2a::SOURCE_DETACHED_DELEGATION;
                         state.current_context_id = Some(incoming.context_id.clone());
                         // A launch's own task carries `mur run --forget-session`; every other
                         // task carries what its message asked.
@@ -6289,6 +6380,16 @@ fn launch(
                             &incoming.task_id,
                             &incoming.context_id,
                         ));
+                        // What a client streaming the session is shown of a report the runtime
+                        // enqueued for itself, ahead of the task's first turn.
+                        if let Some(note) = incoming.working_note.clone() {
+                            emit_task_working(
+                                &Some((sse_tx.clone(), Arc::clone(&sse_buffer))),
+                                Some(&incoming.task_id),
+                                Some(&incoming.context_id),
+                                note,
+                            );
+                        }
                         let failures_before = trace.task_failures_written();
                         let loop_result = run_task_with_reopens(
                             &mut state,
@@ -6480,6 +6581,11 @@ fn launch(
                     // commands' groups are killed by the registry first, which reaches them on a
                     // host with no cgroup scope too.
                     detached.kill_running();
+                    // Every `dispatch-task` delegation still held ends with the session: its
+                    // child is ended, all of them signalled together, and its terminal line
+                    // written. One whose outcome arrived but was never turned into a task is
+                    // closed from its child's record, with no task.
+                    end_dispatched_delegations(&state).await;
                     // The code mode instance, with any call still running in it, recorded as
                     // ended by the session before `session_end` is written.
                     if let Some(code_mode) = &code_mode_for_teardown {
@@ -6524,7 +6630,8 @@ fn launch(
                                     },
                                 });
                             }
-                            DetachedReport::Lost(_) => {}
+                            // Closed by the sweep above, from the child's record.
+                            DetachedReport::Lost(_) | DetachedReport::Delegated(_) => {}
                         }
                     }
                     // The discard is stated to the operator in full, on the two surfaces that are
@@ -6852,9 +6959,11 @@ fn launch(
         current_task_id: None,
         image_limits: murmur_artifact::ContextImagesConfig::default(),
         current_task_images: Vec::new(),
+        current_task_prefenced: false,
         current_context_id: None,
         current_forget_harness_session: None,
         live_delegations: Arc::new(crate::cancel::LiveDelegations::new()),
+        dispatched_delegations: Arc::new(crate::cancel::DispatchedDelegations::new()),
         // The script-capsule path runs no task loop, so a demoted command's completion would
         // have nowhere to be delivered: every command it dispatches runs to completion in the
         // foreground.
@@ -9769,6 +9878,10 @@ pub(crate) struct CapsuleStoreState {
     /// The images the message that started the task now in scope carried, set beside
     /// `current_task_provenance`. A fresh attempt's task message carries them after its text.
     pub(crate) current_task_images: Vec<crate::images::CheckedImage>,
+    /// Whether the task now in scope carries a message the runtime composed with every untrusted
+    /// part already fenced under its own source, so the task message is sent as written whatever
+    /// the task's trust. Set beside `current_task_provenance` at every task-activation site.
+    pub(crate) current_task_prefenced: bool,
     /// The conversation the task now in scope runs under, set beside `current_task_provenance`
     /// at every task-activation site. A demoted command's completion is enqueued under this id,
     /// so the result joins the conversation the command was started from.
@@ -9785,6 +9898,10 @@ pub(crate) struct CapsuleStoreState {
     /// Filled from the launch notice under the task in scope. Shared with the A2A door, which
     /// hands it every completion and snapshots it for a cancel's residue.
     pub(crate) live_delegations: Arc<crate::cancel::LiveDelegations>,
+    /// The session's `dispatch-task` delegations, which outlive the task that made them. Shared
+    /// with the door, which receives their outcomes, and the task loop, which turns each into a
+    /// task and ends what is left with the session.
+    pub(crate) dispatched_delegations: Arc<crate::cancel::DispatchedDelegations>,
     // ── Detached shell ───────────────────────────────────────────────────────────
     /// Where a demoted command registers itself and delivers its completion. `None` is what
     /// keeps a call site foreground-only: the script-capsule path and every test construction
@@ -11959,6 +12076,7 @@ impl CapsuleStoreState {
         if name == SHARE_FILE_TOOL
             || name == FETCH_PEER_FILE_TOOL
             || name == DELEGATE_TASK_TOOL
+            || name == DISPATCH_TASK_TOOL
             || name == MEMBER_CALL_TOOL
             || name == END_WITHOUT_ANSWER_TOOL
             || name == SUBMIT_PLAN_TOOL
@@ -12287,6 +12405,12 @@ impl CapsuleStoreState {
         if name == DELEGATE_TASK_TOOL {
             return self
                 .dispatch_delegate_task(input, origin)
+                .await
+                .map(DispatchOutcome::tool);
+        }
+        if name == DISPATCH_TASK_TOOL {
+            return self
+                .dispatch_dispatch_task(input, origin)
                 .await
                 .map(DispatchOutcome::tool);
         }
@@ -12696,6 +12820,7 @@ impl CapsuleStoreState {
         &self,
         notice: &crate::delegation_plane::DelegationLaunch,
         repl_call_id: Option<&str>,
+        dispatched: bool,
     ) {
         if let Some(trace) = &self.peer_trace {
             trace
@@ -12708,6 +12833,7 @@ impl CapsuleStoreState {
                     &notice.child_records_dir,
                     notice.workdir_snapshot.as_ref(),
                     repl_call_id,
+                    dispatched,
                 )
                 .await;
         }
@@ -12741,39 +12867,217 @@ impl CapsuleStoreState {
         origin: &crate::bus::CallOrigin,
     ) -> Result<murmur::tool::run::ToolResult, String> {
         let repl_call_id = origin.repl_call_id();
-        let args = parse_tool_json_input(DELEGATE_TASK_TOOL, &input)?;
-        // The model names a capsule by the bare part `delegate-task`'s schema offers; mur-roost
-        // and the trace are asked about the full name it stands for.
+        let (request, plane, task_id) = self.delegation_request(DELEGATE_TASK_TOOL, &input)?;
+        let live = Arc::clone(&self.live_delegations);
+        let registered_repl_call_id = repl_call_id.map(str::to_string);
+        // Registered synchronously on the launching thread and before the child is handed its
+        // task, so a child that is up is in the task's set before its outcome can arrive —
+        // including when the call is cancelled and the trace write never happens.
+        let register = move |notice: &crate::delegation_plane::DelegationLaunch| {
+            let mut delegation = crate::cancel::LiveDelegation::launched(task_id.clone(), notice);
+            delegation.repl_call_id = registered_repl_call_id.clone();
+            live.register(notice.delegation_id.clone(), delegation);
+        };
+        let started = std::time::Instant::now();
+        let crate::delegation_plane::StartedDelegation { result, child } = match self
+            .race_delegation_launch(
+                plane,
+                request,
+                DELEGATE_TASK_TOOL,
+                register,
+                repl_call_id,
+                false,
+            )
+            .await?
+        {
+            LaunchRace::Joined(started) => *started,
+            // The launch finishes on its own thread, and the handle it returns is dropped
+            // there, which ends the child. A child that came up is in the task's set, so the
+            // cancel's residue names it and the task's end closes its row.
+            LaunchRace::Canceled(_) => {
+                return Err(format!(
+                    "'{DELEGATE_TASK_TOOL}' was canceled while the sub-capsule was starting; \
+                         any child that came up is ended with the task and is named in the \
+                         cancel's residue"
+                ));
+            }
+        };
+        if let Some(child) = child {
+            self.live_delegations.adopt(&result.delegation_id, child);
+        }
+        // A delegation that started has not ended, so its terminal `delegation` line is not
+        // written here: the task writes it when the outcome is delivered or when it ends the
+        // child, in [`run_task_with_reopens`]. A launch that got far enough to be announced but
+        // not far enough to be started is closed here, so the row it opened is not also waiting
+        // for an outcome that will never come.
+        if result.status != crate::delegation_plane::DelegationStatus::Started {
+            self.live_delegations.discard(&result.delegation_id);
+        }
+        self.finish_delegation_call(&result, started, repl_call_id)
+            .await
+    }
+
+    /// `dispatch-task`: hand one task to one sub-capsule that outlives the task that started it,
+    /// and return as soon as it holds it.
+    ///
+    /// Everything up to the child holding its task is `delegate-task`'s, through the same request
+    /// builder and the same [`crate::delegation_plane::DelegationPlane::start`]. What differs is
+    /// who holds the delegation: the session's [`Self::dispatched_delegations`], not the running
+    /// task. So the task does not wait for it, and no end, cancel or reopen of the task reaches
+    /// it once this call has returned `started`. Its outcome, posted to the door, becomes a new
+    /// `completion` task in the dispatching task's conversation, at the task loop's next wait; the
+    /// backstop and the session's end close it otherwise.
+    ///
+    /// A cancel that lands before the call returns ends that launch, exactly as it ends a
+    /// `delegate-task` launch, and closes its row here.
+    async fn dispatch_dispatch_task(
+        &self,
+        input: murmur::tool::run::ToolInput,
+        origin: &crate::bus::CallOrigin,
+    ) -> Result<murmur::tool::run::ToolResult, String> {
+        let repl_call_id = origin.repl_call_id();
+        let (request, plane, task_id) = self.delegation_request(DISPATCH_TASK_TOOL, &input)?;
+        let context_id = self.current_context_id.clone().unwrap_or_default();
+        let provenance = TaskProvenance::derive(
+            crate::origin::TaskOrigin::Completion,
+            self.current_task_provenance.map(|task| task.trust()),
+        );
+        let dispatched = Arc::clone(&self.dispatched_delegations);
+        // Raised under its own lock by a cancel that lands mid-launch, so a launch announced after
+        // it is never registered: the plane's thread drops that child's handle, which ends it.
+        let abandoned = Arc::new(Mutex::new(false));
+        let registering = Arc::clone(&abandoned);
+        let registered_repl_call_id = repl_call_id.map(str::to_string);
+        let register = move |notice: &crate::delegation_plane::DelegationLaunch| {
+            let abandoned = registering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *abandoned {
+                return;
+            }
+            let mut delegation = crate::cancel::LiveDelegation::launched(task_id.clone(), notice);
+            delegation.repl_call_id = registered_repl_call_id.clone();
+            dispatched.register(
+                notice.delegation_id.clone(),
+                crate::cancel::DispatchedDelegation {
+                    delegation,
+                    context_id: context_id.clone(),
+                    provenance,
+                },
+            );
+        };
+        let started = std::time::Instant::now();
+        let crate::delegation_plane::StartedDelegation { result, child } = match self
+            .race_delegation_launch(
+                plane,
+                request,
+                DISPATCH_TASK_TOOL,
+                register,
+                repl_call_id,
+                true,
+            )
+            .await?
+        {
+            LaunchRace::Joined(started) => *started,
+            LaunchRace::Canceled(announced) => {
+                *abandoned
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                for delegation_id in announced {
+                    let Some(entry) = self.dispatched_delegations.discard(&delegation_id) else {
+                        continue;
+                    };
+                    write_delegation_end(
+                        self,
+                        &delegation_id,
+                        &entry.delegation,
+                        Some(entry.delegation.child_session_id.clone()),
+                        crate::member_call::elapsed_ms(entry.delegation.started),
+                        crate::delegation::DelegationStatus::Terminated.as_str(),
+                        Some(DELEGATING_TASK_CANCELED_REASON.to_string()),
+                        None,
+                    )
+                    .await;
+                }
+                return Err(format!(
+                    "'{DISPATCH_TASK_TOOL}' was canceled while the sub-capsule was starting; \
+                     any child that came up is ended"
+                ));
+            }
+        };
+        if let Some(child) = child {
+            self.dispatched_delegations
+                .adopt(&result.delegation_id, child);
+        }
+        if result.status != crate::delegation_plane::DelegationStatus::Started {
+            self.dispatched_delegations.discard(&result.delegation_id);
+        }
+        self.finish_delegation_call(&result, started, repl_call_id)
+            .await
+    }
+
+    /// The request both delegation tools put to the plane, from the model's arguments and this
+    /// capsule's grant, with the plane to put it to and the task making it.
+    ///
+    /// Refused with no `capabilities.spawn.allow`, and outside a task.
+    #[allow(clippy::type_complexity)]
+    fn delegation_request(
+        &self,
+        tool: &str,
+        input: &murmur::tool::run::ToolInput,
+    ) -> Result<
+        (
+            crate::delegation_plane::DelegationRequest,
+            Arc<crate::delegation_plane::DelegationPlane>,
+            String,
+        ),
+        String,
+    > {
+        let args = parse_tool_json_input(tool, input)?;
+        // The model names a capsule by the bare part the tool's schema offers; mur-roost and the
+        // trace are asked about the full name it stands for.
         let request = crate::delegation_plane::DelegationRequest {
             capsule: crate::tool_names::spawn_target(
                 &self.capability_policy.spawn_allow,
-                &required_string_arg(DELEGATE_TASK_TOOL, &args, "capsule")?,
+                &required_string_arg(tool, &args, "capsule")?,
             ),
-            version: required_string_arg(DELEGATE_TASK_TOOL, &args, "version")?,
-            task: required_string_arg(DELEGATE_TASK_TOOL, &args, "task")?,
+            version: required_string_arg(tool, &args, "version")?,
+            task: required_string_arg(tool, &args, "task")?,
         };
 
         let Some(plane) = self.delegation.as_ref() else {
             return Err(format!(
-                "'{DELEGATE_TASK_TOOL}' needs a capabilities.spawn.allow list in murmur.yaml; \
-                 this capsule declares none"
+                "'{tool}' needs a capabilities.spawn.allow list in murmur.yaml; this capsule \
+                 declares none"
             ));
         };
-        // A delegation is accounted for by the task that made it; outside every task nothing
-        // would deliver its outcome or end its child.
+        // A delegation is accounted for from a task: outside every task nothing would deliver
+        // its outcome, and nothing names the conversation it is to arrive in.
         let Some(task_id) = self.live_delegations.task_id() else {
             return Err(format!(
-                "'{DELEGATE_TASK_TOOL}' is answered only while a task runs; this session is \
-                 running none"
+                "'{tool}' is answered only while a task runs; this session is running none"
             ));
         };
-
         // Which capsules may be delegated to is the daemon's question, not this runtime's: the
         // referee holds the parent's envelope and answers with a sentence naming the manifest key
         // and the entry that failed. Pre-empting it here would replace that sentence with a
         // weaker one and let a capsule self-authorise its own spawn rights.
-        let plane = Arc::clone(plane);
-        let started = std::time::Instant::now();
+        Ok((request, Arc::clone(plane), task_id))
+    }
+
+    /// Ask `plane` to start `request`, racing the launch against the running task's cancel, and
+    /// write `delegation_start` (`dispatched` as given) for each child the launch announces.
+    /// `register` runs on the launching thread for each announced child, before it is handed its
+    /// task.
+    async fn race_delegation_launch(
+        &self,
+        plane: Arc<crate::delegation_plane::DelegationPlane>,
+        request: crate::delegation_plane::DelegationRequest,
+        tool: &str,
+        register: impl Fn(&crate::delegation_plane::DelegationLaunch) + Send + Sync + 'static,
+        repl_call_id: Option<&str>,
+        dispatched: bool,
+    ) -> Result<LaunchRace, String> {
         // The launch notice leaves the blocking call on a channel whose `send` is synchronous, so
         // the parent's `delegation_start` reaches disk while the launch is still finishing rather
         // than after it returns — which is the whole point of the record, for a child that is
@@ -12781,32 +13085,24 @@ impl CapsuleStoreState {
         // is a channel because the write is `async`: the notice has to cross back to the task
         // loop below to be written at all.
         let (launch_tx, mut launch_rx) = tokio::sync::mpsc::unbounded_channel();
-        let live = Arc::clone(&self.live_delegations);
-        let registered_repl_call_id = repl_call_id.map(str::to_string);
         let origin = crate::delegation_plane::DelegationOrigin {
             context_id: self.current_context_id.clone().unwrap_or_default(),
             launched: Some(Arc::new(
                 move |notice: crate::delegation_plane::DelegationLaunch| {
-                    // Registered here, synchronously on the launching thread and before the child is
-                    // handed its task, so a child that is up is in the task's set before its outcome
-                    // can arrive — including when the wait below is cancelled and the trace write
-                    // never happens.
-                    let mut delegation =
-                        crate::cancel::LiveDelegation::launched(task_id.clone(), &notice);
-                    delegation.repl_call_id = registered_repl_call_id.clone();
-                    live.register(notice.delegation_id.clone(), delegation);
+                    register(&notice);
                     let _ = launch_tx.send(notice);
                 },
             )),
             // The launch is raced against the task's cancel below, and the child's handle is the
-            // task's once it is up.
+            // caller's once it is up.
             stop: None,
         };
-        // A cancel that lands mid-launch must not queue behind it: the child is already in the
-        // task's set, which ends it, and the person who stopped the task is waiting on an answer.
+        // A cancel that lands mid-launch must not queue behind it: the person who stopped the
+        // task is waiting on an answer.
         let cancel = self.task_cancel_signal();
         let mut starting = tokio::task::spawn_blocking(move || plane.start(&request, &origin));
         let mut notices_open = true;
+        let mut announced = Vec::new();
         let joined = loop {
             tokio::select! {
                 biased;
@@ -12819,20 +13115,17 @@ impl CapsuleStoreState {
                     if let Some(signal) = &cancel {
                         signal.note_phase(crate::cancel::PHASE_DELEGATION);
                     }
-                    // The launch finishes on its own thread, and the handle it returns is dropped
-                    // there, which ends the child. A child that came up is in the task's set, so
-                    // the cancel's residue names it and the task's end closes its row.
                     while let Ok(notice) = launch_rx.try_recv() {
-                        self.write_delegation_start(&notice, repl_call_id).await;
+                        self.write_delegation_start(&notice, repl_call_id, dispatched).await;
+                        announced.push(notice.delegation_id);
                     }
-                    return Err(format!(
-                        "'{DELEGATE_TASK_TOOL}' was canceled while the sub-capsule was starting; \
-                         any child that came up is ended with the task and is named in the \
-                         cancel's residue"
-                    ));
+                    return Ok(LaunchRace::Canceled(announced));
                 }
                 notice = launch_rx.recv(), if notices_open => match notice {
-                    Some(notice) => self.write_delegation_start(&notice, repl_call_id).await,
+                    Some(notice) => {
+                        self.write_delegation_start(&notice, repl_call_id, dispatched).await;
+                        announced.push(notice.delegation_id);
+                    }
                     // The sender lives in the blocking closure, so this is that closure ending.
                     None => notices_open = false,
                 },
@@ -12842,25 +13135,28 @@ impl CapsuleStoreState {
         // A launch that finished between the arms being polled leaves its notice behind, and it
         // still has to be recorded.
         while let Ok(notice) = launch_rx.try_recv() {
-            self.write_delegation_start(&notice, repl_call_id).await;
+            self.write_delegation_start(&notice, repl_call_id, dispatched)
+                .await;
         }
-        let crate::delegation_plane::StartedDelegation { result, child } =
-            joined.map_err(|error| format!("'{DELEGATE_TASK_TOOL}' panicked: {error}"))?;
-        if let Some(child) = child {
-            self.live_delegations.adopt(&result.delegation_id, child);
-        }
+        joined
+            .map(|started| LaunchRace::Joined(Box::new(started)))
+            .map_err(|error| format!("'{tool}' panicked: {error}"))
+    }
 
+    /// The tool result for one delegation call the plane answered, writing the terminal
+    /// `delegation` line for one that never started.
+    async fn finish_delegation_call(
+        &self,
+        result: &crate::delegation_plane::DelegationResult,
+        started: std::time::Instant,
+        repl_call_id: Option<&str>,
+    ) -> Result<murmur::tool::run::ToolResult, String> {
         let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         let status = result.status;
-        // A delegation that started has not ended, so its terminal `delegation` line is not
-        // written here: the task writes it when the outcome is delivered or when it ends the
-        // child, in [`run_task_with_reopens`]. Only a delegation that will never produce an
-        // outcome — the daemon refused it, or the child never took its task — is closed now.
+        // Only a delegation that will never produce an outcome — the daemon refused it, or the
+        // child never took its task — is closed here. The failed start has already ended its
+        // child.
         if status != crate::delegation_plane::DelegationStatus::Started {
-            // A launch that got far enough to be announced but not far enough to be started is
-            // closed here, so the row it opened is not also waiting for an outcome that will
-            // never come. The failed start has already ended its child.
-            self.live_delegations.discard(&result.delegation_id);
             if let Some(trace) = &self.peer_trace {
                 trace
                     .write_delegation(
@@ -12872,6 +13168,7 @@ impl CapsuleStoreState {
                         status.as_str(),
                         Some(result.output.clone()),
                         repl_call_id,
+                        None,
                     )
                     .await;
             }
@@ -12881,7 +13178,7 @@ impl CapsuleStoreState {
         // see which manifest key and which entry to edit, not the HTTP transcript that carried it,
         // and not this runtime's opinion wrapped around it.
         if status == crate::delegation_plane::DelegationStatus::Refused {
-            return Err(result.output);
+            return Err(result.output.clone());
         }
 
         let summary = format!(
@@ -12890,7 +13187,7 @@ impl CapsuleStoreState {
             result.version,
             status.as_str()
         );
-        let data = delegate_task_result_data(&result);
+        let data = delegate_task_result_data(result);
         Ok(murmur::tool::run::ToolResult {
             status: if status == crate::delegation_plane::DelegationStatus::Started {
                 murmur::tool::run::Status::Passed
@@ -14250,10 +14547,11 @@ impl WasiHttpView for ToolStoreState {
 /// Shell binary names are deliberately absent: they are operator-chosen through
 /// `capabilities.shell.allow`, so there is no fixed set to reserve, and
 /// `write_shell_tool_manifests` already yields to an artifact manifest that is already on disk.
-pub(crate) const RESERVED_TOOL_NAMES: [&str; 11] = [
+pub(crate) const RESERVED_TOOL_NAMES: [&str; 12] = [
     SHARE_FILE_TOOL,
     FETCH_PEER_FILE_TOOL,
     DELEGATE_TASK_TOOL,
+    DISPATCH_TASK_TOOL,
     SUBMIT_PLAN_TOOL,
     SWITCH_DRIVER_TOOL,
     MEMBER_CALL_TOOL,
@@ -14629,6 +14927,29 @@ fn check_queue_has_room(lifecycle: &LifecycleConfig) -> Result<(), RuntimeError>
     }
 }
 
+/// Refuses `capabilities.spawn.dispatch: true` on a launch lifecycle other than
+/// `task_acceptance: queue` with `after_task: sleep`: the only one that takes a task the runtime
+/// enqueues after the dispatching task has ended.
+fn check_dispatch_lifecycle(
+    spawn_dispatch: bool,
+    lifecycle: &LifecycleConfig,
+) -> Result<(), RuntimeError> {
+    if !spawn_dispatch || lifecycle.can_receive_background_tasks() {
+        return Ok(());
+    }
+    Err(RuntimeError::DispatchNeedsQueueAndSleep {
+        task_acceptance: match lifecycle.task_acceptance {
+            TaskAcceptance::None => "none",
+            TaskAcceptance::Single => "single",
+            TaskAcceptance::Queue => "queue",
+        },
+        after_task: match lifecycle.after_task {
+            murmur_artifact::AfterTask::Exit => "exit",
+            murmur_artifact::AfterTask::Sleep => "sleep",
+        },
+    })
+}
+
 /// Writes the synthetic tool manifests for the two peer-handoff tools, each only when its own
 /// grant is declared.
 fn write_peer_handoff_tool_manifests(
@@ -14729,21 +15050,14 @@ pub(crate) const DELEGATE_TASK_TOOL: &str = "delegate-task";
 /// `workdir_snapshot` (`capabilities.spawn.workdir_snapshot`) adds one sentence naming the
 /// capsules that start in a copy of this capsule's work folder; empty, it adds nothing.
 fn delegate_task_tool_manifest(spawn_allow: &[String], workdir_snapshot: &[String]) -> String {
-    // The bare parts, which the manifest parser keeps unique: the model never sees a scope.
-    let bare: Vec<&str> = spawn_allow
-        .iter()
-        .map(|entry| murmur_artifact::tool_name_of(entry))
-        .collect();
-    let allowed = serde_json::to_string(&bare).unwrap_or_else(|_| "[]".to_string());
-    let schema = format!(
-        r#"{{"type":"object","properties":{{"capsule":{{"type":"string","enum":{allowed}}},"version":{{"type":"string"}},"task":{{"type":"string"}}}},"required":["capsule","version","task"]}}"#
-    );
-    let started = crate::delegation_plane::DelegationStatus::Started.as_str();
-    let failed = crate::delegation_plane::DelegationStatus::Failed.as_str();
-    let terminated = crate::delegation::DelegationStatus::Terminated.as_str();
-    let bound_kib = crate::delegation_plane::MAX_OUTPUT_BYTES / 1024;
-    let delegations = crate::runtime_dir::DELEGATIONS_SUBDIR;
-    let snapshot_sentence = workdir_snapshot_sentence(workdir_snapshot);
+    let DelegationToolWords {
+        started,
+        failed,
+        terminated,
+        bound_kib,
+        delegations,
+        snapshot_sentence,
+    } = DelegationToolWords::new(workdir_snapshot);
     let description = format!(
         "Hand one task to one sub-capsule and return as soon as it is running and holding that \
          task. This call does not wait for the sub-capsule to finish and never returns its \
@@ -14767,7 +15081,115 @@ fn delegate_task_tool_manifest(spawn_allow: &[String], workdir_snapshot: &[Strin
          cancelled, or that ends any other way while a sub-capsule is still running, ends that \
          sub-capsule with it."
     );
-    runtime_tool_manifest_yaml(DELEGATE_TASK_TOOL, description, schema)
+    runtime_tool_manifest_yaml(
+        DELEGATE_TASK_TOOL,
+        description,
+        delegation_tool_schema(spawn_allow),
+    )
+}
+
+/// The input schema `delegate-task` and `dispatch-task` share: `capsule`, one of the bare parts of
+/// `spawn_allow`; `version`; `task`.
+fn delegation_tool_schema(spawn_allow: &[String]) -> String {
+    // The bare parts, which the manifest parser keeps unique: the model never sees a scope.
+    let bare: Vec<&str> = spawn_allow
+        .iter()
+        .map(|entry| murmur_artifact::tool_name_of(entry))
+        .collect();
+    let allowed = serde_json::to_string(&bare).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        r#"{{"type":"object","properties":{{"capsule":{{"type":"string","enum":{allowed}}},"version":{{"type":"string"}},"task":{{"type":"string"}}}},"required":["capsule","version","task"]}}"#
+    )
+}
+
+/// The words both delegation tools' descriptions are built from, each from the constant that
+/// decides it, so neither description can drift from what the runtime does.
+struct DelegationToolWords {
+    started: &'static str,
+    failed: &'static str,
+    terminated: &'static str,
+    bound_kib: usize,
+    delegations: &'static str,
+    snapshot_sentence: String,
+}
+
+impl DelegationToolWords {
+    fn new(workdir_snapshot: &[String]) -> Self {
+        Self {
+            started: crate::delegation_plane::DelegationStatus::Started.as_str(),
+            failed: crate::delegation_plane::DelegationStatus::Failed.as_str(),
+            terminated: crate::delegation::DelegationStatus::Terminated.as_str(),
+            bound_kib: crate::delegation_plane::MAX_OUTPUT_BYTES / 1024,
+            delegations: crate::runtime_dir::DELEGATIONS_SUBDIR,
+            snapshot_sentence: workdir_snapshot_sentence(workdir_snapshot),
+        }
+    }
+}
+
+/// Writes `dispatch-task`'s synthetic manifest, only for a capsule that declares
+/// `capabilities.spawn.dispatch: true` beside at least one name in `capabilities.spawn.allow`.
+/// Every other capsule gets no file, and so no tool and no change in what its model is sent.
+fn write_dispatch_task_tool_manifest(
+    runtime_root: &WorkdirRoot,
+    spawn_allow: &[String],
+    workdir_snapshot: &[String],
+    spawn_dispatch: bool,
+) -> Result<(), RuntimeError> {
+    if !spawn_dispatch || spawn_allow.is_empty() {
+        return Ok(());
+    }
+    write_runtime_provided_tool_manifest(
+        runtime_root,
+        DISPATCH_TASK_TOOL,
+        &dispatch_task_tool_manifest(spawn_allow, workdir_snapshot),
+    )
+}
+
+/// Tool a capsule gains from `capabilities.spawn.dispatch: true`.
+pub(crate) const DISPATCH_TASK_TOOL: &str = "dispatch-task";
+
+/// `dispatch-task`'s manifest: `delegate-task`'s schema, and a description that says what differs
+/// — neither the call nor this task waits, and the outcome arrives as a new message from the
+/// runtime, after anything already waiting. Identical on every launch for a given `spawn_allow`
+/// and `workdir_snapshot`, because it sits in the cached prompt prefix.
+fn dispatch_task_tool_manifest(spawn_allow: &[String], workdir_snapshot: &[String]) -> String {
+    let DelegationToolWords {
+        started,
+        failed,
+        terminated,
+        bound_kib,
+        delegations,
+        snapshot_sentence,
+    } = DelegationToolWords::new(workdir_snapshot);
+    let description = format!(
+        "Hand one task to one sub-capsule that works on after this task ends, and return as soon \
+         as it is running and holding that task. This call never waits for the sub-capsule and \
+         never returns its answer, and this task does not wait for it either: the task ends as \
+         usual when you end your turn, and the conversation goes on. `capsule` must be one of \
+         the names this capsule is allowed to delegate to; `version` is that capsule's exact \
+         version, because there is no latest or stable alias; `task` is the whole of what the \
+         sub-capsule is told, so state the objective in full. The sub-capsule runs as its own \
+         process with its own workdir.{snapshot_sentence} On success the result has \
+         `status: {started}`, a `delegation_id`, the sub-capsule's `session_id` and its \
+         `child_workdir`, along with the `capsule` and `version` it was given; there is no \
+         `output` and no `result_path`, because nothing has been produced yet. A refused \
+         delegation comes back as an error saying why; one that could not be started has \
+         `status: {failed}` and an `output` saying why. When the sub-capsule finishes, its \
+         outcome arrives in this conversation as a new message from the runtime, after anything \
+         already waiting: its `delegation_id`, its final status, and the sub-capsule's answer \
+         under `result:`, or `result: none` when it wrote no result. An answer longer than \
+         {bound_kib} KiB is cut there with the cut marked, and the whole answer is at \
+         `{delegations}/<delegation_id>.txt` in the runtime directory. A sub-capsule still \
+         running at the delegation deadline is ended and reported as `{terminated}`. No tool \
+         reports on a sub-capsule while it runs. Cancelling or ending this task does not end \
+         the sub-capsule; the end of the session does. Use delegate-task instead when this task \
+         needs the answer before it can finish."
+    );
+    runtime_tool_manifest_yaml(
+        DISPATCH_TASK_TOOL,
+        description,
+        delegation_tool_schema(spawn_allow),
+    )
 }
 
 /// The sentence `delegate-task`'s description gains for `capabilities.spawn.workdir_snapshot`,
@@ -16416,6 +16838,7 @@ fn enqueue_launch_task(
         reference_task_ids: Vec::new(),
         part_kinds: Vec::new(),
         images: Vec::new(),
+        working_note: None,
     };
     task_registry
         .lock()
@@ -16427,11 +16850,11 @@ fn enqueue_launch_task(
 /// Turn a report about work this runtime started into a queued `completion`-origin task, and
 /// record whatever join the report needs in the trace.
 ///
-/// Two kinds of report, one path: a demoted shell command finishing, and a prior session's
-/// demoted commands going unaccounted. Both are [`TaskOrigin::Completion`] and land in the `bg`
-/// lane by [`TaskLane::for_origin`]'s rule; neither declares a lane. A delegation's outcome is
-/// not one of these — it arrives at the door as an ordinary inbound completion, posted by the
-/// child or by the watcher behind it.
+/// Three kinds of report, one path: a demoted shell command finishing, a prior session's demoted
+/// commands going unaccounted, and a `dispatch-task` delegation's outcome reaching the door. All
+/// are [`TaskOrigin::Completion`] and land in the `bg` lane by [`TaskLane::for_origin`]'s rule;
+/// none declares a lane. A `delegate-task` delegation's outcome is not one of these: it is
+/// delivered into the task that is waiting for it.
 ///
 /// `can_accept` is not consulted, on either arm. A completion is work the capsule already
 /// admitted when it admitted the task that started the command, and a loss report is the only
@@ -16446,18 +16869,30 @@ fn enqueue_launch_task(
 /// `detached` first, enqueues nothing and writes nothing: that call wrote its `shell_completed`.
 async fn enqueue_detached_report(
     report: DetachedReport,
+    state: &CapsuleStoreState,
     detached: &DetachedRegistry,
     task_registry: &Arc<Mutex<TaskRegistry>>,
     lanes: &mut LaneQueue,
     trace: &mut TraceWriter,
 ) {
     let task = match report {
+        // The door reported the outcome once; the entry is taken here, so whatever else closes
+        // dispatched delegations — the backstop, the session's end — never sees it again.
+        DetachedReport::Delegated(delegation_id) => {
+            let Some(entry) = state.dispatched_delegations.take_arrived(&delegation_id) else {
+                return;
+            };
+            let task_id = new_task_id();
+            let notice =
+                deliver_delegation(state, delegation_id, entry.delegation, Some(&task_id)).await;
+            dispatched_outcome_task(task_id, entry.context_id, entry.provenance, &notice)
+        }
         DetachedReport::Completed(completion) if !detached.claim_for_task(&completion.work_id) => {
             return;
         }
         DetachedReport::Completed(completion) => {
             let task = IncomingTask {
-                task_id: format!("tsk_{}", uuid::Uuid::now_v7().simple()),
+                task_id: new_task_id(),
                 context_id: completion.context_id.clone(),
                 message_id: format!("msg_{}", uuid::Uuid::now_v7().simple()),
                 message_text: completion.message_text(),
@@ -16476,6 +16911,7 @@ async fn enqueue_detached_report(
                 reference_task_ids: Vec::new(),
                 part_kinds: Vec::new(),
                 images: Vec::new(),
+                working_note: None,
             };
             let _ = trace
                 .write_shell_completed(&completion, &task.task_id)
@@ -16500,14 +16936,104 @@ async fn enqueue_detached_report(
             reference_task_ids: Vec::new(),
             part_kinds: Vec::new(),
             images: Vec::new(),
+            working_note: None,
         },
     };
 
+    enqueue_runtime_task(task, task_registry, lanes);
+}
+
+/// A task id the runtime mints for a task it enqueues for itself.
+fn new_task_id() -> String {
+    format!("tsk_{}", uuid::Uuid::now_v7().simple())
+}
+
+/// The task a `dispatch-task` delegation's outcome arrives as: `completion`-origin, in the
+/// dispatching task's conversation, carrying [`crate::delegation::dispatched_outcome_message`]
+/// and announcing itself on the stream with the same runtime line.
+fn dispatched_outcome_task(
+    task_id: String,
+    context_id: String,
+    provenance: TaskProvenance,
+    notice: &crate::delegation::OutcomeNotice,
+) -> IncomingTask {
+    IncomingTask {
+        task_id,
+        context_id,
+        message_id: format!("msg_{}", uuid::Uuid::now_v7().simple()),
+        message_text: crate::delegation::dispatched_outcome_message(notice),
+        provenance,
+        // The turn that dispatched the work is over; a parent span would attribute the outcome
+        // to it.
+        traceparent: None,
+        source: crate::a2a::SOURCE_DETACHED_DELEGATION,
+        forget_session: false,
+        caller_member: None,
+        member_request_id: None,
+        caller: None,
+        reference_task_ids: Vec::new(),
+        part_kinds: Vec::new(),
+        images: Vec::new(),
+        working_note: Some(crate::delegation::dispatched_outcome_status(notice)),
+    }
+}
+
+/// Queue a task in the `bg` lane, counted against the queue like every report the runtime
+/// enqueues for itself.
+fn enqueue_runtime_task(
+    task: IncomingTask,
+    task_registry: &Arc<Mutex<TaskRegistry>>,
+    lanes: &mut LaneQueue,
+) {
     task_registry
         .lock()
         .unwrap()
         .enqueue(&task.task_id, &task.context_id);
     lanes.push(task);
+}
+
+/// End every `dispatch-task` delegation no outcome reached within `bound` of its start, all
+/// signalled together, and queue each one's `terminated` outcome as a task.
+async fn enqueue_overdue_dispatched(
+    state: &CapsuleStoreState,
+    bound: std::time::Duration,
+    task_registry: &Arc<Mutex<TaskRegistry>>,
+    lanes: &mut LaneQueue,
+) {
+    let overdue = state.dispatched_delegations.take_overdue(bound);
+    crate::cancel::begin_ending(overdue.iter().map(|(_, entry)| &entry.delegation));
+    for (delegation_id, entry) in overdue {
+        let task_id = new_task_id();
+        let reason = format!(
+            "no outcome reached this session within {}s of this sub-capsule starting",
+            bound.as_secs()
+        );
+        let notice = end_unreported_delegation(
+            state,
+            delegation_id,
+            entry.delegation,
+            reason,
+            Some(&task_id),
+        )
+        .await;
+        let task = dispatched_outcome_task(task_id, entry.context_id, entry.provenance, &notice);
+        enqueue_runtime_task(task, task_registry, lanes);
+    }
+}
+
+/// Why a `dispatch-task` delegation still running when its session ends was ended.
+const SESSION_ENDED_REASON: &str = "the session ended before this sub-capsule finished";
+
+/// Close every `dispatch-task` delegation the session still holds as it ends: children still
+/// running are signalled together, then each is ended and its terminal line written; one whose
+/// outcome arrived is closed from its child's record.
+async fn end_dispatched_delegations(state: &CapsuleStoreState) {
+    let left = state.dispatched_delegations.take_all();
+    crate::cancel::begin_ending(left.iter().map(|(_, entry)| &entry.delegation));
+    for (delegation_id, entry) in left {
+        account_for_left_delegation(state, delegation_id, entry.delegation, SESSION_ENDED_REASON)
+            .await;
+    }
 }
 
 fn generate_session_id() -> String {
@@ -16880,6 +17406,31 @@ mod tests {
             .join("delegate-task")
             .join(PACKED_MANIFEST_ENTRY)
             .exists());
+
+        // `dispatch-task` needs both grants: `spawn.allow` and `spawn.dispatch: true`.
+        for (spawn_allow, spawn_dispatch, written) in [
+            (vec!["worker".to_string()], false, false),
+            (Vec::new(), true, false),
+            (vec!["worker".to_string()], true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            super::write_dispatch_task_tool_manifest(
+                &crate::workdir_fs::WorkdirRoot::open(dir.path()).unwrap(),
+                &spawn_allow,
+                &[],
+                spawn_dispatch,
+            )
+            .unwrap();
+            assert_eq!(
+                dir.path()
+                    .join("tools")
+                    .join(super::DISPATCH_TASK_TOOL)
+                    .join(PACKED_MANIFEST_ENTRY)
+                    .exists(),
+                written,
+                "{spawn_allow:?} dispatch: {spawn_dispatch}"
+            );
+        }
     }
 
     /// The description is the model's only account of what a call returns, so every key the
@@ -16888,11 +17439,6 @@ mod tests {
     #[test]
     fn the_delegation_description_names_every_field_the_handler_returns() {
         use crate::delegation_plane::{DelegationResult, DelegationStatus};
-
-        let manifest = super::delegate_task_tool_manifest(&["worker".to_string()], &[]);
-        let parsed: serde_norway::Value =
-            serde_norway::from_str(&manifest).expect("the generated manifest is YAML");
-        let description = parsed["description"].as_str().expect("a description");
 
         let started = DelegationResult {
             delegation_id: "dlg_started".to_string(),
@@ -16921,26 +17467,37 @@ mod tests {
         let started_keys = started_data.as_object().expect("an object");
         let failed_data = super::delegate_task_result_data(&failed);
         let failed_keys = failed_data.as_object().expect("an object");
-        // A key is named on its own, `key`, or with the value it carries, `key: value`.
-        for key in started_keys.keys().chain(failed_keys.keys()) {
-            assert!(
-                description.contains(&format!("`{key}`"))
-                    || description.contains(&format!("`{key}: ")),
-                "the handler returns '{key}' but the description does not name it: {description}"
-            );
-        }
 
-        for absent in ["output", "result_path"] {
-            assert!(
-                !started_keys.contains_key(absent),
-                "a started delegation has produced nothing, so it carries no '{absent}'"
-            );
-            assert!(
-                description.contains(&format!("`{absent}`")),
-                "the description must say '{absent}' is absent: {description}"
-            );
+        // Both delegation tools return the same data, so both descriptions name every key.
+        for manifest in [
+            super::delegate_task_tool_manifest(&["worker".to_string()], &[]),
+            super::dispatch_task_tool_manifest(&["worker".to_string()], &[]),
+        ] {
+            let parsed: serde_norway::Value =
+                serde_norway::from_str(&manifest).expect("the generated manifest is YAML");
+            let description = parsed["description"].as_str().expect("a description");
+            // A key is named on its own, `key`, or with the value it carries, `key: value`.
+            for key in started_keys.keys().chain(failed_keys.keys()) {
+                assert!(
+                    description.contains(&format!("`{key}`"))
+                        || description.contains(&format!("`{key}: ")),
+                    "the handler returns '{key}' but the description does not name it: \
+                     {description}"
+                );
+            }
+
+            for absent in ["output", "result_path"] {
+                assert!(
+                    !started_keys.contains_key(absent),
+                    "a started delegation has produced nothing, so it carries no '{absent}'"
+                );
+                assert!(
+                    description.contains(&format!("`{absent}`")),
+                    "the description must say '{absent}' is absent: {description}"
+                );
+            }
+            assert!(description.contains(DelegationStatus::Started.as_str()));
         }
-        assert!(description.contains(DelegationStatus::Started.as_str()));
     }
 
     /// What the model reads is the file staging writes, and the inventory in MURMUR.md is that
@@ -17273,7 +17830,7 @@ mod tests {
     fn reserved_tool_names_cover_every_runtime_provided_tool() {
         assert_eq!(
             super::RESERVED_TOOL_NAMES.len(),
-            11,
+            12,
             "a new runtime-provided tool must be added to RESERVED_TOOL_NAMES, and this arity \
              raised, before its writer can succeed"
         );
@@ -17281,6 +17838,7 @@ mod tests {
             super::SHARE_FILE_TOOL,
             super::FETCH_PEER_FILE_TOOL,
             super::DELEGATE_TASK_TOOL,
+            super::DISPATCH_TASK_TOOL,
             super::SUBMIT_PLAN_TOOL,
             super::SWITCH_DRIVER_TOOL,
             super::MEMBER_CALL_TOOL,
@@ -17302,7 +17860,7 @@ mod tests {
     }
 
     /// Every reserved tool exists only under its grant: an agent capsule that declares none gets
-    /// none of the eleven, so its tool inventory is empty. A further runtime-provided tool joins
+    /// none of the twelve, so its tool inventory is empty. A further runtime-provided tool joins
     /// this list with its writer called ungranted.
     #[test]
     fn every_runtime_provided_tool_is_written_only_under_its_grant() {
@@ -17315,6 +17873,8 @@ mod tests {
         super::write_peer_handoff_tool_manifests(&root, false, false).unwrap();
         // delegate-task
         super::write_delegate_task_tool_manifest(&root, &[], &[]).unwrap();
+        // dispatch-task
+        super::write_dispatch_task_tool_manifest(&root, &[], &[], false).unwrap();
         // member-call
         super::write_member_call_tool_manifest(&root, None).unwrap();
         // end-without-answer
@@ -17868,7 +18428,7 @@ mod tests {
         );
         completions.sort_by_key(|report| match report {
             DetachedReport::Completed(completion) => completion.work_id != read,
-            DetachedReport::Lost(_) => true,
+            DetachedReport::Lost(_) | DetachedReport::Delegated(_) => true,
         });
 
         let task_registry = Arc::new(Mutex::new(TaskRegistry::new(8, TaskAcceptance::Queue)));
@@ -17877,6 +18437,7 @@ mod tests {
 
         enqueue_detached_report(
             completions.next().unwrap(),
+            &state,
             &detached,
             &task_registry,
             &mut lanes,
@@ -17891,6 +18452,7 @@ mod tests {
 
         enqueue_detached_report(
             completions.next().unwrap(),
+            &state,
             &detached,
             &task_registry,
             &mut lanes,
@@ -18692,6 +19254,43 @@ inference:
             rendered.contains("lifecycle.task_acceptance to queue"),
             "{rendered}"
         );
+    }
+
+    /// `capabilities.spawn.dispatch: true` stages on exactly one of the six lifecycles a launch
+    /// can resolve to, and is refused naming the resolved pair on every other; without the grant
+    /// every lifecycle stages.
+    #[test]
+    fn dispatch_stages_only_on_queue_and_sleep() {
+        for task_acceptance in [
+            TaskAcceptance::None,
+            TaskAcceptance::Single,
+            TaskAcceptance::Queue,
+        ] {
+            for after_task in [
+                murmur_artifact::AfterTask::Exit,
+                murmur_artifact::AfterTask::Sleep,
+            ] {
+                let lifecycle = LifecycleConfig {
+                    task_acceptance: task_acceptance.clone(),
+                    after_task: after_task.clone(),
+                    ..Default::default()
+                };
+                let pair = format!("{task_acceptance:?} + {after_task:?}");
+                assert!(
+                    check_dispatch_lifecycle(false, &lifecycle).is_ok(),
+                    "{pair}"
+                );
+                let queue_and_sleep = task_acceptance == TaskAcceptance::Queue
+                    && after_task == murmur_artifact::AfterTask::Sleep;
+                match check_dispatch_lifecycle(true, &lifecycle) {
+                    Ok(()) => assert!(queue_and_sleep, "{pair} staged"),
+                    Err(error @ RuntimeError::DispatchNeedsQueueAndSleep { .. }) => {
+                        assert!(!queue_and_sleep, "{pair} refused: {error}");
+                    }
+                    Err(other) => panic!("{pair}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -21989,9 +22588,11 @@ inference:
             image_limits: murmur_artifact::ContextImagesConfig::default(),
             provider_tool_terms: crate::provider_tool::ProviderToolTerms::default(),
             current_task_images: Vec::new(),
+            current_task_prefenced: false,
             current_context_id: None,
             current_forget_harness_session: None,
             live_delegations: Arc::new(crate::cancel::LiveDelegations::new()),
+            dispatched_delegations: Arc::new(crate::cancel::DispatchedDelegations::new()),
             detached: None,
             session_processes: None,
             code_mode: None,

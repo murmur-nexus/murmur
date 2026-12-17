@@ -4,7 +4,9 @@
 //! answering `CancelTask` and the agent loop that stops:
 //!
 //! * [`CancelSignal`], the one-way flag a cancelled task's waits race against;
-//! * [`LiveDelegations`], the running task's delegations, which the door delivers outcomes into;
+//! * [`LiveDelegations`], the running task's delegations, which the door delivers outcomes into,
+//!   and beside it [`DispatchedDelegations`], the session's `dispatch-task` delegations, which no
+//!   cancel reaches;
 //! * [`Residue`], a snapshot of what is still running when a task stops.
 //!
 //! A cancel stops the runtime waiting on work. A detached shell command keeps its own lifecycle
@@ -26,6 +28,7 @@ use crate::{
     child_launch::LaunchedChild,
     delegation_plane::DelegationLaunch,
     detached::DetachedRegistry,
+    origin::TaskProvenance,
 };
 
 /// The artifact name a cancel response carries its residue under.
@@ -487,6 +490,173 @@ fn end_together(delegations: impl Iterator<Item = LiveDelegation>) {
     let delegations: Vec<LiveDelegation> = delegations.collect();
     begin_ending(&delegations);
     drop(delegations);
+}
+
+// ── Dispatched delegations ────────────────────────────────────────────────────
+
+/// One `dispatch-task` delegation: the row a task-bound delegation keeps, and what the task its
+/// outcome arrives as is given.
+#[derive(Debug)]
+pub(crate) struct DispatchedDelegation {
+    /// [`LiveDelegation::task_id`] names the task that dispatched it, which never waits for it.
+    pub(crate) delegation: LiveDelegation,
+    /// The dispatching task's conversation, which the outcome's task runs in.
+    pub(crate) context_id: String,
+    /// The outcome task's provenance: `completion`, at the dispatching task's trust.
+    pub(crate) provenance: TaskProvenance,
+}
+
+#[derive(Debug, Default)]
+struct Dispatched {
+    /// By `dlg_` id.
+    entries: HashMap<String, DispatchedDelegation>,
+    /// Every delegation whose outcome the task loop has taken, so a repeated post is answered as
+    /// the success the first one was.
+    delivered: HashSet<String>,
+}
+
+/// This session's `dispatch-task` delegations: started, not yet accounted for, by `dlg_` id.
+///
+/// One per session, shared by the door that receives completions and the task loop that turns
+/// each outcome into a task. Unlike [`LiveDelegations`] no task is in scope: an entry outlives the
+/// task that dispatched it, so no task's end, cancel or reopen reaches it once the call that
+/// started it has returned. It is closed by its outcome, by the backstop, or by the end of the
+/// session.
+#[derive(Debug, Default)]
+pub(crate) struct DispatchedDelegations {
+    inner: Mutex<Dispatched>,
+}
+
+impl DispatchedDelegations {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Dispatched> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record one launched child, from the launch callback, before the child is handed its task.
+    pub(crate) fn register(&self, delegation_id: String, dispatched: DispatchedDelegation) {
+        self.lock().entries.insert(delegation_id, dispatched);
+    }
+
+    /// Attach the handle that ends `delegation_id`'s child. With no entry left for it — the
+    /// session's end took it while the launch was finishing — the handle is dropped, which ends
+    /// the child.
+    pub(crate) fn adopt(&self, delegation_id: &str, child: LaunchedChild) {
+        let orphan = {
+            let mut dispatched = self.lock();
+            match dispatched.entries.get_mut(delegation_id) {
+                Some(entry) => {
+                    entry.delegation.child = Some(child);
+                    None
+                }
+                None => Some(child),
+            }
+        };
+        drop(orphan);
+    }
+
+    /// Take a delegation whose caller closes it itself: one whose start failed, or one whose call
+    /// was cancelled before it returned. `None` means the row is gone already, and whoever took it
+    /// writes its terminal line.
+    pub(crate) fn discard(&self, delegation_id: &str) -> Option<DispatchedDelegation> {
+        self.lock().entries.remove(delegation_id)
+    }
+
+    /// Record that `delegation_id`'s completion reached the door. [`Arrival::Delivered`] means the
+    /// caller is to report it to the task loop.
+    pub(crate) fn arrive(&self, delegation_id: &str) -> Arrival {
+        let mut dispatched = self.lock();
+        if dispatched.delivered.contains(delegation_id) {
+            return Arrival::AlreadyDelivered;
+        }
+        let Some(entry) = dispatched.entries.get_mut(delegation_id) else {
+            return Arrival::NotOutstanding;
+        };
+        if entry.delegation.arrived {
+            return Arrival::AlreadyDelivered;
+        }
+        if entry
+            .delegation
+            .child
+            .as_ref()
+            .is_some_and(LaunchedChild::is_being_ended)
+        {
+            return Arrival::BeingEnded;
+        }
+        entry.delegation.arrived = true;
+        Arrival::Delivered
+    }
+
+    /// `delegation_id`'s entry, once its outcome has arrived, taken for delivery. `None` when it
+    /// has not arrived or something else took it first.
+    pub(crate) fn take_arrived(&self, delegation_id: &str) -> Option<DispatchedDelegation> {
+        let mut dispatched = self.lock();
+        if !dispatched
+            .entries
+            .get(delegation_id)
+            .is_some_and(|entry| entry.delegation.arrived)
+        {
+            return None;
+        }
+        dispatched.delivered.insert(delegation_id.to_string());
+        dispatched.entries.remove(delegation_id)
+    }
+
+    /// Every outstanding delegation started more than `bound` ago, in id order, taken to be ended.
+    pub(crate) fn take_overdue(&self, bound: Duration) -> Vec<(String, DispatchedDelegation)> {
+        let now = Instant::now();
+        self.take_where(|entry| {
+            !entry.arrived
+                && entry
+                    .started
+                    .checked_add(bound)
+                    .is_some_and(|due| due <= now)
+        })
+    }
+
+    /// The earliest instant an outstanding delegation passes `bound`, or `None` when none is
+    /// outstanding.
+    pub(crate) fn next_overdue(&self, bound: Duration) -> Option<Instant> {
+        self.lock()
+            .entries
+            .values()
+            .filter(|entry| !entry.delegation.arrived)
+            .filter_map(|entry| entry.delegation.started.checked_add(bound))
+            .min()
+    }
+
+    /// Every delegation still held, arrived or not, in id order, taken at the session's end.
+    pub(crate) fn take_all(&self) -> Vec<(String, DispatchedDelegation)> {
+        self.take_where(|_| true)
+    }
+
+    fn take_where(
+        &self,
+        take: impl Fn(&LiveDelegation) -> bool,
+    ) -> Vec<(String, DispatchedDelegation)> {
+        let mut dispatched = self.lock();
+        let ids: Vec<String> = dispatched
+            .entries
+            .iter()
+            .filter(|(_, entry)| take(&entry.delegation))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut taken: Vec<(String, DispatchedDelegation)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let entry = dispatched.entries.remove(&id)?;
+                if entry.delegation.arrived {
+                    dispatched.delivered.insert(id.clone());
+                }
+                Some((id, entry))
+            })
+            .collect();
+        taken.sort_by(|a, b| a.0.cmp(&b.0));
+        taken
+    }
 }
 
 // ── Residue ───────────────────────────────────────────────────────────────────

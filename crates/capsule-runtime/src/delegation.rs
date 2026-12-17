@@ -362,13 +362,41 @@ impl OutcomeNotice {
 /// `delegation:<capsule>`. The child's own words reach this text through its answer under
 /// `result:` and through `detail`, which is why the whole body is fenced.
 pub(crate) fn outcomes_message(notices: &[OutcomeNotice]) -> String {
+    tool_outcomes_message(crate::runtime::DELEGATE_TASK_TOOL, notices)
+}
+
+/// The message a `dispatch-task` delegation's outcome arrives as, in a task of its own: the same
+/// block [`outcomes_message`] writes, opened with `[dispatch-task]` so the model can tell an
+/// outcome no task waited for from one its own task did.
+pub(crate) fn dispatched_outcome_message(notice: &OutcomeNotice) -> String {
+    tool_outcomes_message(
+        crate::runtime::DISPATCH_TASK_TOOL,
+        std::slice::from_ref(notice),
+    )
+}
+
+/// What a client streaming the session is shown as a dispatched outcome's task starts: the
+/// runtime line of [`dispatched_outcome_message`], with no fence and no body.
+pub(crate) fn dispatched_outcome_status(notice: &OutcomeNotice) -> String {
+    format!(
+        "delegation {} to {}@{} ended {}",
+        notice.delegation_id,
+        murmur_artifact::tool_name_of(&notice.capsule),
+        notice.version,
+        notice.status
+    )
+}
+
+/// Per notice, the runtime line opened with `[tool]`, then the body fenced under
+/// `delegation:<capsule>`.
+fn tool_outcomes_message(tool: &str, notices: &[OutcomeNotice]) -> String {
     notices
         .iter()
         .map(|notice| {
-            // The model knows the capsule by the bare name `delegate-task` offered it.
+            // The model knows the capsule by the bare name the delegation tool offered it.
             let capsule = murmur_artifact::tool_name_of(&notice.capsule);
             format!(
-                "[delegate-task] delegation {} to {}@{} ended {}:\n{}",
+                "[{tool}] delegation {} to {}@{} ended {}:\n{}",
                 notice.delegation_id,
                 capsule,
                 notice.version,

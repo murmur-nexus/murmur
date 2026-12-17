@@ -225,6 +225,10 @@ pub struct CapabilityPolicy {
     /// before the child process starts. Empty by default, which starts every child in an empty
     /// folder.
     pub spawn_workdir_snapshot: Vec<String>,
+    /// From `capabilities.spawn.dispatch`: whether this session is offered `dispatch-task`, whose
+    /// sub-capsule outlives the task that started it and reports back as a new task. `false` by
+    /// default; `true` only beside a non-empty [`Self::spawn_allow`].
+    pub spawn_dispatch: bool,
     pub shell_strip_env: Vec<String>,
     pub shell_baseline_env: Vec<String>,
     /// Typed interpreter-runtime grants from `capabilities.shell.interpreter_runtime`: each
@@ -1162,6 +1166,9 @@ pub fn capability_policy_from_runtime_manifest(
         .and_then(|c| c.spawn.as_ref())
         .map(|spawn| spawn.workdir_snapshot.clone())
         .unwrap_or_default();
+    let spawn_dispatch = caps
+        .and_then(|c| c.spawn.as_ref())
+        .is_some_and(|spawn| spawn.dispatch);
 
     let env_allow = caps
         .and_then(|c| c.env.as_ref())
@@ -1193,6 +1200,7 @@ pub fn capability_policy_from_runtime_manifest(
         shell_allow,
         spawn_allow,
         spawn_workdir_snapshot,
+        spawn_dispatch,
         shell_strip_env,
         shell_baseline_env,
         shell_interpreter_runtime,

@@ -198,6 +198,7 @@ section that explains it.
 | `E-RUN-071` | A tool call's keyed request was refused because its `control.secrets` credential has no injected value. Nothing is sent upstream | [E-RUN-071](#e-run-071) |
 | `E-RUN-072` | A tool call's keyed request was answered `401` by its gateway's upstream, and the rejection stood after the credential was re-read | [E-RUN-072](#e-run-072) |
 | `E-RUN-073` | `mur run --parent-pid <PID>` names no process that can be watched: nothing holds the pid, it is a zombie, or its start time cannot be read. Nothing is staged | [E-RUN-073](#e-run-073) |
+| `E-RUN-074` | [`capabilities.spawn.dispatch: true`](manifest.md#field-capabilities) on a launch that does not run `lifecycle.task_acceptance: queue` with `lifecycle.after_task: sleep`, after any `--lifecycle-*` flag. Nothing reaches the model | [E-RUN-074](#e-run-074) |
 | `E-TOP-001` | Tempo endpoint unreachable, or invalid `--window` format | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-002` | Tempo HTTP query failed (search or trace fetch) | [`mur topology`](cli.md#mur-topology) |
 | `E-TOP-003` | Tempo response JSON parse failure | [`mur topology`](cli.md#mur-topology) |
@@ -883,6 +884,24 @@ error[E-RUN-073]: --parent-pid 48213 cannot be watched: no process holds pid 482
 ```
 
 Pass the pid of a process that is running when `mur run` starts, normally the app that launches it.
+
+### E-RUN-074 — `dispatch-task` needs a queue that sleeps { #e-run-074 }
+
+A [`dispatch-task`](roost-api.md#dispatch-task) delegation's outcome arrives as a new task after
+the task that dispatched it has ended, and only `lifecycle.task_acceptance: queue` with
+`lifecycle.after_task: sleep` takes one. A capsule declaring
+[`capabilities.spawn.dispatch: true`](manifest.md#field-capabilities) on any other pair — from
+`murmur.yaml`, or after a [`--lifecycle-task-acceptance` or `--lifecycle-after-task`](cli.md#mur-run)
+flag — is refused at staging, before any model request. The message names the pair the launch
+would have run:
+
+```text
+error[E-RUN-074]: capabilities.spawn.dispatch is true, but this launch runs lifecycle.task_acceptance: queue with lifecycle.after_task: exit; a dispatched sub-capsule's outcome arrives as a new task after the task that dispatched it has ended, which only lifecycle.task_acceptance: queue with lifecycle.after_task: sleep can take
+  hint: set lifecycle.task_acceptance: queue and lifecycle.after_task: sleep in murmur.yaml and launch without a --lifecycle-* flag that changes them, or remove capabilities.spawn.dispatch — see https://docs.murmur.nexus/reference/diagnostics/#e-run-074
+```
+
+Set `lifecycle.task_acceptance: queue` and `lifecycle.after_task: sleep` and launch without a flag
+that changes them, or remove `capabilities.spawn.dispatch`.
 
 ### E-RUN-015 — `--resume` and `--context` together { #e-run-015 }
 
@@ -2492,14 +2511,14 @@ rather than refused. See [Read-only paths](manifest.md#read-only-paths).
 
 ### E-CAP-013 — an artifact claims a runtime-provided tool name { #e-cap-013 }
 
-`share-file`, `fetch-peer-file`, `delegate-task`, `submit-plan`, `switch-driver`, `call-member`,
+`share-file`, `fetch-peer-file`, `delegate-task`, `dispatch-task`, `submit-plan`, `switch-driver`, `call-member`,
 `end-without-answer`, `pull-artifact`, `remove-artifact`, `session-status` and
 `background-command` are answered by the runtime itself, so
 no artifact may have one of them as its tool name, the part of its full name after the `/`.
 `ana/pull-artifact` is refused as `pull-artifact` would be:
 
 ```text
-error[E-CAP-013]: artifact 'ana/pull-artifact' has the tool name 'pull-artifact', which collides with a tool the runtime provides itself; the reserved names are share-file, fetch-peer-file, delegate-task, submit-plan, switch-driver, call-member, end-without-answer, pull-artifact, remove-artifact, session-status, background-command
+error[E-CAP-013]: artifact 'ana/pull-artifact' has the tool name 'pull-artifact', which collides with a tool the runtime provides itself; the reserved names are share-file, fetch-peer-file, delegate-task, dispatch-task, submit-plan, switch-driver, call-member, end-without-answer, pull-artifact, remove-artifact, session-status, background-command
   hint: the runtime answers these names itself, so an artifact under one of them would be shadowed at dispatch whatever the tool allowlist said. Rename the artifact, or drop the dependency if the runtime-provided tool is what you wanted — see https://docs.murmur.nexus/reference/runtime-provided-tools/
 ```
 

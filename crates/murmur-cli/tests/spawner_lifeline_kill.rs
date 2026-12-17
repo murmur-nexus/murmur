@@ -996,6 +996,111 @@ fn a_parent_stopped_while_it_waits_ends_its_child_first() {
     common::assert_trace_ends_canceled(&delegation.child_records.join("trace.jsonl"));
 }
 
+// ── A parent whose dispatched child outlives its task ─────────────────────────
+
+/// `SIGTERM` to a `queue` + `sleep` capsule whose first task handed a sub-capsule its work with
+/// `dispatch-task` and completed. Nothing waits for the sub-capsule, so only the session's end
+/// stops it, and it does so before the process goes: by the time the parent has exited no process
+/// names the child's directory, the parent has closed the delegation `terminated` for the
+/// session's end ahead of `session_end`, and the child was ended by its parent rather than by its
+/// lifeline.
+#[test]
+fn a_session_that_ends_ends_its_dispatched_child() {
+    if common::skip_without_host_support("a_session_that_ends_ends_its_dispatched_child") {
+        return;
+    }
+    let world = World::new(&["dispatching-parent"]);
+    let calls = AtomicUsize::new(0);
+    let model =
+        ScriptedServer::start_answering(8, move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => tool_use_response(
+                "toolu_dispatch",
+                "dispatch-task",
+                json!({"capsule": MUTE, "version": VERSION, "task": "hold the line"}),
+            ),
+            _ => common::door_capsule::end_turn(2, "dispatched"),
+        });
+    let body = agent_body(
+        &model.endpoint,
+        &format!("{}    dispatch: true\n", spawn_allow(&[MUTE])),
+        QUEUE_SLEEP,
+        "",
+    );
+    let mut parent = Parent::start(&world, "dispatching-parent", &body, model, |_| {});
+    parent.submit();
+    let delegation = await_delegation(&parent.records_dir());
+    // The dispatching task ends on its own, with the child still running.
+    let deadline = Instant::now() + START_LIMIT;
+    let task_end = loop {
+        if let Some(end) = parent_trace(&parent)
+            .into_iter()
+            .find(|event| event["event_type"] == "task_end")
+        {
+            break end;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the dispatching task never ended: {:?}",
+            kinds_of(&parent_trace(&parent))
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(task_end["exit_status"], "ok", "{task_end}");
+    assert!(
+        !delegation.processes().is_empty(),
+        "the dispatched child did not outlive its task"
+    );
+
+    let stopped = Instant::now();
+    signal(parent.proc.pid(), libc::SIGTERM);
+    let (_, exited) = await_exit(&mut parent.proc, ONE_LEVEL);
+    let running = delegation.processes();
+    eprintln!(
+        "[measure] parent SIGTERM to parent exit: {} ms; processes naming the child dir \
+         then: {}",
+        exited.duration_since(stopped).as_millis(),
+        running.len()
+    );
+    assert!(
+        running.is_empty(),
+        "the dispatched child outlived its session: {running:?}"
+    );
+
+    let trace = parent_trace(&parent);
+    let ended = trace
+        .iter()
+        .position(|event| {
+            event["event_type"] == "delegation"
+                && event["delegation_id"] == delegation.delegation_id.as_str()
+        })
+        .unwrap_or_else(|| panic!("no delegation line: {:?}", kinds_of(&trace)));
+    assert_eq!(trace[ended]["outcome"], "terminated", "{}", trace[ended]);
+    assert_eq!(
+        trace[ended]["reason"], "the session ended before this sub-capsule finished",
+        "{}",
+        trace[ended]
+    );
+    let session_end = trace
+        .iter()
+        .position(|event| event["event_type"] == "session_end")
+        .unwrap_or_else(|| panic!("no session_end: {:?}", kinds_of(&trace)));
+    assert!(ended < session_end, "{:?}", kinds_of(&trace));
+
+    let child_kinds = kinds_of(&delegation.trace());
+    assert!(
+        !child_kinds.iter().any(|kind| kind == "spawner_ended"),
+        "the child was wound down by its lifeline rather than ended by its parent: \
+         {child_kinds:?}"
+    );
+    let completion: Value = serde_json::from_str(
+        &std::fs::read_to_string(delegation.child_records.join("completion.json"))
+            .expect("the ended child's outcome is recorded"),
+    )
+    .unwrap();
+    assert_eq!(completion["status"], "terminated", "{completion}");
+    assert_eq!(completion["reported_by"], "launcher", "{completion}");
+}
+
 // ── A parent running a plan ───────────────────────────────────────────────────
 
 /// A model whose first reply submits a one-step plan delegating to `capsule`, and whose every

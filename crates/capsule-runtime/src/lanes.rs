@@ -131,6 +131,7 @@ mod tests {
             reference_task_ids: Vec::new(),
             part_kinds: Vec::new(),
             images: Vec::new(),
+            working_note: None,
         }
     }
 

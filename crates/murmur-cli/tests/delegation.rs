@@ -84,6 +84,9 @@ const LONG_WORKER: &str = "long-worker";
 /// The same answer from a sub-capsule that stays up after it, so a plan step polling it for its
 /// task's state still reaches it.
 const LONG_STAYING_WORKER: &str = "long-staying-worker";
+/// The sub-capsule that answers when its case says so: its model is a queue the case pushes into,
+/// so until it does the child is still running.
+const GATED_WORKER: &str = "gated-worker";
 /// The parent whose envelope grants a few commands, so its own commands can read what its
 /// runtime directory holds and try what its children's records hold.
 const READING_PARENT: &str = "reading-delegator";
@@ -585,6 +588,8 @@ struct Suite {
     /// The reviewing sub-capsules' own inference endpoints, each scripted by its one case.
     reviewer_inference: QueuedServer,
     plain_reviewer_inference: QueuedServer,
+    /// The gated sub-capsule's own inference endpoint, scripted by its one case.
+    gated_inference: QueuedServer,
     /// Kept for the life of the process: `HOME` points inside it.
     _home: TempDir,
 }
@@ -645,7 +650,8 @@ fn suite() -> &'static Suite {
                     AUTH_WORKER,
                     STAYING_WORKER,
                     LONG_WORKER,
-                    LONG_STAYING_WORKER
+                    LONG_STAYING_WORKER,
+                    GATED_WORKER
                 ]
                 .map(common::local)
                 .join(", ")
@@ -865,6 +871,16 @@ fn suite() -> &'static Suite {
             );
         }
 
+        // The sub-capsule a dispatching parent hands work to: one task, then exit, answering only
+        // once its case scripts the answer.
+        let gated_inference = QueuedServer::start();
+        roost.publish(
+            GATED_WORKER,
+            VERSION,
+            &agent_capsule_manifest(&gated_inference.endpoint),
+            None,
+        );
+
         Suite {
             roost,
             registry,
@@ -872,6 +888,7 @@ fn suite() -> &'static Suite {
             forger_inference,
             reviewer_inference,
             plain_reviewer_inference,
+            gated_inference,
             _home: home,
         }
     })
@@ -925,6 +942,9 @@ struct ParentConfig {
     extra_artifacts: String,
     /// The declared containment floor the parent is staged at, `advisory` when `None`.
     declared_floor: Option<ContainmentClass>,
+    /// `lifecycle.conversation: threaded`, so each task's request carries its context's earlier
+    /// turns.
+    threaded: bool,
 }
 
 impl Default for ParentConfig {
@@ -937,6 +957,7 @@ impl Default for ParentConfig {
             task_md: None,
             extra_artifacts: String::new(),
             declared_floor: None,
+            threaded: false,
         }
     }
 }
@@ -1052,6 +1073,11 @@ impl Parent {
                     after_task: config.after_task.clone(),
                     queue_depth: 4,
                     input_timeout_secs: None,
+                    conversation_mode: if config.threaded {
+                        murmur_artifact::ConversationMode::Threaded
+                    } else {
+                        murmur_artifact::ConversationMode::default()
+                    },
                     ..Default::default()
                 }),
                 declared_containment_floor: config
@@ -1586,6 +1612,85 @@ const SPAWN_YAML: &str = "  spawn:\n    allow: [local/worker, local/worker-two, 
                           local/worker-three, local/greedy-worker, local/mute-worker, \
                           local/deep-worker, local/thirsty-worker]\n";
 
+/// A parent granted `dispatch-task` beside `delegate-task`.
+const DISPATCH_YAML: &str = "  spawn:\n    allow: [local/worker, local/greedy-worker, \
+                             local/mute-worker, local/gated-worker]\n    dispatch: true\n";
+
+/// The runtime line a dispatched delegation's outcome task opens with.
+const DISPATCHED_OPENING: &str = "[dispatch-task] delegation ";
+
+/// One `dispatch-task` call, as the model's whole turn.
+fn dispatch_response(tool_id: &str, capsule: &str, task: &str) -> String {
+    json!({
+        "id": "msg_dispatch",
+        "type": "message",
+        "role": "assistant",
+        "model": "test-model",
+        "content": [{
+            "type": "tool_use",
+            "id": tool_id,
+            "name": "dispatch-task",
+            "input": {"capsule": capsule, "version": VERSION, "task": task}
+        }],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string()
+}
+
+/// Wait until the parent's trace holds a `task_start` whose `source` is `detached_delegation`,
+/// and return it.
+fn await_dispatched_outcome_task(parent: &Parent, within: Duration) -> Value {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(start) = parent
+            .events("task_start")
+            .into_iter()
+            .find(|start| start["source"] == "detached_delegation")
+        {
+            return start;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no detached_delegation task started; trace: {:?}",
+            parent
+                .trace_events()
+                .iter()
+                .map(|event| event["event_type"].clone())
+                .collect::<Vec<_>>()
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Every event the parent's session streamed, replayed by a `murmur.WatchSession` from the start
+/// until `task_id` has streamed the status `until`.
+fn watch_until(parent: &Parent, task_id: &str, until: &str) -> Vec<common::stream::Event> {
+    let addr = parent
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut watch = common::stream::Watch::open(&addr, 0);
+    let found = watch.read_until(Duration::from_secs(60), |event| {
+        event.task_id() == Some(task_id) && event.status_text() == Some(until)
+    });
+    assert!(
+        found,
+        "no `{until}` status for {task_id}: {:?}",
+        status_texts(&watch.events, task_id)
+    );
+    watch.events
+}
+
+/// The status texts `events` hold for `task_id`, in stream order.
+fn status_texts(events: &[common::stream::Event], task_id: &str) -> Vec<String> {
+    common::stream::of_task(events, task_id)
+        .into_iter()
+        .filter_map(|event| event.status_text().map(str::to_string))
+        .collect()
+}
+
 // ── Cases ─────────────────────────────────────────────────────────────────────
 
 /// The unconfined stance never spreads: a parent staged unconfined, under a global config that
@@ -2056,6 +2161,16 @@ fn delegate_task_offers_the_bare_name_and_spawns_the_full_one() {
         !handed.contains(&common::local(WORKER)),
         "the model is never handed a scope: {handed}"
     );
+
+    // Without `spawn.dispatch: true` there is no `dispatch-task`: no manifest, no offer.
+    assert!(!parent
+        .runtime_dir
+        .join("tools")
+        .join("dispatch-task")
+        .exists());
+    let offered = parent.server.offered_tools();
+    assert!(offered.contains("delegate-task"), "{offered:?}");
+    assert!(!offered.contains("dispatch-task"), "{offered:?}");
 }
 
 /// A child that declares `network.authentication` is driven by its unauthenticated parent with the
@@ -2222,6 +2337,25 @@ fn a_referee_refusal_names_the_axis_and_the_entry() {
         parent.events("delegation_start").is_empty(),
         "a refused delegation launched no child"
     );
+
+    // `dispatch-task` reaches the same referee and returns the same refusal.
+    let dispatching = Parent::launch(PARENT, DISPATCH_YAML);
+    dispatching.server.push(dispatch_response(
+        "toolu_dispatch_refused",
+        GREEDY_WORKER,
+        "overreach",
+    ));
+    dispatching.server.push(end_turn_response("refused"));
+    let task_id = dispatching.submit("msg-dispatch-refused", "dispatch it");
+    dispatching.await_task(&task_id, Duration::from_secs(120));
+    let dispatched =
+        dispatching.tool_results(&[("toolu_dispatch_refused", GREEDY_WORKER, VERSION, "")]);
+    assert_eq!(dispatched[0], text);
+    assert!(
+        dispatching.child_dirs().is_empty(),
+        "no child directory exists"
+    );
+    assert!(dispatching.events("delegation_start").is_empty());
 }
 
 /// The env axis refuses like every other axis: a sub-capsule naming a host variable its parent
@@ -2764,6 +2898,259 @@ fn a_cancel_mid_delegation_names_the_child_and_ends_it() {
     let next = parent.submit("msg-after-cancel", "carry on");
     parent.await_task(&next, Duration::from_secs(120));
     assert_eq!(parent.task_state(&next), "TASK_STATE_COMPLETED");
+}
+
+/// What the gated sub-capsule answers once its case releases it.
+const GATED_ANSWER: &str = "GATED-WORKER-ANSWER-3H8N-DISPATCHED";
+
+/// A `dispatch-task` call hands its sub-capsule the work, and the task that made it ends
+/// `completed` as usual while the sub-capsule runs: nothing waits for it and nothing continues the
+/// task. The conversation goes on — the next task is answered while the sub-capsule still works —
+/// and once the sub-capsule finishes, its outcome arrives as a new `detached_delegation` task in
+/// the same context. Its terminal `delegation` line names that task and is written before it
+/// starts, the stream says which delegation ended before the task's first turn, the model is
+/// handed the outcome fenced under the sub-capsule, and the dispatching task still reads
+/// `completed`.
+#[test]
+fn a_dispatched_sub_capsule_outlives_its_task_and_its_outcome_arrives_as_a_new_task() {
+    if common::skip_without_host_support(
+        "a_dispatched_sub_capsule_outlives_its_task_and_its_outcome_arrives_as_a_new_task",
+    ) {
+        return;
+    }
+    let suite = suite();
+    let context_id = "ctx-dispatch-outlives".to_string();
+    let parent = Parent::launch_configured(
+        TempDir::new().unwrap().keep(),
+        PARENT,
+        DISPATCH_YAML,
+        Some(context_id.clone()),
+        None,
+        ParentConfig {
+            threaded: true,
+            ..ParentConfig::default()
+        },
+    );
+
+    // Task A: one turn that dispatches, one that ends.
+    parent.server.push(dispatch_response(
+        "toolu_dispatch",
+        GATED_WORKER,
+        "summarise the report",
+    ));
+    parent.server.push(end_turn_response("dispatched"));
+    let task_a = parent.submit("msg-dispatch", "dispatch it");
+    parent.await_task(&task_a, Duration::from_secs(240));
+    assert_eq!(parent.task_state(&task_a), "TASK_STATE_COMPLETED");
+    let child_dir = parent.only_child_dir();
+    assert!(
+        a_process_is_running_under(&child_dir),
+        "the dispatched sub-capsule did not outlive the task that made it"
+    );
+    let result: Value = serde_json::from_str(
+        &parent.tool_results(&[("toolu_dispatch", GATED_WORKER, VERSION, "")])[0],
+    )
+    .unwrap();
+    assert_eq!(result["status"], "started", "{result}");
+    let launch = only_event(&parent.trace_events(), "delegation_start").clone();
+    assert_eq!(launch["dispatched"], json!(true), "{launch}");
+    let delegation_id = launch["delegation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(result["delegation_id"], json!(delegation_id), "{result}");
+    assert!(
+        parent.events("delegation").is_empty(),
+        "a delegation still running has no terminal line"
+    );
+    assert!(parent.events("task_continued").is_empty());
+
+    // Task B, in the same conversation, is answered while the sub-capsule works.
+    parent
+        .server
+        .push(end_turn_response("ANSWER-B-WHILE-DISPATCHED"));
+    let task_b = parent.submit("msg-meanwhile", "anything else?");
+    parent.await_task(&task_b, Duration::from_secs(120));
+    assert_eq!(parent.task_state(&task_b), "TASK_STATE_COMPLETED");
+    let answered = post_json(
+        &parent.url,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "GetTask", "params": {"id": task_b}})
+            .to_string(),
+    );
+    assert!(
+        answered.to_string().contains("ANSWER-B-WHILE-DISPATCHED"),
+        "{answered}"
+    );
+    assert!(a_process_is_running_under(&child_dir));
+    assert!(parent.events("delegation").is_empty());
+
+    // Release the sub-capsule: its outcome becomes task C.
+    parent.server.push(end_turn_response("noted the outcome"));
+    suite.gated_inference.push(end_turn_response(GATED_ANSWER));
+    let start_c = await_dispatched_outcome_task(&parent, Duration::from_secs(240));
+    let task_c = start_c["task_id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(start_c["context_id"], json!(context_id), "{start_c}");
+    assert_eq!(start_c["origin"], "completion", "{start_c}");
+    parent.await_task(&task_c, Duration::from_secs(120));
+    assert_eq!(parent.task_state(&task_c), "TASK_STATE_COMPLETED");
+
+    let trace = parent.trace_events();
+    let ended_at = position_of(&trace, "delegation");
+    let ended = &trace[ended_at];
+    assert_eq!(ended["delegation_id"], json!(delegation_id), "{ended}");
+    assert_eq!(ended["outcome"], "ok", "{ended}");
+    assert_eq!(ended["outcome_task_id"], json!(task_c), "{ended}");
+    let c_started_at = trace
+        .iter()
+        .position(|event| event["event_type"] == "task_start" && event["task_id"] == task_c)
+        .unwrap();
+    assert!(ended_at < c_started_at, "{trace:?}");
+
+    let handed = await_model_message(&parent, DISPATCHED_OPENING, Duration::from_secs(60));
+    // The answer is fenced under the sub-capsule alone: the runtime's message is not fenced
+    // again on the dispatching task's trust.
+    assert!(!handed.contains("source=task:"), "{handed}");
+    assert!(
+        handed.starts_with(&format!(
+            "{DISPATCHED_OPENING}{delegation_id} to {GATED_WORKER}@{VERSION} ended ok:\n"
+        )),
+        "{handed}"
+    );
+    assert!(
+        handed.contains(&format!(
+            "<untrusted-content source=delegation:{GATED_WORKER}>"
+        )),
+        "{handed}"
+    );
+    assert!(handed.contains(GATED_ANSWER), "{handed}");
+
+    let events = watch_until(&parent, &task_c, "inference turn 1");
+    let texts = status_texts(&events, &task_c);
+    let announced = texts
+        .iter()
+        .position(|text| {
+            *text == format!("delegation {delegation_id} to {GATED_WORKER}@{VERSION} ended ok")
+        })
+        .unwrap_or_else(|| panic!("the stream never named the delegation: {texts:?}"));
+    let first_turn = texts
+        .iter()
+        .position(|text| text == "inference turn 1")
+        .unwrap();
+    assert!(announced < first_turn, "{texts:?}");
+    let texts_a = status_texts(&events, &task_a);
+    assert!(
+        !texts_a.iter().any(|text| text.contains("waiting on")),
+        "the dispatching task waited: {texts_a:?}"
+    );
+
+    assert_eq!(parent.task_state(&task_a), "TASK_STATE_COMPLETED");
+    assert_eq!(parent.server.requests().len(), 4);
+}
+
+/// Cancelling the task that dispatched a sub-capsule answers at once and leaves the sub-capsule
+/// running: the cancel names no delegation and closes none. The delegation deadline ends it, and
+/// that outcome still arrives as a new task in the cancelled task's context, which stays
+/// `canceled`.
+#[test]
+fn cancelling_the_dispatching_task_leaves_its_sub_capsule_running() {
+    if common::skip_without_host_support(
+        "cancelling_the_dispatching_task_leaves_its_sub_capsule_running",
+    ) {
+        return;
+    }
+    let context_id = "ctx-dispatch-cancel".to_string();
+    let parent = Parent::launch_configured(
+        TempDir::new().unwrap().keep(),
+        PARENT,
+        DISPATCH_YAML,
+        Some(context_id.clone()),
+        None,
+        ParentConfig {
+            threaded: true,
+            ..ParentConfig::default()
+        },
+    );
+
+    // One turn that dispatches; the next is left unscripted, so the task stays `working`.
+    parent.server.push(dispatch_response(
+        "toolu_dispatch_cancel",
+        MUTE_WORKER,
+        "hold the line",
+    ));
+    let task_id = parent.submit("msg-dispatch-cancel", "dispatch it");
+    parent.tool_results(&[("toolu_dispatch_cancel", MUTE_WORKER, VERSION, "")]);
+    assert_eq!(parent.task_state(&task_id), "TASK_STATE_WORKING");
+    let launch = only_event(&parent.trace_events(), "delegation_start").clone();
+    let delegation_id = launch["delegation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let child_dir = parent.only_child_dir();
+    assert!(a_process_is_running_under(&child_dir));
+
+    let started_at = Instant::now();
+    let response = post_json(
+        &parent.url,
+        &json!({
+            "jsonrpc": "2.0", "id": 9, "method": "CancelTask", "params": {"id": task_id}
+        })
+        .to_string(),
+    );
+    let took = started_at.elapsed();
+    assert_eq!(
+        response["result"]["status"]["state"], "TASK_STATE_CANCELED",
+        "{response}"
+    );
+    assert!(took < Duration::from_secs(5), "the cancel took {took:?}");
+    let delegation_items: Vec<&Value> = response["result"]["artifacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|artifact| artifact["name"] == "residue")
+        .filter_map(|artifact| artifact["parts"].as_array())
+        .flatten()
+        .filter(|part| part["data"]["kind"] == "delegation")
+        .collect();
+    assert!(delegation_items.is_empty(), "{response}");
+
+    // The cancelled task has ended; its sub-capsule has not.
+    wait_for_events(&parent, "task_end", 1, Duration::from_secs(60));
+    assert!(
+        a_process_is_running_under(&child_dir),
+        "cancelling the dispatching task ended its sub-capsule"
+    );
+    assert!(parent.events("delegation").is_empty());
+
+    // The held turn of the cancelled task takes the first answer; the outcome's task the second.
+    parent.server.push(end_turn_response("discarded"));
+    parent.server.push(end_turn_response("noted the deadline"));
+    let start_c = await_dispatched_outcome_task(&parent, Duration::from_secs(180));
+    let task_c = start_c["task_id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(start_c["context_id"], json!(context_id), "{start_c}");
+    parent.await_task(&task_c, Duration::from_secs(120));
+    let handed = await_model_message(&parent, DISPATCHED_OPENING, Duration::from_secs(60));
+    // The answer is fenced under the sub-capsule alone: the runtime's message is not fenced
+    // again on the dispatching task's trust.
+    assert!(!handed.contains("source=task:"), "{handed}");
+    assert!(
+        handed.starts_with(&format!(
+            "{DISPATCHED_OPENING}{delegation_id} to {MUTE_WORKER}@{VERSION} ended terminated:\n"
+        )),
+        "{handed}"
+    );
+    let ended = only_event(&parent.trace_events(), "delegation").clone();
+    assert_eq!(ended["outcome"], "terminated", "{ended}");
+    assert_eq!(ended["outcome_task_id"], json!(task_c), "{ended}");
+
+    let gone = Instant::now() + Duration::from_secs(30);
+    while a_process_is_running_under(&child_dir) {
+        assert!(
+            Instant::now() < gone,
+            "the sub-capsule outlived its deadline"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(parent.task_state(&task_id), "TASK_STATE_CANCELED");
 }
 
 /// A cancel that lands while a plan's `capsule` step is waiting on its sub-capsule ends that

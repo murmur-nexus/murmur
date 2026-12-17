@@ -764,6 +764,23 @@ pub enum RuntimeError {
     )]
     QueueWithoutRoom,
 
+    /// `capabilities.spawn.dispatch: true` on a launch whose lifecycle, after any `--lifecycle-*`
+    /// override, is not `task_acceptance: queue` with `after_task: sleep`. A dispatched
+    /// sub-capsule's outcome arrives as a new task once the dispatching one has ended, which only
+    /// a session that queues tasks and stays up between them can take. Refused at staging, before
+    /// any registry pull or workdir creation. Renders as `E-RUN-074`.
+    #[error(
+        "capabilities.spawn.dispatch is true, but this launch runs \
+         lifecycle.task_acceptance: {task_acceptance} with lifecycle.after_task: {after_task}; a \
+         dispatched sub-capsule's outcome arrives as a new task after the task that dispatched \
+         it has ended, which only lifecycle.task_acceptance: queue with lifecycle.after_task: \
+         sleep can take"
+    )]
+    DispatchNeedsQueueAndSleep {
+        task_acceptance: &'static str,
+        after_task: &'static str,
+    },
+
     /// An [`crate::types::ArtifactRequest`]'s gateway carries neither a credential nor the
     /// operator's `keyless: true`. The manifest parser refuses that shape first; staging refuses
     /// it again so no caller can build a gateway that sends keyless by omission.

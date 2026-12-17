@@ -2185,8 +2185,9 @@ pub(crate) struct IncomingTask {
     pub provenance: TaskProvenance,
     /// Where the task came from, as it appears on its `task_start` record: [`SOURCE_A2A`] for
     /// anything that arrived over the peer door, [`SOURCE_TASK_MD`] for the launch's own task,
-    /// and [`SOURCE_DETACHED_SHELL`] or [`SOURCE_DETACHED_LOST`] for a report the runtime produced
-    /// locally. The `a2a_task_received` record is written only for the first.
+    /// and [`SOURCE_DETACHED_SHELL`], [`SOURCE_DETACHED_LOST`] or [`SOURCE_DETACHED_DELEGATION`]
+    /// for a report the runtime produced locally. The `a2a_task_received` record is written only
+    /// for the first.
     pub source: &'static str,
     /// Whether the message that started this task asked the capsule to drop the harness session
     /// its context names before the turn: [`IncomingMessage::forget_session`], or for the launch's
@@ -2213,6 +2214,10 @@ pub(crate) struct IncomingTask {
     /// The images the message's `raw` parts carried, each with its part index, already checked by
     /// [`message_images`]. Empty for every task that did not arrive over the door.
     pub images: Vec<(usize, crate::images::CheckedImage)>,
+    /// A `working` status the runtime emits on this task as it starts, before its first turn:
+    /// what a client streaming the session is shown of a report it did not send. `None` for
+    /// every task but a [`SOURCE_DETACHED_DELEGATION`] one.
+    pub working_note: Option<String>,
 }
 
 /// The `source` of a task that arrived over the A2A door.
@@ -2230,6 +2235,12 @@ pub(crate) const SOURCE_DETACHED_SHELL: &str = "detached_shell";
 /// session it resumes never accounted for. Distinct from [`SOURCE_DETACHED_SHELL`] because the
 /// two say opposite things: one carries a result, the other says no result exists.
 pub(crate) const SOURCE_DETACHED_LOST: &str = "detached_lost";
+
+/// The `source` of a task the runtime enqueued for itself to hand over the outcome of a
+/// `dispatch-task` delegation, in the conversation of the task that dispatched it. Its message
+/// already fences the sub-capsule's answer under `delegation:<capsule>`, so it reaches the model
+/// as written and is never fenced again on the task's trust.
+pub(crate) const SOURCE_DETACHED_DELEGATION: &str = "detached_delegation";
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
