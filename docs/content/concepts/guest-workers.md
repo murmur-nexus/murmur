@@ -89,15 +89,22 @@ See [E-RUN-065](../reference/diagnostics.md#e-run-065) and
 
 ## A panic while `mur` answers a call
 
-When `mur` itself panics while it answers one of these calls, the call fails and so does the task
-that made it. The session and its workers go on, and the next task runs as usual. The task ends
-`failed` with the status message `task failed (host_call_panic): …`, naming the call and the
-panic's message, and the trace carries one [`task_failed`](../reference/observability-schemas.md#task-failed)
-line with cause `host_call_panic`. Every credential value the session holds is replaced with
-`[redacted]` in that message, in the trace, in `out/result.txt` and on `mur`'s standard error.
+When `mur` itself panics while it answers one of these calls, the call fails. Work `mur` starts
+to answer the call, such as an OAuth token refresh or a session process call's own reads and
+writes, counts as the call. The session and its workers go on, and the next task runs as usual.
+What else fails depends on who made the call:
 
-A panic anywhere else in `mur` ends the process. A worker process that panics is a lost worker,
-and ends the run with `E-RUN-065`.
+| The call was made by | What fails |
+|---|---|
+| A task's attempt: its model requests, its tools, its blocking hooks, a process-transport harness's bridged calls, a script capsule's root | The task. It ends `failed` with the status message `task failed (host_call_panic): …`, naming the call and the panic's message, and the trace carries one [`task_failed`](../reference/observability-schemas.md#task-failed) line with cause `host_call_panic` |
+| Nothing a task waits on: an `execution_mode: async` hook, `on-task-start`, `on-task-end`, a session hook | Only the call. No task fails, and the panic's message is on `mur`'s standard error |
+
+Every credential value the session holds is replaced with `[redacted]` in the panic's message, in
+the status, the trace, `out/result.txt` and on `mur`'s standard error.
+
+A panic anywhere else in `mur` ends the process, including one in a started session process's own
+reaper or output readers, which outlive the call that started them. A worker process that panics
+is a lost worker, and ends the run with `E-RUN-065`.
 
 ## Run under the containment class
 

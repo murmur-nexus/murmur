@@ -84,6 +84,11 @@ struct CallEntry {
     /// Set by the first panic caught while serving this call's host calls: a later one fails its
     /// own host call but is not reported again.
     panicked: AtomicBool,
+    /// Whether a panic serving this call may fail the task attempt it was made under: false for a
+    /// call no attempt waits on, an `execution_mode: async` hook's.
+    latches: bool,
+    /// The task attempt window open when the call was registered, for a call that latches.
+    window: Option<u64>,
 }
 
 impl CallEntry {
@@ -122,6 +127,8 @@ impl CallEntry {
             http_tasks: Mutex::new(Vec::new()),
             bus: crate::bus::BusLink::none(),
             panicked: AtomicBool::new(false),
+            latches: true,
+            window: None,
         }
     }
 
@@ -193,6 +200,58 @@ impl CaughtPanic {
     }
 }
 
+/// Which task attempt a host-call panic fails. A task's attempt opens a window and closes it when
+/// it ends; a guest call is stamped with the window open when it is registered, and only a panic
+/// serving a call stamped with the open window is latched for the attempt. A call made between
+/// attempts (`on-task-start`, `on-task-end`, a session hook), one that outlives its attempt, and
+/// an async hook's call fail only themselves.
+#[derive(Debug, Default)]
+pub(crate) struct PanicLatch {
+    /// The id of the most recent window.
+    window: u64,
+    /// Whether that window is open.
+    open: bool,
+    /// The first panic latched in the open window and not yet taken.
+    caught: Option<CaughtPanic>,
+}
+
+impl PanicLatch {
+    /// Starts a new window, dropping any panic left in the last one.
+    fn open_window(&mut self) {
+        self.window += 1;
+        self.open = true;
+        self.caught = None;
+    }
+
+    /// Closes the window: the panic latched in it, if any.
+    fn close_window(&mut self) -> Option<CaughtPanic> {
+        self.open = false;
+        self.caught.take()
+    }
+
+    /// The panic latched in the open window, taken; the window stays open.
+    fn take(&mut self) -> Option<CaughtPanic> {
+        self.caught.take()
+    }
+
+    /// The window a call registered now is stamped with: the open one, if any.
+    fn stamp(&self) -> Option<u64> {
+        self.open.then_some(self.window)
+    }
+
+    /// Latches `caught` for the open window when `stamp` is that window and nothing is latched
+    /// yet. Returns whether the panic fails the attempt: whether `stamp` is the open window.
+    fn latch(&mut self, stamp: Option<u64>, caught: CaughtPanic) -> bool {
+        if stamp.is_none() || stamp != self.stamp() {
+            return false;
+        }
+        if self.caught.is_none() {
+            self.caught = Some(caught);
+        }
+        true
+    }
+}
+
 /// What the guest is told when serving its host call panicked.
 enum PanicAnswer {
     /// The host call has no reply yet: it is refused with the panic's text.
@@ -223,8 +282,8 @@ pub(crate) struct WorkerConn {
     unresponsive: Mutex<Option<String>>,
     /// The session-wide loss latch this connection reports into.
     session_lost: Arc<Mutex<Option<String>>>,
-    /// The session-wide latch of the first host-call panic not yet taken by the task it fails.
-    session_panic: Arc<Mutex<Option<CaughtPanic>>>,
+    /// The session's host-call panic latch, which says which task attempt a panic fails.
+    session_panic: Arc<Mutex<PanicLatch>>,
     /// The guest-worker cgroup the worker runs in, read for [`limit_suffix`] when it is lost or
     /// refused. Weak, so the cgroup is removed when the session's `GuestWorkers` drops, after its
     /// workers are reaped, whatever this connection's thread still holds.
@@ -580,24 +639,26 @@ impl WorkerConn {
     ) {
         let description =
             entry.map_or_else(|| format!("call {call}"), |entry| entry.description.clone());
-        self.fail_panicked_call(entry, &description, payload, answer);
+        let window = entry.and_then(|entry| entry.window);
+        self.fail_panicked_call(entry, window, &description, payload, answer);
     }
 
     /// [`Self::host_call_panicked`] for a task an `Http` host call spawned, which may outlive
-    /// its call: `description` names the call once its entry is gone.
-    fn spawned_task_panicked(
-        &self,
-        entry: &Weak<CallEntry>,
-        description: &str,
-        payload: &str,
-        answer: PanicAnswer,
-    ) {
-        self.fail_panicked_call(entry.upgrade().as_deref(), description, payload, answer);
+    /// its call: `description` and `window` stand for the call once its entry is gone.
+    fn spawned_task_panicked(&self, task: &SpawnedFor, payload: &str, answer: PanicAnswer) {
+        self.fail_panicked_call(
+            task.entry.upgrade().as_deref(),
+            task.window,
+            &task.description,
+            payload,
+            answer,
+        );
     }
 
     fn fail_panicked_call(
         &self,
         entry: Option<&CallEntry>,
+        window: Option<u64>,
         description: &str,
         payload: &str,
         answer: PanicAnswer,
@@ -607,15 +668,12 @@ impl WorkerConn {
         // Latched before the guest hears of the failure: the task's check runs once the guest
         // call returns, which the reply can bring about.
         let first = !entry.is_some_and(|entry| entry.panicked.swap(true, Ordering::SeqCst));
-        if first {
-            let mut latch = self
+        let fails_task = first
+            && self
                 .session_panic
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if latch.is_none() {
-                *latch = Some(caught);
-            }
-        }
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .latch(window, caught);
         match answer {
             PanicAnswer::Host(host) => self.reply_host(host, HostReply::Refused(reason.clone())),
             PanicAnswer::Body(stream) => {
@@ -626,8 +684,10 @@ impl WorkerConn {
             }
             PanicAnswer::Nothing => {}
         }
-        if first {
+        if fails_task {
             crate::runtime_err!("{reason}; the task fails and the session goes on");
+        } else if first {
+            crate::runtime_err!("{reason}; the call is refused and no task fails");
         }
     }
 
@@ -760,13 +820,11 @@ impl WorkerConn {
                     Err(error) => reply_host(HostReply::Http(Err(to_wire(&error)))),
                     Ok((response, io)) => {
                         let conn = Arc::clone(&self);
-                        let (io_entry, description) =
-                            (Arc::downgrade(&entry), entry.description.clone());
+                        let io_task = SpawnedFor::new(&entry);
                         tokio::spawn(async move {
                             if let Err(payload) = panic_scope::scoped(Box::into_pin(io)).await {
                                 conn.spawned_task_panicked(
-                                    &io_entry,
-                                    &description,
+                                    &io_task,
                                     &payload,
                                     PanicAnswer::Nothing,
                                 );
@@ -774,8 +832,7 @@ impl WorkerConn {
                         });
                         reply_host(HostReply::Http(Ok(head_of(&response))));
                         let conn = Arc::clone(&self);
-                        let (body_entry, description) =
-                            (Arc::downgrade(&entry), entry.description.clone());
+                        let body_task = SpawnedFor::new(&entry);
                         let pump = async move {
                             let mut body = response.into_body();
                             loop {
@@ -814,8 +871,7 @@ impl WorkerConn {
                         let body = tokio::spawn(async move {
                             if let Err(payload) = panic_scope::scoped(pump).await {
                                 conn.spawned_task_panicked(
-                                    &body_entry,
-                                    &description,
+                                    &body_task,
                                     &payload,
                                     PanicAnswer::Body(host),
                                 );
@@ -825,6 +881,23 @@ impl WorkerConn {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The call a task an `Http` host call spawned serves, which the task may outlive.
+struct SpawnedFor {
+    entry: Weak<CallEntry>,
+    description: String,
+    window: Option<u64>,
+}
+
+impl SpawnedFor {
+    fn new(entry: &Arc<CallEntry>) -> Self {
+        Self {
+            entry: Arc::downgrade(entry),
+            description: entry.description.clone(),
+            window: entry.window,
         }
     }
 }
@@ -843,38 +916,55 @@ fn apply_event(target: &StreamEventsTarget, event: StreamEvent) {
     }
 }
 
-/// `MURMUR_DEBUG_HOST_CALL_PANIC=<kind>[@<call>]:<payload>`, read once: the first host call of
-/// `<kind>` (`http`, `input`, `process`, `inference`, `task-io`, `conversation`, `capsule`, `bus`)
-/// whose call description contains `<call>` panics with `<payload>`, once per process. `<kind>`
-/// `unscoped` panics with `<payload>` on a thread of its own, outside any host-call scope, at the
-/// first host call. Absent from release builds.
+/// `MURMUR_DEBUG_HOST_CALL_PANIC=<kind>[@<call>]:<payload>`, read once. Each trigger fires once
+/// per process, with `<payload>` as the panic payload:
+///
+/// * `http`, `input`, `process`, `inference`, `task-io`, `conversation`, `capsule`, `bus`: the
+///   first host call of that kind whose call description contains `<call>` panics at the start of
+///   its answer;
+/// * `oauth-refresh`: the first OAuth token refresh panics at the start of the task it runs in,
+///   which a host call starts; `@<call>` does not apply;
+/// * `unscoped`: the first host call starts a thread of its own, outside any host-call scope,
+///   that panics.
+///
+/// Absent from release builds.
+#[cfg(debug_assertions)]
+struct DebugTrigger {
+    kind: String,
+    call: Option<String>,
+    payload: String,
+    fired: AtomicBool,
+}
+
+#[cfg(debug_assertions)]
+fn debug_trigger() -> Option<&'static DebugTrigger> {
+    static TRIGGER: std::sync::OnceLock<Option<DebugTrigger>> = std::sync::OnceLock::new();
+    TRIGGER
+        .get_or_init(|| {
+            let value = std::env::var("MURMUR_DEBUG_HOST_CALL_PANIC").ok()?;
+            let (selector, payload) = value.split_once(':')?;
+            let (kind, call) = match selector.split_once('@') {
+                Some((kind, call)) => (kind, Some(call.to_string())),
+                None => (selector, None),
+            };
+            Some(DebugTrigger {
+                kind: kind.to_string(),
+                call,
+                payload: payload.to_string(),
+                fired: AtomicBool::new(false),
+            })
+        })
+        .as_ref()
+}
+
+/// Fires the `MURMUR_DEBUG_HOST_CALL_PANIC` trigger for `request`, served for `description`.
 #[cfg(debug_assertions)]
 fn debug_host_call_panic(request: &HostRequest, description: &str) {
-    struct Trigger {
-        kind: String,
-        call: Option<String>,
-        payload: String,
-    }
-    static TRIGGER: std::sync::OnceLock<Option<Trigger>> = std::sync::OnceLock::new();
-    static FIRED: AtomicBool = AtomicBool::new(false);
-    let trigger = TRIGGER.get_or_init(|| {
-        let value = std::env::var("MURMUR_DEBUG_HOST_CALL_PANIC").ok()?;
-        let (selector, payload) = value.split_once(':')?;
-        let (kind, call) = match selector.split_once('@') {
-            Some((kind, call)) => (kind, Some(call.to_string())),
-            None => (selector, None),
-        };
-        Some(Trigger {
-            kind: kind.to_string(),
-            call,
-            payload: payload.to_string(),
-        })
-    });
-    let Some(trigger) = trigger else {
+    let Some(trigger) = debug_trigger() else {
         return;
     };
     if trigger.kind == "unscoped" {
-        if !FIRED.swap(true, Ordering::SeqCst) {
+        if !trigger.fired.swap(true, Ordering::SeqCst) {
             let payload = trigger.payload.clone();
             let _ = std::thread::Builder::new()
                 .name("debug-unscoped-panic".to_string())
@@ -897,11 +987,22 @@ fn debug_host_call_panic(request: &HostRequest, description: &str) {
             .call
             .as_deref()
             .is_some_and(|call| !description.contains(call))
-        || FIRED.swap(true, Ordering::SeqCst)
+        || trigger.fired.swap(true, Ordering::SeqCst)
     {
         return;
     }
     std::panic::panic_any(trigger.payload.clone());
+}
+
+/// Fires the `MURMUR_DEBUG_HOST_CALL_PANIC` trigger of kind `oauth-refresh`.
+#[cfg(debug_assertions)]
+pub(crate) fn debug_oauth_refresh_panic() {
+    let Some(trigger) = debug_trigger() else {
+        return;
+    };
+    if trigger.kind == "oauth-refresh" && !trigger.fired.swap(true, Ordering::SeqCst) {
+        std::panic::panic_any(trigger.payload.clone());
+    }
 }
 
 /// How a worker process ended, as the lost-worker message words it.
@@ -978,9 +1079,9 @@ pub struct GuestWorkers {
     /// The guests each worker holds, by tool name, with their guest ids.
     loaded: Mutex<LoadedGuests>,
     lost: Arc<Mutex<Option<String>>>,
-    /// The first host-call panic caught since the latch was last taken: the task in flight fails
-    /// with it, and the session goes on.
-    panicked: Arc<Mutex<Option<CaughtPanic>>>,
+    /// The host-call panic latch: the task attempt in flight fails with the panic latched in its
+    /// window, and the session goes on.
+    panicked: Arc<Mutex<PanicLatch>>,
     host_runtime: Mutex<Option<tokio::runtime::Runtime>>,
     host_handle: tokio::runtime::Handle,
     children: Mutex<Vec<std::process::Child>>,
@@ -1011,7 +1112,7 @@ impl GuestWorkers {
             conns: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashMap::new()),
             lost: Arc::new(Mutex::new(None)),
-            panicked: Arc::new(Mutex::new(None)),
+            panicked: Arc::new(Mutex::new(PanicLatch::default())),
             host_runtime: Mutex::new(Some(runtime)),
             host_handle: handle,
             children: Mutex::new(Vec::new()),
@@ -1049,22 +1150,35 @@ impl GuestWorkers {
             .clone()
     }
 
-    /// Takes the session's host-call panic latch: the error the task in flight fails with, when a
-    /// host call panicked since the latch was last taken.
-    pub(crate) fn take_host_call_panic(&self) -> Option<RuntimeError> {
+    fn panic_latch(&self) -> std::sync::MutexGuard<'_, PanicLatch> {
         self.panicked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+    }
+
+    /// Opens the window of a task attempt: a panic serving a guest call registered from now until
+    /// [`Self::close_window`] fails the attempt.
+    pub(crate) fn open_window(&self) {
+        self.panic_latch().open_window();
+    }
+
+    /// Closes the attempt's window: the error the attempt fails with, when a host call it made
+    /// panicked and no check took the panic already.
+    pub(crate) fn close_window(&self) -> Option<RuntimeError> {
+        self.panic_latch()
+            .close_window()
             .map(CaughtPanic::into_error)
     }
 
-    /// The latched host-call panic, left in the latch.
+    /// Takes the panic latched in the open window: the error the attempt in flight fails with.
+    /// The window stays open.
+    pub(crate) fn take_host_call_panic(&self) -> Option<RuntimeError> {
+        self.panic_latch().take().map(CaughtPanic::into_error)
+    }
+
+    /// The panic latched in the open window, left in the latch.
     fn host_call_panic(&self) -> Option<CaughtPanic> {
-        self.panicked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.panic_latch().caught.clone()
     }
 
     /// Confines every later start of `kind`'s worker process to `sandbox`. Called by staging for
@@ -1345,6 +1459,10 @@ impl GuestWorkers {
         message: impl FnOnce(u64) -> ToWorker,
     ) -> Result<Reply, String> {
         let req = next_id();
+        let mut entry = entry;
+        if entry.latches {
+            entry.window = self.panic_latch().stamp();
+        }
         let entry = Arc::new(entry);
         conn.calls
             .lock()
@@ -1451,7 +1569,8 @@ impl GuestWorkers {
         }
     }
 
-    /// Calls lifecycle function `fn_name` with `arg` on hook instance `instance`.
+    /// Calls lifecycle function `fn_name` with `arg` on hook instance `instance`. A panic serving
+    /// the call fails the task attempt it was made under only when `latches`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_hook(
         self: &Arc<Self>,
@@ -1463,9 +1582,11 @@ impl GuestWorkers {
         host: &Arc<HookCallHost>,
         limits: ExecutionLimits,
         call_deadlines: &CallDeadlines,
+        latches: bool,
     ) -> Result<Option<HookOutput>, String> {
         let conn = self.started(WorkerKind::Hooks).await?;
         let mut entry = CallEntry::bare(format!("hook '{name}' {fn_name}"));
+        entry.latches = latches;
         entry.http = Arc::clone(&host.http);
         entry.hook = Some(Arc::clone(host));
         let bound = limits.wall_bound() + UNRESPONSIVE_GRACE;
@@ -2087,3 +2208,115 @@ const _: fn() = || {
     fn is<T: Send + Sync>() {}
     is::<GuestWorkers>();
 };
+
+#[cfg(test)]
+mod latch_tests {
+    use super::*;
+
+    fn caught(message: &str) -> CaughtPanic {
+        CaughtPanic {
+            call: "tool 'probe'".to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    /// What the latch hands the attempt that closes its window.
+    fn closed(latch: &mut PanicLatch) -> Option<String> {
+        latch.close_window().map(|panic| panic.message)
+    }
+
+    #[test]
+    fn only_a_call_stamped_with_the_open_window_latches() {
+        type Case = (
+            &'static str,
+            fn(&mut PanicLatch) -> Option<String>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "stamped with the open window",
+                |latch| {
+                    latch.open_window();
+                    let stamp = latch.stamp();
+                    assert!(latch.latch(stamp, caught("in the window")));
+                    closed(latch)
+                },
+                Some("in the window"),
+            ),
+            (
+                "stamped with an earlier window",
+                |latch| {
+                    latch.open_window();
+                    let earlier = latch.stamp();
+                    closed(latch);
+                    latch.open_window();
+                    assert!(!latch.latch(earlier, caught("from the last attempt")));
+                    closed(latch)
+                },
+                None,
+            ),
+            (
+                "stamped with none",
+                |latch| {
+                    latch.open_window();
+                    assert!(!latch.latch(None, caught("an async hook's")));
+                    closed(latch)
+                },
+                None,
+            ),
+            (
+                "the first of a window wins",
+                |latch| {
+                    latch.open_window();
+                    let stamp = latch.stamp();
+                    assert!(latch.latch(stamp, caught("first")));
+                    assert!(latch.latch(stamp, caught("second")));
+                    closed(latch)
+                },
+                Some("first"),
+            ),
+            (
+                "closing leaves nothing",
+                |latch| {
+                    latch.open_window();
+                    let stamp = latch.stamp();
+                    latch.latch(stamp, caught("taken by the close"));
+                    closed(latch);
+                    closed(latch)
+                },
+                None,
+            ),
+            (
+                "stamped with a closed window",
+                |latch| {
+                    latch.open_window();
+                    let stamp = latch.stamp();
+                    closed(latch);
+                    assert_eq!(latch.stamp(), None);
+                    assert!(!latch.latch(stamp, caught("after the attempt ended")));
+                    latch.take().map(|panic| panic.message)
+                },
+                None,
+            ),
+            (
+                "a take leaves the window open",
+                |latch| {
+                    latch.open_window();
+                    let stamp = latch.stamp();
+                    latch.latch(stamp, caught("taken by a check"));
+                    assert_eq!(
+                        latch.take().map(|panic| panic.message).as_deref(),
+                        Some("taken by a check")
+                    );
+                    assert!(latch.latch(stamp, caught("after the take")));
+                    closed(latch)
+                },
+                Some("after the take"),
+            ),
+        ];
+        for (name, case, want) in cases {
+            let mut latch = PanicLatch::default();
+            assert_eq!(case(&mut latch).as_deref(), want, "{name}");
+        }
+    }
+}

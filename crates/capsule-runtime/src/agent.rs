@@ -3020,9 +3020,10 @@ async fn fail_on_host_call_panic(
     Ok(Some(panic))
 }
 
-/// The attempt-end host-call panic checkpoint: fails an attempt a host-call panic broke that
-/// wrote no `task_failed` of its own — one whose loop returned the panic's error from a check
-/// that does not end the attempt itself, or one the panic reached after the loop's last check.
+/// The attempt-end host-call panic checkpoint: closes the attempt's host-call panic window and
+/// fails an attempt a host-call panic broke that wrote no `task_failed` of its own — one whose
+/// loop returned the panic's error from a check that does not end the attempt itself, or one the
+/// panic reached after the loop's last check.
 /// Writes one `task_failed` with cause [`TASK_FAILED_HOST_CALL_PANIC`] and `error: <reason>` as
 /// the attempt's result, and replaces `result` and `ending` with the failure. An attempt that
 /// already wrote its `task_failed`, or that a person canceled, keeps its own outcome.
@@ -3034,7 +3035,7 @@ pub(crate) async fn settle_host_call_panic(
     result: &mut Result<AgentLoopExit, RuntimeError>,
     ending: &mut Option<AttemptEnding>,
 ) {
-    let latched = store_state.host_call_panic();
+    let latched = store_state.close_host_call_window();
     if trace.task_failures_written() != failures_before
         || matches!(result, Ok(AgentLoopExit::Canceled))
     {

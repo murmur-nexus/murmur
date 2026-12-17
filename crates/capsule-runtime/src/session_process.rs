@@ -589,7 +589,7 @@ impl SessionProcesses {
         let workdir = self.workdir.clone();
         let policy = self.policy.clone();
         let enforcement = self.enforcement.clone();
-        let spawned = tokio::task::spawn_blocking(move || {
+        let spawned = crate::panic_scope::spawn_blocking(move || {
             let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
             crate::shell::spawn_contained(
                 &program_owned,
@@ -749,7 +749,7 @@ impl SessionProcesses {
         .await;
 
         if let (Some(bytes), Some(mut stdin)) = (request.stdin, child.stdin.take()) {
-            std::thread::spawn(move || {
+            crate::panic_scope::thread(move || {
                 // A program that exits without reading its stdin closes the pipe; that is its
                 // business, not a failure of the call.
                 let _ = stdin.write_all(&bytes);
@@ -759,7 +759,7 @@ impl SessionProcesses {
         let stderr = CappedCapture::spawn(child.stderr.take());
 
         let reaper_signals = Arc::clone(&signals);
-        let waiter = tokio::task::spawn_blocking(move || {
+        let waiter = crate::panic_scope::spawn_blocking(move || {
             wait_and_kill_group(&mut child, pgid, &reaper_signals)
         });
         tokio::pin!(waiter);
@@ -1106,7 +1106,7 @@ impl SessionProcesses {
             return Err(wit::ProcessError::NotRunning);
         }
         let stdin = Arc::clone(&process.stdin);
-        let writing = tokio::task::spawn_blocking(move || match lock(&stdin).as_mut() {
+        let writing = crate::panic_scope::spawn_blocking(move || match lock(&stdin).as_mut() {
             Some(pipe) => pipe.write_all(&bytes).and_then(|()| pipe.flush()),
             None => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
         });
@@ -1185,7 +1185,7 @@ impl SessionProcesses {
         }
         let pgid = process.pgid();
         let owned =
-            tokio::task::spawn_blocking(move || owned_listener(&ProcFs::host(), pgid, port))
+            crate::panic_scope::spawn_blocking(move || owned_listener(&ProcFs::host(), pgid, port))
                 .await
                 .map_err(|error| wit::ProcessError::Failed(error.to_string()))?;
         let Some(family) = owned else {
@@ -1213,7 +1213,7 @@ impl SessionProcesses {
             ListenerFamily::V6 => std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
         };
         let enforcement = self.enforcement.clone();
-        tokio::task::spawn_blocking(move || connect_in_session(&enforcement, address))
+        crate::panic_scope::spawn_blocking(move || connect_in_session(&enforcement, address))
             .await
             .map_err(|error| wit::ProcessError::Failed(error.to_string()))?
             .map_err(wit::ProcessError::Failed)
@@ -1365,7 +1365,10 @@ impl CappedCapture {
         if let Some(mut pipe) = pipe {
             let shared = Arc::clone(&shared);
             let done = Arc::clone(&done);
-            std::thread::spawn(move || {
+            crate::panic_scope::thread(move || {
+                // Set however the reader ends, so a reader that panicked does not hold `finish`
+                // to its deadline.
+                let _done = SetOnDrop(done);
                 let mut chunk = [0u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
@@ -1383,7 +1386,6 @@ impl CappedCapture {
                         Err(_) => break,
                     }
                 }
-                done.store(true, Ordering::SeqCst);
             });
         }
         Self { shared, done }
@@ -1396,6 +1398,15 @@ impl CappedCapture {
         }
         let mut captured = lock(&self.shared);
         (std::mem::take(&mut captured.0), captured.1)
+    }
+}
+
+/// Sets its flag when dropped.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1931,7 +1942,7 @@ impl wit::HostConnection for ProcessView<'_> {
         let max = usize::try_from(max_bytes)
             .unwrap_or(usize::MAX)
             .min(MAX_PROCESS_OUTPUT_BYTES);
-        tokio::task::spawn_blocking(move || {
+        crate::panic_scope::spawn_blocking(move || {
             // A zero timeout would mean "block forever" to the socket.
             stream.set_read_timeout(Some(limit.max(Duration::from_millis(1))))?;
             let mut buffer = vec![0u8; max];
@@ -1962,7 +1973,7 @@ impl wit::HostConnection for ProcessView<'_> {
         }
         let stream = self.stream_of(&connection)?;
         let limit = self.call_remaining().max(Duration::from_millis(1));
-        tokio::task::spawn_blocking(move || {
+        crate::panic_scope::spawn_blocking(move || {
             stream.set_write_timeout(Some(limit))?;
             (&*stream).write_all(&bytes)
         })

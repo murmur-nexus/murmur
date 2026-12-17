@@ -287,3 +287,177 @@ fn a_panicking_tool_host_call_fails_the_task_without_another_turn() {
     assert_eq!(server.requests().len(), 1, "{:?}", server.requests());
     assert!(upstream.requests().is_empty());
 }
+
+/// Every `trace.jsonl` under `root`.
+fn traces_under(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|name| name == "trace.jsonl") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// A process-transport capsule's bridged tool call whose `wasi:http` request panics in `mur`:
+/// the task fails on it with one `task_failed` of cause `host_call_panic`, and `mur run` ends by
+/// itself.
+#[test]
+fn a_panicking_host_call_under_a_bridged_call_fails_the_task() {
+    if common::skip_without_host_support(
+        "a_panicking_host_call_under_a_bridged_call_fails_the_task",
+    ) {
+        return;
+    }
+    const PROCESS_DRIVER: &str = "local/fixture-process-driver";
+    let home = driver_home();
+    let artifacts = tempfile::tempdir().unwrap();
+    publish_probe(&home, artifacts.path());
+    let driver = common::create_driver_artifact_with_auth(
+        artifacts.path(),
+        PROCESS_DRIVER,
+        PROBE_VERSION,
+        &common::fixture_path("process-driver/tool/process-driver.wasm"),
+        "",
+    );
+    common::publish_local(&home, &driver).success();
+    let tool = murmur_artifact::tool_name_of(PROBE);
+    let upstream = common::ScriptedServer::start(Vec::new());
+    let project = tempfile::tempdir().unwrap();
+    let harness = common::write_fake_harness(
+        &project.path().join("harness.sh"),
+        &format!(
+            "export FIXTURE_HARNESS_PROFILE=bridge-call\nexport FIXTURE_BRIDGE_CALL_TOOL='{tool}'\n\
+             export FIXTURE_BRIDGE_CALL_ARGS='{{}}'\n"
+        ),
+    );
+    let manifest = project.path().join("murmur.yaml");
+    fs::write(
+        &manifest,
+        format!(
+            "name: bridged-capsule\nversion: 0.1.0\nartifacts:\n  - name: {PROCESS_DRIVER}\n    \
+             version: {PROBE_VERSION}\n    runtime: driver\n  - name: {PROBE}\n    version: \
+             {PROBE_VERSION}\n    runtime: tool\n    gateway:\n      endpoint: {}/v1\n      \
+             api_key: {}\ncapabilities:\n  env:\n    allow: [HOME, PATH, \
+             FIXTURE_HARNESS_PROFILE]\n\
+             inference:\n  transport: process\n  driver:\n    artifact: {PROCESS_DRIVER}\n  \
+             command: {}\n",
+            upstream.endpoint,
+            fake_key(),
+            harness.display()
+        ),
+    )
+    .unwrap();
+    let workdir = project.path().join("workdir");
+    fs::create_dir_all(&workdir).unwrap();
+    let output = Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["run", "--manifest"])
+        .arg(&manifest)
+        .arg("--workdir")
+        .arg(&workdir)
+        .args(["--task", "probe", "--verbose"])
+        .current_dir(project.path())
+        .env("HOME", home.path())
+        .env_remove(capsule_runtime::DOOR_TOKEN_ENV)
+        .env(TRIGGER_ENV, format!("http@{tool}:injected panic"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.signal(), None, "{stdout}\n{stderr}");
+    assert!(!output.status.success(), "{stdout}\n{stderr}");
+    let records = common::parse_records_from_stdout(&stdout);
+    let lines = trace_lines(&records.join("trace.jsonl"));
+    let failed: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["event_type"] == "task_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:#?}\n{stderr}");
+    assert_eq!(failed[0]["cause"], "host_call_panic", "{}", failed[0]);
+    assert!(
+        failed[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("injected panic") && reason.contains(tool)),
+        "{}",
+        failed[0]
+    );
+    let end = lines
+        .iter()
+        .find(|line| line["event_type"] == "task_end")
+        .unwrap_or_else(|| panic!("no task_end\n{stderr}"));
+    assert_eq!(end["exit_status"], "failed", "{end}");
+    assert!(upstream.requests().is_empty());
+}
+
+/// A script capsule's root whose registry call panics in `mur`: the run fails with one
+/// `E-RUN-007` and a `session_end` of `failed`, and `mur run` ends by itself.
+#[test]
+fn a_panicking_host_call_of_a_script_capsules_root_fails_the_run() {
+    const ECHO_TOOL: &str = "local/echo-tool";
+    let home = tempfile::tempdir().unwrap();
+    let artifacts = tempfile::tempdir().unwrap();
+    let echo = common::create_tool_artifact(
+        artifacts.path(),
+        ECHO_TOOL,
+        PROBE_VERSION,
+        &common::fixture_path("run/components/echo-tool.wasm"),
+    );
+    common::publish_local(&home, &echo).success();
+    let project = tempfile::tempdir().unwrap();
+    let manifest = project.path().join("murmur.yaml");
+    fs::write(
+        &manifest,
+        format!(
+            "name: script-capsule\nversion: 0.1.0\nartifacts:\n  - name: {ECHO_TOOL}\n    \
+             version: {PROBE_VERSION}\n"
+        ),
+    )
+    .unwrap();
+    fs::copy(
+        common::fixture_path("run/components/capsule-allowlisted.wasm"),
+        project.path().join("capsule.wasm"),
+    )
+    .unwrap();
+    let output = Command::new(assert_cmd::cargo::cargo_bin("mur"))
+        .args(["run", "--manifest"])
+        .arg(&manifest)
+        .arg("--verbose")
+        .current_dir(project.path())
+        .env("HOME", home.path())
+        .env_remove(capsule_runtime::DOOR_TOKEN_ENV)
+        .env(TRIGGER_ENV, "capsule:injected panic")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let context = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(output.status.signal(), None, "{context}");
+    assert!(!output.status.success(), "{context}");
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("error["))
+        .collect();
+    assert_eq!(errors.len(), 1, "{context}");
+    assert!(
+        errors[0].starts_with("error[E-RUN-007]") && errors[0].contains("injected panic"),
+        "{context}"
+    );
+    // A failed script run prints no startup block, so its trace is found under the scratch HOME.
+    let traces = traces_under(home.path());
+    assert_eq!(traces.len(), 1, "{traces:?}\n{context}");
+    let ends: Vec<Value> = trace_lines(&traces[0])
+        .into_iter()
+        .filter(|line| line["event_type"] == "session_end")
+        .collect();
+    assert_eq!(ends.len(), 1, "{context}");
+    assert_eq!(ends[0]["exit_status"], "failed", "{}", ends[0]);
+}
