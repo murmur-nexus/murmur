@@ -580,6 +580,23 @@ fn murmur_methods_are_listed_served_and_negotiated() {
         assert_eq!(extension["required"], false);
     }
 
+    // `exit` is a boolean, and an in-process launch shares its process, so it cannot take the
+    // exit: each is refused before anything is cancelled, and echoes nothing.
+    for exit in [json!("yes"), json!(1)] {
+        let refused = rpc(&addr, token, "murmur.StopSession", json!({ "exit": exit }));
+        assert_eq!(refused.status, 200, "{refused:?}");
+        let body = refused.json();
+        assert_eq!(body["error"]["code"], -32602, "{exit}: {body}");
+        assert!(body.get("result").is_none(), "{exit}: {body}");
+        assert_eq!(refused.header("a2a-extensions"), None, "{refused:?}");
+    }
+    let unowned = rpc(&addr, token, "murmur.StopSession", json!({ "exit": true }));
+    let (error, info) = error_of(&unowned);
+    assert_eq!(error["code"], -32004, "{unowned:?}");
+    assert_eq!(info["reason"], "UNSUPPORTED_OPERATION", "{unowned:?}");
+    assert!(unowned.json().get("result").is_none(), "{unowned:?}");
+    assert_eq!(unowned.header("a2a-extensions"), None, "{unowned:?}");
+
     // `murmur.StopSession`: murmur's own result, echoing the door extension.
     let stopped = rpc(&addr, token, "murmur.StopSession", json!({}));
     assert_eq!(stopped.status, 200, "{stopped:?}");

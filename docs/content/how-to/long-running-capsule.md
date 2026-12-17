@@ -327,7 +327,7 @@ One `session_start` / `session_end` pair frames the whole launch, however many t
 
 ## Step 7 — shutdown
 
-A `queue+sleep` capsule waits indefinitely after the last task completes. It does not self-terminate — shutdown is external. A capsule run directly stops on a `SIGTERM`. A capsule launched as a child of another capsule stops when its parent's runtime terminates it, which the parent does when it shuts the child down and when the parent itself ends. `mur-roost` never stops a capsule: it referees which capsules may be spawned and holds no process.
+A `queue+sleep` capsule waits indefinitely after the last task completes. It does not self-terminate — shutdown is external. A capsule run directly stops on a [`SIGTERM`](../reference/cli.md#mur-run-sigterm), or on [`murmur.StopSession`](../reference/agent-card.md#stop-session) with `"exit": true` sent to its door. A capsule launched as a child of another capsule stops when its parent's runtime terminates it, which the parent does when it shuts the child down and when the parent itself ends. `mur-roost` never stops a capsule: it referees which capsules may be spawned and holds no process.
 
 `MURMUR_A2A_TIMEOUT_SECS` does **not** apply in `queue+sleep` mode. It only takes effect when `after_task: exit` or `task_acceptance: single`, and only on a launch that has received no task: the capsule waits that long for one, then ends without calling the model.
 
@@ -356,5 +356,5 @@ This is useful for running the same capsule in both ephemeral mode (CI) and pers
 | `conversation: threaded` | Tasks sharing a `contextId` accumulate history — each task sees the full prior exchange for that thread |
 | `conversation: stateless` | Every task starts with a blank context regardless of `contextId`, and nothing is written under `~/.murmur/conversations/` unless `context.record: on` is declared or a hook is granted `capabilities.conversation.read` — see [What a stateless capsule leaves on disk](../reference/workdir.md#stateless-on-disk) |
 | `conversation` absent | Every task starts with a blank context, as under `stateless`, and the conversation record is kept |
-| Shutdown | External only — host closes the task channel or process receives SIGTERM; no idle self-exit |
+| Shutdown | External only — host closes the task channel, the process receives `SIGTERM`, or a client calls `murmur.StopSession` with `"exit": true`; no idle self-exit |
 | `GetTask` + task ID | Look up any task — current or historical — from the `TaskRegistry` |

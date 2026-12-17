@@ -152,8 +152,8 @@ pub(crate) const WIT_TASK_IFACE: &str = "murmur:task/task@0.1.0";
 pub(crate) const DOOR_HOST: &str = "localhost";
 
 /// How long an agent session's teardown may run after its termination begins — the first
-/// `SIGTERM`, EOF on a formation member's lifeline, or EOF on a delegated child's spawner lifeline
-/// — before the process exits with status 143 regardless.
+/// `SIGTERM`, a `murmur.StopSession` call with `exit: true`, EOF on a formation member's
+/// lifeline, or EOF on a delegated child's spawner lifeline — before the process exits with status 143 regardless.
 ///
 /// It is also what bounds a chain of delegations: a child exits within this long of its spawner
 /// lifeline's EOF, which closes the write ends it holds for its own children, so a descendant `d`
@@ -2107,9 +2107,10 @@ impl LaunchOutcome {
     /// Fold in a run the session's termination may have cancelled: the launch's own task, which
     /// only the termination cancels, or the task a terminating session was running.
     /// `terminated_as` is the ending the termination's cause gives the launch — the formation's
-    /// end or the deadline — and `None` under a `SIGTERM` or the spawner lifeline. A run that
-    /// ended `canceled` under such a cause is that cause's doing, and is recorded as that ending
-    /// rather than folded in as a cancel. Every other run is folded in by [`Self::record`].
+    /// end or the deadline — and `None` under a `SIGTERM`, the door's exit or the spawner
+    /// lifeline. A run that ended `canceled` under such a cause is that cause's doing, and is
+    /// recorded as that ending rather than folded in as a cancel. Every other run is folded in by
+    /// [`Self::record`].
     fn record_terminated(
         &mut self,
         result: Result<AgentLoopExit, RuntimeError>,
@@ -4442,7 +4443,8 @@ pub fn launch_session(
 /// outlives the session may share it. A script capsule, or a platform without `SIGTERM`, launches
 /// exactly as [`launch_session`] does.
 ///
-/// It is also the one launch that honours a lifeline:
+/// It is also the one launch whose door takes `murmur.StopSession` with `exit: true`, which begins
+/// the same termination a first `SIGTERM` does, and the one launch that honours a lifeline:
 ///
 /// * A formation lifeline ([`StagedSession::attach_formation_lifeline`]): EOF on it begins the
 ///   same termination a first `SIGTERM` does, after appending `formation_ended` to the trace, and
@@ -4916,6 +4918,14 @@ fn launch(
                 Some(on_closed)
             }
         };
+        // Raised by the door when a `murmur.StopSession` call asks the session to exit, which
+        // only a launch that owns its process may honour; the door refuses the option without
+        // it. Sticky, so a call answered before the termination routine listens is seen when it
+        // does.
+        #[cfg(unix)]
+        let door_exit = handle_sigterm.then(crate::cancel::CancelSignal::new);
+        #[cfg(not(unix))]
+        let door_exit: Option<crate::cancel::CancelSignal> = None;
 
         let capsule_identity = CapsuleIdentity {
             capsule_name: staged.capsule_name.clone(),
@@ -5495,6 +5505,7 @@ fn launch(
                             forgettable_session,
                             accepts_peer_tasks,
                             door_gate,
+                            door_exit.clone(),
                         ));
 
                     // Read before `capability_policy` moves into the store state below. Hooks
@@ -5876,8 +5887,8 @@ fn launch(
                         }
                     }
 
-                    // Raised once, by the termination routine, which the first `SIGTERM` or either
-                    // lifeline's EOF begins. Every wait below that is not already a task's own
+                    // Raised once, by the termination routine, which the first `SIGTERM`, the door's
+                    // exit, either lifeline's EOF or the deadline begins. Every wait below that is not already a task's own
                     // cancel races it, and the loop takes no new work once it is up, so the
                     // session falls through to the same teardown a clean exit runs.
                     let terminating = crate::cancel::CancelSignal::new();
@@ -5890,6 +5901,7 @@ fn launch(
                     {
                         let mut sources = TerminationSources {
                             sigterm,
+                            door_exit,
                             formation_closed,
                             spawner_closed,
                             deadline: session_deadline,
@@ -15722,7 +15734,7 @@ fn validate_capability_policy(policy: &CapabilityPolicy) -> Result<(), RuntimeEr
 enum Woke {
     Task(Option<IncomingTask>),
     Report(DetachedReport),
-    /// The session received `SIGTERM`.
+    /// The session's termination has begun.
     Terminating,
 }
 
@@ -15783,6 +15795,9 @@ const SPAWNER_LIFELINE_CLOSED: &str =
 struct TerminationSources {
     /// The session's `SIGTERM` stream, when the caller owns the process and the handler installed.
     sigterm: Option<tokio::signal::unix::Signal>,
+    /// Raised by the door once it has answered a `murmur.StopSession` call with `exit: true`, when
+    /// the caller owns the process.
+    door_exit: Option<crate::cancel::CancelSignal>,
     /// Fired once by the formation lifeline's watcher thread, at EOF, for a formation member.
     formation_closed: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Fired once by the spawner lifeline's watcher thread, at EOF, for a delegated child.
@@ -15796,6 +15811,7 @@ impl TerminationSources {
     /// Whether anything is left to listen to.
     fn any(&self) -> bool {
         self.sigterm.is_some()
+            || self.door_exit.is_some()
             || self.formation_closed.is_some()
             || self.spawner_closed.is_some()
             || self.deadline.is_some()
@@ -15819,7 +15835,7 @@ struct DeadlineEndTrace {
 
 /// The ending a run the session's termination cancelled is read as: set once, by the first cause
 /// that begins the termination and gives one, before `terminating` is raised. Unset under a
-/// `SIGTERM` or the spawner lifeline, which leave a cancelled run `canceled`.
+/// `SIGTERM`, the door's exit or the spawner lifeline, which leave a cancelled run `canceled`.
 #[derive(Debug, Default)]
 struct TerminationEnding {
     ending: std::sync::OnceLock<LaunchEnding>,
@@ -15882,6 +15898,8 @@ struct SpawnerEndTrace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminationCause {
     Sigterm,
+    /// A `murmur.StopSession` call with `exit: true`, answered before this begins.
+    StopSession,
     /// EOF on the formation lifeline: the formation has ended.
     FormationEnded,
     /// EOF on the spawner lifeline: the process that spawned this session has ended.
@@ -15917,6 +15935,15 @@ async fn deadline_reached(deadline: Option<crate::session_status::SessionDeadlin
     }
 }
 
+/// Wait for the door to ask the session to exit, or forever when it cannot.
+#[cfg(unix)]
+async fn door_exit_requested(door_exit: &Option<crate::cancel::CancelSignal>) {
+    match door_exit {
+        Some(door_exit) => door_exit.canceled().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Wait for a lifeline watcher's signal, or forever when there is no watcher.
 ///
 /// A watcher that ended without sending did not hear EOF and never will, which leaves the session
@@ -15935,8 +15962,10 @@ async fn lifeline_closed(closed: &mut Option<tokio::sync::oneshot::Receiver<()>>
 /// Listen for every source until the session's termination has begun, begin it at most once, and
 /// keep listening for the second `SIGTERM` that exits at once.
 ///
-/// * The first `SIGTERM` begins it. A second exits with status 143 at once; lifeline EOF never
-///   counts toward that, so a `SIGTERM` after EOF is a first `SIGTERM`, and changes nothing.
+/// * The first `SIGTERM` begins it. A second exits with status 143 at once; lifeline EOF and the
+///   door's exit never count toward that, so a `SIGTERM` after either is a first `SIGTERM`, and
+///   changes nothing.
+/// * The door's exit begins it as a `SIGTERM` does, writing no record of its own.
 /// * A cause taken once the deadline has passed is the deadline: [`settle_termination_cause`].
 /// * EOF on either lifeline, and the deadline, begin it only when nothing has yet:
 ///   `formation_ended`, `spawner_ended` or `deadline_reached` is then appended before any live
@@ -15976,6 +16005,10 @@ async fn run_termination(
                     std::process::exit(143);
                 }
                 TerminationCause::Sigterm
+            }
+            () = door_exit_requested(&sources.door_exit) => {
+                sources.door_exit = None;
+                TerminationCause::StopSession
             }
             () = lifeline_closed(&mut sources.formation_closed) => {
                 sources.formation_closed = None;
@@ -16021,7 +16054,7 @@ async fn start_termination(
     // finish, and a session that finishes after the cause arrived has ended by that cause.
     set_termination_ending(termination_ending, cause);
     match cause {
-        TerminationCause::Sigterm => {}
+        TerminationCause::Sigterm | TerminationCause::StopSession => {}
         TerminationCause::FormationEnded => {
             if let Some(trace) = &ends.formation {
                 trace
@@ -16062,7 +16095,9 @@ fn set_termination_ending(termination_ending: &TerminationEnding, cause: Termina
     match cause {
         TerminationCause::FormationEnded => termination_ending.set(LaunchEnding::FormationEnded),
         TerminationCause::Deadline => termination_ending.set(LaunchEnding::DeadlineReached),
-        TerminationCause::Sigterm | TerminationCause::SpawnerEnded => {}
+        TerminationCause::Sigterm
+        | TerminationCause::StopSession
+        | TerminationCause::SpawnerEnded => {}
     }
 }
 
@@ -16101,6 +16136,10 @@ fn begin_termination(
         TerminationCause::Sigterm => crate::runtime_err!(
             "[capsule-runtime] SIGTERM received — cancelling live tasks and ending the session"
         ),
+        TerminationCause::StopSession => crate::runtime_err!(
+            "[capsule-runtime] murmur.StopSession asked the session to exit — cancelling live \
+             tasks and ending the session"
+        ),
         TerminationCause::FormationEnded => crate::runtime_err!(
             "[capsule-runtime] formation lifeline closed — the formation has ended; cancelling \
              live tasks and ending the session"
@@ -16125,8 +16164,8 @@ fn begin_termination(
 
 /// Empty every lane on the way out of a terminating session, starting nothing.
 ///
-/// A task the `SIGTERM` handler cancelled is recorded as cancelled before it started, exactly as
-/// the activation step records one. A task the door accepted after the handler ran is not
+/// A task the termination cancelled is recorded as cancelled before it started, exactly as the
+/// activation step records one. A task the door accepted after the termination began is not
 /// `Canceled`; [`refuse_undelivered_tasks`] refuses it when the loop ends.
 async fn close_lanes_on_termination(
     lanes: &mut LaneQueue,
@@ -28355,6 +28394,7 @@ inference:
             TerminationCause::FormationEnded,
             TerminationCause::SpawnerEnded,
             TerminationCause::Sigterm,
+            TerminationCause::StopSession,
         ] {
             assert_eq!(
                 settle_termination_cause(cause, Some(deadline), after),
