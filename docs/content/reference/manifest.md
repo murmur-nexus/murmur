@@ -3389,7 +3389,7 @@ it has always carried, and the [header line](workdir.md#record-header) records w
 | The launch's own formation directory or a later one, one still running, another project's, or one with no `formation.json` | An entry member's policy reaches only its own project's ended formations. See [Removing formation directories](roster.md#formation-retention). |
 | The context the launch is using | Retention must not delete the conversation it is about to continue. |
 | A record whose header names another capsule | Two capsules can share a `context.record_store`; neither prunes the other's history. |
-| A record with no header line | A record written by a capsule that declares no `context.retain` is unowned, and the age sweep never removes it. It is adopted — and the policy starts applying — on the next launch that opens it under `--context`. [`mur conversation rm`](cli.md#mur-conversation-rm) is what reaches an abandoned one. |
+| A record with no header line | A record written by a capsule that declares no `context.retain` is unowned, and the age sweep never removes it. It is adopted — and the policy starts applying — on the next launch that opens it under `--context`. [`mur conversation rm`](cli.md#mur-conversation-rm) is what reaches an abandoned one, and `rm --all` in the capsule's folder removes it with the capsule's own. |
 
 ---
 

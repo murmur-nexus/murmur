@@ -31,7 +31,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur destroy` | Take a deployment down on its host and remove its record |
 | `mur conversation ls` | List the durable conversation records, or place one message id in them |
 | `mur conversation show` | Print one context: its record header, every message and its harness session |
-| `mur conversation rm` | Remove one context's record directory, whole |
+| `mur conversation rm` | Remove one context's record directory, whole, or every conversation of one capsule |
 | `mur conversation truncate` | Drop the oldest messages from a record, keeping the newest N |
 | `mur trace show` | Human-readable summary of a single `trace.jsonl` session |
 | `mur trace steps` | Turn-by-turn tree of what one session's agent did |
@@ -4576,11 +4576,38 @@ A JSON array that tracks all active deployments. Written on `mur deploy run`; en
 
 Inspect and prune the [durable conversation records](workdir.md#the-conversation-record) under
 `~/.murmur/conversations/`. These commands read and write that store directly; they do not stage
-or launch a capsule, and they need no manifest.
+or launch a capsule. `ls` and `show` read no manifest.
 
 A context id is unique inside one record store and nowhere else. When one appears under more than
-one store, `show`, `rm` and `truncate` refuse with [`E-CNV-002`](diagnostics.md#e-cnv-002) rather
-than guess, and `--record <NAME>` says which store to act on.
+one store, `show`, and `rm` and `truncate` outside a capsule folder, refuse with
+[`E-CNV-002`](diagnostics.md#e-cnv-002) rather than guess, and `--record <NAME>` says which store to
+act on.
+
+#### Which capsule `rm` and `truncate` act for { #conversation-capsule-scope }
+
+`rm` and `truncate` decide the capsule and its one record store before anything under
+`~/.murmur/conversations/` is read. A capsule folder is the current directory when it holds a
+`murmur.yaml`; parent directories are not searched.
+
+| Given | Capsule | Record store |
+|---|---|---|
+| `--manifest <PATH>` | its `name:` | `--record` when given, else its [`context.record_store`](manifest.md#field-context), else its `name:` |
+| no `--manifest`, `./murmur.yaml` exists | its `name:` | as above |
+| neither, `--record <NAME>` | none: the store's name stands in as its owner | `<NAME>` |
+| neither, no `--record` | none | none: `rm <id>` and `truncate <id>` search every store; `rm --all` is refused with [`E-CNV-005`](diagnostics.md#e-cnv-005) |
+
+- [`context.record: off`](manifest.md#context-record) does not change the store: a capsule that
+  stopped keeping records still owns the store it kept them in.
+- The manifest's `${VAR}` references are not resolved, so an unset provider key does not block
+  pruning. A manifest that cannot be read or parsed is refused with the error
+  [`mur run`](#mur-run) gives for it, and nothing is removed. `--manifest` with no file at the path
+  is `E-IO-001`.
+- A store name that is not one path segment is refused with
+  [`E-CAP-011`](diagnostics.md#e-cap-011).
+
+With a store decided, `rm <id>` and `truncate <id>` look for the context in that store only: an id
+another store also holds is not ambiguous, and one only another store holds is
+[`E-CNV-001`](diagnostics.md#e-cnv-001).
 
 ### `mur conversation ls`
 
@@ -4704,18 +4731,71 @@ A failure prints nothing on stdout.
 ### `mur conversation rm` { #mur-conversation-rm }
 
 ```bash
-mur conversation rm <CONTEXT-ID> [--record <NAME>]
+mur conversation rm <CONTEXT-ID> [--record <NAME>] [--manifest <PATH>]
+mur conversation rm --all [--yes] [--record <NAME>] [--manifest <PATH>]
 ```
 
-Removes that context directory whole and reports the path and the message count it held. This is
-how to reclaim a record whose capsule no longer runs: the
+| Flag | Default | Description |
+|---|---|---|
+| `--all` | off | Remove every conversation of the capsule [this folder, `--manifest` or `--record` names](#conversation-capsule-scope), from its one record store. Cannot be combined with `<CONTEXT-ID>` |
+| `--yes` | off | Remove without asking. Requires `--all` |
+| `--record` | the capsule's store | The record store to act on |
+| `--manifest` | `./murmur.yaml` | The capsule's `murmur.yaml`, or a folder holding one |
+
+With `<CONTEXT-ID>`, removes that context directory whole and reports the path and the message
+count it held. This is how to reclaim a record whose capsule no longer runs: the
 [age sweep](manifest.md#retention-never) skips a record whose header line names no capsule.
+
+#### `mur conversation rm --all` { #mur-conversation-rm-all }
+
+1. Decide the capsule and store as in [the table above](#conversation-capsule-scope). No capsule
+   named is [`E-CNV-005`](diagnostics.md#e-cnv-005).
+2. Refuse with [`E-CNV-006`](diagnostics.md#e-cnv-006) while a session listed under
+   `~/.murmur/running/` is running with a capsule name equal to the capsule's or to the store's.
+3. Plan. Every directory directly under the store holding `conversation.jsonl`,
+   `harness-session.json` or both is a conversation:
+
+    | Conversation | Outcome |
+    |---|---|
+    | [Header](workdir.md#record-header) naming the capsule | removed |
+    | No header, or no `conversation.jsonl` | removed |
+    | Header naming another capsule | kept |
+
+4. Print the plan. Without `--yes`, ask `remove <n> conversations? [y/N] ` on stderr and read one
+   line of stdin, terminal or not. `y` or `yes`, in any case, confirms; anything else, an empty
+   line and end of input are [`E-CNV-007`](diagnostics.md#e-cnv-007).
+5. Remove each planned conversation directory whole; a directory that is a link is removed as the
+   link. Then remove the store directory when it is left empty; a store still holding anything
+   stays.
+
+Output names counts, sizes, store names and capsule names, never a message:
+
+```text
+record store 'cap-a' (/home/me/.murmur/conversations/cap-a): 4 conversations, 2.1 KiB
+keeping 1 conversations owned by another capsule: cap-c
+removed 4 conversations (2.1 KiB) from record store 'cap-a'
+kept 1 conversations owned by another capsule
+```
+
+| Line | Printed |
+|---|---|
+| `record store '<store>' (<path>): <n> conversations, <size>` | when there is something to remove; size is every regular file under those directories, no link followed |
+| `keeping <k> conversations owned by another capsule: <name>, …` | when any are kept |
+| `removed <n> conversations (<size>) from record store '<store>'` | after removing |
+| `kept <k> conversations owned by another capsule` | after removing, when any were kept |
+| `no conversations to remove in record store '<store>'` | instead of the plan when there is nothing to remove; exits 0 without asking |
+
+A conversation directory that cannot be removed is `E-IO-003` naming
+it, printed after the line reporting the ones already removed. `E-CNV-005` and `E-CNV-006` print
+nothing on stdout; `E-CNV-007` follows the plan.
 
 ### `mur conversation truncate` { #mur-conversation-truncate }
 
 ```bash
-mur conversation truncate <CONTEXT-ID> --keep <N> [--record <NAME>]
+mur conversation truncate <CONTEXT-ID> --keep <N> [--record <NAME>] [--manifest <PATH>]
 ```
+
+`--record` and `--manifest` decide the store as for [`rm`](#conversation-capsule-scope).
 
 Drops everything before the newest `N` messages and reports what went. `N` must be at least 1;
 `--keep 0` is refused with [`E-CNV-003`](diagnostics.md#e-cnv-003), because truncating a record to
@@ -4725,6 +4805,10 @@ The rewrite is atomic: the kept tail plus a [header line](workdir.md#record-head
 drop is staged beside the record and renamed over it, so an interrupted truncation leaves the
 original whole. Every surviving message keeps the exact `id` it carried. Once the rewrite is in
 place, every image blob in the record's `blobs/` that no kept message names is removed.
+
+A record with no header line is adopted by the header the truncation writes. Its `capsule` is the
+capsule's `name:` when a manifest is in effect, as the runtime writes it, and otherwise the store
+name.
 
 ```text
 dropped 2 messages from /home/me/.murmur/conversations/shey/ctx-1/conversation.jsonl (2 kept; oldest surviving is msg_0199f2a1c3…)

@@ -148,22 +148,33 @@ pub(crate) fn validate_record_segment(field: &str, value: &str) -> Result<(), Ru
     })
 }
 
-/// The record name a capsule's `context:` block resolves to: what it declared, or the capsule
-/// name when it declared nothing. `None` when `context.record: off` — the switch wins over a
-/// `record_store` declared beside it.
+/// The record store a capsule's manifest names: `context.record_store`, or the capsule name when
+/// it declares none. `context.record: off` does not change it: a capsule that stops keeping
+/// records still owns the store it kept them in. Not validated; see [`validate_record_store`].
+pub fn manifest_record_store(
+    context: Option<&murmur_artifact::ContextConfig>,
+    capsule_name: &str,
+) -> String {
+    context
+        .and_then(|context| context.record_store.clone())
+        .unwrap_or_else(|| capsule_name.to_string())
+}
+
+/// Whether `record_store` names one directory under `~/.murmur/conversations/`, refused as a
+/// launch refuses `context.record_store`.
+pub fn validate_record_store(record_store: &str) -> Result<(), RuntimeError> {
+    validate_record_segment("context.record_store", record_store)
+}
+
+/// The record name a launch writes to: [`manifest_record_store`], or `None` when
+/// `context.record: off` — the switch wins over a `record_store` declared beside it.
 pub(crate) fn resolve_record_name(
     context: Option<&murmur_artifact::ContextConfig>,
     capsule_name: &str,
 ) -> Option<String> {
     match context {
         Some(context) if !context.record => None,
-        Some(context) => Some(
-            context
-                .record_store
-                .clone()
-                .unwrap_or_else(|| capsule_name.to_string()),
-        ),
-        None => Some(capsule_name.to_string()),
+        _ => Some(manifest_record_store(context, capsule_name)),
     }
 }
 

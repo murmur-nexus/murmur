@@ -53,6 +53,9 @@ section that explains it.
 | `E-CNV-002` | A context id is present under more than one record store | [E-CNV-002](#e-cnv-002) |
 | `E-CNV-003` | `mur conversation truncate --keep` is not a usable number of messages to keep | [E-CNV-003](#e-cnv-003) |
 | `E-CNV-004` | `mur conversation truncate --keep` would leave the record breaking a structural rule | [E-CNV-004](#e-cnv-004) |
+| `E-CNV-005` | `mur conversation rm --all` names no capsule: no `murmur.yaml` in the current directory, no `--manifest`, no `--record` | [E-CNV-005](#e-cnv-005) |
+| `E-CNV-006` | `mur conversation rm --all` while the capsule, or one named like its record store, is running | [E-CNV-006](#e-cnv-006) |
+| `E-CNV-007` | `mur conversation rm --all` was not confirmed | [E-CNV-007](#e-cnv-007) |
 | `E-CFG-001` | No inference provider configured and wizard cannot run in non-interactive mode | [`mur new`](cli.md#mur-new) |
 | `E-CFG-002` | `mur config set` or `mur config get` given a key it does not write or read: an unknown key, a key the config file holds that is edited by hand, or a secret `get` does not print | [`mur config`](cli.md#mur-config) |
 | `E-CFG-003` | `registry:` in a config file cannot be used: a removed `default:` key, a source's `name:`, `type:` or `url:`, a `repo` that is not `<owner>/<repo>`, a reserved scope claimed, two sources for one scope, or a `scopes.allow` entry that is no scope; or `/etc/murmur/config.yaml` holds more than `registry.scopes.allow` | [E-CFG-003](#e-cfg-003) |
@@ -2715,18 +2718,27 @@ HTTP 400, which the session reports as [`E-RUN-040`](#e-run-040) after it has st
 ## Conversation record errors
 
 [`mur conversation`](cli.md#mur-conversation) acts on the
-[record store](workdir.md#the-conversation-record) directly. All three refusals happen before
-anything is read or written.
+[record store](workdir.md#the-conversation-record) directly. Every refusal happens before
+anything is written.
 
 ### E-CNV-001 — no such record or context { #e-cnv-001 }
 
-`show`, `rm` and `truncate` name one context id, optionally narrowed with `--record`. Nothing
-matching it is refused naming what was looked for and where. For `show`, a context directory that
+`show`, `rm` and `truncate` name one context id, optionally narrowed with `--record`. Inside a
+capsule folder, or with `--manifest`, `rm` and `truncate` look only in
+[the capsule's record store](cli.md#conversation-capsule-scope). Nothing matching it is refused
+naming what was looked for and where. For `show`, a context directory that
 holds neither `conversation.jsonl` nor `harness-session.json` matches nothing:
 
 ```text
 error[E-CNV-001]: no context 'ctx_nowhere' in any record under ~/.murmur/conversations/
   hint: `mur conversation ls` lists every record and context on this host
+```
+
+The capsule-folder form names the store and where it came from:
+
+```text
+error[E-CNV-001]: no context 'ctx_b1' under record store 'cap-a' in ~/.murmur/conversations/
+  hint: record store 'cap-a' is the one /home/me/cap-a/murmur.yaml names; --record <NAME> acts on another
 ```
 
 ### E-CNV-002 — a context id is ambiguous across record stores { #e-cnv-002 }
@@ -2735,7 +2747,8 @@ A context id is unique inside one record store and nowhere else: two capsules ca
 same one, and two capsules can be pointed at one
 [`context.record_store`](manifest.md#field-context). An id present under more than one store is
 refused naming every store it is in, rather than guessing which conversation to show, delete or
-rewrite:
+rewrite. `rm` and `truncate` give it only outside a capsule folder with no `--manifest` and no
+`--record`; [inside one](cli.md#conversation-capsule-scope) they look in one store:
 
 ```text
 error[E-CNV-002]: context 'ctx_fixed' is present under 2 record stores: store-a, store-b
@@ -2765,6 +2778,40 @@ error[E-CNV-004]: keeping the newest 2 messages would leave orphaned_tool_result
 ```
 
 Pick a `--keep` that starts the kept messages at a user message.
+
+### E-CNV-005 — `rm --all` names no capsule { #e-cnv-005 }
+
+[`mur conversation rm --all`](cli.md#mur-conversation-rm-all) removes the conversations of one
+capsule from one record store, and refuses when nothing names one: no `murmur.yaml` in the current
+directory, no `--manifest` and no `--record`. No form of the command removes conversations from
+more than one store. Nothing is read or removed.
+
+```text
+error[E-CNV-005]: mur conversation rm --all names no capsule: there is no murmur.yaml in the current directory and neither --manifest nor --record was given
+  hint: run it in the capsule's folder, or pass --manifest <PATH> or --record <NAME>
+```
+
+### E-CNV-006 — the capsule is running { #e-cnv-006 }
+
+`mur conversation rm --all` refuses while a session listed under `~/.murmur/running/` is running
+with a capsule name equal to the capsule's or to the record store's: that session may be writing
+to a conversation about to be removed. The message names the session and its process. Nothing is
+removed.
+
+```text
+error[E-CNV-006]: capsule 'cap-a' is running as session ses_019f0193c7e07c3a9d5e1b2f4a6c8e01 (pid 41872) and may write to record store 'cap-a'; nothing was removed
+  hint: `mur stop ses_019f0193c7e07c3a9d5e1b2f4a6c8e01` first
+```
+
+### E-CNV-007 — `rm --all` was not confirmed { #e-cnv-007 }
+
+Without `--yes`, `mur conversation rm --all` prints its plan and asks on stderr. Any answer other
+than `y` or `yes`, an empty line and end of input decline, and nothing is removed.
+
+```text
+error[E-CNV-007]: removing 4 conversations from record store 'cap-a' was not confirmed; nothing was removed
+  hint: --yes skips the question
+```
 
 ---
 

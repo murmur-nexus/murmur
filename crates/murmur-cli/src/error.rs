@@ -293,6 +293,9 @@ pub const E_CNV_001: &str = "E-CNV-001"; // no such record store or context id
 pub const E_CNV_002: &str = "E-CNV-002"; // context id is present under more than one record store
 pub const E_CNV_003: &str = "E-CNV-003"; // --keep is not a usable number of messages to keep
 pub const E_CNV_004: &str = "E-CNV-004"; // truncating would leave the record breaking a structural rule
+pub const E_CNV_005: &str = "E-CNV-005"; // mur conversation rm --all names no capsule: no murmur.yaml here, no --manifest, no --record
+pub const E_CNV_006: &str = "E-CNV-006"; // mur conversation rm --all while the capsule, or one named like its record store, is running
+pub const E_CNV_007: &str = "E-CNV-007"; // mur conversation rm --all was not confirmed
 
 // Config
 #[cfg(feature = "beta-mur-new")]

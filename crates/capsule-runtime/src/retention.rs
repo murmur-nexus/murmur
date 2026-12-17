@@ -201,6 +201,65 @@ pub struct ContextDir {
     pub path: PathBuf,
 }
 
+/// What `mur conversation rm --all` would do to one record store, before it does anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorePlan {
+    /// Record store: the directory under `~/.murmur/conversations/`.
+    pub record: String,
+    /// The record store directory, which need not exist.
+    pub path: PathBuf,
+    /// The capsule the plan was made for.
+    pub owner: String,
+    /// Contexts to remove: header naming [`Self::owner`], no header, or no `conversation.jsonl`.
+    pub remove: Vec<PlannedContext>,
+    /// Contexts kept because their header names another capsule.
+    pub keep: Vec<PlannedContext>,
+}
+
+impl StorePlan {
+    /// Bytes [`Self::remove`] holds.
+    pub fn remove_bytes(&self) -> u64 {
+        self.remove.iter().map(|context| context.bytes).sum()
+    }
+
+    /// The capsules [`Self::keep`] belongs to, sorted, each once.
+    pub fn kept_owners(&self) -> Vec<String> {
+        let mut owners: Vec<String> = self
+            .keep
+            .iter()
+            .filter_map(|context| context.capsule.clone())
+            .collect();
+        owners.sort();
+        owners.dedup();
+        owners
+    }
+}
+
+/// One context of a [`StorePlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedContext {
+    pub context_id: String,
+    /// The context directory.
+    pub path: PathBuf,
+    /// Bytes of every regular file beneath [`Self::path`], no link followed.
+    pub bytes: u64,
+    /// The capsule `conversation.jsonl`'s header names, when it has one.
+    pub capsule: Option<String>,
+}
+
+/// What [`remove_planned`] removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreRemoval {
+    /// Contexts removed, in plan order.
+    pub removed: usize,
+    /// Bytes they held, as planned.
+    pub bytes: u64,
+    /// Whether the record store directory was removed, which happens only when it was left empty.
+    pub store_removed: bool,
+    /// The context directory that could not be removed and why; nothing after it was attempted.
+    pub failure: Option<String>,
+}
+
 /// What one context directory holds, read the way the runtime reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextContents {
@@ -890,6 +949,92 @@ pub fn remove_record(record: &str, context_id: &str) -> Result<RemovedRecord, St
         path: dir,
         messages,
     })
+}
+
+/// Plan the removal of every context in the record store `record` that `owner` owns.
+///
+/// A context is a directory directly under the store holding `conversation.jsonl`,
+/// `harness-session.json` or both, as [`find_context_dirs`] counts one. It is kept only when its
+/// `conversation.jsonl` header names a capsule other than `owner`; a headerless record has no
+/// owner to defer to, and automatic retention never reclaims it. Reads only. A store that does
+/// not exist is an empty plan; the `Err` is `record` not being one path segment, or `HOME` being
+/// unusable.
+pub fn plan_store_removal(record: &str, owner: &str) -> Result<StorePlan, String> {
+    let path = crate::conversation::record_root(record)?;
+    let mut plan = StorePlan {
+        record: record.to_string(),
+        path: path.clone(),
+        owner: owner.to_string(),
+        remove: Vec::new(),
+        keep: Vec::new(),
+    };
+    for (context_id, dir) in context_dirs(&path) {
+        let record_file = dir.join(RECORD_FILE_NAME);
+        if !record_file.exists() && !dir.join(HARNESS_SESSION_FILE_NAME).exists() {
+            continue;
+        }
+        let capsule = read_header(&record_file).map(|header| header.capsule);
+        let kept = capsule.as_deref().is_some_and(|capsule| capsule != owner);
+        let context = PlannedContext {
+            context_id,
+            bytes: tree_bytes(&dir),
+            path: dir,
+            capsule,
+        };
+        if kept {
+            plan.keep.push(context);
+        } else {
+            plan.remove.push(context);
+        }
+    }
+    Ok(plan)
+}
+
+/// Remove every context `plan` names for removal, each directory whole, then the store directory
+/// when that left it empty.
+///
+/// A context directory that is a link is removed as the link. Stops at the first context that
+/// cannot be removed and reports it in [`StoreRemoval::failure`], with what was removed before it.
+/// The store directory goes only by a plain `rmdir`, so a store still holding anything stays.
+pub fn remove_planned(plan: &StorePlan) -> StoreRemoval {
+    let mut removal = StoreRemoval {
+        removed: 0,
+        bytes: 0,
+        store_removed: false,
+        failure: None,
+    };
+    for context in &plan.remove {
+        if let Err(err) = std::fs::remove_dir_all(&context.path) {
+            removal.failure = Some(format!("{}: {err}", context.path.display()));
+            return removal;
+        }
+        removal.removed += 1;
+        removal.bytes += context.bytes;
+    }
+    removal.store_removed = std::fs::remove_dir(&plan.path).is_ok();
+    removal
+}
+
+/// Bytes of every regular file beneath `path`, `path` included; a link counts nothing and is not
+/// followed.
+fn tree_bytes(path: &Path) -> u64 {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if metadata.is_file() {
+        return metadata.len();
+    }
+    if !metadata.is_dir() {
+        return 0;
+    }
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| tree_bytes(&entry.path()))
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// Every record that has something to say about `message_id`.

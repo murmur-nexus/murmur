@@ -1164,6 +1164,17 @@ mod tests {
         ),
         (
             "retention.rs",
+            "plan_store_removal",
+            "Context directories beneath the conversation record root, on `prune_records`'s terms.",
+        ),
+        (
+            "retention.rs",
+            "remove_planned",
+            "Context directories and their record store under `~/.murmur/conversations`, on \
+             `prune_records`'s terms.",
+        ),
+        (
+            "retention.rs",
             "list_records",
             "The conversation record root, on `prune_records`'s terms.",
         ),
