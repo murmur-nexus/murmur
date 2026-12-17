@@ -87,7 +87,7 @@ struct CallEntry {
     /// Whether a panic serving this call may fail the task attempt it was made under: false for a
     /// call no attempt waits on, an `execution_mode: async` hook's.
     latches: bool,
-    /// The task attempt window open when the call was registered, for a call that latches.
+    /// The task attempt window the call is stamped with when it is registered (`call_window`).
     window: Option<u64>,
 }
 
@@ -201,10 +201,11 @@ impl CaughtPanic {
 }
 
 /// Which task attempt a host-call panic fails. A task's attempt opens a window and closes it when
-/// it ends; a guest call is stamped with the window open when it is registered, and only a panic
-/// serving a call stamped with the open window is latched for the attempt. A call made between
-/// attempts (`on-task-start`, `on-task-end`, a session hook), one that outlives its attempt, and
-/// an async hook's call fail only themselves.
+/// it ends; a guest call is stamped with the window open when it is registered, or with the window
+/// of the call whose host call it was made to answer, and only a panic serving a call stamped with
+/// the open window is latched for the attempt. A call made between attempts (`on-task-start`,
+/// `on-task-end`, a session hook), one that outlives its attempt, and an async hook's call fail
+/// only themselves.
 #[derive(Debug, Default)]
 pub(crate) struct PanicLatch {
     /// The id of the most recent window.
@@ -250,6 +251,25 @@ impl PanicLatch {
         }
         true
     }
+}
+
+tokio::task_local! {
+    /// The window stamped on the guest call whose host call this task is serving. A guest call
+    /// made to answer it, a hook's `run-inference` driver call, takes this window, not the open
+    /// one: an async hook's model call fails no task either.
+    static SERVING_WINDOW: Option<u64>;
+}
+
+/// The window a guest call registered now is stamped with: none for a call that never latches,
+/// the window of the call being served when the guest call is made to answer it, else the open
+/// window.
+fn call_window(latch: &PanicLatch, latches: bool) -> Option<u64> {
+    if !latches {
+        return None;
+    }
+    SERVING_WINDOW
+        .try_with(|window| *window)
+        .unwrap_or_else(|_| latch.stamp())
 }
 
 /// What the guest is told when serving its host call panicked.
@@ -605,12 +625,9 @@ impl WorkerConn {
         let conn = Arc::clone(self);
         let task = self.host_runtime.spawn(async move {
             let replied = AtomicBool::new(false);
-            let served = panic_scope::scoped(Arc::clone(&conn).answer(
-                host,
-                call,
-                Arc::clone(&entry),
-                request,
-                &replied,
+            let served = panic_scope::scoped(SERVING_WINDOW.scope(
+                entry.window,
+                Arc::clone(&conn).answer(host, call, Arc::clone(&entry), request, &replied),
             ))
             .await;
             if let Err(payload) = served {
@@ -628,8 +645,8 @@ impl WorkerConn {
     }
 
     /// Fails the host call whose serving panicked with `payload`: tells the guest as `answer`
-    /// says and, for the first panic in `entry`'s call, latches it for the task the call belongs
-    /// to and reports it on standard error. The worker is neither killed nor marked lost.
+    /// says and, for the first panic in `entry`'s call, latches it for the attempt whose window the
+    /// call carries and reports it on standard error. The worker is neither killed nor marked lost.
     fn host_call_panicked(
         &self,
         entry: Option<&CallEntry>,
@@ -1460,9 +1477,7 @@ impl GuestWorkers {
     ) -> Result<Reply, String> {
         let req = next_id();
         let mut entry = entry;
-        if entry.latches {
-            entry.window = self.panic_latch().stamp();
-        }
+        entry.window = call_window(&self.panic_latch(), entry.latches);
         let entry = Arc::new(entry);
         conn.calls
             .lock()
@@ -2223,6 +2238,33 @@ mod latch_tests {
     /// What the latch hands the attempt that closes its window.
     fn closed(latch: &mut PanicLatch) -> Option<String> {
         latch.close_window().map(|panic| panic.message)
+    }
+
+    #[tokio::test]
+    async fn a_call_made_to_answer_another_takes_its_window() {
+        let mut latch = PanicLatch::default();
+        latch.open_window();
+        let open = latch.stamp();
+        assert_eq!(call_window(&latch, true), open);
+        assert_eq!(call_window(&latch, false), None);
+        // An async hook's call carries no window: the driver call its `run-inference` makes
+        // carries none either, though a window is open.
+        let nested = SERVING_WINDOW
+            .scope(None, async { call_window(&latch, true) })
+            .await;
+        assert_eq!(nested, None);
+        assert!(!latch.latch(nested, caught("an async hook's model call")));
+        assert_eq!(closed(&mut latch), None);
+        latch.open_window();
+        let open = latch.stamp();
+        let nested = SERVING_WINDOW
+            .scope(open, async { call_window(&latch, true) })
+            .await;
+        assert!(latch.latch(nested, caught("a blocking hook's model call")));
+        assert_eq!(
+            closed(&mut latch).as_deref(),
+            Some("a blocking hook's model call")
+        );
     }
 
     #[test]

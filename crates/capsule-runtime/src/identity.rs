@@ -2998,7 +2998,7 @@ async fn handle_mark_delivered(
     let settle_by = tokio::time::Instant::now() + MARK_SETTLE_LIMIT;
     let outcome = loop {
         let settled = {
-            let reg = task_registry.lock().unwrap();
+            let reg = lock_tasks(task_registry);
             if !visible_to(&reg, task_id, caller) || reg.task_context(task_id) != Some(context_id) {
                 return task_not_found(id, Some(task_id));
             }
