@@ -975,10 +975,14 @@ fn install(
             let mut pinned_failures = fetch_pinned_for(&stored);
             report.stored(&stored);
             if let Err(error) = installed {
+                let error = report.reference_failed(&artifact_refs[0], error);
+                // A release with a failed asset still stored the others, whose downloads can fail.
+                report.pinned_failed(&pinned_failures);
+                if !pinned_failures.is_empty() {
+                    report_pinned_failures(&pinned_failures);
+                }
                 print_stored_credential_needs(&stored);
-                return Ok(Ended::Failed(
-                    report.reference_failed(&artifact_refs[0], error),
-                ));
+                return Ok(Ended::Failed(error));
             }
             keep_host_facts(no_precompile, project_root_path);
             keep_token_table(no_precompile);
@@ -1543,6 +1547,13 @@ fn install_manifest_deps(
             Err(err) => failures.push((i, FailedStage::Install, err)),
         }
     }
+    // Recorded before the lock write: stored artifacts stay stored when it refuses.
+    report
+        .installed
+        .extend(successes.iter().map(|(i, _)| InstalledArtifact {
+            name: full_names[*i].to_string(),
+            version: artifacts[*i].version.clone(),
+        }));
 
     // Upsert murmur.lock sequentially (not inside the parallel fetch loop) so concurrent
     // fetches never race on the same lockfile write. Every success is pinned regardless of
@@ -1611,12 +1622,6 @@ fn install_manifest_deps(
         }
     }
     failures.sort_by_key(|(i, _, _)| *i);
-    report
-        .installed
-        .extend(successes.iter().map(|(i, _)| InstalledArtifact {
-            name: full_names[*i].to_string(),
-            version: artifacts[*i].version.clone(),
-        }));
     for (i, stage, error) in &failures {
         let artifact = artifacts[*i];
         report.fail(

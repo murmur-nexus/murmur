@@ -946,10 +946,10 @@ Every failure report and `error[…]` line goes to standard error, whatever stan
 
 | Field | Type | Description |
 |---|---|---|
-| `installed[]` | array | One entry per artifact the command stored, in install order: manifest order with no arguments, argument order for references, release order within a `github:` release |
+| `installed[]` | array | One entry per artifact installed, in install order: manifest order with no arguments, argument order for references, release order within a `github:` release. With no arguments, a `murmur.lock` that cannot be written leaves the stored artifacts listed beside the failure |
 | `installed[].name`, `installed[].version` | string | The full name and the version as stored |
 | `failed[]` | array | One entry per failure, in the order the text report names them; with references, the pinned-download failures follow |
-| `failed[].subject` | string or `null` | `name@version` with no arguments and for a pinned download; the reference as given; the asset's file name for a failed asset of a `github:` release, which has one entry per failed asset; `null` when the whole command is refused before any artifact, such as a reference that does not parse, no `murmur.yaml` or a `--frozen` refusal |
+| `failed[].subject` | string or `null` | `name@version` with no arguments and for a pinned download; the reference as given; the asset's file name for a failed asset of a `github:` release, which has one entry per failed asset; `null` when the error belongs to the whole command, such as a reference that does not parse, no `murmur.yaml`, a `--frozen` refusal or, with no arguments, a `murmur.lock` that cannot be written |
 | `failed[].stage` | string | `pinned_download` for a program download Behavior step 7 fetches, else `install` |
 | `failed[].code` | string | The error code, as in `error[<code>]` |
 | `failed[].message` | string | The error's message, without `error[<code>]: ` and without the hint |

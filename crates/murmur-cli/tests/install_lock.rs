@@ -1,8 +1,10 @@
 use crate::common;
+use crate::common::github_release::{write_zip, MockGitHub};
 
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -339,6 +341,92 @@ fn install_json_reports_installed_and_failed_apart_and_errors_on_stderr() {
             "{stderr}"
         );
     }
+
+    // A lock write refused after the artifact is stored: it is still listed as installed.
+    let project = tempfile::tempdir().unwrap();
+    write_manifest_with_deps(project.path(), &[("json-ok", "1.0.0")]);
+    fs::create_dir_all(project.path().join(".murmur/artifacts")).unwrap();
+    let set_mode = |mode| {
+        fs::set_permissions(project.path(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o555);
+    let assert = run_install_args(&home, project.path(), &["--json"]);
+    set_mode(0o755);
+    let report: serde_json::Value =
+        serde_json::from_slice(&assert.code(1).get_output().stdout).unwrap();
+    assert_eq!(report["installed"][0]["name"], "local/json-ok", "{report}");
+    assert_eq!(report["failed"][0]["subject"], serde_json::Value::Null);
+}
+
+/// A `github:` release lists each failed asset on its own, and a stored asset's failed pinned
+/// download beside it, on stderr and in the `--json` report alike.
+#[test]
+fn a_release_with_a_failed_asset_also_reports_a_stored_assets_failed_download() {
+    let home = tempfile::tempdir().unwrap();
+    common::write_scopes_config(home.path(), &["ana"]);
+    let project = tempfile::tempdir().unwrap();
+    init_project(project.path());
+
+    let platform = murmur_artifact::host_download_platform().unwrap();
+    let pinned = format!(
+        "name: pinned\nversion: 1.0.0\nruntime: tool\nprograms:\n  fixture-prog:\n    \
+         download:\n      {platform}:\n        url: http://127.0.0.1:9/absent.zip\n        \
+         sha256: {}\n",
+        "ab".repeat(32)
+    );
+    let staging = tempfile::tempdir().unwrap();
+    let zip = staging.path().join("pinned-1.0.0.mur.zip");
+    write_zip(
+        &zip,
+        &pinned,
+        &[("tool.wasm", &wat::parse_str("(component)").unwrap())],
+    );
+    let stub = MockGitHub::start();
+    stub.repository("ana/artifacts", 4242);
+    stub.release(
+        "ana/artifacts",
+        "v1",
+        vec![
+            ("broken-1.0.0.mur.zip".to_string(), b"not a zip".to_vec()),
+            ("pinned-1.0.0.mur.zip".to_string(), fs::read(&zip).unwrap()),
+        ],
+    );
+
+    let output = Command::cargo_bin("mur")
+        .unwrap()
+        .env("HOME", home.path())
+        .env("MUR_GITHUB_API_BASE", &stub.api_base)
+        .env_remove("GITHUB_TOKEN")
+        .current_dir(project.path())
+        .args([
+            "install",
+            "--json",
+            "--no-precompile",
+            "github:ana/artifacts@v1",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    assert_eq!(report["installed"][0]["name"], "ana/pinned", "{report}");
+    let failed: Vec<[&str; 3]> = report["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| ["subject", "stage", "code"].map(|key| entry[key].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            ["broken-1.0.0.mur.zip", "install", "E-IO-003"],
+            ["ana/pinned@1.0.0", "pinned_download", "E-REG-013"],
+        ],
+        "{report}"
+    );
+    assert!(stderr.contains("error[E-REG-013]:"), "{stderr}");
 }
 
 /// `find_project_root` walks up to the directory holding `murmur.yaml`, so a nested CWD
