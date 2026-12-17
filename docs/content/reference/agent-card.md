@@ -28,7 +28,7 @@ The card a capsule `my-agent` 0.1.0 serves on port 41873, with `lifecycle.task_a
         "description": "Every JSON-RPC method this door answers, A2A methods and murmur's own alike, the murmur ones named murmur.<Method>; whether it accepts tasks from peer capsules; and the forgetSession field a message's metadata may carry under this URI.",
         "required": false,
         "params": {
-          "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession"],
+          "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "murmur.MarkDelivered"],
           "peerTasks": false
         }
       },
@@ -169,6 +169,7 @@ A scope is a door method's name, or `resources/files` for the
 | `CancelTask` | `CancelTask` |
 | `SubscribeToTask` | [`SubscribeToTask`](#subscribe-to-task) |
 | `murmur.StopSession` | [`murmur.StopSession`](#stop-session) |
+| `murmur.MarkDelivered` | [`murmur.MarkDelivered`](#mark-delivered) |
 | `resources/files` | The [operator plane](resource-plane.md#operator-plane) |
 
 `GetExtendedAgentCard` needs no scope: every valid token may read the extended card. The four push
@@ -190,7 +191,7 @@ Every method that names or lists a task reads one rule:
 | A [formation token](roster.md#formation-token), credential `member:<caller>` | The tasks that member started |
 
 The rule governs [`GetTask`](#tasks-get), [`ListTasks`](#list-tasks), `CancelTask`,
-[`SubscribeToTask`](#subscribe-to-task), a message's [`taskId`](#task-id) and its
+[`SubscribeToTask`](#subscribe-to-task), [`murmur.MarkDelivered`](#mark-delivered), a message's [`taskId`](#task-id) and its
 [`referenceTaskIds`](#reference-task-ids). A task the caller does not see is answered exactly as an
 id the session never held: [`-32001`](#errors) with `metadata.taskId`, and
 `not a task this capsule holds` in a reference block. A task the runtime starts itself belongs to
@@ -228,7 +229,7 @@ task's events, and `murmur.StopSession` cancels every live task and, with `"exit
         "description": "Every JSON-RPC method this door answers, A2A methods and murmur's own alike, the murmur ones named murmur.<Method>; whether it accepts tasks from peer capsules; and the forgetSession field a message's metadata may carry under this URI.",
         "required": false,
         "params": {
-          "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "GetExtendedAgentCard"],
+          "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "murmur.MarkDelivered", "GetExtendedAgentCard"],
           "peerTasks": false
         }
       },
@@ -343,6 +344,7 @@ Every method of the proto's `service A2AService`, in its order, then murmur's ow
 | `DeleteTaskPushNotificationConfig` | `-32003` | [Push notifications](#push-notifications) |
 | `murmur.WatchSession` | Served under every `task_acceptance` | [`murmur.WatchSession`](#watch-session) |
 | `murmur.StopSession` | Served under every `task_acceptance` | [`murmur.StopSession`](#stop-session) |
+| `murmur.MarkDelivered` | Served under every `task_acceptance` | [`murmur.MarkDelivered`](#mark-delivered) |
 
 ### What is not supported { #conformance-not-supported }
 
@@ -366,6 +368,7 @@ Inside the methods it serves, the door refuses these requests:
 | `GetExtendedAgentCard` to a public door | [`-32004`](#extended-card) |
 | `murmur.StopSession` with an `exit` that is not a boolean | [`-32602`](#stop-session) |
 | `murmur.StopSession` with `"exit": true` to a session that does not own its process | [`-32004`](#stop-session) |
+| `murmur.MarkDelivered` without a string `contextId`, `taskId` or `delivered` | [`-32602`](#mark-delivered) |
 
 ### Extensions { #conformance-extensions }
 
@@ -413,7 +416,7 @@ The door checks, in this order, on every request:
 8. The [`A2A-Version`](#a2a-version) header: `-32009` unless it names `1.0`.
 9. A [completion](roost-api.md#how-it-travels), a request carrying
    `x-murmur-task-origin: completion`: addressed to another session, `-31001`; otherwise the door
-   answers it — see [Completion errors](#murmur-errors).
+   answers it — see [Murmur errors](#murmur-errors).
 10. The method: `-32601` `Method not found` for a method the
     [door extension](#murmur-door-v1) does not list. A public door answers `GetExtendedAgentCard`
     with `-32004` instead, a door that starts no task answers `SendStreamingMessage` and
@@ -473,8 +476,7 @@ speaks `1.0`.
 The header name matches in any case, and surrounding whitespace in the value is ignored. A query
 parameter does not set the version.
 
-Every method is negotiated: the A2A methods, `murmur.WatchSession`, `murmur.StopSession` and
-completions alike. The refusal is one JSON body, also on `SendStreamingMessage` and
+Every method is negotiated: the A2A methods, the `murmur.` methods and completions alike. The refusal is one JSON body, also on `SendStreamingMessage` and
 `murmur.WatchSession`, and nothing is
 started or stopped:
 
@@ -549,8 +551,8 @@ Every A2A error carries `error.data`, an array holding one `google.rpc.ErrorInfo
                      "metadata": {"partIndex": "1", "mediaType": "application/pdf"}}]}}
 ```
 
-A completion's errors, `-31001` and `-31002`, are murmur's own and are listed under
-[Completion errors](#murmur-errors).
+Codes `-31001` to `-31007` are murmur's own and are listed under
+[Murmur errors](#murmur-errors).
 
 ### Push notifications { #push-notifications }
 
@@ -910,6 +912,7 @@ appear in this order:
 | `CancelTask` | Cancels the task named by `params.id`. A task that had already ended is left unchanged and answered [`-32002`](#errors) | Always |
 | `SubscribeToTask` | Streams the rest of the live task named by `params.id` as `text/event-stream` — see [`SubscribeToTask`](#subscribe-to-task) | `lifecycle.task_acceptance` is `single` or `queue` |
 | [`murmur.StopSession`](#stop-session) | Cancels every live task and reports what the session leaves running. With `"exit": true`, then ends the session and the `mur run` process | Always |
+| [`murmur.MarkDelivered`](#mark-delivered) | Records how much of a task's reply the person received | Always |
 | `GetExtendedAgentCard` | Returns the [extended card](#extended-card) | The capsule declares [`network.authentication`](manifest.md#field-network-authentication) |
 
 See [`lifecycle.task_acceptance`](manifest.md#lifecycle-task-acceptance). Under `none`, `POST /`
@@ -918,10 +921,10 @@ so none of the three is listed, `capabilities.streaming` is `false` and `skills`
 
 | Door | `params.methods` |
 |---|---|
-| Public | `SendMessage`, `SendStreamingMessage`, `murmur.WatchSession`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, `murmur.StopSession` |
-| Authenticated | The public door's eight, then `GetExtendedAgentCard` |
-| Public, `task_acceptance: none` | `murmur.WatchSession`, `GetTask`, `ListTasks`, `CancelTask`, `murmur.StopSession` |
-| Authenticated, `task_acceptance: none` | `murmur.WatchSession`, `GetTask`, `ListTasks`, `CancelTask`, `murmur.StopSession`, `GetExtendedAgentCard` |
+| Public | `SendMessage`, `SendStreamingMessage`, `murmur.WatchSession`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, `murmur.StopSession`, `murmur.MarkDelivered` |
+| Authenticated | The public door's nine, then `GetExtendedAgentCard` |
+| Public, `task_acceptance: none` | `murmur.WatchSession`, `GetTask`, `ListTasks`, `CancelTask`, `murmur.StopSession`, `murmur.MarkDelivered` |
+| Authenticated, `task_acceptance: none` | `murmur.WatchSession`, `GetTask`, `ListTasks`, `CancelTask`, `murmur.StopSession`, `murmur.MarkDelivered`, `GetExtendedAgentCard` |
 
 The card endpoint itself is not listed, and neither are the four
 [push config methods](#push-notifications), which the door answers but does not serve.
@@ -934,6 +937,7 @@ carries none:
 |---|---|
 | `murmur.WatchSession` | The door URI, then the [stream extension](#stream-extension)'s URI |
 | `murmur.StopSession` | The door URI |
+| `murmur.MarkDelivered` | The door URI |
 | `SendMessage` whose `message.metadata` holds the door URI | The door URI |
 | `SendStreamingMessage` whose `message.metadata` holds the door URI | The door URI, then the stream extension's URI when the request [activated](streaming-protocol.md#activation) it |
 | A refusal: `-32009`, `-32601`, `403`, `-32602` and every other error | None |
@@ -1073,6 +1077,70 @@ The items a `murmur.StopSession` answer lists, and the data parts of a `CancelTa
  "child_session_id": "ses_019ed2af76b57c42912b612f07dd4d51", "child_workdir": "/home/me/.murmur/records/home/me/proj/ses_019ed2a0c4b17e3a8f5d6c2b1e0f9a87/children/my-worker-7b31de0c4a9f1e25"}
 ```
 
+#### `murmur.MarkDelivered` { #mark-delivered }
+
+Records how much of a task's reply the person received, for a client that plays a reply aloud or
+streams it to a screen the person can leave. From then on, every reader of the
+[conversation record](workdir.md#delivery-lines) sees the reply cut to what was received, and the
+model's next turn in the context receives that text followed by `[interrupted by the person here]`.
+
+| Param | Type | Required | Notes |
+|---|---|---:|---|
+| `contextId` | string | yes | The task's context |
+| `taskId` | string | yes | A task that ended `TASK_STATE_COMPLETED`, or `TASK_STATE_CANCELED` while its reply streamed |
+| `delivered` | string | yes | What the person received, from the start of the reply. `""` when they received none of it |
+
+`delivered` is accepted when, with every run of whitespace made one space and both ends trimmed, it
+is a prefix of the reply treated the same way. The reply is the message's text, without thinking
+or tool calls; for a cancelled task, it is the text the model had streamed when the task was
+cancelled. What is stored is the shortest start of the reply's own text that matches, so a mark can
+shorten a reply and never adds words to it.
+
+A task cancelled while a tool was running, or between two model calls, has no streamed text to mark:
+only `""` is accepted for it.
+
+A mark sent right after `CancelTask` is answered once the capsule has recorded the turn the cancel
+stopped. The door waits up to 5 seconds for that; a turn still unrecorded then is answered
+`-31004`.
+
+```bash
+curl -s -X POST http://localhost:41873/ \
+  -H 'Content-Type: application/json' \
+  -H 'A2A-Version: 1.0' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"murmur.MarkDelivered","params":{"contextId":"ctx_kitchen","taskId":"tsk_019ed5211c827f63a8fe4be623277c55","delivered":"Sure, the first  step is to"}}'
+```
+
+```text
+HTTP/1.1 200 OK
+content-type: application/json
+A2A-Extensions: https://docs.murmur.nexus/reference/agent-card/#murmur-door-v1
+
+{"jsonrpc":"2.0","id":1,"result":{"contextId":"ctx_kitchen","delivered":"Sure, the first step is to","marked":true,"messageId":"msg_019ed5212a3c7d81b0f2c4e6a8d0b2c4","taskId":"tsk_019ed5211c827f63a8fe4be623277c55"}}
+```
+
+| Key | Type | Value |
+|---|---|---|
+| `contextId` | string | As sent |
+| `taskId` | string | As sent |
+| `messageId` | string | The record id of the reply that was marked |
+| `delivered` | string | The stored text: the start of the reply that matched |
+| `marked` | boolean | `true` when this call wrote the mark. `false` when the reply already carried the same mark, in any whitespace, and nothing was written |
+
+A task the caller does not [see](#task-access), an unknown task, and a task in a context other than
+`contextId` are answered [`-32001`](#errors). The other refusals are [murmur errors](#murmur-errors),
+checked in this order, and each leaves the record as it was:
+
+| Code | `reason` | When |
+|---|---|---|
+| `-31007` | `CONVERSATION_NOT_RECORDED` | The session keeps no conversation record: [`inference.transport: process`](manifest.md#transport-process), [`context.record: off`](manifest.md#context-record), or a `stateless` capsule that needs no record |
+| `-31004` | `NOT_THE_LAST_REPLY` | The task did not end `completed` or `canceled`, left no reply, its reply is no longer in the record, or a later reply follows it |
+| `-31005` | `REPLY_HAS_NEWER_MESSAGE` | A later message follows the reply, or a task in the same context is submitted, working or waiting for input |
+| `-31006` | `REPLY_ALREADY_MARKED` | The reply already carries a mark with different text |
+| `-31003` | `DELIVERED_NOT_A_PREFIX` | `delivered` is not a start of the reply |
+
+[Mark what the person heard](../how-to/mark-what-the-person-heard.md) walks through a client that
+calls it.
+
 #### `forgetSession` { #forget-session }
 
 A field of a `SendMessage` or `SendStreamingMessage` message that starts a task: it asks the
@@ -1161,21 +1229,26 @@ client calling the door sends none of them:
 | `x-murmur-audience` | A capsule redeeming a peer handle | The [peer plane](resource-plane.md#redeem) at `/resources/peer/<handle>` | Names the redeeming capsule, which the handle must have been issued to |
 | `x-murmur-handle-id` | The peer plane, on its answer to a redeem | The redeeming client | Names the handle the bytes were served for |
 
-#### Completion errors { #murmur-errors }
+#### Murmur errors { #murmur-errors }
 
-A [completion](roost-api.md#how-it-travels) is a `SendMessage` carrying
-`x-murmur-task-origin: completion`, which a sub-capsule posts to the session that delegated to it.
-The door refuses one with a murmur error:
+The errors murmur's own protocol answers with. A [completion](roost-api.md#how-it-travels) is a
+`SendMessage` carrying `x-murmur-task-origin: completion`, which a sub-capsule posts to the session
+that delegated to it.
 
-| Code | `reason` | Answers a completion that | `metadata` |
+| Code | `reason` | Answers | `metadata` |
 |---|---|---|---|
-| `-31001` | `COMPLETION_MISADDRESSED` | Names, in `x-murmur-completion-session`, a session other than the one running here | `addressedSession`: the session the completion named, `""` when it named none. Never the session running here |
-| `-31002` | `COMPLETION_NOT_AWAITED` | Names no delegation in `x-murmur-delegation-id`, names one no task here waits for, or names one this session is ending | `delegationId`, when the completion named one |
+| `-31001` | `COMPLETION_MISADDRESSED` | A completion naming, in `x-murmur-completion-session`, a session other than the one running here | `addressedSession`: the session the completion named, `""` when it named none. Never the session running here |
+| `-31002` | `COMPLETION_NOT_AWAITED` | A completion naming no delegation in `x-murmur-delegation-id`, one no task here waits for, or one this session is ending | `delegationId`, when the completion named one |
+| `-31003` | `DELIVERED_NOT_A_PREFIX` | A [`murmur.MarkDelivered`](#mark-delivered) whose `delivered` is not a start of the reply | `taskId`, `contextId`, `messageId` |
+| `-31004` | `NOT_THE_LAST_REPLY` | A `murmur.MarkDelivered` naming a task whose reply is not its context's last | `taskId`, `contextId`, and `messageId` once the reply is known |
+| `-31005` | `REPLY_HAS_NEWER_MESSAGE` | A `murmur.MarkDelivered` naming a reply something newer follows | `taskId`, `contextId`, `messageId` |
+| `-31006` | `REPLY_ALREADY_MARKED` | A `murmur.MarkDelivered` naming a reply that carries a different mark | `taskId`, `contextId`, `messageId` |
+| `-31007` | `CONVERSATION_NOT_RECORDED` | A `murmur.MarkDelivered` to a session that keeps no record for the context | `taskId`, `contextId` |
 
 Each carries `error.data` with one `google.rpc.ErrorInfo`, shaped as an [A2A error's](#errors), in
 the domain `murmur.nexus`. The codes lie outside the range JSON-RPC 2.0 reserves, `-32768` to
-`-32000`; A2A calls such codes JSON-RPC custom errors. The child records the refusal's `message`
-as its `delivery_error`.
+`-32000`; A2A calls such codes JSON-RPC custom errors. A child records a completion refusal's
+`message` as its `delivery_error`.
 
 ```json
 {"jsonrpc": "2.0", "id": 1,

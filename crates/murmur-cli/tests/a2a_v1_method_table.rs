@@ -978,6 +978,10 @@ fn tenant_is_refused_on_every_served_method() {
         ("GetExtendedAgentCard", json!({})),
         ("murmur.WatchSession", json!({})),
         ("murmur.StopSession", json!({})),
+        (
+            "murmur.MarkDelivered",
+            json!({"contextId": "ctx", "taskId": running, "delivered": ""}),
+        ),
     ];
     for (method, params) in served.clone() {
         for tenant in [json!("acme"), json!(7)] {

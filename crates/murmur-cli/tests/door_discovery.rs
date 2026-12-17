@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 const DRIVER_NAME: &str = "local/murmur-driver-anthropic";
 const DRIVER_VERSION: &str = "0.1.4";
 
-const ALL_METHODS: [&str; 8] = [
+const ALL_METHODS: [&str; 9] = [
     "SendMessage",
     "SendStreamingMessage",
     "murmur.WatchSession",
@@ -37,6 +37,7 @@ const ALL_METHODS: [&str; 8] = [
     "CancelTask",
     "SubscribeToTask",
     "murmur.StopSession",
+    "murmur.MarkDelivered",
 ];
 
 const EXPORTS_FILES: &str = "exports:\n  files:\n    root: out/\n    mode: read-only\n";
@@ -439,7 +440,8 @@ fn a_capsule_that_accepts_no_tasks_lists_neither_task_starting_method() {
             "GetTask",
             "ListTasks",
             "CancelTask",
-            "murmur.StopSession"
+            "murmur.StopSession",
+            "murmur.MarkDelivered"
         ]
     );
     assert_eq!(

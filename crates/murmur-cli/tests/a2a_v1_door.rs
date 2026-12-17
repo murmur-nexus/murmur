@@ -27,6 +27,10 @@ fn served_methods(task_id: &str) -> Vec<(&'static str, Value)> {
         ("GetExtendedAgentCard", json!({})),
         ("murmur.WatchSession", json!({})),
         ("murmur.StopSession", json!({})),
+        (
+            "murmur.MarkDelivered",
+            json!({"contextId": "ctx_none", "taskId": task_id, "delivered": ""}),
+        ),
     ]
 }
 
@@ -388,10 +392,11 @@ fn a2a_v1_door_names_are_the_v1_names_alone() {
         "CancelTask",
         "SubscribeToTask",
         "murmur.StopSession",
+        "murmur.MarkDelivered",
         "GetExtendedAgentCard",
     ];
     assert_eq!(common::card_door_methods(&authenticated_card), all);
-    assert_eq!(common::card_door_methods(&public_card), all[..8]);
+    assert_eq!(common::card_door_methods(&public_card), all[..9]);
 
     // The spec's own request carries no `params`.
     let body = json!({"jsonrpc": "2.0", "id": "card", "method": "GetExtendedAgentCard"});
@@ -565,6 +570,7 @@ fn murmur_methods_are_listed_served_and_negotiated() {
         "CancelTask",
         "SubscribeToTask",
         "murmur.StopSession",
+        "murmur.MarkDelivered",
     ];
     let mut authenticated_methods = public_methods.to_vec();
     authenticated_methods.push("GetExtendedAgentCard");
@@ -642,6 +648,31 @@ fn murmur_methods_are_listed_served_and_negotiated() {
         "{unscoped:?}"
     );
     assert_eq!(unscoped.header("a2a-extensions"), None, "{unscoped:?}");
+
+    // `murmur.MarkDelivered`: the watcher's token lacks its scope; the operator's marks a reply.
+    let sent = rpc(
+        &addr,
+        token,
+        "SendMessage",
+        returning_immediately(message("m-mark", "hello")),
+    );
+    let sent_task = sent.json()["result"]["task"].clone();
+    let task_id = sent_task["id"].as_str().unwrap().to_string();
+    wait_completed(&addr, token, &task_id);
+    let mark = json!({"contextId": sent_task["contextId"], "taskId": task_id, "delivered": "sp"});
+    let unscoped = rpc(&addr, Some(&watcher), "murmur.MarkDelivered", mark.clone());
+    assert_eq!(unscoped.status, 403, "{unscoped:?}");
+    assert!(
+        unscoped
+            .header("www-authenticate")
+            .is_some_and(|challenge| challenge.contains("insufficient_scope")),
+        "{unscoped:?}"
+    );
+    let marked = rpc(&addr, token, "murmur.MarkDelivered", mark);
+    assert_eq!(marked.status, 200, "{marked:?}");
+    assert_eq!(marked.header("a2a-extensions"), Some(DOOR_EXTENSION_URI));
+    assert_eq!(marked.json()["result"]["marked"], true, "{marked:?}");
+    assert_eq!(marked.json()["result"]["delivered"], "sp", "{marked:?}");
 
     // Both need `A2A-Version: 1.0`, and a refusal echoes nothing.
     for method in ["murmur.WatchSession", "murmur.StopSession"] {

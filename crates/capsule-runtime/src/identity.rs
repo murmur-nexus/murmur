@@ -85,13 +85,14 @@ pub(crate) enum DoorMethod {
     CancelTask,
     SubscribeToTask,
     StopSession,
+    MarkDelivered,
     GetExtendedAgentCard,
 }
 
 impl DoorMethod {
     /// Every method, in the order the card lists them: A2A v1.0's order, with murmur's own
     /// methods beside the A2A methods they sit with.
-    pub(crate) const ALL: [DoorMethod; 9] = [
+    pub(crate) const ALL: [DoorMethod; 10] = [
         DoorMethod::SendMessage,
         DoorMethod::SendStreamingMessage,
         DoorMethod::WatchSession,
@@ -100,6 +101,7 @@ impl DoorMethod {
         DoorMethod::CancelTask,
         DoorMethod::SubscribeToTask,
         DoorMethod::StopSession,
+        DoorMethod::MarkDelivered,
         DoorMethod::GetExtendedAgentCard,
     ];
 
@@ -116,6 +118,7 @@ impl DoorMethod {
             DoorMethod::CancelTask => "CancelTask",
             DoorMethod::SubscribeToTask => "SubscribeToTask",
             DoorMethod::StopSession => "murmur.StopSession",
+            DoorMethod::MarkDelivered => "murmur.MarkDelivered",
             DoorMethod::GetExtendedAgentCard => "GetExtendedAgentCard",
         }
     }
@@ -252,6 +255,7 @@ pub(crate) fn writes_frame(
         | DoorMethod::ListTasks
         | DoorMethod::CancelTask
         | DoorMethod::StopSession
+        | DoorMethod::MarkDelivered
         | DoorMethod::GetExtendedAgentCard => false,
     };
     carried && transports.contains(&transport)
@@ -646,6 +650,9 @@ pub(crate) async fn serve_http(
     // termination routine ends the session on it. `Some` only for a launch that owns its process
     // and runs that routine.
     door_exit: Option<CancelSignal>,
+    // What `murmur.MarkDelivered` writes through: the session's record root and owner, its trace
+    // appender, and the contexts marked since the agent loop last looked.
+    delivery: Arc<crate::delivery_mark::DeliveryDoor>,
 ) {
     let conversation_mode_str = match conversation_mode {
         ConversationMode::Stateless => "stateless",
@@ -678,8 +685,9 @@ pub(crate) async fn serve_http(
                         let closing = closing_rx.clone();
                         let gate_for_conn = gate.clone();
                         let exit_for_conn = door_exit.clone();
+                        let delivery_for_conn = Arc::clone(&delivery);
                         connections.spawn(async move {
-                            handle_connection(stream, peer_addr, card, registry, tx, acceptance, sse, buf, mode_str, plane, peer, control, session, detached_for_conn, live, dispatched_for_conn, forgettable_session, accepts_peer_tasks, gate_for_conn, exit_for_conn, closing).await;
+                            handle_connection(stream, peer_addr, card, registry, tx, acceptance, sse, buf, mode_str, plane, peer, control, session, detached_for_conn, live, dispatched_for_conn, forgettable_session, accepts_peer_tasks, gate_for_conn, exit_for_conn, delivery_for_conn, closing).await;
                         });
                     }
                     Err(e) => {
@@ -794,6 +802,13 @@ pub(crate) async fn serve_test_door_dispatching(
         accepts_peer_tasks,
         None,
         None,
+        Arc::new(crate::delivery_mark::DeliveryDoor::new(
+            None,
+            None,
+            crate::workdir_fs::WorkdirRoot::open(std::env::temp_dir().as_path())
+                .expect("the temp dir opens as a workdir"),
+            None,
+        )),
     ));
     (addr, shutdown_tx, task_rx)
 }
@@ -837,6 +852,7 @@ async fn handle_connection(
     accepts_peer_tasks: bool,
     gate: Option<Arc<DoorGate>>,
     door_exit: Option<CancelSignal>,
+    delivery: Arc<crate::delivery_mark::DeliveryDoor>,
     closing: watch::Receiver<bool>,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1310,6 +1326,9 @@ async fn handle_connection(
                     }
                 }
                 return;
+            }
+            DoorMethod::MarkDelivered => {
+                handle_mark_delivered(req.id, &req.params, &task_registry, &caller, &delivery).await
             }
             DoorMethod::GetExtendedAgentCard => match gate.as_deref() {
                 Some(gate) => JsonRpcResponse::ok(req.id, &gate.extended_card).into_http_response(),
@@ -2131,10 +2150,11 @@ fn handle_jsonrpc(
         | DoorMethod::SubscribeToTask
         | DoorMethod::WatchSession
         | DoorMethod::StopSession
+        | DoorMethod::MarkDelivered
         | DoorMethod::GetExtendedAgentCard => {
             unreachable!(
-                "handle_connection answers SendMessage, the streaming methods, murmur.StopSession \
-                 and the extended card"
+                "handle_connection answers SendMessage, the streaming methods, murmur.StopSession, \
+                 murmur.MarkDelivered and the extended card"
             )
         }
     }
@@ -2941,6 +2961,93 @@ fn handle_stop_session(
     (response, exit)
 }
 
+/// How long `murmur.MarkDelivered` waits for a cancelled task to leave the running slot, which
+/// the agent loop does once it has recorded the turn the cancel stopped.
+const MARK_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `murmur.MarkDelivered`: how much of `params.taskId`'s reply the person received.
+///
+/// A task method: a task [`visible_to`] hides from `caller`, one the registry does not hold, and
+/// one in a context other than `params.contextId` are all [`A2aError::TaskNotFound`].
+/// `contextId`, `taskId` and `delivered` must each be a string, or the request is `-32602`.
+///
+/// `CancelTask` records `canceled` before the agent loop has recorded the turn it stopped, so a
+/// task that still holds the running slot is waited for, up to [`MARK_SETTLE_LIMIT`]. The rest is
+/// [`crate::delivery_mark::DeliveryDoor::mark`], run under the registry lock so no task can be
+/// accepted into the context between its checks and its append; each refusal is a
+/// [`MurmurError`] whose metadata names the task, the context and, once found, the reply.
+async fn handle_mark_delivered(
+    id: Value,
+    params: &Value,
+    task_registry: &Mutex<TaskRegistry>,
+    caller: &TaskCaller,
+    delivery: &crate::delivery_mark::DeliveryDoor,
+) -> String {
+    let field = |name: &str| params.get(name).and_then(Value::as_str);
+    let (Some(context_id), Some(task_id), Some(delivered)) =
+        (field("contextId"), field("taskId"), field("delivered"))
+    else {
+        return JsonRpcResponse::err(
+            id,
+            INVALID_PARAMS,
+            "Invalid params: contextId, taskId and delivered are each a required string",
+        )
+        .into_http_response();
+    };
+
+    let settle_by = tokio::time::Instant::now() + MARK_SETTLE_LIMIT;
+    let outcome = loop {
+        let settled = {
+            let reg = task_registry.lock().unwrap();
+            if !visible_to(&reg, task_id, caller) || reg.task_context(task_id) != Some(context_id) {
+                return task_not_found(id, Some(task_id));
+            }
+            let stopping =
+                reg.task_state(task_id) == Some(TaskState::Canceled) && reg.is_running(task_id);
+            (!stopping || tokio::time::Instant::now() >= settle_by)
+                .then(|| delivery.mark(&reg, task_id, context_id, delivered, caller))
+        };
+        match settled {
+            Some(outcome) => break outcome,
+            None => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    };
+
+    match outcome {
+        Ok(marked) => JsonRpcResponse::ok(
+            id,
+            serde_json::json!({
+                "contextId": context_id,
+                "taskId": task_id,
+                "messageId": marked.message_id,
+                "delivered": marked.delivered,
+                "marked": marked.written,
+            }),
+        )
+        .into_http_response_echoing(&[DOOR_EXTENSION_URI]),
+        Err(crate::delivery_mark::MarkRefusal::Refused {
+            error,
+            message,
+            message_id,
+        }) => {
+            let mut metadata = vec![
+                ("taskId", task_id.to_string()),
+                ("contextId", context_id.to_string()),
+            ];
+            if let Some(message_id) = message_id {
+                metadata.push(("messageId", message_id));
+            }
+            JsonRpcResponse::murmur_error(id, error, &message, &metadata).into_http_response()
+        }
+        Err(crate::delivery_mark::MarkRefusal::Unwritable(reason)) => JsonRpcResponse::err(
+            id,
+            INTERNAL_ERROR,
+            &format!("Internal error: the conversation record could not be marked: {reason}"),
+        )
+        .into_http_response(),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 mod tests {
@@ -3230,7 +3337,7 @@ mod tests {
                             "description": "Every JSON-RPC method this door answers, A2A methods and murmur's own alike, the murmur ones named murmur.<Method>; whether it accepts tasks from peer capsules; and the forgetSession field a message's metadata may carry under this URI.",
                             "required": false,
                             "params": {
-                                "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession"],
+                                "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "murmur.MarkDelivered"],
                                 "peerTasks": false
                             }
                         },
@@ -3810,7 +3917,7 @@ mod tests {
                             "description": "Every JSON-RPC method this door answers, A2A methods and murmur's own alike, the murmur ones named murmur.<Method>; whether it accepts tasks from peer capsules; and the forgetSession field a message's metadata may carry under this URI.",
                             "required": false,
                             "params": {
-                                "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "GetExtendedAgentCard"],
+                                "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "murmur.MarkDelivered", "GetExtendedAgentCard"],
                                 "peerTasks": false
                             }
                         },
@@ -3873,7 +3980,7 @@ mod tests {
                     "extendedAgentCard": true,
                     "extensions": [
                         { "uri": "https://docs.murmur.nexus/reference/agent-card/#murmur-door-v1", "description": "Every JSON-RPC method this door answers, A2A methods and murmur's own alike, the murmur ones named murmur.<Method>; whether it accepts tasks from peer capsules; and the forgetSession field a message's metadata may carry under this URI.", "required": false,
-                          "params": { "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "GetExtendedAgentCard"], "peerTasks": false } },
+                          "params": { "methods": ["SendMessage", "SendStreamingMessage", "murmur.WatchSession", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "murmur.StopSession", "murmur.MarkDelivered", "GetExtendedAgentCard"], "peerTasks": false } },
                         { "uri": "https://docs.murmur.nexus/reference/agent-card/#murmur-capsule-v1", "description": "The session answering this address and what the capsule may do. Served only to authenticated callers once the door authenticates.", "required": false,
                           "params": { "sessionId": "ses_019f01a940ce7761854e768ecbe3d399", "tools": ["bash"], "shell": true, "network": true, "planes": ["files"] } },
                         { "uri": "https://docs.murmur.nexus/reference/streaming-protocol/#murmur-stream-v1", "description": "The murmur frames this capsule writes in addition to the A2A v1.0 events: sent on SendStreamingMessage and SubscribeToTask when the request's A2A-Extensions header names this URI, and always on murmur.WatchSession. Each is carried in a StreamResponse under metadata keyed by this URI.", "required": false,
@@ -3941,6 +4048,7 @@ mod tests {
                 "ListTasks",
                 "CancelTask",
                 "murmur.StopSession",
+                "murmur.MarkDelivered",
                 "GetExtendedAgentCard"
             ]
         );
@@ -4964,7 +5072,8 @@ mod tests {
                 "GetTask",
                 "ListTasks",
                 "CancelTask",
-                "murmur.StopSession"
+                "murmur.StopSession",
+                "murmur.MarkDelivered"
             ]
         );
         for acceptance in [TaskAcceptance::Single, TaskAcceptance::Queue] {
@@ -4978,7 +5087,8 @@ mod tests {
                     "ListTasks",
                     "CancelTask",
                     "SubscribeToTask",
-                    "murmur.StopSession"
+                    "murmur.StopSession",
+                    "murmur.MarkDelivered"
                 ]
             );
         }

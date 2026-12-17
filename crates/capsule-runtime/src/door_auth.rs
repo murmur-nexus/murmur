@@ -1039,7 +1039,7 @@ mod tests {
                 "warning[W-SEC-032]: the door is bound to 0.0.0.0 and network.authentication is \
                  not declared — any caller that reaches it can call SendMessage, \
                  SendStreamingMessage, murmur.WatchSession, GetTask, ListTasks, CancelTask, \
-                 SubscribeToTask, murmur.StopSession, and the agent card publishes to any A2A client the session id, tools [local/bash], shell: \
+                 SubscribeToTask, murmur.StopSession, murmur.MarkDelivered, and the agent card publishes to any A2A client the session id, tools [local/bash], shell: \
                  true, network: true and planes [files] ({})",
                 security_warning_link(W_SEC_032)
             )

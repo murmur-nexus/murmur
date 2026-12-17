@@ -530,7 +530,9 @@ two `mur run --context <id>` launches with no session directory in common. `mur 
 session's trace.
 
 A record whose capsule declares [`context.retain`](manifest.md#context-retain) opens with a
-[header line](#record-header). Every other line is one message.
+[header line](#record-header). A reply a client marked with
+[`murmur.MarkDelivered`](agent-card.md#mark-delivered) is followed, later in the file, by a
+[delivery line](#delivery-lines). Every other line is one message.
 
 One line is one message, as the runtime holds it:
 
@@ -543,7 +545,7 @@ message was created and preserved everywhere after — including across a reload
 that hands the message back. It is the runtime's own and is stripped before the messages go to a
 driver. A `tool` message also carries `tool_call_id` and `is_error`.
 
-Six more keys are the runtime's own envelope, each written when it applies and each stripped
+More keys are the runtime's own envelope, each present when it applies and each stripped
 before the messages go to a driver:
 
 | Key | Written on |
@@ -554,6 +556,8 @@ before the messages go to a driver:
 | `fence` | A message whose `content` is wrapped in the [untrusted fence](untrusted-fence.md) — the source name, `tool:<artifact name>` or `task:<origin>` |
 | `inserted_by` | A message a hook output put into the conversation: `replace-context` for a compaction hook's replacement, `seed-context` for an `on-task-start` hook's seed |
 | `produced_by` | Every assistant message the agent loop writes, when the capsule declares [`inference.alternates`](manifest.md#inference-alternates): `{"driver": "<artifact>", "model": "<model>"}`, the [driver choice](../concepts/context.md#switching-drivers) that produced it. A message without it counts as the primary's |
+| `interrupted` | `true` on an assistant message a [delivery line](#delivery-lines) names, as every reader presents it. Never written on the message's own line |
+| `undelivered` | Beside `interrupted`: the whole reply the delivery line cut. Never written on the message's own line |
 
 `inserted_by` is set by the runtime when it commits the hook's output, whatever `role` the message has and whatever the hook claimed. A message a compaction hook hands back unchanged keeps the value it already had, so a person's task message stays without one.
 
@@ -610,6 +614,46 @@ not count it, and a `threaded` reload does not load it.
 
 A record with no header line is unowned: the age sweep skips it however old it is. The next launch
 that opens it under `mur run --context` writes the header and applies its policy from that launch.
+
+### Delivery lines { #delivery-lines }
+
+One line per reply a client marked with [`murmur.MarkDelivered`](agent-card.md#mark-delivered),
+appended after everything already in the file. The reply's own line is never changed:
+
+```json
+{"type":"murmur.delivery","message_id":"msg_019ed5212a3c7d81b0f2c4e6a8d0b2c4","task_id":"tsk_019ed5211c827f63a8fe4be623277c55","delivered":"Sure, the first step is to","undelivered":"Sure, the first step is to open the settings page and …","at_ms":1790000000000}
+```
+
+| Key | Value |
+|---|---|
+| `type` | Always `murmur.delivery` |
+| `message_id` | The assistant message the line applies to |
+| `task_id` | The task that produced it |
+| `delivered` | What the person received: the start of the reply, possibly `""` |
+| `undelivered` | The whole reply: the message's text, or for a cancelled task the text the model had streamed before the cancel |
+| `at_ms` | When the mark was written, in milliseconds since the epoch |
+
+Like the header, it is a JSON object with no `role`, so it is not a message and is not counted.
+Every reader of the record — [`mur conversation show`](cli.md#mur-conversation),
+[`murmur:conversation/read`](wit-interfaces.md#murmurconversationread), a `threaded` reload and
+`mur run --resume` — presents the message it names this way instead:
+
+| Key | Value |
+|---|---|
+| `content` | One text block holding `delivered` |
+| `interrupted` | `true` |
+| `undelivered` | The line's `undelivered` |
+| Every other key | As on the message's own line, `id` and `canceled` included |
+
+The first delivery line for a message applies; one naming a message that is not earlier in the file
+is ignored. The driver receives the message as one text block: `delivered`, a blank line, then
+`[interrupted by the person here]`, or the marker alone when `delivered` is `""`. `undelivered` never
+reaches a driver. A hook reading `murmur:conversation/read` sees `delivered` as the content, without
+`interrupted`, `undelivered` or the marker.
+
+A truncation, by [`context.retain.max_messages`](manifest.md#context-retain) or
+[`mur conversation truncate`](cli.md#mur-conversation-truncate), keeps a delivery line only when it
+keeps the message the line names.
 
 ### What pruning removes { #what-pruning-removes }
 

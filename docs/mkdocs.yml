@@ -164,6 +164,7 @@ nav:
       - Dispatch work to a sub-capsule and keep talking: how-to/dispatch-work-and-keep-talking.md
       - Launch a formation of capsules with mur run --roster: how-to/launch-formation.md
       - Pause your agent for human input: how-to/hitl-request-input.md
+      - Mark what the person heard of a reply: how-to/mark-what-the-person-heard.md
       - Read your agent's trace and compare two runs: how-to/read-trace-and-diff.md
       - Score your agent's behavior with eval: how-to/agent-eval-score.md
       - Gate a runtime change on eval results: how-to/gate-a-runtime-change.md

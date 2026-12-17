@@ -349,8 +349,9 @@ impl A2aError {
     }
 }
 
-/// The errors a door answers a completion with: murmur's own protocol riding on `SendMessage`
-/// with `x-murmur-task-origin: completion`, so none of them is an A2A error.
+/// murmur's own door errors: those a completion is answered with, riding on `SendMessage` with
+/// `x-murmur-task-origin: completion`, and those `murmur.MarkDelivered` refuses a mark with. None
+/// is an A2A error.
 ///
 /// Their codes lie outside the range JSON-RPC 2.0 reserves, which leaves them to applications,
 /// and the door extension documents them.
@@ -361,13 +362,30 @@ pub enum MurmurError {
     /// The completion names no delegation, names one no task here waits for, or names one this
     /// session is ending.
     CompletionNotAwaited,
+    /// The mark's `delivered`, normalized, is not a prefix of the reply, normalized.
+    DeliveredNotAPrefix,
+    /// The task did not end `completed` or `canceled`, left no reply, or a later assistant
+    /// message follows its reply in the context's record.
+    NotTheLastReply,
+    /// A newer message follows the reply, or a task in its context is queued, working or waiting
+    /// for input.
+    ReplyHasNewerMessage,
+    /// The reply already carries a mark with a different delivered text.
+    ReplyAlreadyMarked,
+    /// The session keeps no conversation record for the context.
+    ConversationNotRecorded,
 }
 
 impl MurmurError {
     /// Every murmur error, in code order.
-    pub const ALL: [MurmurError; 2] = [
+    pub const ALL: [MurmurError; 7] = [
         MurmurError::CompletionMisaddressed,
         MurmurError::CompletionNotAwaited,
+        MurmurError::DeliveredNotAPrefix,
+        MurmurError::NotTheLastReply,
+        MurmurError::ReplyHasNewerMessage,
+        MurmurError::ReplyAlreadyMarked,
+        MurmurError::ConversationNotRecorded,
     ];
 
     /// The JSON-RPC `error.code`.
@@ -375,6 +393,11 @@ impl MurmurError {
         match self {
             MurmurError::CompletionMisaddressed => -31001,
             MurmurError::CompletionNotAwaited => -31002,
+            MurmurError::DeliveredNotAPrefix => -31003,
+            MurmurError::NotTheLastReply => -31004,
+            MurmurError::ReplyHasNewerMessage => -31005,
+            MurmurError::ReplyAlreadyMarked => -31006,
+            MurmurError::ConversationNotRecorded => -31007,
         }
     }
 
@@ -383,6 +406,11 @@ impl MurmurError {
         match self {
             MurmurError::CompletionMisaddressed => "COMPLETION_MISADDRESSED",
             MurmurError::CompletionNotAwaited => "COMPLETION_NOT_AWAITED",
+            MurmurError::DeliveredNotAPrefix => "DELIVERED_NOT_A_PREFIX",
+            MurmurError::NotTheLastReply => "NOT_THE_LAST_REPLY",
+            MurmurError::ReplyHasNewerMessage => "REPLY_HAS_NEWER_MESSAGE",
+            MurmurError::ReplyAlreadyMarked => "REPLY_ALREADY_MARKED",
+            MurmurError::ConversationNotRecorded => "CONVERSATION_NOT_RECORDED",
         }
     }
 }
@@ -1483,6 +1511,9 @@ pub(crate) struct TaskRegistry {
     /// The images each task's tool calls returned, by sha256: what the door serves at
     /// `/attachments/<task-id>/<sha256>`. Filled by the agent loop as it accepts them.
     attachments: HashMap<String, HashMap<String, IndexedAttachment>>,
+    /// Each finished task's last assistant message, recorded by [`Self::record_reply`]: what
+    /// `murmur.MarkDelivered` measures a mark against.
+    replies: HashMap<String, crate::delivery_mark::TaskReply>,
 }
 
 /// One image the door serves for a task: its media type and the blob holding its bytes.
@@ -1530,6 +1561,7 @@ impl TaskRegistry {
             canceled_at_deadline: HashSet::new(),
             image_policy: ImagePolicy::default(),
             attachments: HashMap::new(),
+            replies: HashMap::new(),
         }
     }
 
@@ -1677,6 +1709,45 @@ impl TaskRegistry {
             },
         );
         self.touch(task_id);
+    }
+
+    /// Record `task_id`'s last assistant message, beside its ending.
+    pub(crate) fn record_reply(&mut self, task_id: &str, reply: crate::delivery_mark::TaskReply) {
+        self.replies.insert(task_id.to_string(), reply);
+    }
+
+    /// `task_id`'s last assistant message, or `None` for a task that left none.
+    pub(crate) fn reply(&self, task_id: &str) -> Option<&crate::delivery_mark::TaskReply> {
+        self.replies.get(task_id)
+    }
+
+    /// `task_id`'s state, or `None` for a task this registry does not hold.
+    pub(crate) fn task_state(&self, task_id: &str) -> Option<TaskState> {
+        self.history.get(task_id).map(|(state, _)| state.clone())
+    }
+
+    /// `task_id`'s context, or `None` for a task this registry does not hold.
+    pub(crate) fn task_context(&self, task_id: &str) -> Option<&str> {
+        self.history
+            .get(task_id)
+            .map(|(_, context_id)| context_id.as_str())
+    }
+
+    /// Whether `task_id` still holds the running slot: its loop has not finished it, whatever
+    /// state an accepted cancel has already recorded for it.
+    pub(crate) fn is_running(&self, task_id: &str) -> bool {
+        matches!(&self.active_slot, TaskSlotState::Running { task_id: running, .. } if running == task_id)
+    }
+
+    /// Whether a task in `context_id` is queued, working or waiting for input.
+    pub(crate) fn context_has_live_task(&self, context_id: &str) -> bool {
+        self.history.values().any(|(state, context)| {
+            context == context_id
+                && matches!(
+                    state,
+                    TaskState::Submitted | TaskState::Working | TaskState::InputRequired
+                )
+        })
     }
 
     /// `lane` is the lane the queue selected this task out of, so what the registry reports is
@@ -3267,7 +3338,12 @@ mod tests {
             table,
             [
                 (-31001, "COMPLETION_MISADDRESSED"),
-                (-31002, "COMPLETION_NOT_AWAITED")
+                (-31002, "COMPLETION_NOT_AWAITED"),
+                (-31003, "DELIVERED_NOT_A_PREFIX"),
+                (-31004, "NOT_THE_LAST_REPLY"),
+                (-31005, "REPLY_HAS_NEWER_MESSAGE"),
+                (-31006, "REPLY_ALREADY_MARKED"),
+                (-31007, "CONVERSATION_NOT_RECORDED"),
             ]
         );
         for error in MurmurError::ALL {

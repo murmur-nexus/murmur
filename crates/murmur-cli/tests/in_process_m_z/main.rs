@@ -18,6 +18,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../mark_delivered.rs"]
+mod mark_delivered;
 #[path = "../murmur_md.rs"]
 mod murmur_md;
 #[path = "../peer_handoff.rs"]

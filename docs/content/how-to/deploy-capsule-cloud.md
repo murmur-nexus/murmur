@@ -786,13 +786,15 @@ error[E-MAN-003]: murmur.yaml: invalid network config for 'network.authenticatio
 So the door answers every caller that reaches the port. In place of the `door:` line,
 `mur deploy run` prints [`W-SEC-032`](../reference/diagnostics.md#w-sec-032) on stderr, naming the
 methods any caller can call: `SendMessage`, `SendStreamingMessage`, `murmur.WatchSession`,
-`GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask` and `murmur.StopSession`. Anyone who reaches
-the port can:
+`GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, `murmur.StopSession` and
+`murmur.MarkDelivered`. Anyone who reaches the port can:
 
 - start tasks, which spend your provider key through the capsule and every sub-capsule it delegates
   to
 - read and watch every task
 - cancel any task, and end the capsule's session and process with `murmur.StopSession`
+- mark how much of any finished reply was heard with `murmur.MarkDelivered`, which changes what the
+  model reads next
 
 The cloud firewall of Step 4 is what keeps other callers out:
 

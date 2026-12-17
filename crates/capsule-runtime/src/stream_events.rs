@@ -33,6 +33,9 @@ pub(crate) struct StreamEventsTarget {
     pub(crate) task: Option<StreamTask>,
     /// Set by every `emit-chunk`, so the agent loop knows the turn's text was streamed.
     pub(crate) chunks_emitted: Arc<AtomicBool>,
+    /// Every `emit-chunk` fragment of the current driver dispatch, in order: what a turn
+    /// cancelled mid-stream had said. `None` on a dispatch whose text nothing reads.
+    pub(crate) streamed_text: Option<Arc<Mutex<String>>>,
     /// The calls the session's driver has started this attempt. `None` on every dispatch that is
     /// not the agent loop's driver turn.
     pub(crate) tool_calls: Option<Arc<Mutex<ToolCallProgress>>>,
@@ -50,6 +53,12 @@ impl StreamEventsTarget {
 /// `emit-chunk`: one streamed text fragment.
 pub(crate) fn emit_chunk(target: &StreamEventsTarget, chunk: &str) {
     target.chunks_emitted.store(true, Ordering::Relaxed);
+    if let Some(streamed) = &target.streamed_text {
+        streamed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_str(chunk);
+    }
     if let Some(task) = target.task() {
         emit_text(&target.sse, task, chunk, false);
     }
@@ -155,6 +164,7 @@ mod tests {
             sse: Some((tx, Arc::clone(&frames))),
             task: Some(StreamTask::new("tsk_test", "ctx_test")),
             chunks_emitted: Arc::new(AtomicBool::new(false)),
+            streamed_text: None,
             tool_calls: tracked.then(|| Arc::new(Mutex::new(ToolCallProgress::default()))),
         };
         (target, frames)
@@ -253,6 +263,7 @@ mod tests {
             sse: None,
             task: None,
             chunks_emitted: Arc::new(AtomicBool::new(false)),
+            streamed_text: None,
             tool_calls: Some(Arc::clone(&tool_calls)),
         };
         emit_chunk(&target, "hello");

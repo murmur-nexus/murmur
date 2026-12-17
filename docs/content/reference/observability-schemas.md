@@ -46,6 +46,7 @@ terminates at `session_start`. The tree is session → task → turn → the tur
 | `session_end`, `token_table_unwritten`, `effects_unfinished`, `a2a_task_received`, `a2a_send`, `artifact_pulled`, `hook_dispatch_error`, `retention`, `task_rejected`, `formation_ended`, `spawner_ended`, `session_status`, `background_command`, `deadline_notice`, `deadline_reached`, `process_start`, `process_exit`, `process_refused`, `code_mode_instance_start`, `code_mode_instance_end`, `code_mode_detach` | The session node |
 | `inference_credential`, `gateway_credential` | The session node — written as the keyed request is sent, outside any turn |
 | `control_change`, `control_refused` | The session node — written as the control surface answers, outside any turn |
+| `delivery_marked` | The session node — written as the door answers, outside any turn |
 | `control_applied`, `tools_refreshed` | The task node, or the session node between tasks. Written just before the turn's own `inference` line |
 | `shell_completed`, `shell_abandoned` | The session node — by the time either lands, the turn that started the command is over |
 | `shell_stalled` | The session node — written from the thread that watches the command, outside any turn |
@@ -397,6 +398,23 @@ A capsule with no `control:` block writes nothing: every request under `/control
 
 Written only when the value differs from the one the previous call used. Compaction calls and a
 hook's `run-inference` never write it.
+
+### `delivery_marked` { #delivery-marked }
+
+Written when a [`murmur.MarkDelivered`](agent-card.md#mark-delivered) call appends a
+[delivery line](workdir.md#delivery-lines) to the conversation record. A repeated mark that writes
+nothing, and every refusal, write no line. A session whose trace cannot be opened still marks, and
+writes none. Neither text is in the line.
+
+| Field | Type | Notes |
+|---|---|---|
+| `context_id` | string | The context the reply is in |
+| `task_id` | string | The task that produced the reply |
+| `message_id` | string | The reply's record id |
+| `delivered_chars` | integer | Characters of the delivered text stored |
+| `reply_chars` | integer | Characters of the whole reply |
+| `turn_canceled` | boolean | `true` when the marked reply belongs to a cancelled task |
+| `caller` | string | Who the door let the request in as: `operator`, `credential` or `public`, as on [`a2a_task_received`](#a2a-task-received) |
 
 ### `tools_refreshed` { #tools-refreshed }
 

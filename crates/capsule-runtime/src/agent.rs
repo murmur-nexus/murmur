@@ -26,6 +26,7 @@ use crate::{
     cancel::{CancelSignal, Residue, PHASE_INFERENCE},
     capsule_facts::CapsuleFacts,
     credential_gateway::{GatewayOffsets, UpstreamOutcome},
+    delivery_mark::{MESSAGE_INTERRUPTED_KEY, MESSAGE_UNDELIVERED_KEY},
     detached::DetachedDispatchInfo,
     driver_choice::{DriverChoice, DriverChoices},
     errors::{RuntimeError, E_RUN_033, E_RUN_034, E_RUN_035, E_RUN_036},
@@ -1195,6 +1196,17 @@ pub(crate) async fn run_agent_loop(
         ..
     } = thread;
 
+    // A context a client marked since its last task: the held continuation's provider-side copy
+    // of the conversation still carries the full reply, so the next request resends the whole
+    // list, with the marked reply folded.
+    if store_state
+        .delivery_door
+        .as_ref()
+        .is_some_and(|door| door.take_marked(context_id.as_deref()))
+    {
+        store_state.clear_continuation();
+    }
+
     match continuation {
         // A continued attempt continues the conversation its task already built — a rejected
         // answer, or a turn that ended waiting on a member — and the continuation is the one
@@ -1365,6 +1377,7 @@ pub(crate) async fn run_agent_loop(
                 // Whichever wait claimed the cancel, or `turn` when it landed between two.
                 signal.phase(),
                 producer.as_ref(),
+                String::new(),
             )
             .await);
         }
@@ -1628,10 +1641,15 @@ pub(crate) async fn run_agent_loop(
             gateway_timing,
             retry_note,
         ) = loop {
-            // Reset per-turn streaming flag before each driver dispatch.
+            // Reset per-turn streaming flag and text before each driver dispatch.
             store_state
                 .a2a_chunks_emitted
                 .store(false, Ordering::Relaxed);
+            store_state
+                .a2a_streamed_text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             // A call only this dispatch can start, report on or settle. Settled ids stay settled
             // for the attempt.
             store_state
@@ -1722,6 +1740,7 @@ pub(crate) async fn run_agent_loop(
                     turn_u32,
                     PHASE_INFERENCE,
                     producer.as_ref(),
+                    take_streamed_text(store_state),
                 )
                 .await);
             };
@@ -1848,6 +1867,7 @@ pub(crate) async fn run_agent_loop(
                     turn_u32,
                     PHASE_INFERENCE,
                     producer.as_ref(),
+                    take_streamed_text(store_state),
                 )
                 .await);
             }
@@ -3203,9 +3223,13 @@ fn failed_status_message(cause: &str, reason: &str) -> String {
 /// Nothing is killed and nothing is applied. The residue is what was running when the loop
 /// stopped, which is a second observation of the same registries the door read — the two may
 /// differ, and both are honest about their instant.
+///
+/// `streamed` is the text the driver streamed in the dispatch the cancel stopped, `""` for a
+/// cancel outside one. It is kept in memory as the turn's [`crate::delivery_mark::TaskReply`],
+/// never written to the record: it is what `murmur.MarkDelivered` measures a mark against.
 #[allow(clippy::too_many_arguments)]
 async fn finish_canceled_turn(
-    store_state: &CapsuleStoreState,
+    store_state: &mut CapsuleStoreState,
     trace: &mut TraceWriter,
     otel: &mut OtelEmitter,
     hooks: &mut HookRuntime,
@@ -3215,6 +3239,7 @@ async fn finish_canceled_turn(
     turn: u32,
     phase: &str,
     producer: Option<&Value>,
+    streamed: String,
 ) -> AgentLoopExit {
     let mut canceled = with_producer(
         with_new_id(json!({
@@ -3227,6 +3252,10 @@ async fn finish_canceled_turn(
         fields.insert(MESSAGE_CANCELED_KEY.to_string(), json!(true));
     }
     append_to_record(record, std::slice::from_ref(&canceled));
+    store_state.last_reply = message_id(&canceled).map(|id| crate::delivery_mark::TaskReply {
+        message_id: id.to_string(),
+        streamed: Some(streamed),
+    });
 
     flush_hook_dispatch_faults(hooks, trace).await;
 
@@ -3480,6 +3509,10 @@ async fn finish_completed_turn(
         }
     }
     append_to_record(record, std::slice::from_ref(&assistant));
+    store_state.last_reply = message_id(&assistant).map(|id| crate::delivery_mark::TaskReply {
+        message_id: id.to_string(),
+        streamed: None,
+    });
     messages.push(assistant);
     ReportedOccupancy::advance(reported, counts);
     // The assistant just recorded is known to the driver (it generated it), so advance the acked
@@ -4189,7 +4222,9 @@ const TOOL_MARKER: &str = "__murmur_tool_msg__";
 /// message in `handed` and it reconstructs to exactly that message's `role`, `content` and,
 /// for a "tool" message, `tool_call_id` and `is_error`. A carried message keeps the mark the
 /// held message had, including none, so handing back a person's turn does not relabel it and a
-/// held id on rewritten content cannot pass a summary off as that turn. The hook's own
+/// held id on rewritten content cannot pass a summary off as that turn. A carried message also
+/// keeps [`MESSAGE_INTERRUPTED_KEY`] and [`MESSAGE_UNDELIVERED_KEY`], so a marked reply still
+/// reaches the driver with its marker; the WIT record has no room for either. The hook's own
 /// `inserted-by` is never read.
 ///
 /// A "tool" message that cannot be rebuilt is dropped; [`reconstruct_hook_replacement`] keeps
@@ -4216,18 +4251,12 @@ fn reconstruct_hook_replacement(
 ) -> Vec<Result<Value, String>> {
     // Each held message as a hook handing it back verbatim would reconstruct it, so a carried
     // message is recognized by value rather than by the bytes of its JSON encoding.
-    let held: HashMap<String, (Value, Option<ContextInsertion>)> = handed
+    let held: HashMap<String, (Value, &Value)> = handed
         .iter()
         .filter_map(|message| {
             let id = message_id(message)?.to_string();
             let lowered = to_wit_messages(std::slice::from_ref(message)).pop()?;
-            Some((
-                id,
-                (
-                    hook_message_body(&lowered).ok()?,
-                    ContextInsertion::of(message),
-                ),
-            ))
+            Some((id, (hook_message_body(&lowered).ok()?, message)))
         })
         .collect();
 
@@ -4235,9 +4264,13 @@ fn reconstruct_hook_replacement(
         .into_iter()
         .map(|m| {
             let mut message = hook_message_body(&m)?;
-            let mark = match m.id.as_ref().and_then(|id| held.get(id)) {
-                Some((body, held_mark)) if *body == message => *held_mark,
-                _ => Some(insertion),
+            let carried = match m.id.as_ref().and_then(|id| held.get(id)) {
+                Some((body, original)) if *body == message => Some(*original),
+                _ => None,
+            };
+            let mark = match carried {
+                Some(original) => ContextInsertion::of(original),
+                None => Some(insertion),
             };
             if let Some(fields) = message.as_object_mut() {
                 fields.insert(
@@ -4249,6 +4282,11 @@ fn reconstruct_hook_replacement(
                 }
                 if let Some(mark) = mark {
                     fields.insert(MESSAGE_INSERTED_BY_KEY.to_string(), json!(mark.as_str()));
+                }
+                for key in [MESSAGE_INTERRUPTED_KEY, MESSAGE_UNDELIVERED_KEY] {
+                    if let Some(value) = carried.and_then(|original| original.get(key)) {
+                        fields.insert(key.to_string(), value.clone());
+                    }
                 }
             }
             Ok(message)
@@ -4843,6 +4881,16 @@ fn load_recorded_history(
     }
 }
 
+/// The text the driver has streamed since the current dispatch began, emptying the buffer.
+fn take_streamed_text(store_state: &CapsuleStoreState) -> String {
+    std::mem::take(
+        &mut *store_state
+            .a2a_streamed_text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 /// Append every message that has entered the context to the durable record. A no-op for a
 /// session that keeps none.
 ///
@@ -5407,10 +5455,14 @@ fn wire_messages<'a>(messages: &'a [Value], continuation: Option<(&str, usize)>)
 
 /// The `messages` array as it goes on the wire: every message minus the runtime's own envelope
 /// keys — [`MESSAGE_ID_KEY`], [`MESSAGE_SOURCE_ID_KEY`], [`MESSAGE_CANCELED_KEY`],
-/// [`MESSAGE_TRUNCATED_KEY`], [`MESSAGE_FENCE_KEY`], [`MESSAGE_INSERTED_BY_KEY`] and
-/// [`MESSAGE_PRODUCED_BY_KEY`].
+/// [`MESSAGE_TRUNCATED_KEY`], [`MESSAGE_FENCE_KEY`], [`MESSAGE_INSERTED_BY_KEY`],
+/// [`MESSAGE_PRODUCED_BY_KEY`], [`MESSAGE_INTERRUPTED_KEY`] and [`MESSAGE_UNDELIVERED_KEY`].
 ///
-/// All seven are runtime bookkeeping the provider must never see. An id is a fresh uuid every time
+/// A message a delivery line folded (`interrupted: true`) goes out as one text block: its
+/// delivered text followed by [`crate::delivery_mark::INTERRUPTED_MARKER`]. The reply it
+/// replaced, under `undelivered`, never reaches a driver.
+///
+/// All nine are runtime bookkeeping the provider must never see. An id is a fresh uuid every time
 /// one is minted, so a seed message carrying its id at the head of the prompt is volatile
 /// content in the exact position a provider matches its cached prefix from — it would turn
 /// every request into a cache miss. A message carrying none of them is cloned through
@@ -5431,9 +5483,21 @@ fn strip_message_identity(messages: &[Value]) -> Value {
                         || fields.contains_key(MESSAGE_TRUNCATED_KEY)
                         || fields.contains_key(MESSAGE_FENCE_KEY)
                         || fields.contains_key(MESSAGE_INSERTED_BY_KEY)
-                        || fields.contains_key(MESSAGE_PRODUCED_BY_KEY) =>
+                        || fields.contains_key(MESSAGE_PRODUCED_BY_KEY)
+                        || fields.contains_key(MESSAGE_INTERRUPTED_KEY)
+                        || fields.contains_key(MESSAGE_UNDELIVERED_KEY) =>
                 {
                     let mut stripped = fields.clone();
+                    if crate::delivery_mark::is_interrupted(fields) {
+                        let delivered = crate::delivery_mark::reply_text(message);
+                        stripped.insert(
+                            "content".to_string(),
+                            json!([{
+                                "type": "text",
+                                "text": crate::delivery_mark::interrupted_wire_text(&delivered),
+                            }]),
+                        );
+                    }
                     stripped.remove(MESSAGE_ID_KEY);
                     stripped.remove(MESSAGE_SOURCE_ID_KEY);
                     stripped.remove(MESSAGE_CANCELED_KEY);
@@ -5441,6 +5505,8 @@ fn strip_message_identity(messages: &[Value]) -> Value {
                     stripped.remove(MESSAGE_FENCE_KEY);
                     stripped.remove(MESSAGE_INSERTED_BY_KEY);
                     stripped.remove(MESSAGE_PRODUCED_BY_KEY);
+                    stripped.remove(MESSAGE_INTERRUPTED_KEY);
+                    stripped.remove(MESSAGE_UNDELIVERED_KEY);
                     Value::Object(stripped)
                 }
                 _ => message.clone(),
@@ -6438,7 +6504,7 @@ pub(crate) fn write_result_for_task(
         .map_err(|e| format!("failed to write per-task result: {e}"))
 }
 
-fn extract_text_content(content: &[Value]) -> String {
+pub(crate) fn extract_text_content(content: &[Value]) -> String {
     content
         .iter()
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
@@ -8998,16 +9064,19 @@ mod tests {
     #[test]
     fn compaction_keeps_the_task_a_hook_handed_back_once() {
         let task = task_of("the task");
-        let mut messages = vec![task.clone()];
-        let handed_back = to_wit_messages(std::slice::from_ref(&task)).pop().unwrap();
-        assert!(!compact(
-            &mut messages,
-            vec![summary("SUMMARY"), handed_back],
-            Some(&task)
-        ));
-        assert_eq!(messages.len(), 2, "{messages:?}");
+        // A marked reply handed back verbatim is still marked.
+        let marked = json!({"role": "assistant", "content": [{"type": "text", "text": "heard"}],
+                            MESSAGE_ID_KEY: "msg_marked",
+                            MESSAGE_INTERRUPTED_KEY: true,
+                            MESSAGE_UNDELIVERED_KEY: "heard and more"});
+        let mut messages = vec![marked.clone(), task.clone()];
+        let mut handed_back = to_wit_messages(&messages);
+        handed_back.insert(0, summary("SUMMARY"));
+        assert!(!compact(&mut messages, handed_back, Some(&task)));
+        assert_eq!(messages.len(), 3, "{messages:?}");
         assert_eq!(text_of(&messages[0]), "SUMMARY");
-        assert_eq!(messages[1], task);
+        assert_eq!(messages[1], marked);
+        assert_eq!(messages[2], task);
         assert_eq!(copies_of(&messages, &task), 1);
     }
 

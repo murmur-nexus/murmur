@@ -531,7 +531,7 @@ fn public_door_warning_names_what_a_stranger_reaches() {
     );
     for named in [
         "SendMessage, SendStreamingMessage, murmur.WatchSession, GetTask, ListTasks, CancelTask, \
-         SubscribeToTask, murmur.StopSession",
+         SubscribeToTask, murmur.StopSession, murmur.MarkDelivered",
         "the session id",
         "tools []",
         "shell: false",

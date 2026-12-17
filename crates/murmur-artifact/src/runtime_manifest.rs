@@ -787,6 +787,7 @@ pub const DOOR_SCOPES: &[&str] = &[
     "CancelTask",
     "SubscribeToTask",
     "murmur.StopSession",
+    "murmur.MarkDelivered",
     "resources/files",
 ];
 
@@ -17334,6 +17335,7 @@ mod network_authentication_tests {
                 "CancelTask",
                 "SubscribeToTask",
                 "murmur.StopSession",
+                "murmur.MarkDelivered",
                 "resources/files",
             ]
         );
