@@ -809,9 +809,7 @@ fn index_attachments(
         return Vec::new();
     }
     if let Some(registry) = &store_state.a2a_task_registry {
-        let mut registry = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut registry = crate::a2a::lock_tasks(registry);
         for image in images {
             registry.index_attachment(
                 task_id,

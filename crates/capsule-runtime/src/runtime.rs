@@ -450,9 +450,7 @@ async fn run_task_with_reopens(
     // a task no formation token started. The registry lock is released here, before `scope_task`
     // takes the member-calls lock.
     let caller = state.a2a_task_registry.as_ref().and_then(|registry| {
-        let registry = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = crate::a2a::lock_tasks(registry);
         registry
             .owner(task_id)
             .and_then(|owner| {
@@ -805,9 +803,7 @@ async fn run_task_with_reopens(
             // either finds the standing answer marked or has already stopped the task.
             let decision = match state.a2a_task_registry.as_ref() {
                 Some(registry) => {
-                    let mut registry = registry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut registry = crate::a2a::lock_tasks(registry);
                     let decision = keep_working_decision(
                         registry.stopped_at_deadline(task_id),
                         cancel.is_canceled(),
@@ -868,9 +864,7 @@ async fn run_task_with_reopens(
             // marked as standing, so it only stops the check, or has already stopped the task.
             let decision = match state.a2a_task_registry.as_ref() {
                 Some(registry) => {
-                    let mut registry = registry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut registry = crate::a2a::lock_tasks(registry);
                     let decision = done_check_decision(
                         registry.stopped_at_deadline(task_id),
                         cancel.is_canceled(),
@@ -1080,10 +1074,7 @@ async fn run_task_with_reopens(
                     // The done check marks the answer it runs on even when it keeps none.
                     if standing.take().is_some() || done_check_tally.runs > 0 {
                         if let Some(registry) = state.a2a_task_registry.as_ref() {
-                            registry
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clear_standing_answer(task_id);
+                            crate::a2a::lock_tasks(registry).clear_standing_answer(task_id);
                         }
                     }
                     standing_from_done_check = false;
@@ -1254,9 +1245,7 @@ fn task_end_status(
 /// answer, or its cancel was the one accepted for the task. `false` with no registry.
 fn registry_ended_by_deadline(state: &CapsuleStoreState, task_id: &str) -> bool {
     state.a2a_task_registry.as_ref().is_some_and(|registry| {
-        let registry = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = crate::a2a::lock_tasks(registry);
         registry.stopped_at_deadline(task_id) || registry.canceled_at_deadline(task_id)
     })
 }
@@ -1264,12 +1253,10 @@ fn registry_ended_by_deadline(state: &CapsuleStoreState, task_id: &str) -> bool 
 /// Whether the task registry recorded `task_id` as stopped by the session deadline while it held
 /// a standing answer. `false` with no registry.
 fn registry_stopped_at_deadline(state: &CapsuleStoreState, task_id: &str) -> bool {
-    state.a2a_task_registry.as_ref().is_some_and(|registry| {
-        registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stopped_at_deadline(task_id)
-    })
+    state
+        .a2a_task_registry
+        .as_ref()
+        .is_some_and(|registry| crate::a2a::lock_tasks(registry).stopped_at_deadline(task_id))
 }
 
 /// `task_end.keep_working`: `None` when the capsule does not set `lifecycle.keep_working`.

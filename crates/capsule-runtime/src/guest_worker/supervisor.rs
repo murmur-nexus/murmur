@@ -750,7 +750,7 @@ impl WorkerConn {
             PanicAnswer::Nothing => {}
         }
         if fails_task {
-            crate::runtime_err!("{reason}; the task fails and the session goes on");
+            crate::runtime_err!("{reason}; the task fails, and the panic does not end the session");
         } else if first {
             crate::runtime_err!("{reason}; the call is refused and no task fails");
         }
@@ -1145,7 +1145,7 @@ pub struct GuestWorkers {
     loaded: Mutex<LoadedGuests>,
     lost: Arc<Mutex<Option<String>>>,
     /// The host-call panic latch: the attempt whose guest call's host call panicked fails with
-    /// the panic latched in its window, and the session goes on.
+    /// the panic latched in its window; the panic itself does not end the session.
     panicked: Arc<Mutex<PanicLatch>>,
     host_runtime: Mutex<Option<tokio::runtime::Runtime>>,
     host_handle: tokio::runtime::Handle,

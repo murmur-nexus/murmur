@@ -91,8 +91,9 @@ See [E-RUN-065](../reference/diagnostics.md#e-run-065) and
 
 When `mur` itself panics while it answers one of these calls, the call fails. Work `mur` starts
 to answer the call counts as the call: an OAuth token refresh, a session process call's own reads
-and writes, and the model request a hook's `run-inference` makes. The session and its workers go
-on, and the door takes the next task as usual. What else fails depends on who made the call:
+and writes, and the model request a hook's `run-inference` makes. The panic does not end the
+session or its workers: a capsule that takes more tasks takes the next one. What else fails depends
+on who made the call:
 
 | The call was made by | What fails |
 |---|---|
@@ -102,6 +103,10 @@ on, and the door takes the next task as usual. What else fails depends on who ma
 Other tasks running at the same time under
 [`lifecycle.max_running`](../reference/manifest.md#lifecycle-max-running) go on untouched: a
 panic fails only the task whose attempt made the call.
+
+The launch's own task (`mur run --task`, or a `task.md` or `input.txt` in the work folder) decides
+the run's outcome, however it fails: when it fails, the run ends and any other running task is
+canceled.
 
 Every credential value the session holds is replaced with `[redacted]` in the panic's message, in
 the status, the trace, `out/result.txt` and on `mur`'s standard error.
