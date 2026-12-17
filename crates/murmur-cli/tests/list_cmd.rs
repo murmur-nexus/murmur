@@ -300,3 +300,118 @@ fn list_all_conflicts_with_global_flag() {
     let home = tempfile::tempdir().unwrap();
     mur_list(&home, &["--all", "-g"]).failure();
 }
+
+// ── Tests: --json ─────────────────────────────────────────────────────────────
+
+#[test]
+fn list_json_tells_declared_from_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("murmur.yaml"),
+        "name: test-capsule\n\
+         version: 0.1.0\n\
+         artifacts:\n\
+         \x20 - name: local/alpha\n\
+         \x20   version: 1.0.0\n\
+         \x20   runtime: tool\n\
+         \x20   capabilities:\n\
+         \x20     network:\n\
+         \x20       allow: [\"https://operator.example\"]\n\
+         \x20 - name: local/charlie\n\
+         \x20   version: 3.0.0\n\
+         \x20   runtime: hook\n",
+    )
+    .unwrap();
+    let store = project_registry_root(project.path());
+    crate::common::publish_to_store(
+        &store,
+        "local/alpha",
+        "1.0.0",
+        "tool",
+        "description: Alpha does things.\n\
+         capabilities:\n\
+         \x20 network:\n\
+         \x20   allow: [\"https://alpha.example\"]\n\
+         \x20 state: {}\n",
+        None,
+    );
+    crate::common::publish_to_store(
+        &store,
+        "local/bravo",
+        "2.0.0",
+        "tool",
+        "description: Bravo.\n",
+        None,
+    );
+
+    let output = mur_list_in(&home, project.path(), &["--json"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let listing: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let first_row = &text[..text.find('}').unwrap()];
+    let key_positions: Vec<usize> = [
+        "name",
+        "version",
+        "runtime",
+        "store",
+        "installed",
+        "declared",
+        "source",
+        "description",
+        "declared_capabilities",
+    ]
+    .iter()
+    .map(|key| first_row.find(&format!("\"{key}\":")).unwrap())
+    .collect();
+    assert!(key_positions.is_sorted(), "{text}");
+
+    let row = |name: &str, version: &str, runtime: &str, store: serde_json::Value| {
+        serde_json::json!({
+            "name": name,
+            "version": version,
+            "runtime": runtime,
+            "store": store,
+        })
+    };
+    let mut alpha = row("local/alpha", "1.0.0", "tool", "project".into());
+    let mut bravo = row("local/bravo", "2.0.0", "tool", "project".into());
+    let mut charlie = row("local/charlie", "3.0.0", "hook", serde_json::Value::Null);
+    for (row, installed, declared, description, capabilities) in [
+        (
+            &mut alpha,
+            true,
+            true,
+            serde_json::json!("Alpha does things."),
+            serde_json::json!({"network": {"allow": ["https://alpha.example"]}, "state": {}}),
+        ),
+        (
+            &mut bravo,
+            true,
+            false,
+            serde_json::json!("Bravo."),
+            serde_json::Value::Null,
+        ),
+        (
+            &mut charlie,
+            false,
+            true,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
+    ] {
+        let object = row.as_object_mut().unwrap();
+        object.insert("installed".into(), installed.into());
+        object.insert("declared".into(), declared.into());
+        object.insert("source".into(), serde_json::Value::Null);
+        object.insert("description".into(), description);
+        object.insert("declared_capabilities".into(), capabilities);
+    }
+    assert_eq!(
+        listing,
+        serde_json::json!({ "artifacts": [alpha, bravo, charlie] })
+    );
+}

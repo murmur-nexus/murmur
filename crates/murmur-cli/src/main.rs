@@ -122,6 +122,10 @@ enum Commands {
         /// with a CONTRACTS column naming the matches (e.g. `murmur:hook`)
         #[arg(long, value_name = "PREFIX")]
         contract: Option<String>,
+        /// Print the listing as one JSON object, adding the artifacts the project's murmur.yaml
+        /// declares and whether each is installed
+        #[arg(long)]
+        json: bool,
     },
     #[cfg(not(feature = "beta-mur-new"))]
     /// Scaffold a formation: ./<NAME>/ holding a roster.yaml and one capsule per member
@@ -906,7 +910,8 @@ fn main() {
             global,
             all,
             contract,
-        } => run_list(global, all, contract.as_deref()),
+            json,
+        } => run_list(global, all, contract.as_deref(), json),
         Commands::Search {
             query,
             index,

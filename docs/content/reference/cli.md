@@ -106,6 +106,7 @@ loses its key.
 | `eval diff --run --json` | 1 | [`mur eval diff --run`](#mur-eval-diff-run) |
 | `eval show --json` | 1 | [`mur eval show`](#mur-eval-show) |
 | `install --json` | 1 | [`mur install --json`](#mur-install-json): one object naming what was installed and each failure; exit 0 when everything installed, 1 when anything failed |
+| `list --json` | 1 | [`mur list --json`](#mur-list-json) |
 | `precompile --json` | 1 | [`mur precompile`](#mur-precompile) |
 | `ps --json` | 1 | [`mur ps --json`](#mur-ps-json) |
 | `run --explain-scope --json` | 3 | The `--explain-scope` row of [`mur run`](#mur-run). Schema 3 carries `inference`. A `mur` reporting 3 or higher honours the [`effort` and `thinking`](manifest.md#inference-effort-thinking) keys; one reporting a lower number warns [`W-SEC-019`](diagnostics.md#w-sec-019) and runs without them |
@@ -1257,6 +1258,7 @@ mur list -g --contract murmur:hook
 | `-g` | Global store (`~/.murmur/artifacts/`) |
 | `--all` | Both stores; output leads with a `STORE` column (`project` or `global`) |
 | `--contract <PREFIX>` | Only artifacts whose recorded [WIT contracts](installing-artifacts.md#local-artifact-cache) include an interface name starting with `PREFIX`; output includes a `CONTRACTS` column naming the matches. Combines with `-g` and `--all` |
+| `--json` | One JSON object instead of the table, adding the artifacts the project's `murmur.yaml` declares and whether each is installed. Combines with `-g`, `--all` and `--contract`. See [`mur list --json`](#mur-list-json) |
 
 `--contract` matches the imports and the exports alike: a package version bump renames the
 interface for an artifact that imports it as much as for one that exports it.
@@ -1284,6 +1286,86 @@ NAME                     VERSION  RUNTIME  CONTRACTS
 murmur/driver-anthropic  {{ v.murmur_driver_anthropic }}   driver   murmur:tool-registry/invoke@0.2.0
 murmur/tool-git          {{ v.murmur_tool_git }}    tool     murmur:tool/run@0.2.0
 ```
+
+### `mur list --json` { #mur-list-json }
+
+Print what the project runs with and what is only installed, as one pretty-printed JSON object. The rows are the ones the table prints for the same flags, then one row for each `artifacts:` entry of the project's `murmur.yaml` that no listed row matches.
+
+```bash
+mur list --all --json
+```
+
+```json
+{
+  "artifacts": [
+    {
+      "name": "murmur/tool-git",
+      "version": "{{ v.murmur_tool_git }}",
+      "runtime": "tool",
+      "store": "project",
+      "installed": true,
+      "declared": true,
+      "source": null,
+      "description": "Structured git interface for Murmur capsules. Returns typed JSON for all\noperations. The capsule must list `git` in `capabilities.shell.allow`. Use `bash`\nfor anything not listed below.",
+      "declared_capabilities": {
+        "shell": {
+          "allow": [
+            "git"
+          ]
+        }
+      }
+    },
+    {
+      "name": "murmur/driver-anthropic",
+      "version": "{{ v.murmur_driver_anthropic }}",
+      "runtime": "driver",
+      "store": "global",
+      "installed": true,
+      "declared": false,
+      "source": null,
+      "description": null,
+      "declared_capabilities": null
+    },
+    {
+      "name": "local/notes",
+      "version": "0.1.0",
+      "runtime": "skill",
+      "store": null,
+      "installed": false,
+      "declared": true,
+      "source": "skills/notes",
+      "description": null,
+      "declared_capabilities": null
+    }
+  ]
+}
+```
+
+Every row carries all nine keys, in this order:
+
+| Key | Type | Holds |
+|---|---|---|
+| `name` | string | The full `<scope>/<name>` |
+| `version` | string | An installed row: the stored version. A row that is not installed: the version the project resolves the entry to, the `murmur.lock` pin when the lock pins the name, else the entry's `version:` |
+| `runtime` | string | The role: `tool`, `driver`, `hook` or `skill`. The table's `RUNTIME` value for an installed row, the entry's `runtime:` for one that is not |
+| `store` | `"project"`, `"global"` or `null` | The store holding the row. `null` when no listed store holds it |
+| `installed` | boolean | A store this command lists holds this `name@version` |
+| `declared` | boolean | The project's `artifacts:` names this artifact and resolves it to this version. `false` on every row outside a project |
+| `source` | string or `null` | The entry's local `source:` path as written. `null` when the entry has none or the row is not declared |
+| `description` | string or `null` | The `description:` of the artifact's own `murmur.yaml`; for a skill, the one `mur build` takes from `SKILL.md`. `null` when the row is not installed, the artifact declares none, or its manifest cannot be read |
+| `declared_capabilities` | object or `null` | The top-level `capabilities:` block of the artifact's own `murmur.yaml`, as written. `null` on the same terms as `description` |
+
+`declared_capabilities` is what the artifact says it needs. What a capsule grants it comes from the capsule's own `murmur.yaml`; [`mur run --explain-scope`](#mur-run) reports those grants.
+
+The plain listing reads the project store only, so an artifact the project declares that only the global store holds reads `installed: false` there. Use `mur list --all --json` for what the project resolves across both stores.
+
+| Flag | Rows |
+|---|---|
+| `-g` | Global store rows, then the project's unmatched entries when run inside a project |
+| `--all` | Project store rows, then global store rows, then the unmatched entries. A declared artifact both stores hold is listed twice, `declared: true` each time |
+| `--contract <PREFIX>` | Installed rows whose recorded interfaces match only. A row that is not installed has no recorded interfaces and is left out |
+
+An empty listing has an empty `artifacts` array and exits `0`. A `murmur.yaml` that `mur run` refuses, or a `murmur.lock` that exists and cannot be read, exits `1` with that error's code on standard error and prints nothing on standard output. A stored artifact whose own manifest cannot be read is still listed, with `description` and `declared_capabilities` `null`.
 
 ---
 
