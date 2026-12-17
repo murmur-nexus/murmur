@@ -284,6 +284,7 @@ fn stage_and_launch(home: &TempDir, project_dir: &Path) -> PathBuf {
                     origin: LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 })
                 .collect(),
         };

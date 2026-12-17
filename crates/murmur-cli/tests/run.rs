@@ -688,6 +688,7 @@ fn add_undeclared_runtime_pin(lock_path: &Path, session: &str) {
         },
         owner_id: None,
         signer: None,
+        download: None,
     });
     write_lockfile_atomic(lock_path, &lock).unwrap();
 }

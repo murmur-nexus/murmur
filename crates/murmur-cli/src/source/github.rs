@@ -212,10 +212,22 @@ impl GitHubSource {
         asset: &GitHubReleaseAsset,
         progress: bool,
     ) -> Result<Bytes, SourceError> {
+        self.download_asset_id(asset.id, progress, false)
+    }
+
+    /// The bytes of the asset numbered `id`, in one request. A 404 is [`SourceError::NotFound`]
+    /// when `missing_is_not_found`, else classified like every other failure: an asset found in a
+    /// release listing that then answers 404 did not go missing, the request failed.
+    fn download_asset_id(
+        &self,
+        id: u64,
+        progress: bool,
+        missing_is_not_found: bool,
+    ) -> Result<Bytes, SourceError> {
         // Use the GitHub API asset endpoint with Accept: application/octet-stream so that
         // auth is handled correctly for private repos. browser_download_url redirects to a
         // CDN and the Bearer token is stripped on the cross-host redirect.
-        let url = self.repo_url(&format!("releases/assets/{}", asset.id));
+        let url = self.repo_url(&format!("releases/assets/{id}"));
 
         let mut request = self
             .client
@@ -232,6 +244,9 @@ impl GitHubSource {
             .map_err(|error| SourceError::Other(format!("asset download failed: {error}")))?;
 
         let status = response.status();
+        if missing_is_not_found && status == ureq::http::StatusCode::NOT_FOUND {
+            return Err(SourceError::NotFound(format!("{url} not found")));
+        }
         if !status.is_success() {
             return Err(self.http_failure(&mut response, "asset download failed"));
         }
@@ -338,6 +353,32 @@ impl ArtifactSource for GitHubSource {
         // An attestation is a few kilobytes fetched after its payload: no bar of its own.
         let progress = !file.ends_with(crate::attestation::BUNDLE_SUFFIX);
         self.download_asset(asset, progress)
+    }
+
+    /// From the latest release or a release already looked up by tag; never a request.
+    fn asset_id(&self, release: &str, file: &str) -> Option<u64> {
+        let id_in = |found: &GitHubRelease| {
+            found
+                .assets
+                .iter()
+                .find(|asset| asset.name == file)
+                .map(|asset| asset.id)
+        };
+        if let Some(Ok(latest)) = self.latest.get() {
+            if latest.tag_name == release {
+                return id_in(latest);
+            }
+        }
+        let tagged = self.tagged.lock().unwrap_or_else(|e| e.into_inner());
+        match tagged.get(release) {
+            Some(Ok(found)) => id_in(found),
+            _ => None,
+        }
+    }
+
+    /// `GET /repos/<owner>/<repo>/releases/assets/<id>`.
+    fn fetch_asset(&self, asset_id: u64, progress: bool) -> Result<Bytes, SourceError> {
+        self.download_asset_id(asset_id, progress, true)
     }
 }
 

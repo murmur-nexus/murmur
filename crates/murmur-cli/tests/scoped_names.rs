@@ -131,6 +131,7 @@ fn lock_entry(name: &str, version: &str, zip: &Path) -> LockedArtifact {
         origin: LockOrigin::Operator,
         owner_id: None,
         signer: None,
+        download: None,
     }
 }
 

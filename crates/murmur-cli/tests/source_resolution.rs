@@ -1455,9 +1455,12 @@ fn a_source_served_version_change_re_pins_but_new_bytes_for_the_pinned_version_a
     assert_eq!(entry.resolved_version, "1.1.0");
     assert_eq!(entry.sha256.any, sha256_hex(&served));
     assert_eq!(entry.owner_id, Some(1111));
-    assert!(!global_store(home.path()).join("ana/tool-x").exists());
+    assert!(global_store(home.path())
+        .join("ana/tool-x/1.1.0/tool-x-1.1.0.mur.zip")
+        .exists());
 
-    // (b) The pinned version's hash no longer matches what the source serves.
+    // (b) The pinned version's hash no longer matches what the source serves. Neither store holds
+    // the version, so the source is asked.
     let mut lock = read_lockfile(&lock_path).unwrap();
     lock.artifacts
         .iter_mut()
@@ -1467,6 +1470,7 @@ fn a_source_served_version_change_re_pins_but_new_bytes_for_the_pinned_version_a
     murmur_artifact::write_lockfile_atomic(&lock_path, &lock).unwrap();
     let lock_bytes = fs::read(&lock_path).unwrap();
     fs::remove_dir_all(&project_store).unwrap();
+    fs::remove_dir_all(global_store(home.path()).join("ana/tool-x")).unwrap();
 
     let assert = install(home.path(), project.path(), &stub, &[])
         .assert()

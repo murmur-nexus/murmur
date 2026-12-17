@@ -36,6 +36,28 @@ pub struct LockedArtifact {
     /// The workflow whose verified attestation covers the pinned payload, written as `signer`
     /// only when one verified. Describes the bytes this entry pins, never an earlier pin.
     pub signer: Option<String>,
+    /// Where the pinned payload was downloaded, written as `download` only when an install from a
+    /// source recorded it. Describes the pinned version and bytes, never an earlier pin.
+    pub download: Option<LockedDownload>,
+}
+
+/// The release asset a pinned payload was downloaded from, so an install of the same pin asks
+/// the source for that asset alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedDownload {
+    /// The source's label, `github:<owner>/<repo>`. Only a source with this very label is asked
+    /// for the asset; any other text is never matched.
+    pub source: String,
+    /// The release the payload is published in.
+    pub release: String,
+    /// The payload's file name in that release.
+    pub file: String,
+    /// GitHub's numeric id of the payload asset.
+    pub asset_id: u64,
+    /// GitHub's numeric id of the attestation bundle published beside the payload, written only
+    /// when the release published one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_asset_id: Option<u64>,
 }
 
 /// Who wrote a lock entry's pin.
@@ -83,6 +105,8 @@ struct RawLockedArtifact {
     owner_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download: Option<LockedDownload>,
 }
 
 impl TryFrom<RawLockedArtifact> for LockedArtifact {
@@ -136,6 +160,7 @@ impl TryFrom<RawLockedArtifact> for LockedArtifact {
             origin,
             owner_id: raw.owner_id,
             signer: raw.signer,
+            download: raw.download,
         })
     }
 }
@@ -157,6 +182,7 @@ impl From<LockedArtifact> for RawLockedArtifact {
             session,
             owner_id: entry.owner_id,
             signer: entry.signer,
+            download: entry.download,
         }
     }
 }
@@ -202,12 +228,18 @@ impl LockedArtifact {
     /// A [`LockOrigin::Operator`] pin makes the entry operator-declared, whatever it was. A
     /// [`LockOrigin::Runtime`] pin leaves the entry's origin as it was: a runtime pull never
     /// demotes an operator pin or relabels an earlier pull with its own session.
+    ///
+    /// A new hash drops the `signer`, and a new version or hash drops the `download`: both
+    /// describe the bytes they were recorded for.
     pub fn pin(&mut self, resolved_version: &str, sha256: LockedSha256, origin: LockOrigin) {
         if origin == LockOrigin::Operator {
             self.origin = LockOrigin::Operator;
         }
         if self.sha256 != sha256 {
             self.signer = None;
+        }
+        if self.sha256 != sha256 || self.resolved_version != resolved_version {
+            self.download = None;
         }
         self.sha256 = sha256;
         self.resolved_version = resolved_version.to_string();
@@ -302,6 +334,7 @@ impl MurmurLock {
                 origin,
                 owner_id: None,
                 signer: None,
+                download: None,
             });
             None
         }
@@ -325,6 +358,18 @@ impl MurmurLock {
         match self.artifacts.iter_mut().find(|entry| entry.name == name) {
             Some(entry) => {
                 entry.signer = signer;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record where `name`'s pinned payload was downloaded, or clear it with `None`. Returns
+    /// `false`, changing nothing, when there is no such entry.
+    pub fn set_download(&mut self, name: &str, download: Option<LockedDownload>) -> bool {
+        match self.artifacts.iter_mut().find(|entry| entry.name == name) {
+            Some(entry) => {
+                entry.download = download;
                 true
             }
             None => false,
@@ -384,6 +429,20 @@ impl MurmurLock {
                     "artifact '{}' has an empty signer",
                     entry.name
                 )));
+            }
+            if let Some(download) = &entry.download {
+                for (key, value) in [
+                    ("source", &download.source),
+                    ("release", &download.release),
+                    ("file", &download.file),
+                ] {
+                    if value.trim().is_empty() {
+                        return Err(LockfileError::Invalid(format!(
+                            "artifact '{}' has an empty download.{key}",
+                            entry.name
+                        )));
+                    }
+                }
             }
             if let LockOrigin::Runtime { session } = &entry.origin {
                 if session.trim().is_empty() {
@@ -514,6 +573,7 @@ mod tests {
             origin: LockOrigin::Operator,
             owner_id: None,
             signer: None,
+            download: None,
         }
     }
 
@@ -889,6 +949,107 @@ mod tests {
             LockOrigin::Operator,
         );
         assert_eq!(lock.artifact_for("ana/tool-x").unwrap().signer, None);
+    }
+
+    fn download(attestation_asset_id: Option<u64>) -> LockedDownload {
+        LockedDownload {
+            source: "github:ana/artifacts".to_string(),
+            release: "v1.0.0".to_string(),
+            file: "tool-x-1.0.0.mur.zip".to_string(),
+            asset_id: 101,
+            attestation_asset_id,
+        }
+    }
+
+    /// `download` is written after `signer` in the documented key order, `attestation_asset_id`
+    /// only when known, and reads back to the same entry.
+    #[test]
+    fn lockfile_download_is_written_after_signer_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("murmur.lock");
+        let mut lock = lock_with(vec![
+            entry("ana/tool-x", "1.0.0", LockedSha256::any("abc")),
+            entry("ana/tool-y", "1.0.0", LockedSha256::any("def")),
+        ]);
+        lock.set_owner_id("ana/tool-x", 12345);
+        lock.set_signer("ana/tool-x", Some("https://example/wf.yml".to_string()));
+        assert!(lock.set_download("ana/tool-x", Some(download(Some(102)))));
+        assert!(lock.set_download("ana/tool-y", Some(download(None))));
+        assert!(!lock.set_download("ana/absent", Some(download(None))));
+        write_lockfile_atomic(&path, &lock).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.contains(
+                "  signer: https://example/wf.yml\n  download:\n    source: github:ana/artifacts\n    release: v1.0.0\n    file: tool-x-1.0.0.mur.zip\n    asset_id: 101\n    attestation_asset_id: 102\n"
+            ),
+            "{raw}"
+        );
+        assert_eq!(raw.matches("attestation_asset_id").count(), 1, "{raw}");
+        assert_eq!(read_lockfile(&path).unwrap(), lock);
+        assert!(raw.starts_with("lock_version: 3\n"), "{raw}");
+    }
+
+    /// The recorded location describes the pinned version and bytes: re-pinning them keeps it,
+    /// a new version or hash drops it.
+    #[test]
+    fn a_new_pin_drops_the_download_of_the_pin_it_replaced() {
+        let mut lock = lock_with(vec![entry("ana/tool-x", "1.0.0", LockedSha256::any("abc"))]);
+        let recorded =
+            |lock: &MurmurLock| lock.artifact_for("ana/tool-x").unwrap().download.clone();
+        for (version, sha256) in [("1.1.0", "abc"), ("1.0.0", "def")] {
+            lock.upsert(
+                "ana/tool-x",
+                "1.0.0",
+                LockedSha256::any("abc"),
+                LockOrigin::Operator,
+            );
+            lock.set_download("ana/tool-x", Some(download(None)));
+            lock.upsert(
+                "ana/tool-x",
+                "1.0.0",
+                LockedSha256::any("abc"),
+                LockOrigin::Operator,
+            );
+            assert_eq!(recorded(&lock), Some(download(None)));
+            lock.upsert(
+                "ana/tool-x",
+                version,
+                LockedSha256::any(sha256),
+                LockOrigin::Operator,
+            );
+            assert_eq!(recorded(&lock), None, "{version} {sha256}");
+        }
+    }
+
+    #[test]
+    fn a_download_with_a_blank_location_is_refused() {
+        for key in ["source", "release", "file"] {
+            let mut blank = download(None);
+            match key {
+                "source" => blank.source = " ".to_string(),
+                "release" => blank.release = String::new(),
+                _ => blank.file = " ".to_string(),
+            }
+            let mut lock = lock_with(vec![entry("ana/tool-x", "1.0.0", LockedSha256::any("abc"))]);
+            lock.set_download("ana/tool-x", Some(blank));
+            let error = lock.validate().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "artifact 'ana/tool-x' has an empty download.{key}"
+                )),
+                "{error}"
+            );
+        }
+        let mut lock = lock_with(vec![entry("ana/tool-x", "1.0.0", LockedSha256::any("abc"))]);
+        lock.set_download(
+            "ana/tool-x",
+            Some(LockedDownload {
+                source: "somewhere-else".to_string(),
+                ..download(None)
+            }),
+        );
+        lock.validate().unwrap();
     }
 
     #[test]

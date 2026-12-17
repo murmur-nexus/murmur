@@ -88,7 +88,7 @@ The fit is checked on every install that resolves an artifact by name, wherever 
 | Install | Checked against |
 |---|---|
 | `mur install <scope>/<name>@<version>` | The stored payload's interfaces when the global store holds it, else the version's `exports` and `imports` in the index, read before the payload is downloaded |
-| `mur install` with no argument | Each version `murmur.yaml` pins: the project store's payload, the global store's, or the index's `exports` and `imports`. One that does not fit refuses the whole install, and nothing is written |
+| `mur install` with no argument | Each version `murmur.yaml` pins: the project store's payload, the global store's, or the index's `exports` and `imports`. One that does not fit refuses the whole install, and nothing is written. A payload fetched by the [download location](workdir.md#lock-download) its `murmur.lock` entry records is checked once downloaded, before it is stored |
 
 These install the bytes they are given without the check; a launch refuses a driver among them that does not fit:
 
@@ -188,7 +188,7 @@ The `token` field accepts three forms:
 
 ### Rate limits
 
-Lookups sent without a token share GitHub's limit of 60 API requests an hour per IP address. One `mur install` makes these requests to a source:
+Lookups sent without a token share GitHub's limit of 60 API requests an hour per IP address. A lookup of an artifact by its source makes these requests:
 
 | Request | How often |
 |---|---|
@@ -197,8 +197,17 @@ Lookups sent without a token share GitHub's limit of 60 API requests an hour per
 | The `artifacts-index.json` download | Once per source |
 | `GET /repos/<owner>/<repo>/releases/tags/<release>` | Once per release other than the latest that holds an artifact asked for |
 | The payload download | Once per artifact |
+| The attestation download | Once per artifact whose release publishes one |
 
-So the first artifact of a scope can spend five requests and each further one two. A lookup refused by the limit fails with [`E-REG-006`](diagnostics.md#e-reg-006).
+So the first artifact of a scope can spend five requests and each further one two. What one artifact costs depends on where its bytes come from:
+
+| Where the bytes come from | Requests |
+|---|---|
+| A lookup by the source | As above |
+| The [download location](workdir.md#lock-download) the `murmur.lock` entry records, on `mur install` with no argument | The payload download, plus the attestation download when the entry records one |
+| The global store | None |
+
+A request refused by the limit fails with [`E-REG-006`](diagnostics.md#e-reg-006). To need no request for an artifact in later projects, install it once into the global store with `mur install -g <scope>/<name>@<version>`: every project that pins that version copies it from there.
 
 A token raises the limit. Export one before installing:
 
@@ -221,7 +230,7 @@ Prefer a `${NAME}` reference to a literal token in `config.yaml`. The token `gh 
 
 ## Local artifact cache
 
-`mur install` writes into the project store; `mur install -g` writes into the global store.
+`mur install` writes into the project store; `mur install -g` writes into the global store. A project `mur install` also keeps a copy of each payload it downloaded from a source in the global store, unless the global store already holds that version, so the next project that pins the version copies it with no request. A copy the global store does not take prints [`W-REG-008`](diagnostics.md#w-reg-008) and fails nothing.
 
 | Store | Root |
 |---|---|

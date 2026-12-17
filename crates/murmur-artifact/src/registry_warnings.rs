@@ -54,6 +54,14 @@ pub const W_REG_006: &str = "W-REG-006";
 /// the artifact.
 pub const W_REG_007: &str = "W-REG-007";
 
+/// A payload a project's `mur install` received from a source that could not also be kept in the
+/// global store.
+///
+/// The project store holds it and `murmur.lock` pins it, so the install succeeded; only the next
+/// project that pins the same version has to ask the source for it again instead of copying it
+/// from the global store.
+pub const W_REG_008: &str = "W-REG-008";
+
 /// Builds the doc link for a `W-REG-*` code, e.g. `.../diagnostics/#w-reg-001`.
 pub fn registry_warning_link(code: &str) -> String {
     crate::diagnostic_link(code)
@@ -68,7 +76,7 @@ mod tests {
     #[test]
     fn every_code_is_unique_and_well_formed() {
         let codes = [
-            W_REG_002, W_REG_003, W_REG_004, W_REG_005, W_REG_006, W_REG_007,
+            W_REG_002, W_REG_003, W_REG_004, W_REG_005, W_REG_006, W_REG_007, W_REG_008,
         ];
         for code in codes {
             assert!(code.starts_with("W-REG-"), "malformed code: {code}");

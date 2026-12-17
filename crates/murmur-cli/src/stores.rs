@@ -340,6 +340,7 @@ mod tests {
                     origin: LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 },
                 LockedArtifact {
                     name: "murmur/driver-anthropic".to_string(),
@@ -348,6 +349,7 @@ mod tests {
                     origin: LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 },
                 LockedArtifact {
                     name: "bare-name".to_string(),
@@ -356,6 +358,7 @@ mod tests {
                     origin: LockOrigin::Operator,
                     owner_id: None,
                     signer: None,
+                    download: None,
                 },
             ],
         };
