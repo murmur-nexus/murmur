@@ -4,7 +4,7 @@
 # Not here, because Nexus does it: `nexus transit preset install` (install and settings), `nexus transit restart <card> Plan`
 # (trunk moved under a card), `nexus transit cost` (spend), `nexus transit needs` (who waits, with the commands).
 #   start [daemon|run|tick]      check what the board needs (preflight.sh), then start Transit with the environment the capsules need
-#   preflight                    only the check: gh login, repository access, Actions and Commit statuses permissions
+#   preflight                    only the check: the programs, the GitHub token's permissions, and Transit's own fetch
 #   operator setup|start|stop    the standing operator capsule
 cmd_start() (
   # Capsules get only the variables their manifest lists, so the daemon must hold them first.

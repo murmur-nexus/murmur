@@ -6,6 +6,8 @@ RS_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$RS_HERE/stack.sh"
 # shellcheck source=board.conf
 if [ -f "$RS_HERE/board.conf" ]; then . "$RS_HERE/board.conf" || return 1; fi
+# shellcheck source=github.sh
+. "$RS_HERE/github.sh"
 RSDLC_MERGE="${RSDLC_MERGE:-owner}"
 RSDLC_COVERAGE="${RSDLC_COVERAGE:-off}"
 [ -z "${RSDLC_TRUNK:-}" ] && [ -n "${RSDLC_TRUNK_BRANCH:-}" ] && STACK_TRUNK="$RSDLC_TRUNK_BRANCH"
@@ -28,33 +30,65 @@ rs_note() { # rs_note <text>
 
 rs_deliver() { [ -n "${TRANSIT_DELIVERABLES:-}" ] && printf '%s %s\n' "$1" "$2" >> "$TRANSIT_DELIVERABLES"; }
 
-# Before a push: signs off the branch's new commits for their author (RSDLC_SIGNOFF=on), and signs them when the
-# owner's git config signs, since Transit's author rewrite drops signatures.
+# The board's commits are unsigned: a script cannot answer a key's passphrase prompt, and the GitHub tool refuses to push a
+# signed commit. This turns signing off for every git command here, after whatever git configuration the environment holds.
+rs_no_signing() {
+  local n="${GIT_CONFIG_COUNT:-0}" i k v last=""
+  for ((i = 0; i < n; i++)); do
+    k="GIT_CONFIG_KEY_$i"; v="GIT_CONFIG_VALUE_$i"; k="${!k:-}"
+    [ "${k,,}" != commit.gpgsign ] || last="${!v:-}"
+  done
+  [ "$last" != false ] || return 0   # a script that sourced this started us
+  export "GIT_CONFIG_KEY_$n=commit.gpgsign" "GIT_CONFIG_VALUE_$n=false" "GIT_CONFIG_COUNT=$((n + 1))"
+}
+rs_no_signing
+
+# Before a push: signs the branch's new commits off for their author (RSDLC_SIGNOFF=on), then makes them again when one
+# holds a signature. Trees, authors, author dates and messages stay.
 rs_sign_branch() {
-  local base c unsigned=0 gpg
-  gpg="$(git config --type=bool --get commit.gpgsign 2>/dev/null || true)"
-  [ "$gpg" = true ] || [ "${RSDLC_SIGNOFF:-off}" = on ] || return 0
+  local base c
   base="$(git merge-base HEAD "origin/$STACK_TRUNK" 2>/dev/null)" || return 0
   if [ "${RSDLC_SIGNOFF:-off}" = on ]; then
     git rebase -q --exec 'by="Signed-off-by: $(git log -1 --format="%an <%ae>")"; git log -1 --format=%B | grep -qxF "$by" || git commit -q --amend --no-edit --trailer "$by"' "$base" \
       || { git rebase --abort 2>/dev/null; return 1; }
   fi
-  [ "$gpg" = true ] || return 0
-  for c in $(git rev-list "$base..HEAD"); do git cat-file commit "$c" | grep -q '^gpgsig' || unsigned=1; done
-  [ "$unsigned" = 0 ] || git rebase -q --exec 'git commit -q --amend --no-edit -S' "$base"
+  for c in $(git rev-list "$base..HEAD"); do
+    git cat-file commit "$c" | sed '/^$/q' | grep -q '^gpgsig' || continue
+    git rebase -q --force-rebase "$base" || { git rebase --abort 2>/dev/null; return 1; }
+    return 0
+  done
 }
 
-# The lease names origin's commit explicitly: a single-branch clone has no tracking ref.
+# A bare repository in a work folder, holding this clone's HEAD and trunk. The capsule moves commits through it, so it never
+# writes in the clone. --update-shallow: the clone is shallow.
+rs_gh_repo() { # rs_gh_repo <work folder>
+  local r="refs/remotes/origin/$STACK_TRUNK" refs=("+HEAD:refs/heads/card")
+  ! git rev-parse -q --verify "$r^{commit}" >/dev/null 2>&1 || refs+=("+$r:$r")
+  git -C "$1" init -q --bare repo && git -C "$1/repo" fetch -q --no-tags --update-shallow "$PWD" "${refs[@]}"
+}
+
+# Pushes HEAD to the card's branch, only while the branch holds the commit read just before.
 rs_push_branch() {
-  local b="transit/${card_id:?}" cur
-  rs_sign_branch || { echo "could not sign the branch's commits" >&2; return 1; }
-  cur="$(git ls-remote origin "refs/heads/$b" 2>/dev/null | cut -f1)"
-  if [ -n "$cur" ]; then git push -q "--force-with-lease=refs/heads/$b:$cur" origin "HEAD:refs/heads/$b"
-  else git push -q origin "HEAD:refs/heads/$b"; fi
+  rs_sign_branch || { echo "could not sign off the branch's commits" >&2; return 1; }
+  rs_pr_forget
+  rs_gh_in rs_push_head
+}
+rs_push_head() { # rs_push_head <work folder>
+  local b="transit/${card_id:?}" head out cur
+  head="$(git rev-parse HEAD)" || return 1
+  # GitHub answers "no such branch" for a repository the token cannot see; the list beside it fails for one.
+  out="$(rs_gh "$1" "$(rs_gh_calls --arg h "$(rs_gh_owner):$b" --arg b "$b" '[{op: "pr_list", head: $h, state: "open"}, {op: "branch_view", branch: $b}]')")" || return 1
+  cur="$(rs_gh_data "$out" 1 | jq -r '.head_sha // ""')"
+  [ "$cur" != "$head" ] || return 0
+  rs_gh_repo "$1" || return 1
+  rs_gh "$1" "$(rs_gh_calls --arg s "$head" --arg b "$b" --arg cur "${cur:-0000000000000000000000000000000000000000}" \
+    '[{op: "push", repo_path: "repo", head_sha: $s, remote_branch: $b, force: true, expected_remote_sha: $cur}]')" >/dev/null
 }
 
-rs_push_why() {
-  sed -E 's#(https?://)[^/@[:space:]]+@#\1#g' "$1" 2>/dev/null | grep -E 'rejected|refus|denied|error|fatal|^remote:' | tr '\n' ' ' | tr -s ' ' | cut -c1-300
+# The reason in a file of error output: its first refusal, else its last line.
+rs_why() {
+  sed -E 's#(https?://)[^/@[:space:]]+@#\1#g' "$1" 2>/dev/null |
+    awk 'hit == "" && /fatal:|error:|rejected|denied|refused/ { hit = $0 } NF { last = $0 } END { print (hit != "" ? hit : last) }' | cut -c1-600
 }
 
 # Passes the host run's record to Verify only when its `Commit:` line names the reviewed commit.
@@ -69,11 +103,24 @@ rs_host_record() {
   fi
 }
 
-# Fetches the trunk and moves origin/<trunk>, also in a single-branch clone.
+# True when origin is a repository on this machine: plain git reads it, and GitHub has nothing of it.
+rs_origin_local() { # rs_origin_local [url]
+  local u="${1:-$(git remote get-url origin 2>/dev/null)}"
+  case "$u" in file://*) return 0 ;; esac
+  [ -n "$u" ] && [ -d "$u" ]
+}
+
+# Fetches the trunk and moves origin/<trunk>, also in a single-branch clone. Returns 1 with the reason on stderr.
 rs_fetch_trunk() {
   local spec="+refs/heads/$STACK_TRUNK:refs/remotes/origin/$STACK_TRUNK"
-  git fetch -q origin "$spec" || return 1
+  if rs_origin_local; then git fetch -q origin "$spec" || return 1
+  else rs_gh_in rs_fetch_ref "refs/remotes/origin/$STACK_TRUNK" --arg b "$STACK_TRUNK" '[{op: "fetch", repo_path: "repo", branch: $b}]' || return 1; fi
   git config --get-all remote.origin.fetch 2>/dev/null | grep -qxF "$spec" || git config --add remote.origin.fetch "$spec"
+}
+rs_fetch_ref() { # rs_fetch_ref <work folder> <ref the call writes> [jq options] '<fetch call>'   brings that ref into the clone
+  rs_gh_repo "$1" || return 1
+  rs_gh "$1" "$(rs_gh_calls "${@:3}")" >/dev/null || return 1
+  git fetch -q --no-tags --update-shallow "$1/repo" "+$2:$2"
 }
 
 # Plan's commit subjects start `plan(` or `plan:`.
@@ -146,14 +193,38 @@ rs_trunk_overlap() {
   [ -n "$(comm -12 <(printf '%s\n' "$mine") <(printf '%s\n' "$theirs"))" ]
 }
 
-# True when GitHub reports pull request <pr> as BEHIND its base. GitHub reports BEHIND only when branch protection
-# requires branches to be up to date before merging, so a repository without that rule never sees it.
+# One pr_view costs six requests, so the board reads a pull request once and everything below shares the copy, until a push,
+# an edit or a merge. The copy lives in this shell: call these outside `$(...)` to keep it.
+RS_PR_VIEW="" RS_CI=""
+rs_pr_forget() { RS_PR_VIEW="" RS_CI=""; }
+rs_pr_load() { # rs_pr_load <pr>   reads the pull request from GitHub into RS_PR_VIEW
+  local out
+  rs_pr_forget
+  out="$(rs_gh_ask --argjson n "$1" '[{op: "pr_view", number: $n}]')" || return 1
+  RS_PR_VIEW="$(rs_gh_data "$out" 0)"
+}
+rs_pr_need() { # rs_pr_need <pr>   loads it unless RS_PR_VIEW holds it
+  [ -n "$RS_PR_VIEW" ] && [ "$(rs_pr_get .number)" = "$1" ] || rs_pr_load "$1"
+}
+rs_pr_get() { jq -r "$1" <<< "$RS_PR_VIEW"; }   # rs_pr_get <jq expression>
+
+# This card's pull requests into the trunk, newest first: a JSON array.
+rs_pr_list() { # rs_pr_list <open|closed|all>
+  local out
+  out="$(rs_gh_ask --arg h "$(rs_gh_owner):transit/${card_id:?}" --arg s "$1" '[{op: "pr_list", head: $h, state: $s}]')" || return 1
+  rs_gh_data "$out" 0 | rs_pr_mine
+}
+rs_pr_mine() { jq -c --arg b "transit/${card_id:?}" --arg t "$STACK_TRUNK" '[.prs[] | select(.head_ref == $b and .base_ref == $t)] | sort_by(-.number)'; }
+
+# Exit 0 when GitHub reports pull request <pr> behind its base, 1 when it does not, 2 when it cannot be read. GitHub reports
+# it only when branch protection requires branches to be up to date before merging.
 rs_pr_behind() {
-  [ "$(gh pr view "$1" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null)" = BEHIND ]
+  rs_pr_need "$1" || return 2
+  [ "$(rs_pr_get .mergeable_state)" = behind ]
 }
 
-# True when a trunk move must be rebased under pull request <pr>: trunk changed a file this branch changes,
-# or the repository requires an up-to-date branch.
+# Exit 0 when a trunk move must be rebased under pull request <pr>: trunk changed a file this branch changes,
+# or the repository requires an up-to-date branch. Otherwise rs_pr_behind's exit.
 rs_rebase_wanted() { rs_trunk_overlap || rs_pr_behind "$1"; }
 
 # The `release-note` block of a pull request body, when RSDLC_RELEASE_NOTE=on: the title for feat and fix, else NONE.
@@ -164,68 +235,87 @@ rs_release_note_block() {
   printf '\n```release-note\n%s\n```\n' "$note"
 }
 
-# The merged pull request that holds this clone's work. Exit 1: none; 2: gh failed.
+# The merged pull request that holds this clone's work, as "<number> <url>". Exit 1: none; 2: a call failed, reason on stderr.
 # The branch name alone is not enough.
-rs_merged_pr() {
-  local list n url oid
-  list="$(gh pr list --head "transit/${card_id:?}" --base "$STACK_TRUNK" --state merged --json number,url,headRefOid --jq '.[] | "\(.number) \(.url) \(.headRefOid)"' 2>/dev/null)" || return 2
+rs_merged_pr() { # rs_merged_pr [list]   the list rs_pr_list printed, when the caller has it
+  local list="${1:-}" n url oid
+  [ -n "$list" ] || list="$(rs_pr_list closed)" || return 2
   while read -r n url oid; do
     [ -n "$oid" ] || continue
     if git reflog show --format=%H HEAD 2>/dev/null | grep -qx "$oid"; then echo "$n $url"; return 0; fi
-    git cat-file -e "$oid^{commit}" 2>/dev/null || git fetch -q origin "refs/pull/$n/head" 2>/dev/null
+    git cat-file -e "$oid^{commit}" 2>/dev/null || rs_gh_in rs_fetch_ref "refs/remotes/origin/pull/$n/head" --argjson n "$n" '[{op: "fetch", repo_path: "repo", number: $n}]' || return 2
     if git merge-base --is-ancestor HEAD "$oid" 2>/dev/null; then echo "$n $url"; return 0; fi
-  done <<< "$list"
+  done <<< "$(jq -r '.[] | select(.merged) | "\(.number) \(.url) \(.head_sha)"' <<< "$list")"
   return 1
 }
 
 rs_checks_pending() { [ "$(rs_ci_state "$1")" = pending ]; }
 
-# CI state of a pull request: success, failure, pending, none or unknown.
-# Fine-grained tokens cannot read check runs, so Actions runs are the fallback.
 RS_CI_VERDICT='if length == 0 then "none"
   elif any(.[]; . == "PENDING" or . == "EXPECTED") then "pending"
   elif all(.[]; . == "SUCCESS" or . == "SKIPPED" or . == "NEUTRAL") then "success"
   else "failure" end'
-rs_ci_state() {
-  local s sha
-  s="$(gh pr view "$1" --json statusCheckRollup --jq '
-    [.statusCheckRollup[]? | if .status then (if .status != "COMPLETED" then "PENDING" else .conclusion end) else .state end]
-    | '"$RS_CI_VERDICT" 2>/dev/null)" || s=none
-  if [ "$s" = none ]; then
-    sha="$(gh pr view "$1" --json headRefOid --jq .headRefOid 2>/dev/null)" && [ -n "$sha" ] || { echo unknown; return; }
-    s="$(gh run list --commit "$sha" --json status,conclusion --jq '
-      [.[] | if .status != "completed" then "PENDING" else (.conclusion | ascii_upcase) end] | '"$RS_CI_VERDICT" 2>/dev/null)" || { echo unknown; return; }
+# CI state of a pull request: success, failure, pending, none, or unknown with the reason on stderr.
+rs_ci_state() { rs_ci_load "$1"; printf '%s\n' "${RS_CI:-unknown}"; }
+# Sets RS_CI to that state; returns 1 and leaves it empty when it cannot be told. A fine-grained token is always refused the
+# check runs of a private repository, and the tool gives only the first 30, so the commit's Actions runs are read beside them.
+# Nothing stands in for a part lost in any other way: a commit status is never an Actions run.
+rs_ci_load() {
+  local sha out lost runs='{"runs":[]}'
+  rs_pr_need "$1" || return 1
+  [ -z "$RS_CI" ] || return 0
+  sha="$(git rev-parse HEAD)"
+  [ "$(rs_pr_get .head_sha)" = "$sha" ] || { RS_CI=pending; return 0; }   # GitHub has not seen the push yet
+  lost="$(rs_pr_get '[.missing[]? | select(.field == "checks" and ((.needs == "Checks: read" and .error_kind == "upstream_forbidden") | not))][0] // empty
+    | "pr_view: \(.message) (\(.error_kind), needs \(.needs))"')" || return 1
+  [ -z "$lost" ] || { printf '%s\n' "$lost" >&2; return 1; }
+  if jq -e '((.checks // []) | length) == 0 or any(.missing[]?; .field == "checks") or ([.checks[] | select(.kind == "check_run")] | length) >= 30' <<< "$RS_PR_VIEW" >/dev/null; then
+    out="$(rs_gh_ask --arg s "$sha" '[{op: "run_list", head_sha: $s}]')" || return 1
+    runs="$(rs_gh_data "$out" 0)"
+    jq -e '(.runs | length) >= (.total_count // 0)' <<< "$runs" >/dev/null ||
+      { echo "run_list: GitHub has $(jq .total_count <<< "$runs") workflow runs for commit $sha and gives only $(jq '.runs | length' <<< "$runs")" >&2; return 1; }
   fi
-  echo "$s"
+  RS_CI="$(printf '%s\n%s\n' "$RS_PR_VIEW" "$runs" | jq -rs '[(.[0].checks // [])[], .[1].runs[]]
+    | map(if .status != "completed" then "PENDING" else (.conclusion // "none" | ascii_upcase) end) | '"$RS_CI_VERDICT")"
+  [ -n "$RS_CI" ]
 }
-# A job's log without its colour codes. A gh that knows --allow-escape-sequences prints nothing for a body holding them
-# unless given it, and an older gh refuses the flag.
-rs_job_log() { # rs_job_log <job id>
-  { gh api --allow-escape-sequences "repos/{owner}/{repo}/actions/jobs/$1/logs" 2>/dev/null || gh api "repos/{owner}/{repo}/actions/jobs/$1/logs" 2>/dev/null; } |
-    sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g"
+
+rs_job_log() { # rs_job_log <job id>   the log's last 5000 lines without colour codes; on failure the reason on stderr
+  local out
+  out="$(rs_gh_ask --argjson j "$1" '[{op: "job_log", job_id: $j, tail_lines: 5000}]')" || return 1
+  rs_gh_data "$out" 0 | jq -r .log | sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g"
 }
-rs_ci_log() { # rs_ci_log <run id>
-  local j raw
-  for j in $(gh run view "$1" --json jobs --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .databaseId' 2>/dev/null); do
-    raw="$(rs_job_log "$j")"
+# The failed jobs' logs. One that cannot be read is a line starting NO LOG with the reason.
+rs_ci_log() { rs_gh_in rs_ci_log_in "$1"; }   # rs_ci_log <run id>
+rs_ci_log_in() {
+  local j raw out
+  out="$(rs_gh "$1" "$(rs_gh_calls --argjson r "$2" '[{op: "run_jobs", run_id: $r}]')" 2>"$1/why")" || { echo "NO LOG of run $2: $(cat "$1/why")"; return 0; }
+  for j in $(rs_gh_data "$out" 0 | jq -r '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .id'); do
     echo "== job $j"
+    raw="$(rs_job_log "$j" 2>"$1/why")" || { echo "NO LOG of job $j: $(cat "$1/why")"; continue; }
     printf '%s\n' "$raw" | grep -E -A6 "$STACK_CI_CODE_FAILURE" | head -n 120 | cut -c1-300
     echo "-- end of the job's log:"; printf '%s\n' "$raw" | tail -n 40 | cut -c1-300
   done
 }
-# A failure the code caused goes back to Build, at most three times. Returns 2 when a person is needed.
+# A failure the code caused goes back to Build, at most three times. Returns 1 to wait, 2 when a person is needed, 3 when
+# GitHub could not be asked; 2 and 3 with the reason on stderr.
 rs_ci_failed() {
-  local n="$1" sha id log tries st="$D/seals/$card_id.ci"
+  local n="$1" sha out id log tries why st="$D/seals/$card_id.ci"
   sha="$(git rev-parse HEAD)"
   [ "$(cat "$st.sent" 2>/dev/null)" != "$sha" ] || return 1
-  id="$(gh run list --commit "$sha" --json databaseId,conclusion --jq '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled" or .conclusion == "startup_failure")][0].databaseId // empty' 2>/dev/null)"
+  out="$(rs_gh_ask --arg s "$sha" '[{op: "run_list", head_sha: $s}]')" || return 3
+  id="$(rs_gh_data "$out" 0 | jq -r '[.runs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled" or .conclusion == "startup_failure")][0].id // empty')"
   [ -n "$id" ] || { echo "pull request #$n has a failing check that is not a GitHub Actions run I can read" >&2; return 2; }
   log="$(rs_ci_log "$id")"
-  if ! printf '%s' "$log" | grep -Eq "$STACK_CI_CODE_FAILURE"; then
-    if [ "$(cat "$st.rerun" 2>/dev/null)" != "$sha" ] && gh run rerun "$id" --failed >/dev/null 2>&1; then
-      echo "$sha" > "$st.rerun"; rs_note "Ship: CI failed on pull request #$n with no sign that the code did it; rerunning the failed jobs once."; return 1
+  if ! grep -v '^NO LOG of ' <<< "$log" | grep -Eq "$STACK_CI_CODE_FAILURE"; then
+    why="$(grep -m1 '^NO LOG of ' <<< "$log")"
+    if [ "$(cat "$st.rerun" 2>/dev/null)" != "$sha" ]; then
+      if out="$(rs_gh_ask --argjson r "$id" '[{op: "run_rerun_failed", run_id: $r}]' 2>&1 >/dev/null)"; then
+        echo "$sha" > "$st.rerun"; rs_note "Ship: CI failed on pull request #$n with no sign that the code did it; rerunning the failed jobs once.${why:+ ($why)}"; return 1
+      fi
+      why="${why:+$why; }the failed jobs could not be rerun: $out"
     fi
-    echo "CI failed on pull request #$n and nothing in the log says the code did it" >&2; return 2
+    echo "CI failed on pull request #$n and nothing in the log says the code did it${why:+ ($why)}" >&2; return 2
   fi
   tries=$(( $(cat "$st.tries" 2>/dev/null || echo 0) + 1 ))
   [ "$tries" -le 3 ] || { echo "CI still fails on pull request #$n after three fixes" >&2; return 2; }
@@ -239,28 +329,52 @@ rs_ci_failed() {
 
 # Why GitHub still blocks a pull request whose checks are done.
 rs_blocked_reason() {
-  local n="$1" rd bad
-  rd="$(gh pr view "$n" --json reviewDecision --jq '.reviewDecision' 2>/dev/null)"
-  bad="$(gh api "repos/{owner}/{repo}/pulls/$n/commits" --jq '[.[] | select(.commit.verification.verified | not)] | length' 2>/dev/null)"
-  printf 'review decision: %s; commits without a verified signature: %s' "${rd:-none required}" "${bad:-unknown}"
+  rs_pr_need "$1" || return 1
+  rs_pr_get '(if .reviews == null then "reviews: could not be read"
+      elif .reviews == [] then "reviews: none"
+      else "reviews: " + (reduce .reviews[] as $r ({}; .[$r.user] = $r.state) | to_entries | map("\(.key) \(.value | ascii_downcase)") | join(", ")) end)
+    + "; commits without a verified signature: \(.unverified_commits // "unknown")"'
 }
 
-rs_merge_pr() {
-  local n="$1" out
+# Merges pull request <pr>, or queues it. Prints why when it does not and returns 1.
+rs_merge_pr() { rs_gh_in rs_merge_in "$1"; }
+rs_merge_in() { # rs_merge_in <work folder> <pr>
+  local d="$1" n="$2" out head said
   # Merge only on top of the trunk this commit was verified against.
-  rs_fetch_trunk 2>/dev/null || { echo "trunk moved or could not be read: cannot fetch $STACK_TRUNK"; return 1; }
-  [ "$(git merge-base HEAD "origin/$STACK_TRUNK")" = "$(git rev-parse "origin/$STACK_TRUNK")" ] || ! rs_trunk_overlap || { echo "trunk moved in files this change also touches: it is re-proved on the new trunk first"; return 1; }
-  [ "$(git merge-base HEAD "origin/$STACK_TRUNK")" = "$(git rev-parse "origin/$STACK_TRUNK")" ] || ! rs_pr_behind "$n" || { echo "trunk moved and $STACK_TRUNK requires an up-to-date branch: it is rebased and re-proved first"; return 1; }
-  ! stack_scoped || [ "$(rs_ci_state "$n")" = success ] || { echo "CI has not passed on pull request #$n"; return 1; }
+  rs_fetch_trunk 2>"$d/why" || { echo "trunk moved or could not be read: cannot fetch $STACK_TRUNK: $(rs_why "$d/why")"; return 1; }
+  if [ "$(git merge-base HEAD "origin/$STACK_TRUNK")" != "$(git rev-parse "origin/$STACK_TRUNK")" ]; then
+    ! rs_trunk_overlap || { echo "trunk moved in files this change also touches: it is re-proved on the new trunk first"; return 1; }
+    rs_pr_behind "$n" 2>"$d/why"
+    case $? in
+      0) echo "trunk moved and $STACK_TRUNK requires an up-to-date branch: it is rebased and re-proved first"; return 1 ;;
+      2) echo "pull request #$n could not be read: $(cat "$d/why")"; return 1 ;;
+    esac
+  fi
+  if stack_scoped; then
+    rs_ci_load "$n" 2>"$d/why"
+    [ "$RS_CI" = success ] || { echo "CI has not passed on pull request #$n$([ -n "$RS_CI" ] || printf ': %s' "$(cat "$d/why")")"; return 1; }
+  fi
+  head="$(git rev-parse HEAD)"
   { cat .transit/pr-body.md; printf '\n\n%s\n' "${TRANSIT_CO_AUTHOR:-}"; } > .transit/merge-body.md
-  out="$(gh pr merge "$n" --squash --subject "${commit_type:-chore}(#$number): $title (#$n)" --body-file .transit/merge-body.md 2>&1)" && return 0
-  case "$out" in
-    *"merge queue"*)
-      # A merge queue builds the message from the pull request, so the co-author line goes into the body.
-      gh pr edit "$n" --body-file .transit/merge-body.md >/dev/null 2>&1 || { echo "could not add the co-author line to the body before queueing"; return 1; }
-      out="$(gh pr merge "$n" 2>&1)" && { echo "queued in the merge queue"; return 0; } ;;
-  esac
-  printf '%s' "$out" | head -n 1 | cut -c1-200; return 1
+  out="$(rs_gh "$d" "$(rs_gh_calls --argjson n "$n" --arg s "$head" --rawfile m .transit/merge-body.md \
+    '[{op: "pr_merge", number: $n, method: "squash", expected_head_sha: $s, message: $m}]')" 2>"$d/why")" && { rs_pr_forget; return 0; }
+  said="$([ -z "$out" ] || jq -r '(.calls[0].data // "{}" | fromjson) | "\(.message // "") \(.request.github_message // "")"' <<< "$out" 2>/dev/null)"
+  if [ "$(rs_gh_kind "$out")" = not_mergeable ] && grep -qi 'merge queue' <<< "$said"; then
+    # A merge queue builds the message from the pull request, so the co-author line goes into the body.
+    if [ -n "${TRANSIT_CO_AUTHOR:-}" ]; then
+      rs_pr_need "$n" 2>"$d/why" || { echo "pull request #$n could not be read before queueing: $(cat "$d/why")"; return 1; }
+      if ! rs_pr_get .body | tr -d '\r' | grep -qxF -- "$TRANSIT_CO_AUTHOR"; then
+        cp .transit/merge-body.md "$d/merge-body.md"
+        rs_gh "$d" "$(rs_gh_calls --argjson n "$n" '[{op: "pr_edit", number: $n, body_file: "merge-body.md"}]')" >/dev/null 2>"$d/why" ||
+          { echo "could not add the co-author line to the body before queueing: $(cat "$d/why")"; return 1; }
+        rs_pr_forget
+      fi
+    fi
+    rs_gh "$d" "$(rs_gh_calls --argjson n "$n" --arg s "$head" '[{op: "pr_enqueue", number: $n, expected_head_sha: $s}]')" >/dev/null 2>"$d/why" ||
+      grep -qiE 'already (been )?(queued|enqueued|(in|added to) (the|a) (merge )?queue)' "$d/why" || { cat "$d/why"; return 1; }
+    rs_pr_forget; echo "queued in the merge queue"; return 0
+  fi
+  cat "$d/why"; return 1
 }
 
 # Vendors locked dependencies once per Cargo.lock so a capsule can build offline.

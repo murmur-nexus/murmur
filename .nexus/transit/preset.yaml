@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.11.0. Design: DESIGN.md. Settings and adapting to another stack: README.md.
+# runtime-rust-sdlc 0.12.0. Design: DESIGN.md. Settings and adapting to another stack: README.md.
 version: 2
 name: "Rust SDLC: plan, build, review, verify, ship"
 description: "A person approves a card; Plan writes outcome criteria; Route picks the track; Build writes code; Review reads the diff; Guard checks nothing broke; Verify tests the outcome without seeing the diff; Ship merges; Observe checks main."
@@ -18,6 +18,7 @@ max_concurrent_capsules: 3
 # Copied into every card's clone before every stage run. Never committed.
 board_files:
   - { from: scripts/lib.sh,    to: .transit/lib.sh }
+  - { from: scripts/github.sh, to: .transit/github.sh }
   - { from: scripts/stack.sh,  to: .transit/stack.sh }
   - { from: scripts/gate.sh,   to: .transit/gate.sh }
   - { from: scripts/regress.sh, to: .transit/regress.sh }
