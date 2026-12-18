@@ -12,7 +12,7 @@ fail() { rs_note "Guard refused: $(printf '%s' "$*" | tr '\n' ' ' | cut -c1-900)
 broke() { rs_note "Guard could not finish: $(printf '%s' "$*" | tr '\n' ' ' | cut -c1-900)"; printf 'Guard could not finish: %s\n' "$*" >&2; exit 1; }
 
 reviewed="$(git rev-parse HEAD)"   # before any rebase: the commit Review read and a person ran at Host
-rs_fetch_trunk 2>/dev/null || true
+rs_fetch_trunk 2>.transit/fetch.err || broke "cannot fetch $STACK_TRUNK: $(rs_why .transit/fetch.err)"
 if [ -n "$(git rev-list HEAD..origin/$STACK_TRUNK 2>/dev/null | head -n 1)" ]; then
   if ! git rebase -q origin/$STACK_TRUNK >/dev/null 2>&1; then
     # A text conflict goes back to Build with the markers in the files.

@@ -9,21 +9,42 @@ mkdir -p "$D/evidence/$number"
 printf '%s\n' "$T" > "$workspace/board-dir"     # the card's effect measure (preset.yaml, effect:) runs in this workspace and finds the board's scripts from here
 # Skip when an Observe started after this card merged.
 start="$(date +%s)"; stamp="$D/seals/observed.at"; mkdir -p "$D/seals"
-merged="$(gh pr list --head "transit/$card_id" --base "$STACK_TRUNK" --state merged --json mergedAt --jq 'map(.mergedAt) | max' 2>/dev/null)"
-if [ -z "${effect_measure:-}" ] && [ -n "$merged" ] && [ "$merged" != null ] && [ -f "$stamp" ] && [ "$(date -d "$merged" +%s 2>/dev/null || echo 9999999999)" -lt "$(cat "$stamp")" ]; then
+url="$(git -C "$P" remote get-url origin)" || { echo "the project has no origin" >&2; exit 1; }
+merged=""
+if [ -z "${effect_measure:-}" ] && [ -f "$stamp" ] && ! rs_origin_local "$url"; then
+  list="$(rs_pr_list closed)" || exit 1   # the reason is on stderr
+  merged="$(jq -r 'map(.merged_at | select(.)) | max // ""' <<< "$list")"
+fi
+if [ -n "$merged" ] && [ "$(date -d "$merged" +%s 2>/dev/null || echo 9999999999)" -lt "$(cat "$stamp")" ]; then
   printf '# Observation\nCovered: an Observe that started at %s, after this card merged, passed on trunk.\n' "$(date -ud "@$(cat "$stamp")" '+%H:%M UTC')" > "$workspace/observation.md"
   rs_note "Observe: covered by an Observation that started after this card merged."
   cd "$workspace" && rs_deliver observation observation.md
   exit 0
 fi
-url="$(git -C "$P" remote get-url origin)" || { echo "the project has no origin" >&2; exit 1; }
 # The clone is outside /tmp: Murmur refuses a grant there, and some tests fail there.
 key="observe-$(printf '%s' "$P" | sha1sum | cut -c1-8)"
 clone="${RSDLC_CACHE:-$HOME/.cache/rsdlc}/clone-$key"
 mkdir -p "$(dirname "$clone")"
-[ -d "$clone" ] && rm -rf -- "$clone"
 rm -rf -- "${workspace:?}/main"
-git clone -q --branch "$STACK_TRUNK" "$url" "$clone" || { echo "cannot clone $STACK_TRUNK of $url" >&2; exit 1; }
+checkout() { # checkout <work folder>   trunk as GitHub has it now, at depth 1, in a new checkout at $clone
+  local d="$1" r="refs/remotes/origin/$STACK_TRUNK" here
+  git -C "$d" init -q --bare repo || return 1
+  # What this machine holds already is not downloaded again. Without it the fetch is only longer.
+  git -C "$d/repo" fetch -q --no-tags --depth 1 "$clone" "+HEAD:$r" 2>/dev/null ||
+    for here in "$r" "refs/heads/$STACK_TRUNK"; do git -C "$d/repo" fetch -q --no-tags --depth 1 "$P" "+$here:$r" 2>/dev/null && break; done
+  RS_GH_TIMEOUT=1500 rs_gh "$d" "$(rs_gh_calls --arg b "$STACK_TRUNK" '[{op: "fetch", repo_path: "repo", branch: $b, depth: 1}]')" >/dev/null || return 1
+  rm -rf -- "$clone"
+  git -C "$(dirname "$clone")" init -q -b "$STACK_TRUNK" "$clone" &&
+    git -C "$clone" remote add origin "$(printf '%s' "$url" | sed -E 's#(https?://)[^/@]+@#\1#')" &&
+    git -C "$clone" fetch -q --no-tags --update-shallow "$d/repo" "+$r:$r" &&
+    git -C "$clone" checkout -q -B "$STACK_TRUNK" "$r"
+}
+if rs_origin_local "$url"; then
+  rm -rf -- "$clone"
+  git clone -q --branch "$STACK_TRUNK" "$url" "$clone" || { echo "cannot clone $STACK_TRUNK of $url" >&2; exit 1; }
+else
+  rs_gh_in checkout 2>"$workspace/fetch.err" || { echo "cannot fetch $STACK_TRUNK: $(rs_why "$workspace/fetch.err")" >&2; exit 1; }
+fi
 ln -s "$clone" "$workspace/main" || exit 1
 cd "$clone" || exit 1
 # One warm build folder per board.

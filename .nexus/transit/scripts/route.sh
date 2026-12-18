@@ -50,7 +50,7 @@ if [ -n "$(git status --porcelain -- contracts 2>/dev/null)" ]; then
   git add -- contracts && git commit -q -m "plan(#$number): contract" || broke "could not commit the contract Plan left uncommitted"
   rs_note "Route: committed the contract Plan had left uncommitted."
 fi
-rs_fetch_trunk 2>/dev/null || true
+rs_fetch_trunk 2>.transit/fetch.err || broke "cannot fetch $STACK_TRUNK: $(rs_why .transit/fetch.err)"
 if [ -n "$(git rev-list HEAD..origin/$STACK_TRUNK 2>/dev/null | head -n 1)" ]; then
   git rebase -q --autostash origin/$STACK_TRUNK >/dev/null 2>&1 || { git rebase --abort >/dev/null 2>&1; refuse "The card's branch does not rebase onto $STACK_TRUNK: it changed files Plan changed. Plan again from the current $STACK_TRUNK."; }
 fi

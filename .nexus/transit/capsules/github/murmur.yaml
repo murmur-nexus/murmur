@@ -1,0 +1,111 @@
+# rsdlc-github: the host scripts' route to GitHub. No model: capsule.wasm is murmur/capsule-tool-calls 0.1.0.
+name: rsdlc-github
+version: "0.1.0"
+runtime: capsule
+artifacts:
+  - name: murmur/tool-github
+    runtime: tool
+    version: "0.18.0"
+    gateway:
+      endpoint: https://api.github.com
+      api_key: ${GITHUB_TOKEN}
+    capabilities:
+      network:
+        allow:   # GitHub's job logs; mur matches hosts exactly
+          - https://productionresultssa0.blob.core.windows.net
+          - https://productionresultssa1.blob.core.windows.net
+          - https://productionresultssa2.blob.core.windows.net
+          - https://productionresultssa3.blob.core.windows.net
+          - https://productionresultssa4.blob.core.windows.net
+          - https://productionresultssa5.blob.core.windows.net
+          - https://productionresultssa6.blob.core.windows.net
+          - https://productionresultssa7.blob.core.windows.net
+          - https://productionresultssa8.blob.core.windows.net
+          - https://productionresultssa9.blob.core.windows.net
+          - https://productionresultssa10.blob.core.windows.net
+          - https://productionresultssa11.blob.core.windows.net
+          - https://productionresultssa12.blob.core.windows.net
+          - https://productionresultssa13.blob.core.windows.net
+          - https://productionresultssa14.blob.core.windows.net
+          - https://productionresultssa15.blob.core.windows.net
+          - https://productionresultssa16.blob.core.windows.net
+          - https://productionresultssa17.blob.core.windows.net
+          - https://productionresultssa18.blob.core.windows.net
+          - https://productionresultssa19.blob.core.windows.net
+          - https://productionresultssa20.blob.core.windows.net
+          - https://productionresultssa21.blob.core.windows.net
+          - https://productionresultssa22.blob.core.windows.net
+          - https://productionresultssa23.blob.core.windows.net
+          - https://productionresultssa24.blob.core.windows.net
+          - https://productionresultssa25.blob.core.windows.net
+          - https://productionresultssa26.blob.core.windows.net
+          - https://productionresultssa27.blob.core.windows.net
+          - https://productionresultssa28.blob.core.windows.net
+          - https://productionresultssa29.blob.core.windows.net
+          - https://productionresultssa30.blob.core.windows.net
+          - https://productionresultssa31.blob.core.windows.net
+          - https://productionresultssa32.blob.core.windows.net
+          - https://productionresultssa33.blob.core.windows.net
+          - https://productionresultssa34.blob.core.windows.net
+          - https://productionresultssa35.blob.core.windows.net
+          - https://productionresultssa36.blob.core.windows.net
+          - https://productionresultssa37.blob.core.windows.net
+          - https://productionresultssa38.blob.core.windows.net
+          - https://productionresultssa39.blob.core.windows.net
+    config:
+      config_version: 1
+      repo: "murmur-nexus/murmur"
+      allow_merge: false
+      merge_methods: [squash]
+      allow_rerun: true
+      allow_close_pr: true
+      allow_delete_branch: true
+      allow_force_push: true
+      allow_push_default_branch: false
+capabilities:
+  network:
+    allow:
+      - https://productionresultssa0.blob.core.windows.net
+      - https://productionresultssa1.blob.core.windows.net
+      - https://productionresultssa2.blob.core.windows.net
+      - https://productionresultssa3.blob.core.windows.net
+      - https://productionresultssa4.blob.core.windows.net
+      - https://productionresultssa5.blob.core.windows.net
+      - https://productionresultssa6.blob.core.windows.net
+      - https://productionresultssa7.blob.core.windows.net
+      - https://productionresultssa8.blob.core.windows.net
+      - https://productionresultssa9.blob.core.windows.net
+      - https://productionresultssa10.blob.core.windows.net
+      - https://productionresultssa11.blob.core.windows.net
+      - https://productionresultssa12.blob.core.windows.net
+      - https://productionresultssa13.blob.core.windows.net
+      - https://productionresultssa14.blob.core.windows.net
+      - https://productionresultssa15.blob.core.windows.net
+      - https://productionresultssa16.blob.core.windows.net
+      - https://productionresultssa17.blob.core.windows.net
+      - https://productionresultssa18.blob.core.windows.net
+      - https://productionresultssa19.blob.core.windows.net
+      - https://productionresultssa20.blob.core.windows.net
+      - https://productionresultssa21.blob.core.windows.net
+      - https://productionresultssa22.blob.core.windows.net
+      - https://productionresultssa23.blob.core.windows.net
+      - https://productionresultssa24.blob.core.windows.net
+      - https://productionresultssa25.blob.core.windows.net
+      - https://productionresultssa26.blob.core.windows.net
+      - https://productionresultssa27.blob.core.windows.net
+      - https://productionresultssa28.blob.core.windows.net
+      - https://productionresultssa29.blob.core.windows.net
+      - https://productionresultssa30.blob.core.windows.net
+      - https://productionresultssa31.blob.core.windows.net
+      - https://productionresultssa32.blob.core.windows.net
+      - https://productionresultssa33.blob.core.windows.net
+      - https://productionresultssa34.blob.core.windows.net
+      - https://productionresultssa35.blob.core.windows.net
+      - https://productionresultssa36.blob.core.windows.net
+      - https://productionresultssa37.blob.core.windows.net
+      - https://productionresultssa38.blob.core.windows.net
+      - https://productionresultssa39.blob.core.windows.net
+  limits:
+    deadline_seconds: 1500
+trace:
+  records: on_failure

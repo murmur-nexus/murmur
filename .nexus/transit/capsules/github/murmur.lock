@@ -1,0 +1,9 @@
+lock_version: 3
+artifacts:
+- name: murmur/tool-github
+  resolved_version: 0.18.0
+  sha256:
+    any: 9182fd3e353fdceeb55b09438f2f3494dbf7436f2bb83b4fd772038c38ca6503
+  origin: operator
+  owner_id: 190196424
+  signer: https://github.com/murmur-nexus/murmur-artifacts/.github/workflows/build.yml
