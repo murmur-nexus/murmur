@@ -44,7 +44,7 @@ capabilities:
   network:
     allow: [api.anthropic.com]
   env:
-    allow: [HOME, PATH]
+    allow: [HOME, PATH, CLAUDE_CODE_OAUTH_TOKEN]
   shell:
     allow: [bash, sh, git, cat, ls, grep, head, tail, wc, sed, cut, tr, date]
   resources:

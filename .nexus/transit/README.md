@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.12.0
+# runtime-rust-sdlc 0.14.1
 
 A Nexus Transit board that takes one unit of work on a Rust command line project from intake to merged code. It spends most of its effort checking that the outcome is real, not designing it. The main check is a stage that runs the program built from main and from the change, and looks for the difference the card asked for.
 
@@ -33,7 +33,7 @@ Intake ─▶ Plan ─▶ Route ─▶ Build ─▶ Review ─▶ (Host) ─▶ 
 
 This folder is a preset package: `package.yaml` declares the values that differ per project, and Nexus installs it.
 
-Needs: `nexus` and `mur` on the PATH, a Rust toolchain from rustup (with `rustfmt`, `clippy`, and `llvm-tools` when `coverage` is on), `git`, `jq`, `flock`, `pgrep`, a C compiler, any `cargo` subcommand the project's tests use (such as `cargo-nextest` or `cargo-mutants`) in `$CARGO_HOME/bin`, which is the folder the capsules are granted, the libraries the project's own build links against, and on Linux a systemd user manager with linger on that delegates `cpu io memory pids`. `provision` and `doctor` do not check these. `mur` must be from murmur v0.16.0 or later. For GitHub, the board needs one token in mur's credentials (the install prints the command under "left to do"). It does not need `gh`, or a git login for GitHub in the scripts:
+Needs: `nexus` and `mur` on the PATH, a Rust toolchain from rustup (with `rustfmt`, `clippy`, and `llvm-tools` when `coverage` is on), `git`, `jq`, `flock`, `pgrep`, a C compiler, any `cargo` subcommand the project's tests use (such as `cargo-nextest` or `cargo-mutants`) in `$CARGO_HOME/bin`, which is the folder the capsules are granted, the libraries the project's own build links against, and on Linux a systemd user manager with linger on that delegates `cpu io memory pids`. `provision` and `doctor` do not check these. `mur` must be from murmur v0.16.0 or later, and nexus must be 0.2.0 or later. The install checks these two versions first, and with a lower one it writes nothing. For GitHub, the board needs one token in mur's credentials (the install prints the command under "left to do"). It does not need `gh`, or a git login for GitHub in the scripts:
 
 ```sh
 mur config set -g credentials.GITHUB_TOKEN <fine-grained token for the repository, with the permissions below>
@@ -70,18 +70,36 @@ The target's `presets` folder (in `targets.yaml`) must hold this package. A seco
 
 Both manifest sets are placed by default: `capsules/set1-process/` and `capsules/set2-http/`. `transport` picks the one that runs, so switching it with `--set transport=<set>` adds and removes no file: on a board that commits `.nexus/transit/`, `git status` shows only modified files. Only the active set's capsules are pinned and checked by `preset install` and `nexus transit doctor`, so the other set's login, key and harness are never needed. `--set install_set1_process=false` or `--set install_set2_http=false` leaves a set out; a `transport` naming a set left out is refused before anything is written, with a line naming the `--set` that places it. Leaving a set out on a reinstall deletes its files that are exactly as the last install wrote them; one you changed stays on disk and is reported. `proving/` is placed only with `proving: true`. The install prints a `not placed` line for each folder it leaves out. A board that commits `.nexus/transit/` holds exactly these files, so `nexus transit preset verify` on a clone of the project reports `matches` with no reinstall.
 
+### Signing in to Claude Code
+
+The `set1-process` capsules and the operator accept either of two things. `set2-http` uses neither.
+
+| What | How |
+|---|---|
+| A Claude Code login | `claude auth login`, as the user the board runs as |
+| A setup token | The variable `CLAUDE_CODE_OAUTH_TOKEN`, holding a token from `claude setup-token` |
+
+**Where the variable must be set.** In the environment of every `nexus transit` command that checks or runs capsules (`preset install`, `doctor`, `tick`, `run`, `daemon`, `target provision`), of `board.sh start` and of `board.sh operator start`. A running daemon keeps the environment it started with, so restart it after you set or change the token.
+
+Two ways of starting do not pass the variable on:
+
+- **A `command` target** gets only the variables in its `env:` and a fixed list. Have the command set the token on the host it reaches. Do not write the token into `targets.yaml`.
+- **The `systemd-run` line that nexus prints** needs `-E CLAUDE_CODE_OAUTH_TOKEN` added before its ` -- `.
+
+Do not put the token in a manifest or in the repository. `mur` prints the warning `W-SEC-024` for each of these capsules, whether the variable is set or not: while it is set, the capsule's tools can read it. The commands the capsule runs do not get it.
+
 ### Parameters
 
 | Parameter | Type | Default | What it decides |
 |---|---|---|---|
-| `transport` | `set1-process` or `set2-http`, an installed set | `set1-process` | The manifest set that runs: `capsules/<transport>/<role>/`. `set1-process` uses `murmur/driver-claude-code` (the claude CLI); `set2-http` uses `murmur/driver-anthropic` and needs `ANTHROPIC_API_KEY` in mur's credentials |
+| `transport` | `set1-process` or `set2-http`, an installed set | `set1-process` | The manifest set that runs: `capsules/<transport>/<role>/`. `set1-process` uses `murmur/driver-claude-code` (the claude CLI) and needs a Claude Code login or a setup token (see "Signing in to Claude Code"); `set2-http` uses `murmur/driver-anthropic` and needs `ANTHROPIC_API_KEY` in mur's credentials |
 | `install_set1_process` | boolean | `true` | Places `capsules/set1-process/`. `false` leaves it out (and removes it on a reinstall); `transport` may not then be `set1-process` |
 | `install_set2_http` | boolean | `true` | Places `capsules/set2-http/`, the same way |
 | `plan_cpu_percent`, `build_cpu_percent`, `review_cpu_percent`, `ship_cpu_percent` | integer, 100 = one core | 200, 400, 400, 100 | Each capsule's CPU limit. Murmur needs 600 for Build and Review |
 | `plan_memory_bytes`, `build_memory_bytes`, `review_memory_bytes`, `ship_memory_bytes` | integer | 2 GiB each | Each capsule's memory limit. Murmur needs 10737418240 for Plan, Build and Review |
 | `route_timeout_secs` | integer | 900 | Route's deadline. A cold Murmur build wants 3600 |
 | `rustup_home` | path, must hold `toolchains/` | `$RUSTUP_HOME`, else `~/.rustup` | The rustup folder the capsule manifests grant (`interpreter_runtime`) and `board.sh start` exports |
-| `cargo_home` | path, must exist | `$CARGO_HOME`, else `~/.cargo` | The cargo folder, the same way |
+| `cargo_home` | path, made when absent | `$CARGO_HOME`, else `~/.cargo` | The cargo folder, the same way |
 | `vendor_dir` | path, made when absent | `~/.cache/rsdlc/vendor` | Where Route vendors a project's locked dependencies for the capsules |
 | `verify_dir` | path, made when absent, not under `/tmp` | `~/.cache/rsdlc/verify` | What Guard hands Verify (`bundles/<card>`) and where Verify works (`work/<card>`). Bundles are not removed after a card is done |
 | `verify_cpu_percent`, `verify_memory_bytes` | integer | 400, 2 GiB | Verify's limits. Murmur needs 600 and 10737418240 |
@@ -176,7 +194,7 @@ A test that passes on main and fails on the change under one of them sends the c
 
 Ship reads the result from the pull request's check runs and commit statuses. A fine-grained token cannot read the check runs of a private repository, and GitHub gives only the first 30, so in those cases, and when the pull request shows no check, the board also reads the Actions runs of the head commit and decides over both. When the commit statuses cannot be read, or the check runs fail for another reason than that missing permission (a rate limit, a server or network error), or the list of Actions runs is incomplete, CI is unknown: the check reports a tool failure with GitHub's reason and nothing is merged. Three things stay invisible: a check run that does not come from GitHub Actions when the token cannot read check runs, one after the first 30, and a commit status after the first 100. A conflicting pull request gets no workflow run. Ship then merges only when every check it can see has passed. A failure the code caused sends the card back to Build with the log in `.transit/ci-failure.log`, three times at most; a failure with no sign of the code in the log is rerun once; anything else stops for a person, with GitHub's reason when a log could not be read. A pull request with no checks stops for a person.
 
-`board.sh start` first runs `scripts/preflight.sh` (alone: `board.sh preflight`): it names, all at once, a missing program, a repository or trunk the token cannot read, each permission the token lacks, and a host whose git cannot read `origin`, and starts nothing until they are fixed. It asks through the same capsule and token as the board, and never reads or prints the token. The Contents and Workflows checks each push a one-file commit without a parent to a branch named `rsdlc-preflight-…` and delete the branch at once, also when the run is interrupted; a branch GitHub does not let it delete is named.
+`board.sh start` first runs `scripts/preflight.sh` (alone: `board.sh preflight`): it names, all at once, a missing program, a repository or trunk the token cannot read, each permission the token lacks, and a host whose git cannot read `origin`, and starts nothing until they are fixed. Each gets a `MISSING` line, and the last line, on stderr, holds them all: `preflight: nothing was started. Missing: <first>; <second>`. `nexus transit target provision` puts that line in its answer. It asks through the same capsule and token as the board, and never reads or prints the token. The Contents and Workflows checks each push a one-file commit without a parent to a branch named `rsdlc-preflight-…` and delete the branch at once, also when the run is interrupted; a branch GitHub does not let it delete is named.
 
 ### How the scripts reach GitHub
 

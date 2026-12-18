@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.12.0. Design: DESIGN.md. Settings and adapting to another stack: README.md.
+# runtime-rust-sdlc 0.14.1. Design: DESIGN.md. Settings and adapting to another stack: README.md.
 version: 2
 name: "Rust SDLC: plan, build, review, verify, ship"
 description: "A person approves a card; Plan writes outcome criteria; Route picks the track; Build writes code; Review reads the diff; Guard checks nothing broke; Verify tests the outcome without seeing the diff; Ship merges; Observe checks main."
