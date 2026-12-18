@@ -7,8 +7,8 @@ if [ -f "$here/scripts/board.conf" ]; then . "$here/scripts/board.conf" || exit 
 # shellcheck source=github.sh
 . "$here/scripts/github.sh"
 RS_GH_CAPSULE="$here/capsules/github"; RS_GH_ROOT="$PWD/.nexus/transit-run/github"
-missing=0
-need() { echo "MISSING  $1"; missing=1; }
+missing=()   # each reason need was given, in order
+need() { echo "MISSING  $1"; missing+=("$1"); }
 ok() { echo "ok       $1"; }
 note() { echo "note     $1"; }
 
@@ -132,5 +132,14 @@ if why="$(GIT_TERMINAL_PROMPT=0 git ls-remote origin "refs/heads/$trunk" 2>&1 >/
 else
   need "this host's git cannot read origin ($(sed -E 's#(https?://)[^/@[:space:]]+@#\1#g' <<< "$why" | grep -m1 -E 'fatal|error|denied' || echo "it gave no reason")): Transit fetches $trunk for each card with this host's git, so a private repository needs a read-only git credential here (Contents: read). A public repository needs none."
 fi
-[ "$missing" = 0 ] && echo "preflight: all present" || echo "preflight: something is missing (listed above); nothing was started"
-exit "$missing"
+[ "${#missing[@]}" != 0 ] || { echo "preflight: all present"; exit 0; }
+
+# One line on stderr with every reason: `nexus transit target provision` quotes only the last line a start command writes there.
+reasons=""
+for why in "${missing[@]}"; do
+  line=""
+  while read -r part; do part="${part%$'\r'}"; [ -z "$part" ] || line+="${line:+ }$part"; done <<< "$why"
+  reasons+="${reasons:+; }$line"
+done
+echo "preflight: nothing was started. Missing: $reasons" >&2
+exit 1
