@@ -228,19 +228,16 @@ export async function seedCuratedLlmsTxt({ sourceFile, product, groups, pages, b
   };
   walk(groups);
 
+  // Maintainer note (deliberately not written to the file: agents read it as
+  // instructions). The seeded file is CURATED, not generated; the build copies
+  // it verbatim over leadtype's llms.txt (scripts/agent-artifacts.mjs). Edit
+  // freely: cut pages that do not help an agent orient, reorder by importance
+  // rather than nav order, and rewrite descriptions to say when a page is the
+  // right one to read.
   const lines = [
     `# ${product.name}`,
     "",
     `> ${product.tagline}`,
-    "",
-    "<!--",
-    "  This file is CURATED, not generated. The build copies it verbatim over",
-    "  leadtype's generated llms.txt (scripts/agent-artifacts.mjs).",
-    "",
-    "  It was seeded once from the MkDocs nav. Edit freely: cut pages that do not",
-    "  help an agent orient, reorder by importance rather than nav order, and",
-    "  rewrite descriptions to say when a page is the right one to read.",
-    "-->",
     "",
   ];
 

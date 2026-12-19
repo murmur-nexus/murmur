@@ -2,15 +2,6 @@
 
 > Curated documentation map for developers and coding agents working with murmur, the infrastructure layer for AI agents.
 
-<!--
-  This file is CURATED, not generated. The build copies it verbatim over
-  leadtype's generated llms.txt (scripts/agent-artifacts.mjs).
-
-  Edit freely: cut pages that do not help an agent orient, reorder by
-  importance rather than nav order, and rewrite descriptions to say when a
-  page is the right one to read.
--->
-
 ## How To Use This File
 
 Read the summary links first. If the page links are not enough, use `/llms-full.txt` as the broad full-context fallback — every page concatenated into one file.
