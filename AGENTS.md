@@ -13,7 +13,7 @@
 
 | Path | Owner | Others |
 |---|---|---|
-| `contracts/*.md`, `crates/*/tests/e2e_*.rs`, `crates/*/tests/common/`, `crates/*/tests/golden/`, `crates/*/tests/fixtures/` | Plan | read only |
+| `crates/*/tests/e2e_*.rs`, `crates/*/tests/common/`, `crates/*/tests/golden/`, `crates/*/tests/fixtures/` | Plan | read only |
 | `crates/*/tests/regress_*.rs` | Review | read only |
 | everything else (`crates/*/src/`, `Cargo.toml`, `docs/`) | Build | |
 
@@ -24,7 +24,7 @@ A change to a protected path from the wrong owner is a violation. Verify checks 
 
 ## Proof names
 
-- `crates/murmur-cli/tests/e2e_<slug>.rs`, function `<name>`; a contract names it as `e2e_<slug>::<name>`
+- `crates/murmur-cli/tests/e2e_<slug>.rs`, function `<name>`; named as `e2e_<slug>::<name>`
 - a function starting `ns_` needs kernel isolation (namespaces) and runs on the host at Verify, in class `isolation`
 - a function starting `host_` needs the host or a credential; Review hands over its exact command
 - the shared helper is `crates/murmur-cli/tests/common/mod.rs`
