@@ -818,6 +818,27 @@ compile_error!(
      call's task, and capsule_runtime::panic_scope aborts on every other panic"
 );
 
+const DOCS_HELP_TEMPLATE: &str = "{before-help}{about-with-newline}Docs for people and agents: https://docs.murmur.nexus/llms.txt\n\n{usage-heading} {usage}\n\n{all-args}{after-help}";
+
+/// Sets the help template that shows the docs line on a command and on all its subcommands.
+fn with_docs_help(mut cmd: clap::Command) -> clap::Command {
+    // Build first so clap's generated `help` subcommands exist and get the template too.
+    cmd.build();
+    apply_docs_help(cmd)
+}
+
+fn apply_docs_help(cmd: clap::Command) -> clap::Command {
+    let names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|sc| sc.get_name().to_string())
+        .collect();
+    let mut cmd = cmd.help_template(DOCS_HELP_TEMPLATE);
+    for name in names {
+        cmd = cmd.mut_subcommand(name, apply_docs_help);
+    }
+    cmd
+}
+
 fn main() {
     // First, before any thread starts: a panic outside a host-call scope ends the process by
     // `SIGABRT`, a guest worker's included.
@@ -897,7 +918,7 @@ fn main() {
         }
     }
 
-    let matches = cmd
+    let matches = with_docs_help(cmd)
         .try_get_matches()
         .unwrap_or_else(|e| exit_on_parse_error(&e));
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
@@ -1375,4 +1396,44 @@ fn exit_on_stdout_failure(failure: &impl std::fmt::Display) -> ! {
 fn exit_with_error(err: &impl std::fmt::Display) -> ! {
     capsule_runtime::runtime_err!("{err}");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod docs_help_tests {
+    use clap::CommandFactory;
+
+    const LINE: &str = "Docs for people and agents: https://docs.murmur.nexus/llms.txt";
+
+    fn walk(cmd: &mut clap::Command, path: &str, seen: &mut usize) {
+        for long in [false, true] {
+            let help = if long {
+                cmd.render_long_help().to_string()
+            } else {
+                cmd.render_help().to_string()
+            };
+            assert_eq!(help.matches(LINE).count(), 1, "{path} (long={long})");
+            let at = help.find(LINE).unwrap();
+            assert!(
+                at < help.find("Usage:").unwrap(),
+                "{path}: line before Usage"
+            );
+        }
+        *seen += 1;
+        let names: Vec<String> = cmd
+            .get_subcommands()
+            .map(|sc| sc.get_name().to_string())
+            .collect();
+        for name in names {
+            let sub = cmd.find_subcommand_mut(&name).unwrap();
+            walk(sub, &format!("{path} {name}"), seen);
+        }
+    }
+
+    #[test]
+    fn every_command_help_shows_the_docs_line() {
+        let mut cmd = super::with_docs_help(super::Cli::command());
+        let mut seen = 0;
+        walk(&mut cmd, "mur", &mut seen);
+        assert!(seen > 10, "walked {seen} commands");
+    }
 }

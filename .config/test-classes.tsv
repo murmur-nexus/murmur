@@ -5389,6 +5389,7 @@ murmur-cli::bin/mur	default_versions::tests::the_committed_index_names_the_versi
 murmur-cli::bin/mur	default_versions::tests::the_committed_level_2_index_lists_no_wasm_artifact_this_mur_fits	capsule	unit	beta-all	false
 murmur-cli::bin/mur	default_versions::tests::the_default_source_is_labelled_with_its_release_and_held_to_its_scope	capsule	unit	beta-all	false
 murmur-cli::bin/mur	default_versions::tests::the_newest_fitting_version_beats_a_newer_one_that_does_not_fit	capsule	unit	beta-all	false
+murmur-cli::bin/mur	docs_help_tests::every_command_help_shows_the_docs_line	capsule	unit	beta-all	false
 murmur-cli::bin/mur	env_requirements::tests::a_capsule_no_store_holds_is_not_installed_and_stops_that_edge	capsule	unit	beta-all	false
 murmur-cli::bin/mur	env_requirements::tests::a_child_declaration_its_parent_lacks_is_a_refusal_on_the_axis_the_envelope_names	capsule	unit	beta-all	false
 murmur-cli::bin/mur	env_requirements::tests::a_child_manifest_with_an_unresolvable_reference_is_still_read	capsule	unit	beta-all	false
