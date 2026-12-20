@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
-# Build and publish the docs site to docs.murmur.nexus.
+# Build and publish the portal at docs.murmur.nexus/ and the Murmur docs under
+# docs.murmur.nexus/murmur/. The other projects under the domain deploy from
+# their own repositories.
 #
 # Usage:
 #   docs/deploy.sh
@@ -31,18 +33,43 @@ echo "==> Generating agent artifacts"
 npm ci --silent
 node scripts/agent-artifacts.mjs
 
-echo "==> Syncing to s3://${BUCKET}/${PREFIX}"
-aws s3 sync site/ "s3://${BUCKET}/${PREFIX}" \
+echo "==> Building the portal"
+mkdocs build --clean --strict -f home/mkdocs.yml
+node scripts/assemble-root.mjs
+
+echo "==> Syncing to s3://${BUCKET}/${PREFIX}/murmur"
+aws s3 sync site/ "s3://${BUCKET}/${PREFIX}/murmur" \
     --delete \
+    --exclude ".DS_Store" \
+    --exclude "*/.DS_Store"
+
+# The root once held the Murmur docs. Those pages stay until the edge function
+# redirects their addresses, so that no address is ever missing.
+# The exclusions keep --delete away from the other projects' folders.
+DELETE_ROOT=()
+if [[ "$(curl -s -o /dev/null -w '%{http_code}' https://docs.murmur.nexus/reference/cli/)" == 301 ]]; then
+    DELETE_ROOT=(--delete)
+else
+    echo "    old addresses are not redirected yet; keeping the old pages at the root"
+    echo "    (publish them with docs/infra/deploy-cloudfront-function.sh)"
+fi
+
+echo "==> Syncing the root to s3://${BUCKET}/${PREFIX}"
+aws s3 sync home/site/ "s3://${BUCKET}/${PREFIX}" \
+    ${DELETE_ROOT[@]+"${DELETE_ROOT[@]}"} \
+    --exclude "murmur/*" \
+    --exclude "nexus/*" \
     --exclude ".DS_Store" \
     --exclude "*/.DS_Store"
 
 # The api-catalog linkset has no file extension, so the sync above uploads it as
 # application/octet-stream. Agents that discover it via the homepage
 # `Link: rel="api-catalog"` header expect JSON.
-aws s3 cp "site/.well-known/api-catalog" "s3://${BUCKET}/${PREFIX}/.well-known/api-catalog" \
-    --content-type "application/linkset+json" \
-    --metadata-directive REPLACE
+for target in "${PREFIX}" "${PREFIX}/murmur"; do
+    aws s3 cp "site/.well-known/api-catalog" "s3://${BUCKET}/${target}/.well-known/api-catalog" \
+        --content-type "application/linkset+json" \
+        --metadata-directive REPLACE
+done
 
 echo "==> Invalidating CloudFront"
 INVALIDATION=$(aws cloudfront create-invalidation \

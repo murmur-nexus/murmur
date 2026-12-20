@@ -1,0 +1,32 @@
+{% extends "main.html" %}
+
+{% block content %}
+  <div class="home">
+    <h1>{{ page.meta.title }}</h1>
+    <p class="home-lead">{{ page.meta.lead }}</p>
+
+    <div class="home-cards">
+      {% for project in page.meta.projects %}
+        <a class="home-card" href="{{ project.path | url }}">
+          <span class="home-card__name">{{ project.name }}</span>
+          <span class="home-card__tag">{{ project.tag }}</span>
+          <span class="home-card__desc">{{ project.desc }}</span>
+          <span class="home-card__open">Open docs &rarr;</span>
+        </a>
+      {% endfor %}
+    </div>
+
+    <div class="home-links">
+      {% for project in page.meta.projects %}
+        <div>
+          <h2>{{ project.name }}</h2>
+          <ul>
+            {% for link in project.links %}
+              <li><a href="{{ (project.path ~ link[1]) | url }}">{{ link[0] }}</a></li>
+            {% endfor %}
+          </ul>
+        </div>
+      {% endfor %}
+    </div>
+  </div>
+{% endblock %}

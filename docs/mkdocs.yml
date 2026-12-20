@@ -1,6 +1,6 @@
 site_name: murmur
 site_description: The infrastructure layer for AI agents. Package any agent once and run it anywhere, reproducibly and fully isolated.
-site_url: https://docs.murmur.nexus
+site_url: https://docs.murmur.nexus/murmur/
 repo_url: https://github.com/murmur-nexus/murmur
 repo_name: murmur-nexus/murmur
 docs_dir: content
@@ -111,6 +111,8 @@ hooks:
   - hooks/agent_head.py
 
 extra:
+  # The header logo leads to the portal that lists every project's docs.
+  homepage: https://docs.murmur.nexus/
   v:
     model_anthropic: "claude-sonnet-5-5"
     model_openai: "o3-mini-high"

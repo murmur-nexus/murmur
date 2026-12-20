@@ -12,13 +12,14 @@ import * as esbuild from "esbuild";
 
 const ENTRY = fileURLToPath(new URL("../webmcp-entry.mjs", import.meta.url));
 
-export async function bundleWebMcp({ outDir }) {
+export async function bundleWebMcp({ outDir, basePath = "" }) {
   const outfile = path.join(outDir, "assets", "agent", "webmcp.js");
 
   const result = await esbuild.build({
     entryPoints: [ENTRY],
     outfile,
     bundle: true,
+    define: { DOCS_BASE_PATH: JSON.stringify(basePath) },
     format: "esm",
     target: ["es2022"],
     minify: true,

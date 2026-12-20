@@ -1,0 +1,33 @@
+# The portal at https://docs.murmur.nexus/, which leads to each project's docs.
+# The projects' own sites are built from their own repositories and mounted
+# below it, so their links here are checked by scripts/home.test.mjs, not MkDocs.
+site_name: murmur docs
+site_description: Documentation for Murmur and Nexus.
+site_url: https://docs.murmur.nexus/
+repo_url: https://github.com/murmur-nexus
+repo_name: murmur-nexus
+docs_dir: content
+
+theme:
+  name: material
+  custom_dir: overrides
+  logo: assets/img/murmur-logo-white.png
+  font:
+    text: Inter
+  palette:
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+
+extra_css:
+  - assets/extra.css
+  - assets/home.css

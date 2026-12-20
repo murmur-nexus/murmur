@@ -26,7 +26,9 @@ export async function writeLlmsFullTxt({ outDir, baseUrl, product, pages }) {
   const ordered = [...pages].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
   const sections = ordered.map((page) => {
-    const canonical = new URL(canonicalPageUrl(page.urlPath), `${baseUrl}/`).toString();
+    // Concatenated, not resolved: resolving "/concepts/x" against a base with a
+    // path would drop that path.
+    const canonical = `${baseUrl}${canonicalPageUrl(page.urlPath)}`;
     const heading = [`# ${page.title}`, "", `Source: ${canonical}`];
     if (page.description) heading.push("", `> ${page.description}`);
 
@@ -63,7 +65,7 @@ export async function writeLlmsFullTxt({ outDir, baseUrl, product, pages }) {
  * mirrors sit at the site root. Staging a throwaway tree with the expected
  * shape is cheaper and less brittle than reimplementing the indexer.
  */
-export async function writeSearchIndex({ outDir, baseUrl, markdownFiles }) {
+export async function writeSearchIndex({ outDir, baseUrl, basePath = "", markdownFiles }) {
   const stage = await mkdtempAgent();
 
   try {
@@ -84,7 +86,7 @@ export async function writeSearchIndex({ outDir, baseUrl, markdownFiles }) {
       // and without this mount every indexed urlPath would inherit that as a
       // `/docs/...` prefix — URLs that 404 on a site served from its own root,
       // and which would make `get-page` reject every real path.
-      mounts: [{ pathPrefix: "", urlPrefix: "/" }],
+      mounts: [{ pathPrefix: "", urlPrefix: basePath || "/" }],
       // Keep chunk text in a separate file rather than embedded in the index.
       // Every page load fetches the index to answer `search-docs`; only a hit
       // that needs a snippet pulls the heavier content file.
@@ -181,14 +183,18 @@ export function fixSitemapXml(xml) {
  * written as the slashless urlPath. Only site-absolute link targets are
  * touched; a link to a file such as /llms.txt keeps its name.
  */
-export function fixSitemapMarkdown(markdown) {
-  return markdown.replace(/\]\((\/[^)\s#?]*)\)/g, (_, target) => `](${canonicalPageUrl(target)})`);
+export function fixSitemapMarkdown(markdown, basePath = "") {
+  return markdown.replace(
+    /\]\((\/[^)\s#?]*)\)/g,
+    (_, target) => `](${basePath}${canonicalPageUrl(target)})`
+  );
 }
 
-export async function applyCuratedLlmsTxt({ outDir, sourceFile }) {
+export async function applyCuratedLlmsTxt({ outDir, sourceFile, basePath = "" }) {
   if (!existsSync(sourceFile)) return { applied: false };
 
-  const curated = await readFile(sourceFile, "utf8");
+  // The source file writes links from the site's own root.
+  const curated = (await readFile(sourceFile, "utf8")).replace(/\]\(\//g, `](${basePath}/`);
   const targets = [
     path.join(outDir, "llms.txt"),
     path.join(outDir, ".well-known", "llms.txt"),

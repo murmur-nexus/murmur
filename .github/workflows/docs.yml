@@ -57,6 +57,11 @@ jobs:
         run: |
           npm ci
           node scripts/agent-artifacts.mjs
+      - name: Build the portal at the domain root
+        working-directory: docs
+        run: |
+          mkdocs build --strict -f home/mkdocs.yml
+          node scripts/assemble-root.mjs
       - name: Test agent surface
         working-directory: docs
         # Checks the WebMCP tools against the artifacts just built and the

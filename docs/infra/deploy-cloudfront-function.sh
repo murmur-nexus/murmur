@@ -83,7 +83,7 @@ cat >/tmp/cf-event.json <<'JSON'
   "viewer": { "ip": "1.2.3.4" },
   "request": {
     "method": "GET",
-    "uri": "/concepts/hooks/",
+    "uri": "/murmur/concepts/hooks/",
     "querystring": {},
     "headers": { "accept": { "value": "text/markdown" } },
     "cookies": {}
@@ -98,16 +98,16 @@ RESULT=$(aws cloudfront test-function \
     --event-object "fileb:///tmp/cf-event.json" \
     --query 'TestResult.FunctionOutput' --output text)
 
-echo "$RESULT" | grep -q '"uri":"/concepts/hooks.md"' || {
+echo "$RESULT" | grep -q '"uri":"/murmur/concepts/hooks.md"' || {
     echo "error: uploaded function did not rewrite to the markdown twin." >&2
     echo "$RESULT" >&2
     exit 1
 }
-echo "    rewrote /concepts/hooks/ -> /concepts/hooks.md"
+echo "    rewrote /murmur/concepts/hooks/ -> /murmur/concepts/hooks.md"
 
 # The trailing-slash redirect is the other production-critical rule: without it
 # every page has a second URL whose relative nav links 404.
-echo "==> Testing the uploaded function against a slashless page request"
+echo "==> Testing the uploaded function against a request for a moved page"
 cat >/tmp/cf-event-slashless.json <<'JSON'
 {
   "version": "1.0",
@@ -130,12 +130,12 @@ RESULT=$(aws cloudfront test-function \
     --event-object "fileb:///tmp/cf-event-slashless.json" \
     --query 'TestResult.FunctionOutput' --output text)
 
-echo "$RESULT" | grep -q '"statusCode":301' || {
-    echo "error: uploaded function did not redirect the slashless page URL." >&2
+echo "$RESULT" | grep -q 'docs.murmur.nexus/murmur/concepts/hooks/' || {
+    echo "error: uploaded function did not redirect the moved page." >&2
     echo "$RESULT" >&2
     exit 1
 }
-echo "    redirected /concepts/hooks -> https://docs.murmur.nexus/concepts/hooks/"
+echo "    redirected /concepts/hooks -> https://docs.murmur.nexus/murmur/concepts/hooks/"
 
 if [[ "$DRY_RUN" == true ]]; then
     echo "==> --dry-run: stopping before publish. DEVELOPMENT stage is updated."

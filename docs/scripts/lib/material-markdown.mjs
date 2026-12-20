@@ -222,7 +222,7 @@ export function flattenMaterialMarkdown(markdown) {
  * over HTTP. Pointing at `/concepts/context.md` lets it follow the link
  * straight to the next mirror instead of guessing at the HTML route.
  */
-export function rewriteLinks(markdown, { srcUri, urlPathBySrcUri, redirects }) {
+export function rewriteLinks(markdown, { srcUri, urlPathBySrcUri, redirects, basePath = "" }) {
   const dir = srcUri.includes("/") ? srcUri.slice(0, srcUri.lastIndexOf("/")) : "";
 
   const resolve = (href) => {
@@ -249,7 +249,7 @@ export function rewriteLinks(markdown, { srcUri, urlPathBySrcUri, redirects }) {
     const urlPath = urlPathBySrcUri.get(target);
     if (!urlPath) return null;
 
-    return `${urlPath === "/" ? "/index" : urlPath}.md${hash}`;
+    return `${basePath}${urlPath === "/" ? "/index" : urlPath}.md${hash}`;
   };
 
   // Inline links `[text](href)` and reference definitions `[key]: href`.

@@ -19,6 +19,8 @@ import { before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const SITE = fileURLToPath(new URL("../site", import.meta.url));
+// The path the built site is served under.
+const BASE = "/murmur";
 const BUNDLE = path.join(SITE, "assets", "agent", "webmcp.js");
 
 const registered = [];
@@ -57,8 +59,9 @@ before(async () => {
 
     const urlPath = urlStr.replace(/^https?:\/\/[^/]+/, "");
     fetched.push(urlPath);
-    const file = path.join(SITE, urlPath);
+    const file = path.join(SITE, urlPath.slice(BASE.length));
     try {
+      assert.ok(urlPath.startsWith(`${BASE}/`), `outside the site: ${urlPath}`);
       const body = await readFile(file, "utf8");
       return { ok: true, status: 200, statusText: "OK", text: async () => body, json: async () => JSON.parse(body) };
     } catch {
@@ -99,19 +102,21 @@ test("search-docs returns paths the site actually serves", async () => {
       /^\/docs\//,
       `urlPath leaked the search-index staging prefix: ${hit.urlPath}`
     );
-    const twin = hit.urlPath === "/" ? "/index.md" : `${hit.urlPath}.md`;
+    assert.ok(hit.urlPath === BASE || hit.urlPath.startsWith(`${BASE}/`), `outside the site: ${hit.urlPath}`);
+    const page = hit.urlPath.slice(BASE.length).replace(/\/$/, "");
+    const twin = page === "" ? "/index.md" : `${page}.md`;
     assert.ok(existsSync(path.join(SITE, twin)), `no markdown twin built for ${hit.urlPath}`);
   }
 });
 
 test("get-page returns the markdown twin", async () => {
-  const page = await tool("get-page").execute({ urlPath: "/concepts/hooks" }, {});
+  const page = await tool("get-page").execute({ urlPath: `${BASE}/concepts/hooks` }, {});
   assert.match(page, /^---\ntitle: "Hooks"/, "expected the mirror's frontmatter");
   assert.ok(page.includes("commit_policy"), "expected the page body");
 });
 
 test("the site root resolves", async () => {
-  const page = await tool("get-page").execute({ urlPath: "/" }, {});
+  const page = await tool("get-page").execute({ urlPath: BASE }, {});
   assert.ok(page.length > 0);
 });
 
@@ -138,7 +143,7 @@ test("client-side tools report what was asked and what came back", () => {
 
   const getPage = telemetryCalls.find((c) => c.tool === "get-page");
   assert.ok(getPage, "no get-page telemetry");
-  assert.equal(getPage.args.urlPath, "/concepts/hooks");
+  assert.equal(getPage.args.urlPath, `${BASE}/concepts/hooks`);
   // Page bodies are static files we already have; only the size is reported.
   assert.ok(getPage.result.chars > 0);
   assert.equal(getPage.result.body, undefined);
@@ -160,7 +165,7 @@ test("a tool never waits on its own telemetry", async () => {
   try {
     const results = await tool("search-docs").execute({ query: "capsule", limit: 3 }, {});
     assert.ok(Array.isArray(results), "tool resolved while its telemetry is still in flight");
-    const page = await tool("get-page").execute({ urlPath: "/" }, {});
+    const page = await tool("get-page").execute({ urlPath: BASE }, {});
     assert.ok(page.length > 0);
   } finally {
     telemetryHangs = false;
