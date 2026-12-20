@@ -26,6 +26,7 @@ Desktop.ini
 # Docs
 docs/.venv/
 docs/site/
+docs/home/site/
 
 # Murmur-specific
 .murmur/

@@ -17,13 +17,20 @@
 
 import { createDocsWebMcpTools, registerWebMcpTools } from "leadtype/webmcp";
 
+// DOCS_BASE_PATH is set at bundle time to the path the site is mounted at.
+const BASE = DOCS_BASE_PATH;
+
+// Mirror layout: `/murmur/concepts/hooks` -> `/murmur/concepts/hooks.md`, the
+// site root -> `/murmur/index.md`.
+function markdownUrl(urlPath) {
+  const trimmed = urlPath.replace(/\/$/, "");
+  return trimmed === BASE ? `${BASE}/index.md` : `${trimmed}.md`;
+}
+
 const docsTools = createDocsWebMcpTools({
-  // Artifacts sit at the site root, not under /docs — docs.murmur.nexus serves
-  // the docs tree directly, so leadtype's default `/docs/...` paths don't apply.
-  indexUrl: "/search-index.json",
-  contentUrl: "/search-content.json",
-  // Mirror layout: `/concepts/hooks` -> `/concepts/hooks.md`, root -> `/index.md`.
-  markdownUrl: (urlPath) => (urlPath === "/" ? "/index.md" : `${urlPath}.md`),
+  indexUrl: `${BASE}/search-index.json`,
+  contentUrl: `${BASE}/search-content.json`,
+  markdownUrl,
 });
 
 // Path-routed to this site's corpus on the shared murmur-ask-docs Lambda

@@ -13,6 +13,23 @@ the next section for why.
 agent artifacts, run the tests, sync to S3, and invalidate CloudFront. Nothing
 below changes on a normal docs deploy.
 
+## One domain, several sites
+
+| URL | S3 folder | Built and deployed by |
+| --- | --- | --- |
+| `/` | `docs/` | this repository, from `docs/home/` |
+| `/murmur/` | `docs/murmur/` | this repository |
+| `/nexus/` | `docs/nexus/` | `murmur-nexus/nexus` |
+
+The root also holds Murmur's discovery files (`llms.txt`, `.well-known/`, the
+search index), copied there by `scripts/assemble-root.mjs`.
+
+The Murmur docs used to be at the root. The CloudFront function redirects those
+addresses to `/murmur/`, and released `mur` binaries print them, so the
+redirects stay. Publish the function only once `/murmur/` is deployed:
+`deploy.sh` keeps the old pages at the root until the redirects answer, and the
+next deploy after that removes them.
+
 ## The CloudFront Function (one-time setup)
 
 `cloudfront-agent-negotiation.js` implements two of the three markdown

@@ -156,6 +156,10 @@ async function main() {
     throw new Error("No pages in the export. Did the MkDocs build actually render anything?");
   }
 
+  // The path the site is mounted at ("/murmur"), or "" at a domain root. Every
+  // site-absolute link in the artifacts needs it.
+  const basePath = new URL(`${exported.siteUrl}/`).pathname.replace(/\/$/, "");
+
   const urlPathBySrcUri = new Map(exported.pages.map((page) => [page.srcUri, page.urlPath]));
   const { groups, groupBySrcUri, orderBySrcUri, navTitleBySrcUri } = buildGroups(exported.nav);
 
@@ -166,6 +170,7 @@ async function main() {
       srcUri: page.srcUri,
       urlPathBySrcUri,
       redirects: exported.redirects ?? {},
+      basePath,
     });
     const content = flattenMaterialMarkdown(linked);
 
@@ -227,6 +232,7 @@ async function main() {
   const curated = await applyCuratedLlmsTxt({
     outDir: OUT_DIR,
     sourceFile: CURATED_LLMS_TXT,
+    basePath,
   });
 
   const llmsFull = await writeLlmsFullTxt({
@@ -239,10 +245,11 @@ async function main() {
   const search = await writeSearchIndex({
     outDir: OUT_DIR,
     baseUrl: exported.siteUrl,
+    basePath,
     markdownFiles: result.files.markdown,
   });
 
-  const webmcp = await bundleWebMcp({ outDir: OUT_DIR });
+  const webmcp = await bundleWebMcp({ outDir: OUT_DIR, basePath });
 
   const wellKnownDir = path.join(OUT_DIR, ".well-known");
   await mkdir(wellKnownDir, { recursive: true });
@@ -265,7 +272,7 @@ async function main() {
     await writeFile(result.files.sitemapXml, fixSitemapXml(await readFile(result.files.sitemapXml, "utf8")));
   }
   if (result.files.sitemapMd) {
-    await writeFile(result.files.sitemapMd, fixSitemapMarkdown(await readFile(result.files.sitemapMd, "utf8")));
+    await writeFile(result.files.sitemapMd, fixSitemapMarkdown(await readFile(result.files.sitemapMd, "utf8"), basePath));
   }
 
   const rel = (file) => path.relative(DOCS_DIR, file);

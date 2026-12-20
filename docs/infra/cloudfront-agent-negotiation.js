@@ -67,6 +67,21 @@
  * ---------------------------------------------------------------------------
  */
 
+var DOCS_HOST = "docs.murmur.nexus";
+
+// Sections the Murmur docs served from the domain root before moving under
+// /murmur/. Released mur binaries print these addresses, so they stay.
+var MOVED_TO_MURMUR = /^\/(getting-started|concepts|how-to|language-guides|reference|contributing|skills)(\/|\.md$|$)/;
+
+// Project sites mounted under the docs root: the twin of each one's home page is
+// its own index.md.
+var PROJECT_HOME = /^\/(murmur|nexus)\/?$/;
+
+function hostOf(request) {
+  var headers = request.headers || {};
+  return headers.host ? headers.host.value : "";
+}
+
 function handler(event) {
   var request = event.request;
   var uri = request.uri;
@@ -75,9 +90,21 @@ function handler(event) {
   // might have a markdown twin — the .md mirrors themselves, assets,
   // sitemaps, and llms.txt are never candidates.
   var hasExtension = uri !== "/" && /\.[a-zA-Z0-9]+$/.test(uri);
+  var onDocs = hostOf(request) === DOCS_HOST;
+
+  // Before negotiation: the old address of a page has no markdown twin either.
+  if (onDocs && MOVED_TO_MURMUR.test(uri)) {
+    var moved = "/murmur" + uri;
+    // Add the slash here so a slashless old link costs one redirect, not two.
+    if (uri.indexOf(".") === -1 && uri.charAt(uri.length - 1) !== "/" && !wantsMarkdown(request)) {
+      moved += "/";
+    }
+    return redirect(moved, request);
+  }
 
   if (!hasExtension && wantsMarkdown(request)) {
-    request.uri = markdownTwin(uri);
+    var project = onDocs && PROJECT_HOME.exec(uri);
+    request.uri = project ? "/" + project[1] + "/index.md" : markdownTwin(uri);
     return request;
   }
 
@@ -131,8 +158,7 @@ function markdownTwin(uri) {
 }
 
 function redirect(path, request) {
-  var headers = request.headers || {};
-  var host = headers.host ? headers.host.value : "";
+  var host = hostOf(request);
   var target = (host ? "https://" + host : "") + path + queryString(request.querystring);
 
   return {

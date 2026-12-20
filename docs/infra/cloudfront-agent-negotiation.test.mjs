@@ -22,7 +22,8 @@ import { fileURLToPath } from "node:url";
 const source = readFileSync(fileURLToPath(new URL("./cloudfront-agent-negotiation.js", import.meta.url)), "utf8");
 const handler = new Function(`${source}; return handler;`)();
 
-const request = (uri, { accept, mode, querystring, host = "docs.murmur.nexus" } = {}) => ({
+// The shared rules are tested on the landing host, which has no docs-only rules.
+const request = (uri, { accept, mode, querystring, host = "murmur.nexus" } = {}) => ({
   request: {
     uri,
     querystring: querystring ?? (mode ? { mode: { value: mode } } : {}),
@@ -107,9 +108,9 @@ test("the slashless form of a page redirects to the trailing-slash form", () => 
   // /concepts/access-control becomes /artifacts/, which is a 404.
   assert.equal(
     locationFor("/concepts/access-control", { accept: BROWSER_ACCEPT }),
-    "https://docs.murmur.nexus/concepts/access-control/"
+    "https://murmur.nexus/concepts/access-control/"
   );
-  assert.equal(locationFor("/reference/cli"), "https://docs.murmur.nexus/reference/cli/");
+  assert.equal(locationFor("/reference/cli"), "https://murmur.nexus/reference/cli/");
 });
 
 test("the redirect is cacheable by the client", () => {
@@ -122,11 +123,11 @@ test("the redirect is cacheable by the client", () => {
 test("the redirect keeps the query string", () => {
   assert.equal(
     locationFor("/reference/cli", { querystring: { h: { value: "mur+run" } } }),
-    "https://docs.murmur.nexus/reference/cli/?h=mur+run"
+    "https://murmur.nexus/reference/cli/?h=mur+run"
   );
   assert.equal(
     locationFor("/reference/cli", { querystring: { mode: { value: "human" }, h: { value: "x" } } }),
-    "https://docs.murmur.nexus/reference/cli/?mode=human&h=x"
+    "https://murmur.nexus/reference/cli/?mode=human&h=x"
   );
 });
 
@@ -135,11 +136,11 @@ test("the redirect keeps repeated and valueless parameters", () => {
     locationFor("/reference/cli", {
       querystring: { tag: { value: "a", multiValue: [{ value: "a" }, { value: "b" }] } },
     }),
-    "https://docs.murmur.nexus/reference/cli/?tag=a&tag=b"
+    "https://murmur.nexus/reference/cli/?tag=a&tag=b"
   );
   assert.equal(
     locationFor("/reference/cli", { querystring: { print: { value: "" } } }),
-    "https://docs.murmur.nexus/reference/cli/?print"
+    "https://murmur.nexus/reference/cli/?print"
   );
 });
 
@@ -162,6 +163,44 @@ test("pre-existing rule: a directory path with a dot elsewhere still gets index.
   // The original function's trailing-slash branch is unconditional on
   // extension, so the merge must preserve that rather than newly gating it.
   assert.equal(uriFor("/release-1.0/"), "/release-1.0/index.html");
+});
+
+const onDocs = { host: "docs.murmur.nexus" };
+
+test("old docs addresses redirect under /murmur/ in one hop", () => {
+  const cases = {
+    "/getting-started/quickstart/": "/murmur/getting-started/quickstart/",
+    "/reference/cli": "/murmur/reference/cli/",
+    "/concepts/hooks.md": "/murmur/concepts/hooks.md",
+    "/contributing.md": "/murmur/contributing.md",
+    "/contributing/": "/murmur/contributing/",
+    "/skills/secure-murmur-capsule.md": "/murmur/skills/secure-murmur-capsule.md",
+  };
+  for (const [from, to] of Object.entries(cases)) {
+    assert.equal(locationFor(from, onDocs), `https://docs.murmur.nexus${to}`, from);
+  }
+  assert.equal(
+    locationFor("/concepts/hooks", { ...onDocs, mode: "agent" }),
+    "https://docs.murmur.nexus/murmur/concepts/hooks?mode=agent"
+  );
+});
+
+test("new addresses, root files and look-alike paths do not redirect", () => {
+  assert.equal(uriFor("/", onDocs), "/index.html");
+  assert.equal(uriFor("/llms.txt", onDocs), "/llms.txt");
+  assert.equal(uriFor("/search-index.json", onDocs), "/search-index.json");
+  assert.equal(uriFor("/assets/extra.css", onDocs), "/assets/extra.css");
+  assert.equal(uriFor("/murmur/reference/cli/", onDocs), "/murmur/reference/cli/index.html");
+  assert.equal(uriFor("/nexus/reference/cli/", onDocs), "/nexus/reference/cli/index.html");
+  assert.equal(uriFor("/conceptsx/", onDocs), "/conceptsx/index.html");
+});
+
+test("each project's home page has its twin inside that project", () => {
+  assert.equal(uriFor("/nexus/", { ...onDocs, accept: "text/markdown" }), "/nexus/index.md");
+  assert.equal(uriFor("/nexus/concepts/teams/", { ...onDocs, mode: "agent" }), "/nexus/concepts/teams.md");
+  assert.equal(uriFor("/murmur/", { ...onDocs, mode: "agent" }), "/murmur/index.md");
+  assert.equal(uriFor("/murmur", { ...onDocs, accept: "text/markdown" }), "/murmur/index.md");
+  assert.equal(uriFor("/murmur/concepts/hooks", { ...onDocs, mode: "agent" }), "/murmur/concepts/hooks.md");
 });
 
 test("a quality-weighted markdown Accept still matches", () => {
