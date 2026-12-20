@@ -1,3 +1,6 @@
+/* The site name in the header, in capitals. */
+.md-header__title .md-header__topic:first-child { text-transform: uppercase; }
+
 .home { max-width: 52rem; margin: 0 auto; padding: 1.6rem 0; }
 .md-typeset .home h1 { margin: 0 0 .4rem; }
 .md-typeset .home-lead { color: var(--md-default-fg-color--light); margin: 0 0 2rem; }
@@ -28,7 +31,8 @@
 .home-card__name { font-size: 1.5rem; font-weight: 700; }
 .home-card__tag { font-family: var(--md-code-font-family); font-size: .65rem; color: var(--md-default-fg-color--light); margin-bottom: .8rem; }
 .home-card__desc { flex: 1; margin-bottom: 1.2rem; }
-.home-card__open { font-size: .7rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--md-typeset-a-color); }
+.home-card__open { font-size: .7rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--md-default-fg-color); }
+[data-md-color-scheme="slate"] .home-card__open { color: #fff; }
 
 .home-links { margin-top: 2rem; }
 .md-typeset .home-links h2 {

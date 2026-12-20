@@ -4,7 +4,7 @@ template: home.html
 hide:
   - navigation
   - toc
-lead: The infrastructure layer for AI agents. Pick a project to get started.
+lead: Choose your platform.
 projects:
   - name: Murmur
     path: murmur/
