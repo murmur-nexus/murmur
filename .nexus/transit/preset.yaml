@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.14.1. Design: DESIGN.md. Settings and adapting to another stack: README.md.
+# runtime-rust-sdlc 0.14.1. Overview: README.md. Design: DESIGN.md. Settings: package.yaml.
 version: 2
 name: "Rust SDLC: plan, build, review, verify, ship"
 description: "A person approves a card; Plan writes outcome criteria; Route picks the track; Build writes code; Review reads the diff; Guard checks nothing broke; Verify tests the outcome without seeing the diff; Ship merges; Observe checks main."
@@ -99,7 +99,7 @@ stages:
   - name: Plan
     executor:
       type: roster
-      roster: { manifest: "capsules/set2-http/planner/murmur.yaml" }
+      roster: { manifest: "capsules/set1-process/planner/murmur.yaml" }
       template: templates/briefing.md
       model: claude-sonnet-5-5
       effort: high
@@ -161,7 +161,7 @@ stages:
   - name: Build
     executor:
       type: roster
-      roster: { manifest: "capsules/set2-http/builder/murmur.yaml" }
+      roster: { manifest: "capsules/set1-process/builder/murmur.yaml" }
       template: templates/briefing.md
       model: claude-sonnet-5-5
       effort: medium
@@ -197,7 +197,7 @@ stages:
       - name: standard
         executor:
           type: roster
-          roster: { manifest: "capsules/set2-http/reviewer/murmur.yaml" }
+          roster: { manifest: "capsules/set1-process/reviewer/murmur.yaml" }
           template: templates/briefing.md
           model: claude-sonnet-5-5
           effort: high
@@ -215,7 +215,7 @@ stages:
       - name: careful
         executor:
           type: roster
-          roster: { manifest: "capsules/set2-http/reviewer/murmur.yaml" }
+          roster: { manifest: "capsules/set1-process/reviewer/murmur.yaml" }
           template: templates/briefing.md
           model: claude-opus-5-5
           effort: xhigh
@@ -268,7 +268,7 @@ stages:
     workspace_provider: { type: tmpdir, config: { root: "{{ param.verify_dir }}/work" } }
     executor:
       type: roster
-      roster: { manifest: "capsules/set2-http/verifier/murmur.yaml" }
+      roster: { manifest: "capsules/set1-process/verifier/murmur.yaml" }
       template: templates/verify-briefing.md
       model: claude-sonnet-5-5
       effort: high
@@ -315,7 +315,7 @@ stages:
       - name: rescue
         executor:
           type: roster
-          roster: { manifest: "capsules/set2-http/shipper/murmur.yaml" }
+          roster: { manifest: "capsules/set1-process/shipper/murmur.yaml" }
           template: templates/briefing.md
           model: claude-haiku-5-5   # a mechanical step: the smallest model, at low effort
           effort: low
