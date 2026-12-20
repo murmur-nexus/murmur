@@ -2,7 +2,7 @@ site_name: murmur
 site_description: The infrastructure layer for AI agents. Package any agent once and run it anywhere, reproducibly and fully isolated.
 site_url: https://docs.murmur.nexus/murmur/
 repo_url: https://github.com/murmur-nexus/murmur
-repo_name: murmur-nexus/murmur
+repo_name: murmur
 docs_dir: content
 
 exclude_docs: |

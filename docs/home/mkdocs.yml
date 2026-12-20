@@ -1,11 +1,9 @@
 # The portal at https://docs.murmur.nexus/, which leads to each project's docs.
 # The projects' own sites are built from their own repositories and mounted
 # below it, so their links here are checked by scripts/home.test.mjs, not MkDocs.
-site_name: murmur docs
+site_name: Murmur Nexus Docs
 site_description: Documentation for Murmur and Nexus.
 site_url: https://docs.murmur.nexus/
-repo_url: https://github.com/murmur-nexus
-repo_name: murmur-nexus
 docs_dir: content
 
 theme:
@@ -27,6 +25,10 @@ theme:
       toggle:
         icon: material/weather-night
         name: Switch to dark mode
+
+# No search: it would only cover this one page. With no repo_url either, the
+# theme toggle is the only control in the header.
+plugins: []
 
 extra_css:
   - assets/extra.css

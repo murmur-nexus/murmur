@@ -11,7 +11,7 @@
  * under site/, so this copies them beside the portal in home/site/.
  */
 
-import { appendFile, cp, copyFile } from "node:fs/promises";
+import { appendFile, cp, copyFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -46,6 +46,9 @@ for (const name of ["llms.txt", path.join(".well-known", "llms.txt")]) {
 }
 
 await appendFile(path.join(ROOT, "robots.txt"), "\nSitemap: https://docs.murmur.nexus/nexus/sitemap.xml\n");
+
+// The portal's own gzipped sitemap would contradict the sitemap.xml copied above.
+await rm(path.join(ROOT, "sitemap.xml.gz"), { force: true });
 
 // The markdown twin of "/" for an agent that asks for markdown there.
 await copyFile(path.join(ROOT, "llms.txt"), path.join(ROOT, "index.md"));
