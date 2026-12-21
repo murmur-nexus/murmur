@@ -288,6 +288,12 @@ pub struct CapabilityPolicy {
     /// Landlock rule for commands and plan shell steps; on `sealed` also a required
     /// bind at its own path. Never executable. WASM tools' preopens do not include them.
     pub host_paths: Vec<crate::host_paths::HostPath>,
+    /// The formation lead's work folder, lent read-only to a roster member with
+    /// `reads_lead: true` (see [`crate::lead_folder`]). Not a manifest field: `None` from
+    /// [`capability_policy_from_runtime_manifest`], set by `mur run --lead-folder`. Enforced like a
+    /// `read` entry of [`Self::host_paths`], through [`Self::lent_folders`], and reported apart
+    /// from them.
+    pub lead_folder: Option<crate::host_paths::HostPath>,
     /// `capabilities.harness.paths`, verbatim and in declaration order — the host directories this
     /// `transport: process` capsule grants its harness, beyond what its class gives every command.
     /// Empty by default, which is deny. A grant here reaches the process harness and what it runs,
@@ -396,6 +402,12 @@ pub struct CapabilityPolicy {
 }
 
 impl CapabilityPolicy {
+    /// Every host folder this session is lent: [`Self::host_paths`], then the
+    /// [`Self::lead_folder`]. What enforcement reads; reports read each on its own.
+    pub fn lent_folders(&self) -> impl Iterator<Item = &crate::host_paths::HostPath> {
+        self.host_paths.iter().chain(&self.lead_folder)
+    }
+
     /// Execution limits for hook lifecycle calls — [`Self::limits`] with the hook-specific
     /// deadline default substituted when the manifest declared none.
     ///
@@ -1217,6 +1229,7 @@ pub fn capability_policy_from_runtime_manifest(
         shell_declared_needs: Vec::new(),
         shell_pinned_programs: Vec::new(),
         host_paths: Vec::new(),
+        lead_folder: None,
         harness_paths: caps
             .and_then(|c| c.harness.as_ref())
             .map(|harness| harness.paths.clone())

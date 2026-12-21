@@ -1836,13 +1836,21 @@ fn report_roster(
         } else {
             "public door"
         };
+        let reads_lead = if member.reads_lead {
+            "   reads lead folder (read-only)"
+        } else {
+            ""
+        };
         capsule_runtime::report_println!(
-            "  {name:<name_width$}   {coordinate:<coordinate_width$}   {entry:<5}   {peers:<13}   {door}",
+            "  {name:<name_width$}   {coordinate:<coordinate_width$}   {entry:<5}   {peers:<13}   {door}{reads_lead}",
             name = member.name
         );
         if let Some(line) = member_inference_line(member) {
             capsule_runtime::report_println!("  {:name_width$}   {line}", "");
         }
+    }
+    if let Some(reader) = admitted.members().iter().find(|member| member.reads_lead) {
+        report_lead_folder(project_root, &reader.name, findings);
     }
 
     let edges = admitted
@@ -1901,6 +1909,57 @@ fn member_inference_line(member: &capsule_runtime::AdmittedMember) -> Option<Str
         inference.thinking.map_or("unset", |mode| mode.wire_name()),
         origin("thinking"),
     ))
+}
+
+/// The `lead folder:` line of a roster with a `reads_lead` member: the project directory, which
+/// `mur run --roster` lends when no `--workdir` names another, checked as the launcher checks it.
+/// A folder the launch would refuse is an `E-ROS-010` error naming `reader`, the first such member.
+fn report_lead_folder(project_root: &Path, reader: &str, findings: &mut Findings) {
+    capsule_runtime::report_println!(
+        "  lead folder: {} (the default; mur run --roster --workdir names another)",
+        project_root.display()
+    );
+    use capsule_runtime::lead_folder::{check_operator_overlap, LeadFolderRefusal};
+    let checked = match capsule_runtime::formation_launch::formations_dir() {
+        Err(reason) => Err(LeadFolderRefusal {
+            member: None,
+            path: project_root.to_path_buf(),
+            reason,
+        }),
+        Ok(formations) => {
+            crate::config::resolve_lead_folder(project_root, &formations).and_then(|lead| {
+                // A config `host_paths` cannot load is the Host paths block's finding.
+                let operator = crate::config::load_effective_mur_config_if_any_exists()
+                    .ok()
+                    .flatten()
+                    .and_then(|config| {
+                        crate::config::launch_host_paths(Some(&config), &formations).ok()
+                    })
+                    .unwrap_or_default();
+                check_operator_overlap(&lead, &operator)
+            })
+        }
+    };
+    if let Err(refusal) = checked {
+        let error = crate::error::lead_folder_refusal_to_cli(&LeadFolderRefusal {
+            member: Some(reader.to_string()),
+            ..refusal
+        });
+        capsule_runtime::report_println!("  \u{2717}  {}", error.message);
+        let hint = error.hint.unwrap_or_default();
+        capsule_runtime::report_eprintln!(
+            "[mur doctor] error[{code}]: {message}\n  hint: {hint}",
+            code = error.code,
+            message = error.message
+        );
+        findings.coded(
+            error.code,
+            DoctorBlock::Roster,
+            Some(reader.to_string()),
+            &error.message,
+            hint,
+        );
+    }
 }
 
 /// Who may call the capsule's door: the posture line, always, and `W-SEC-032` when `bind_addr`

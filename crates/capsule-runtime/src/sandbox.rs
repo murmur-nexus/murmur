@@ -2596,8 +2596,10 @@ impl ShellEnforcement {
         // enforcement, and none may install a read-write host path over what it runs on
         // `KernelFull`. On `KernelSealed` the execute roots inside one come back to be bound
         // read-only on top of it.
+        // The operator's host paths and the lead folder a roster lends: enforced alike.
+        let host_paths: Vec<crate::host_paths::HostPath> = policy.lent_folders().cloned().collect();
         let host_path_read_only_binds = crate::host_paths::check_execute_roots(
-            &policy.host_paths,
+            &host_paths,
             &execute_roots_from(&closure, policy),
             host_path_mechanism(tier),
         )
@@ -2666,7 +2668,7 @@ impl ShellEnforcement {
             runtime_dir_owner: None,
             temp_mapping: crate::temp_dir::tier_temp_mapping(tier),
             proc_view: crate::proc_view::proc_view(tier, &probe.namespaces),
-            host_paths: policy.host_paths.clone(),
+            host_paths,
             host_path_read_only_binds,
             fd_hygiene_fallback: false,
             stall_watch: None,

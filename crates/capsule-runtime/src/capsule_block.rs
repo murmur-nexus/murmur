@@ -69,6 +69,12 @@ pub(crate) fn capsule_block_lines(
         CapsuleBlockPart::WorkFolder,
         format!("Work folder: ./ (your current directory). You may write anywhere in it{except}."),
     ));
+    if let Some(lead) = &facts.lead_folder {
+        lines.push((
+            CapsuleBlockPart::WorkFolder,
+            murmur_md::lead_folder_line(lead),
+        ));
+    }
     lines.push((
         CapsuleBlockPart::Network,
         format!("Network allowlist: {}", facts.network_allowlist()),
@@ -111,7 +117,13 @@ impl CapsuleBlockRecord {
         omitted.dedup();
         Self {
             standard: omitted.is_empty(),
-            received: lines.iter().map(|(part, _)| part.wire_name()).collect(),
+            // The lead work folder line is a second line of the work folder part.
+            received: {
+                let mut received: Vec<&'static str> =
+                    lines.iter().map(|(part, _)| part.wire_name()).collect();
+                received.dedup();
+                received
+            },
             omitted: omitted.iter().map(|part| part.wire_name()).collect(),
         }
     }

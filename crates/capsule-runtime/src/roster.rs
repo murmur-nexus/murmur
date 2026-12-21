@@ -68,6 +68,8 @@ pub struct AdmittedMember {
     pub version: String,
     /// Whether this is the roster's entry member.
     pub entry: bool,
+    /// `reads_lead: true`: the member is lent the entry member's work folder, read-only.
+    pub reads_lead: bool,
     /// Where the member's capsule comes from.
     pub origin: MemberOrigin,
     /// The member's `murmur.yaml`, parsed: the packed one, or the one in its `source` folder.
@@ -549,7 +551,7 @@ pub fn admit_roster(
 
     let mut members = Vec::with_capacity(roster.members.len());
     for member in &roster.members {
-        members.push(match &member.form {
+        let mut admitted = match &member.form {
             MemberForm::Installed { capsule, version } => {
                 admit_installed(member, capsule, version, registry, lock)?
             }
@@ -572,9 +574,12 @@ pub fn admit_roster(
                     },
                     manifest,
                     inference: member.inference.clone(),
+                    reads_lead: false,
                 }
             }
-        });
+        };
+        admitted.reads_lead = member.reads_lead;
+        members.push(admitted);
     }
 
     for member in members.iter().filter(|member| !member.inference.is_empty()) {
@@ -708,6 +713,7 @@ fn admit_installed(
         capsule: capsule_name.to_string(),
         version: version.to_string(),
         entry: member.entry,
+        reads_lead: false,
         origin: MemberOrigin::Installed {
             sha256: resolved.sha256,
         },
@@ -1075,6 +1081,7 @@ mod tests {
             },
             entry,
             inference: murmur_artifact::RosterInference::default(),
+            reads_lead: false,
         }
     }
 
@@ -1636,6 +1643,7 @@ mod tests {
                         },
                         entry: true,
                         inference: RosterInference::default(),
+                        reads_lead: false,
                     },
                     member("coder", "1.2.0", false),
                     // A second member may run the same folder, as two may run one capsule.
@@ -1646,6 +1654,7 @@ mod tests {
                         },
                         entry: false,
                         inference: RosterInference::default(),
+                        reads_lead: false,
                     },
                 ],
                 reachability: RosterReachability::Rules(vec![rule("lead", &["coder"])]),

@@ -149,6 +149,7 @@ pub(crate) fn run_run(
     readiness_tokens: bool,
     workdir_identity_arg: Option<&str>,
     parent_workdir_snapshot: Option<capsule_runtime::WorkdirSnapshot>,
+    lead_folder_arg: Option<&Path>,
     verbose: bool,
     bind_addr: &str,
     port_arg: Option<u16>,
@@ -608,6 +609,30 @@ pub(crate) fn run_run(
         }
     }
     capability_policy.host_paths = host_paths;
+    // The formation lead's work folder a `reads_lead` member is lent read-only: refused when it
+    // cannot be, and never warned about here, because the launcher warns once for the formation.
+    if let Some(lead) = lead_folder_arg {
+        let lead = crate::config::resolve_lead_folder(
+            &absolutise(lead),
+            &workdir_root(&project_dir, workdir_arg.as_deref()),
+        )
+        .and_then(|lead| {
+            capsule_runtime::lead_folder::check_operator_overlap(
+                &lead,
+                &capability_policy.host_paths,
+            )
+            .map(|()| lead)
+        })
+        .map_err(|refusal| {
+            fail(
+                &session_id,
+                &workdir,
+                crate::error::lead_folder_refusal_to_cli(&refusal),
+                json,
+            )
+        })?;
+        capability_policy.lead_folder = Some(lead);
+    }
     let machine_tokens_per_day = effective_config
         .as_ref()
         .and_then(|config| config.spend.as_ref())
@@ -863,6 +888,33 @@ pub(crate) fn run_run(
                 json,
             )
         })?;
+        // The staging check a lent lead folder gets, on the tier this report names.
+        if let Some(lead) = &capability_policy.lead_folder {
+            capsule_runtime::lead_folder::check_lead_folder_tier(
+                capsule_runtime::host_paths::HostPathMechanism::for_enforcement_tier(
+                    report.enforcement_tier,
+                ),
+            )
+            .map_err(|refusal| {
+                let refusal = capsule_runtime::lead_folder::LeadFolderRefusal {
+                    path: lead.path.clone(),
+                    ..refusal
+                };
+                let error = crate::error::lead_folder_refusal_to_cli(&refusal);
+                fail(
+                    &session_id,
+                    &workdir,
+                    CliError {
+                        message: format!(
+                            "{refusal} (the applied tier is {})",
+                            report.enforcement_tier
+                        ),
+                        ..error
+                    },
+                    json,
+                )
+            })?;
+        }
         if json {
             let line = serde_json::to_string(&report).map_err(|source| {
                 CliError::new(

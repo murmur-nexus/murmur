@@ -441,6 +441,25 @@ pub(crate) fn launch_host_paths(
     .map_err(|refusal| crate::error::host_path_refusal_to_cli(&refusal))
 }
 
+/// `lead` checked on this host as the lead work folder a `reads_lead` member is lent, for a
+/// session whose work folder root is `workdir`, against the home `host_paths` resolves against.
+pub(crate) fn resolve_lead_folder(
+    lead: &Path,
+    workdir: &Path,
+) -> Result<capsule_runtime::host_paths::HostPath, capsule_runtime::lead_folder::LeadFolderRefusal>
+{
+    let home = host_paths_home();
+    let murmur_home = home.as_ref().map(|home| home.join(".murmur"));
+    capsule_runtime::lead_folder::resolve_lead_folder(
+        lead,
+        &capsule_runtime::host_paths::HostPathContext {
+            home: home.as_deref(),
+            murmur_home: murmur_home.as_deref(),
+            workdir,
+        },
+    )
+}
+
 /// Merges the two `spend` sections, keeping the **lower** `machine_tokens_per_day`, deliberately
 /// breaking this file's project-wins rule: a ceiling is a limit, so a project file may lower what
 /// the global file set but never raise it. A side that sets nothing does not participate.

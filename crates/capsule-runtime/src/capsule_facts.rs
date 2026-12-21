@@ -44,6 +44,9 @@ pub(crate) struct CapsuleFacts {
     /// ([`crate::runtime_dir::runtime_dir_preopened_tools`]). A tool pulled mid-session is not
     /// added: MURMUR.md lists the current set.
     pub(crate) runtime_dir_tools: Vec<String>,
+    /// The formation lead's work folder this roster member is lent read-only
+    /// ([`CapabilityPolicy::lead_folder`]), canonical. `None` adds no line.
+    pub(crate) lead_folder: Option<std::path::PathBuf>,
 }
 
 /// The limits the runtime applies to every shell command and `murmur:process` program it
@@ -105,6 +108,7 @@ impl CapsuleFacts {
                 .iter()
                 .any(|binary| crate::shell::is_shell_interpreter(binary)),
             runtime_dir_tools,
+            lead_folder: policy.lead_folder.as_ref().map(|lead| lead.path.clone()),
         }
     }
 

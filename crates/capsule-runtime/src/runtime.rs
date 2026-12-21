@@ -3120,6 +3120,19 @@ pub fn stage_session(
         sandbox::host_path_mechanism(containment.applied_tier()),
     )
     .map_err(RuntimeError::HostPathRefused)?;
+    // A lent lead folder is read-only only where the tier enforces a filesystem rule.
+    if let Some(lead) = &request.capability_policy.lead_folder {
+        crate::lead_folder::check_lead_folder_tier(sandbox::host_path_mechanism(
+            containment.applied_tier(),
+        ))
+        .map_err(|refusal| RuntimeError::LeadFolderRefused {
+            refusal: crate::lead_folder::LeadFolderRefusal {
+                path: lead.path.clone(),
+                ..refusal
+            },
+            tier: containment.enforcement_tier().to_string(),
+        })?;
+    }
     let scope_report = crate::containment::scope_report_for_tier(
         &request.capability_policy,
         &containment,

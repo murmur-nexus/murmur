@@ -1458,8 +1458,7 @@ impl ProgramProbeRunner {
         let lent = |dir: &Path| {
             let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
             policy
-                .host_paths
-                .iter()
+                .lent_folders()
                 .any(|host_path| dir.starts_with(&host_path.path))
         };
         RustupHomes {

@@ -17,8 +17,9 @@ use capsule_runtime::formation_launch::{
     self, render_stopped, signal_name, FormationEnding, FormationLaunchOptions,
     MemberLaunchFailure, RunningFormation,
 };
+use capsule_runtime::lead_folder::LeadFolderRefusal;
 use capsule_runtime::session_status::SessionDeadline;
-use capsule_runtime::{admit_roster_file, FormationId};
+use capsule_runtime::{admit_roster_file, AdmittedRoster, FormationId};
 use murmur_artifact::{LocalRegistry, TraceRetainConfig, ROSTER_FILENAME};
 
 use crate::error::{CliError, E_IO_003, E_ROS_001, E_RUN_045, E_RUN_046, E_RUN_053};
@@ -96,6 +97,13 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
         );
     }
 
+    // The folder lent to every `reads_lead` member, checked before anything is minted or started.
+    let lent_lead_folder = lend_lead_folder(
+        &roster,
+        entry_workdir.as_deref().unwrap_or(&project_dir),
+        stance.is_unconfined(),
+    )?;
+
     // The entry member's `trace.retain` bounds this project's formation directories as it bounds
     // the entry member's own sessions. Without one, nothing is removed.
     let retain = roster
@@ -121,6 +129,7 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
     options.deadline = deadline;
     options.entry_workdir = entry_workdir;
     options.context = launch.context.map(str::to_string);
+    options.lent_lead_folder = lent_lead_folder;
 
     formation_launch::catch_launcher_signals().map_err(|error| {
         CliError::new(
@@ -178,6 +187,48 @@ fn prune_formation_directories(
             pruned.reason
         );
     }
+}
+
+/// The lead work folder `lead` (the entry member's `--workdir`, or the project directory) checked
+/// for every member with `reads_lead: true`, canonical, or `None` when no member reads it.
+///
+/// `E-ROS-010` naming the first such member, in roster order, when the launch cannot keep the
+/// folder read-only to it: an unconfined stance, a folder no contained tier reaches, or an
+/// operator `host_paths` entry read-write over it. A member's own tier is checked at its staging.
+fn lend_lead_folder(
+    roster: &AdmittedRoster,
+    lead: &Path,
+    unconfined: bool,
+) -> Result<Option<PathBuf>, CliError> {
+    let Some(reader) = roster.members().iter().find(|member| member.reads_lead) else {
+        return Ok(None);
+    };
+    let refused = |refusal: LeadFolderRefusal| {
+        crate::error::lead_folder_refusal_to_cli(&LeadFolderRefusal {
+            member: Some(reader.name.clone()),
+            ..refusal
+        })
+    };
+    if unconfined {
+        return Err(refused(LeadFolderRefusal {
+            member: None,
+            path: lead.to_path_buf(),
+            reason: "the formation runs unconfined, where no rule keeps any folder read-only"
+                .to_string(),
+        }));
+    }
+    // Every peer's work folder is made under it, so a lead folder inside it is refused here as
+    // each member would refuse it.
+    let formations = formation_launch::formations_dir()
+        .map_err(|reason| CliError::new(E_IO_003, format!("failed to resolve {reason}")))?;
+    let resolved = crate::config::resolve_lead_folder(lead, &formations).map_err(refused)?;
+    let config = crate::config::load_effective_mur_config_if_any_exists()?;
+    let operator = crate::config::launch_host_paths(config.as_ref(), &formations)?;
+    capsule_runtime::lead_folder::check_operator_overlap(&resolved, &operator).map_err(refused)?;
+    if let Some(warning) = capsule_runtime::lead_folder::credential_warning(&resolved) {
+        capsule_runtime::report_eprintln!("{warning}");
+    }
+    Ok(Some(resolved.path))
 }
 
 /// `E-RUN-046` when this process is itself a formation member: a child joins its parent's
@@ -261,6 +312,10 @@ fn announce(formation: &RunningFormation, deadline: Option<SessionDeadline>, jso
                     "session_id": peer.session_id,
                     "url": peer.url,
                     "workdir": peer.workdir.display().to_string(),
+                    "lead_folder": peer
+                        .lead_folder
+                        .as_ref()
+                        .map(|lead| lead.display().to_string()),
                 })
             })
             .collect();
@@ -292,8 +347,13 @@ fn announce(formation: &RunningFormation, deadline: Option<SessionDeadline>, jso
         ));
     }
     for peer in formation.peers() {
+        let reads_lead = if peer.lead_folder.is_some() {
+            "  reads lead folder (read-only)"
+        } else {
+            ""
+        };
         block.push_str(&format!(
-            "\n  peer   {name:<width$}  {coordinate}  pid {pid}  {session}  {url}\n         \
+            "\n  peer   {name:<width$}  {coordinate}  pid {pid}  {session}  {url}{reads_lead}\n         \
              {blank:<width$}  workdir {workdir}",
             name = peer.name,
             coordinate = capsule_runtime::member_coordinate(

@@ -47,6 +47,7 @@ Every key is listed below. Any other key, at any level, is refused with
 | `members[].model` | string | no | The model the member runs in place of its manifest's `inference.model`. Not blank. See [A member's model, effort and thinking](#member-inference). |
 | `members[].effort` | string | no | The `effort` the member runs in place of its manifest's `inference.effort`. One word of at most 64 bytes, as [`inference.effort`](manifest.md#inference-effort-thinking) is read. |
 | `members[].thinking` | `enabled` or `disabled` | no | The `thinking` the member runs in place of its manifest's `inference.thinking`. |
+| `members[].reads_lead` | boolean | no | `true` lends the member the entry member's work folder, read-only. Default: `false`. Refused on the entry member. See [Lending the lead's work folder](#reads-lead). |
 | `reachability` | `all` or list | no | Which members may call which. Default: no member may call another. An empty list means the same. |
 | `reachability[].from` | string | yes | The calling member. |
 | `reachability[].to` | list of strings | yes | The members `from` may call. At least one, never `from` itself, and never the entry member. |
@@ -341,7 +342,8 @@ A launcher that cannot write the marker launches anyway and prints
   a peer installed only in `<project>/.murmur/artifacts` launches.
 - Files do not cross between members. A peer's directory is in no other member's reach, and each
   member's `task.md` is its own: two members working at once never touch each other's. A member
-  that needs a file's content sends it in the task text.
+  that needs a file's content sends it in the task text. The one exception is the entry member's
+  work folder, which a member with [`reads_lead: true`](#reads-lead) reads.
 - The [formation line](cli.md#mur-run-roster) names each peer's directory as `workdir`.
 
 ### Removing formation directories { #formation-retention }
@@ -495,6 +497,64 @@ formation's id, credentials, callees and lifeline, and
 [`call-member`](runtime-provided-tools.md#call-member). Every peer starts
 fresh, in a new directory under `~/.murmur/formations/<frm_id>/`. `mur run --roster` refuses
 `--resume` with exit status 2: `--context` names the conversation directly.
+
+## Lending the lead's work folder { #reads-lead }
+
+A member with `reads_lead: true` may read the entry member's work folder: the folder `--workdir`
+names, or the roster's project directory without it. Nothing it runs can write there. No other
+member is lent it, and the roster names no path.
+
+```yaml
+members:
+  - name: lead
+    capsule: local/lead
+    version: 1.0.0
+    entry: true
+  - name: reviewer
+    capsule: local/reviewer
+    version: 1.0.0
+    reads_lead: true
+```
+
+The member reads the folder at its own absolute path through every route it has:
+
+| Route | How it reaches the folder |
+|---|---|
+| Shell commands and plan shell steps | At its path, such as `cat /home/me/proj/src/lib.rs` |
+| A WASM tool with no `capabilities.filesystem.scope` | Under `murmur-host/`, such as `murmur-host/home/me/proj/src/lib.rs` — see [Extra roots](containment.md#wasm-extra-roots) |
+| A `transport: process` harness and its bridged tools | At its path |
+
+| Tier | What keeps the folder read-only |
+|---|---|
+| `sealed` | A read-only bind at the folder's own path in the composed root, plus a read-only Landlock rule |
+| `scoped` | A read-only Landlock rule over the folder |
+| Any weaker tier, or unconfined | Nothing, so the launch is refused |
+
+`mur run --roster` refuses with [`E-ROS-010`](diagnostics.md#e-ros-010), naming the first such
+member, before anything starts, when:
+
+- the roster runs unconfined;
+- the folder is `/`, a system path or under `/tmp`, which no contained tier reaches at its own
+  path, or it lies under `~/.murmur/formations/`, or contains the record-seal keys;
+- a [`host_paths:`](config.md#host-paths) entry with `access: read-write` is, lies under or
+  contains the folder.
+
+A member whose own tier enforces no filesystem rule is refused with `E-ROS-010` when it starts, and
+the launch fails with [`E-RUN-045`](diagnostics.md#e-run-045). A folder that reaches a credential
+location warns once with [`W-SEC-035`](diagnostics.md#w-sec-035).
+
+| Where | What it shows |
+|---|---|
+| The [formation line](cli.md#mur-run-roster) | `peers[].lead_folder`: the folder for a member that reads it, `null` for any other. Without `--json`, the member's `formation:` line ends `reads lead folder (read-only)` |
+| [`mur doctor`](cli.md#mur-doctor) | The member's `Roster` line ends `reads lead folder (read-only)`, and a `lead folder:` line names the project directory, which `mur doctor` checks as the launch would |
+| The member's session | [`effective_grants.lead_folder`](observability-schemas.md#session-trace-tracejsonl) in `session_start`, and `lead work folder:` in `mur run --explain-scope` |
+
+The member is told the folder. Its capsule block, on both transports, and its `MURMUR.md` carry a
+line under the work folder:
+
+```text
+Lead work folder: /home/me/proj (read-only). The formation lead's work folder: read its files by this absolute path; nothing can be written there.
+```
 
 ## How reachability is enforced { #enforcement }
 

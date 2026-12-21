@@ -82,7 +82,8 @@ only in one place: the [`host_paths:`](../reference/config.md#host-paths) list i
 |---|---|
 | The operator, in `~/.murmur/config.yaml` | Yes: each entry is one directory, `read` or `read-write`, for every contained capsule on the host |
 | A project's `.murmur/config.yaml` | No: refused with `E-CFG-004` |
-| A manifest, a roster or an artifact | No: a manifest naming `host_paths` is refused with `E-MAN-003` |
+| A roster | One folder only: the formation lead's work folder, read-only, to each member with [`reads_lead: true`](../reference/roster.md#reads-lead) |
+| A manifest or an artifact | No: a manifest naming `host_paths` is refused with `E-MAN-003` |
 | An environment variable or a `mur run` flag | No |
 
 A host folder is never executable: `capabilities.shell.allow` stays the whole list of what a

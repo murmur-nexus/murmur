@@ -389,6 +389,7 @@ enum Commands {
                 "readiness_tokens",
                 "workdir_identity",
                 "parent_workdir_snapshot",
+                "lead_folder",
                 "inherited_deadline",
                 "parent_pid",
             ]
@@ -557,6 +558,12 @@ enum Commands {
             value_parser = parse_parent_workdir_snapshot
         )]
         parent_workdir_snapshot: Option<capsule_runtime::WorkdirSnapshot>,
+
+        /// The formation lead's work folder, lent read-only. Set by `mur run --roster` on a member
+        /// whose roster entry says `reads_lead: true`; refused with E-ROS-010 when the launch
+        /// cannot keep it read-only.
+        #[arg(long, hide = true, requires = "workdir", value_name = "DIR")]
+        lead_folder: Option<PathBuf>,
 
         /// Print extended startup info: workdir, manifest identity, driver, and installed skills.
         /// Session ID is always shown at startup regardless of this flag.
@@ -1096,6 +1103,7 @@ fn main() {
             readiness_tokens,
             workdir_identity,
             parent_workdir_snapshot,
+            lead_folder,
             verbose,
             bind,
             port,
@@ -1129,6 +1137,7 @@ fn main() {
             readiness_tokens,
             workdir_identity.as_deref(),
             parent_workdir_snapshot,
+            lead_folder.as_deref(),
             verbose,
             &bind,
             port,
