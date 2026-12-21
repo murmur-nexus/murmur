@@ -3,7 +3,8 @@
 //! has ended.
 //!
 //! **The launcher supervises; it runs no session.** Each member, the entry member included, is a
-//! `mur run --capsule <capsule> --capsule-version <version>` process this module starts and owns.
+//! `mur run --capsule <capsule> --capsule-version <version>` process this module starts and owns,
+//! or, for a `source` member, `mur run --manifest <folder>/murmur.yaml`.
 //! The launcher waits on the entry member's process, so the peers are stopped however the entry
 //! member ends — its task finishing, its own `exit(143)`, or a `SIGKILL` of its process.
 //!
@@ -78,7 +79,7 @@ use crate::formation_credentials::{
     render_address_line, FormationAuthority, FORMATION_CHANNEL_ENV,
 };
 use crate::lifeline::SPAWNER_LIFELINE_ENV;
-use crate::roster::AdmittedRoster;
+use crate::roster::{member_coordinate, AdmittedRoster, MemberOrigin};
 use crate::running::ProcessIdentity;
 use crate::session_status::{SessionDeadline, INHERITED_DEADLINE_FLAG};
 use serde::{Deserialize, Serialize};
@@ -129,7 +130,7 @@ pub const FORMATION_MARKER_FILE: &str = "formation.json";
 pub struct FormationLaunchOptions {
     /// The id every member is launched with, minted once for this launch.
     pub formation_id: FormationId,
-    /// The roster's project directory: every member's store root, so every member resolves from
+    /// The roster's project directory: every installed member's store root, so each resolves from
     /// the stores, the lock and the `.env` admission read. It is the entry member's `--workdir`
     /// when `entry_workdir` is `None`.
     pub project_dir: PathBuf,
@@ -197,8 +198,15 @@ pub(crate) struct PlannedMember {
     pub(crate) name: String,
     pub(crate) capsule: String,
     pub(crate) version: String,
-    /// The sha256 admission bound the member to, handed to its `mur run` to check.
-    pub(crate) sha256: String,
+    /// What its `mur run` runs: for an installed member, the sha256 admission bound it to, handed
+    /// to its `mur run` to check; for a `source` member, its folder.
+    pub(crate) origin: MemberOrigin,
+}
+
+impl PlannedMember {
+    fn source(&self) -> Option<String> {
+        self.origin.source().map(str::to_string)
+    }
 }
 
 /// What a launch starts: the peers in roster order, the entry member, and the members each member
@@ -218,7 +226,7 @@ impl FormationPlan {
             name: member.name.clone(),
             capsule: member.capsule.clone(),
             version: member.version.clone(),
-            sha256: member.sha256.clone(),
+            origin: member.origin.clone(),
         };
         let entry = roster.entry();
         Self {
@@ -274,6 +282,8 @@ pub struct ReadyPeer {
     pub name: String,
     pub capsule: String,
     pub version: String,
+    /// `source` as `roster.yaml` writes it, for a `source` member.
+    pub source: Option<String>,
     pub pid: u32,
     pub session_id: String,
     /// `http://host:port`.
@@ -299,6 +309,7 @@ impl std::fmt::Debug for ReadyPeer {
             .field("name", &self.name)
             .field("capsule", &self.capsule)
             .field("version", &self.version)
+            .field("source", &self.source)
             .field("pid", &self.pid)
             .field("session_id", &self.session_id)
             .field("url", &self.url)
@@ -411,6 +422,8 @@ pub struct MemberFailure {
     pub name: String,
     pub capsule: String,
     pub version: String,
+    /// `source` as `roster.yaml` writes it, for a `source` member.
+    pub source: Option<String>,
     pub reason: MemberFailureReason,
 }
 
@@ -453,8 +466,14 @@ impl std::fmt::Display for MemberLaunchFailure {
         for failure in &self.failed {
             write!(
                 f,
-                "\n  '{}' ({}@{}): {}",
-                failure.name, failure.capsule, failure.version, failure.reason
+                "\n  '{}' ({}): {}",
+                failure.name,
+                member_coordinate(
+                    &failure.capsule,
+                    &failure.version,
+                    failure.source.as_deref()
+                ),
+                failure.reason
             )?;
         }
         write!(f, "\n  stopped: {}", render_stopped(&self.stopped))
@@ -856,19 +875,29 @@ impl Drop for MemberSet {
 
 // ── Starting members ──────────────────────────────────────────────────────────
 
-/// The arguments every member's `mur run` starts with, running in `workdir`.
+/// The arguments every member's `mur run` starts with, running in `workdir`. A `source` member
+/// runs its folder's `murmur.yaml`, so its stores, lock and `.env` are its folder's own.
 fn member_args(member: &PlannedMember, workdir: &Path) -> Vec<String> {
-    vec![
-        "run".to_string(),
-        "--capsule".to_string(),
-        member.capsule.clone(),
-        "--capsule-version".to_string(),
-        member.version.clone(),
-        CAPSULE_SHA256_FLAG.to_string(),
-        member.sha256.clone(),
-        "--workdir".to_string(),
-        workdir.display().to_string(),
-    ]
+    let mut args = vec!["run".to_string()];
+    match &member.origin {
+        MemberOrigin::Installed { sha256 } => args.extend([
+            "--capsule".to_string(),
+            member.capsule.clone(),
+            "--capsule-version".to_string(),
+            member.version.clone(),
+            CAPSULE_SHA256_FLAG.to_string(),
+            sha256.clone(),
+        ]),
+        MemberOrigin::Source { folder, .. } => args.extend([
+            "--manifest".to_string(),
+            folder
+                .join(murmur_artifact::MANIFEST_FILENAME)
+                .display()
+                .to_string(),
+        ]),
+    }
+    args.extend(["--workdir".to_string(), workdir.display().to_string()]);
+    args
 }
 
 /// The pass-through flags every member gets. The formation's deadline goes last, as one moment,
@@ -892,18 +921,22 @@ fn pass_through(args: &mut Vec<String>, options: &FormationLaunchOptions) {
     }
 }
 
-/// A peer's arguments after the binary: it runs in `workdir`, a directory of its own, and resolves
-/// from the project's stores. Its readiness line carries its tokens, which this launcher reads on
-/// the peer's stdout pipe for the door probe.
+/// A peer's arguments after the binary: it runs in `workdir`, a directory of its own, and an
+/// installed peer resolves from the project's stores. Its readiness line carries its tokens, which
+/// this launcher reads on the peer's stdout pipe for the door probe.
 pub(crate) fn peer_args(
     member: &PlannedMember,
     options: &FormationLaunchOptions,
     workdir: &Path,
 ) -> Vec<String> {
     let mut args = member_args(member, workdir);
+    if let MemberOrigin::Installed { .. } = member.origin {
+        args.extend([
+            STORE_ROOT_FLAG.to_string(),
+            options.project_dir.display().to_string(),
+        ]);
+    }
     args.extend([
-        STORE_ROOT_FLAG.to_string(),
-        options.project_dir.display().to_string(),
         "--json".to_string(),
         child_launch::READINESS_TOKENS_FLAG.to_string(),
         "--bind".to_string(),
@@ -913,9 +946,9 @@ pub(crate) fn peer_args(
     args
 }
 
-/// The entry member's arguments after the binary. It runs in `entry_workdir`, resolving from the
-/// project directory through [`STORE_ROOT_FLAG`], or in the project directory itself when no
-/// folder was given. Only it is handed `--context`. Never [`child_launch::READINESS_TOKENS_FLAG`]:
+/// The entry member's arguments after the binary. It runs in `entry_workdir`, an installed member
+/// resolving from the project directory through [`STORE_ROOT_FLAG`], or in the project directory
+/// itself when no folder was given. Only it is handed `--context`. Never [`child_launch::READINESS_TOKENS_FLAG`]:
 /// the entry's output is the operator's.
 ///
 /// The launch decides the entry member's lifecycle, whatever its manifest declares. Given a task,
@@ -926,8 +959,12 @@ pub(crate) fn entry_args(member: &PlannedMember, options: &FormationLaunchOption
     let mut args = match &options.entry_workdir {
         Some(workdir) => {
             let mut args = member_args(member, workdir);
-            args.push(STORE_ROOT_FLAG.to_string());
-            args.push(options.project_dir.display().to_string());
+            // `mur run` takes `--store-root` only beside `--capsule`; a `source` member's stores
+            // are its folder's.
+            if let MemberOrigin::Installed { .. } = member.origin {
+                args.push(STORE_ROOT_FLAG.to_string());
+                args.push(options.project_dir.display().to_string());
+            }
             args
         }
         None => member_args(member, &options.project_dir),
@@ -1399,6 +1436,7 @@ fn start_peer(
                         name: member.name.clone(),
                         capsule: member.capsule.clone(),
                         version: member.version.clone(),
+                        source: member.source(),
                         pid,
                         session_id: report.session_id,
                         url: report.url,
@@ -1721,6 +1759,7 @@ fn failure(member: &PlannedMember, reason: MemberFailureReason) -> MemberFailure
         name: member.name.clone(),
         capsule: member.capsule.clone(),
         version: member.version.clone(),
+        source: member.source(),
         reason,
     }
 }
@@ -1961,7 +2000,9 @@ mod tests {
             name: name.to_string(),
             capsule: name.to_string(),
             version: "0.1.0".to_string(),
-            sha256: "ab".repeat(32),
+            origin: MemberOrigin::Installed {
+                sha256: "ab".repeat(32),
+            },
         }
     }
 
@@ -2083,6 +2124,53 @@ mod tests {
         assert_eq!(peer_args(&coder, &options, &workdir), peer);
         options.task = Some("probe".to_string());
 
+        // A `source` member runs its folder's `murmur.yaml`: no installed artifact, no hash and
+        // no project stores. Everything after `--workdir` is what an installed member of the same
+        // role gets.
+        let source = |name: &str| PlannedMember {
+            origin: MemberOrigin::Source {
+                folder: PathBuf::from("/srv/capsules").join(name),
+                source: format!("../capsules/{name}"),
+            },
+            ..member(name)
+        };
+        let installed_peer = peer_args(&coder, &options, &workdir);
+        let source_peer = peer_args(&source("coder"), &options, &workdir);
+        assert_eq!(
+            source_peer[..5],
+            [
+                "run",
+                "--manifest",
+                "/srv/capsules/coder/murmur.yaml",
+                "--workdir",
+                "/home/u/.murmur/formations/frm_x/coder",
+            ]
+        );
+        assert_eq!(source_peer[5..], installed_peer[11..]);
+        let installed_entry = entry_args(&member("planner"), &options);
+        let source_entry = entry_args(&source("planner"), &options);
+        assert_eq!(
+            source_entry[..5],
+            [
+                "run",
+                "--manifest",
+                "/srv/capsules/planner/murmur.yaml",
+                "--workdir",
+                "/tmp/project",
+            ]
+        );
+        assert_eq!(source_entry[5..], installed_entry[9..]);
+        assert!(
+            !source_peer.iter().chain(&source_entry).any(|arg| [
+                "--capsule",
+                "--capsule-version",
+                CAPSULE_SHA256_FLAG,
+                STORE_ROOT_FLAG
+            ]
+            .contains(&arg.as_str())),
+            "{source_peer:?} {source_entry:?}"
+        );
+
         // The formation's deadline goes to every member last, as one moment.
         let deadline = SessionDeadline::after(
             Instant::now(),
@@ -2127,6 +2215,13 @@ mod tests {
         assert_eq!(entry.iter().filter(|arg| *arg == "--workdir").count(), 1);
         assert_eq!(&entry[13..15], ["--lifecycle-task-acceptance", "single"]);
         assert_eq!(peer_args(&coder, &options, &workdir), peer);
+        // A `source` entry member takes the same folder and context, and no `--store-root`.
+        let source_entry = entry_args(&source("planner"), &options);
+        assert_eq!(
+            &source_entry[3..7],
+            ["--workdir", "/tmp/w", "--context", "ctx-1"]
+        );
+        assert_eq!(source_entry[7..], entry[13..]);
     }
 
     /// A contained roster passes every member the contained-launch flag; an unconfined one passes
@@ -2827,6 +2922,7 @@ mod tests {
             name: "coder".to_string(),
             capsule: "coder".to_string(),
             version: "1.2.0".to_string(),
+            source: None,
             pid: 1,
             session_id: "ses_x".to_string(),
             url: "http://127.0.0.1:1".to_string(),

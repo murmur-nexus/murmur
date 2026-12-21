@@ -218,8 +218,13 @@ Built artifact: crew/worker/crew-worker-0.1.0.mur.zip
 Installed local/crew-worker@0.1.0 from crew/worker/crew-worker-0.1.0.mur.zip
 ```
 
+A member can instead run its folder without being built or installed: name it in `roster.yaml`
+with `source: lead`, the folder relative to `roster.yaml`, in place of `capsule:` and `version:`.
+The folder needs a `murmur.lock`, which `mur install` run in it writes. See
+[Source members](../reference/roster.md#source-members).
+
 Optionally, check the formation from the `crew` directory. With no `murmur.yaml` there,
-[`mur doctor`](../reference/cli.md#doctor-roster) checks the roster against the installed members:
+[`mur doctor`](../reference/cli.md#doctor-roster) checks the roster against the members it names:
 
 ```bash
 cd crew

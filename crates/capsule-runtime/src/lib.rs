@@ -368,8 +368,9 @@ pub use conversation::{manifest_record_store, validate_context_id, validate_reco
 // position and the tool call in its refusal.
 pub use record_check::{RecordCheck, RecordFault};
 pub use roster::{
-    admit_roster, admit_roster_file, caller_overflow_fix, caller_overflow_warning, AdmittedMember,
-    AdmittedRoster, CallerOverflow, RosterEdge, RosterRefusal,
+    admit_roster, admit_roster_file, caller_overflow_fix, caller_overflow_warning,
+    member_coordinate, AdmittedMember, AdmittedRoster, CallerOverflow, MemberOrigin, RosterEdge,
+    RosterRefusal,
 };
 // The running-capsule vocabulary a reader of a record needs. The verbs stay module-qualified —
 // `running::list`, `running::verify`, `running::prune`, `running::running_dir` — on the same terms

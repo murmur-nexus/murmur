@@ -997,13 +997,16 @@ mod tests {
         let members: Vec<(&str, &str, &str, bool)> = roster
             .members
             .iter()
-            .map(|member| {
-                (
+            .map(|member| match &member.form {
+                murmur_artifact::MemberForm::Installed { capsule, version } => (
                     member.name.as_str(),
-                    member.capsule.as_str(),
-                    member.version.as_str(),
+                    capsule.as_str(),
+                    version.as_str(),
                     member.entry,
-                )
+                ),
+                murmur_artifact::MemberForm::Source { source } => {
+                    panic!("the scaffold names installed members, found source {source}")
+                }
             })
             .collect();
         assert_eq!(
