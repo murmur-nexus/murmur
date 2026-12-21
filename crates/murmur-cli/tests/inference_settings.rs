@@ -319,7 +319,7 @@ fn explain_scope_reports_the_primarys_inference_settings() {
         .unwrap_or_else(|error| panic!("not JSON ({error}): {}", explained.context()));
     assert_eq!(
         report["inference"],
-        json!({"model": "m", "effort": "high", "thinking": "enabled"})
+        json!({"model": "m", "effort": "high", "thinking": "enabled", "from_roster": []})
     );
     assert!(server.requests().is_empty(), "explain-scope sends nothing");
 

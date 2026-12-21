@@ -2120,6 +2120,7 @@ fn refusals_before_anything_starts() {
         &["--lifecycle-task-acceptance", "queue"],
         &["--lifecycle-after-task", "sleep"],
         &["--explain-scope"],
+        &["--roster-model", "x"],
     ] {
         let mut args = vec!["--roster"];
         args.extend_from_slice(conflicting);

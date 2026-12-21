@@ -513,6 +513,48 @@ so read the formation with `mur trace show frm_<id> --workdir /tmp/w`. `mur run 
 
 ---
 
+## Run one capsule on two models
+
+A member's `model`, `effort` and `thinking` in `roster.yaml` take the place of its manifest's
+`inference.model`, `inference.effort` and `inference.thinking`, so one installed capsule runs on
+a different model in each member or each roster without being rebuilt. To run `worker` twice, on
+two models, give it two members:
+
+```yaml
+members:
+  - name: lead
+    capsule: local/crew-lead
+    version: 0.1.0
+    entry: true
+  - name: quick
+    capsule: local/crew-worker
+    version: 0.1.0
+    model: <model>                  # in place of inference.model
+    effort: low                     # in place of inference.effort
+  - name: careful
+    capsule: local/crew-worker
+    version: 0.1.0
+    effort: high                    # the manifest's model, at high effort
+reachability:
+  - from: lead
+    to: [quick, careful]
+```
+
+Replace `<model>` with another model the worker's driver lists under `models:` in its own
+`murmur.yaml`.
+
+`mur doctor` in `crew/` prints, under `quick` and `careful`, the model, effort and thinking each
+will run, each marked `(roster)` or `(manifest)`. A value the member's driver does not declare for
+the model refuses the roster with [`E-ROS-009`](../reference/diagnostics.md#e-ros-009), in
+`mur doctor` and in `mur run --roster`, before any member starts.
+
+After a launch, each member's `session_start` names the model it ran, and
+`effective_grants.inference.from_roster` lists the keys its roster entry set. `mur trace show` on
+the member's trace prints them on an `inference:` line under `model:`. See
+[A member's model, effort and thinking](../reference/roster.md#member-inference).
+
+---
+
 ## Summary
 
 | Feature / setting | How it works |
@@ -527,4 +569,5 @@ so read the formation with `mur trace show frm_<id> --workdir /tmp/w`. `mur run 
 | Launch | `mur run --roster crew --task "…"` starts the peers, waits for each door, then starts the entry member |
 | Hand-off | `call-member` returns at once: started when the callee holds the task, or busy when it has no room, and the runtime keeps offering a busy callee the task. The answer, or word that none came, comes back into the caller's same task. A member with nothing to give ends its task with `end-without-answer`, and its caller's call ends `no_answer` |
 | Trace | `mur trace show frm_<id>` from the roster's directory lists every member by roster name, every call — who called whom, how it ended, whether the answer was delivered, and how many offers a busy callee turned away — and every task a person sent a member over its door, such as one `nexus` sent with the operator token. Behind each call row, `member_call` in the caller's trace and `a2a_task_received` with `caller: "member"` in the callee's; behind each task row, the member's `a2a_task_received` with its `caller` |
+| Model per member | `model`, `effort` and `thinking` on a member in `roster.yaml` take the place of its manifest's; admission refuses a value its driver does not take with `E-ROS-009` |
 | End | With `--task`, the entry member exits after its task; every other member records `formation_ended` and exits; the launcher exits with the entry member's status. Without, `mur stop frm_<id>` ends every member and the launcher exits `143` |

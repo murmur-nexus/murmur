@@ -2503,6 +2503,10 @@ applies.
 `reasoning_effort` and `thinking` inside [`inference.driver.config`](#field-inference) are each
 driver's own keys; `mur` passes `driver.config` through unchanged.
 
+A [roster member](roster.md#member-inference) may set `model`, `effort` and `thinking` in
+`roster.yaml` in place of the primary's `inference.model`, `inference.effort` and
+`inference.thinking`, for that member's sessions only.
+
 #### Output cap: `inference.max_tokens` { #inference-max-tokens }
 
 `inference.max_tokens` is the per-turn **output** cap — the `max_tokens` field of the payload the

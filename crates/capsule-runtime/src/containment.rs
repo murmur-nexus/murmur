@@ -1241,9 +1241,10 @@ pub struct ScopeReport {
     /// by the caller that knows the transport, through [`Self::with_images`]; `null` until then.
     /// Always serialized.
     pub images: Option<ImagesReport>,
-    /// The primary driver choice's model, `effort` and `thinking` as the manifest writes them, or
-    /// `null` for a capsule with no `inference:` block. Set through [`Self::with_inference`];
-    /// always serialized. Read from the manifest alone: no driver is consulted.
+    /// The primary driver choice's model, `effort` and `thinking` the session runs with, and
+    /// which of them `roster.yaml` set, or `null` for a capsule with no `inference:` block. Set
+    /// through [`Self::with_inference`] and [`Self::set_inference_from_roster`]; always
+    /// serialized. Read from the manifest and the roster's keys alone: no driver is consulted.
     pub inference: Option<InferenceReport>,
     /// Every `capabilities.resources` value this session runs under, and whether the manifest
     /// declared it or the default applies, from [`CapabilityPolicy::resources`] and
@@ -1884,7 +1885,7 @@ pub struct ImagesReport {
     pub keep_applies: bool,
 }
 
-/// The `inference` block of the scope report: the primary choice as the manifest writes it.
+/// The `inference` block of the scope report: the primary choice the session runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InferenceReport {
     /// `inference.model`; `null` when empty, as a `transport: process` capsule may leave it.
@@ -1893,6 +1894,10 @@ pub struct InferenceReport {
     pub effort: Option<String>,
     /// `inference.thinking`, `"enabled"` or `"disabled"`, or `null` when unset.
     pub thinking: Option<murmur_artifact::ThinkingMode>,
+    /// The keys among `model`, `effort` and `thinking` the member's `roster.yaml` entry set, in
+    /// that order; empty for a session no roster set a key for. A key is listed even when its
+    /// value equals the manifest's.
+    pub from_roster: Vec<String>,
 }
 
 impl ScopeReport {
@@ -1904,8 +1909,17 @@ impl ScopeReport {
             model: Some(inference.model.clone()).filter(|model| !model.is_empty()),
             effort: inference.effort.clone(),
             thinking: inference.thinking,
+            from_roster: Vec::new(),
         });
         self
+    }
+
+    /// Records `keys` as [`InferenceReport::from_roster`]. Nothing for a capsule with no
+    /// `inference:` block, which no roster key reaches.
+    pub fn set_inference_from_roster(&mut self, keys: &[&str]) {
+        if let Some(inference) = self.inference.as_mut() {
+            inference.from_roster = keys.iter().map(ToString::to_string).collect();
+        }
     }
 
     /// This report with [`Self::images`] set from `images`, for a capsule on `transport`; `None`
@@ -3889,14 +3903,25 @@ mod tests {
         assert_eq!(json(report().with_inference(None)), serde_json::Value::Null);
         assert_eq!(
             json(report().with_inference(Some(&inference))),
-            serde_json::json!({"model": "m", "effort": "high", "thinking": "disabled"})
+            serde_json::json!({
+                "model": "m", "effort": "high", "thinking": "disabled", "from_roster": []
+            })
         );
+        let mut from_roster = report().with_inference(Some(&inference));
+        from_roster.set_inference_from_roster(&["model", "effort"]);
+        assert_eq!(
+            json(from_roster)["from_roster"],
+            serde_json::json!(["model", "effort"])
+        );
+        let mut without = report().with_inference(None);
+        without.set_inference_from_roster(&["model"]);
+        assert_eq!(json(without), serde_json::Value::Null);
         inference.model = String::new();
         inference.effort = None;
         inference.thinking = None;
         assert_eq!(
             json(report().with_inference(Some(&inference))),
-            serde_json::json!({"model": null, "effort": null, "thinking": null})
+            serde_json::json!({"model": null, "effort": null, "thinking": null, "from_roster": []})
         );
     }
 

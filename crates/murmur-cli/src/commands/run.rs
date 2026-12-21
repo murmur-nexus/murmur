@@ -157,6 +157,7 @@ pub(crate) fn run_run(
     containment_arg: Option<&str>,
     stance_flags: crate::stance::StanceFlags,
     explain_scope_only: bool,
+    roster_inference: murmur_artifact::RosterInference,
 ) -> Result<(), CliError> {
     // Read first, so the runtime's deadline is never later than a launcher's own timeout started
     // at the same moment. Both deadlines are read against the one start, so `earliest` compares
@@ -390,7 +391,7 @@ pub(crate) fn run_run(
     // In `--capsule` mode the artifact's own bytes are the manifest *and* the component, read in
     // memory: a capsule launched by name is staged from exactly what the registry holds rather
     // than from a directory somebody laid out.
-    let (runtime_manifest, installed_bytes) = match installed_capsule {
+    let (mut runtime_manifest, installed_bytes) = match installed_capsule {
         Some((name, version)) => {
             let resolved = resolve_installed_capsule(&project_dir, name, version)
                 .map_err(|error| fail(&session_id, &workdir, error, json))?;
@@ -441,6 +442,30 @@ pub(crate) fn run_run(
             (manifest, None)
         }
     };
+
+    // A formation member's `model`, `effort` and `thinking` from `roster.yaml`, through the one
+    // merge admission checked, ahead of everything that reads the inference: `--explain-scope`,
+    // staging's own driver checks and the session's requests.
+    if !roster_inference.is_empty() {
+        let Some(inference) = runtime_manifest.inference.as_mut() else {
+            return Err(fail(
+                &session_id,
+                &workdir,
+                CliError::with_hint(
+                    E_IO_003,
+                    format!(
+                        "--roster-{} requires an agent capsule: this manifest has no inference: \
+                         block",
+                        roster_inference.keys()[0]
+                    ),
+                    "remove model, effort and thinking from this member in roster.yaml",
+                ),
+                json,
+            ));
+        };
+        roster_inference.apply_to(inference);
+    }
+    let roster_keys = roster_inference.keys();
 
     // Keys the manifest declared that this build does not recognize, captured during parse rather
     // than dropped. Emitted here — at the seam that already holds the parsed manifest — rather
@@ -752,7 +777,7 @@ pub(crate) fn run_run(
                     .map(|source| (artifact.name.as_str(), source))
             }),
         );
-        let report = explain_scope(
+        let mut report = explain_scope(
             &capability_policy,
             declared_containment_floor,
             runtime_manifest.exports.as_ref(),
@@ -767,7 +792,7 @@ pub(crate) fn run_run(
         // is the object its launch writes.
         .with_parent_workdir(parent_workdir_snapshot.clone())
         // The primary's model, effort and thinking `session_start.effective_grants.inference`
-        // records, read from the manifest alone.
+        // records, read from the manifest with the roster's keys applied.
         .with_inference(runtime_manifest.inference.as_ref())
         .with_images(
             runtime_manifest
@@ -821,6 +846,7 @@ pub(crate) fn run_run(
             )
             .map_err(|error| fail(&session_id, &workdir, error, json))?,
         );
+        report.set_inference_from_roster(&roster_keys);
         // The staging check on the tier this report names, so a read-write host path over
         // something the capsule may run refuses here as the launch would.
         capsule_runtime::host_paths::check_policy_execute_roots(
@@ -1129,8 +1155,10 @@ pub(crate) fn run_run(
             json,
         )
     })?;
-    #[cfg(unix)]
     let mut staged = staged;
+    // Staging records the inference it was handed; which of its keys the roster set is known
+    // only here.
+    staged.record_inference_from_roster(&roster_keys);
     #[cfg(unix)]
     if let Some(lifeline) = formation_lifeline {
         staged.attach_formation_lifeline(lifeline);

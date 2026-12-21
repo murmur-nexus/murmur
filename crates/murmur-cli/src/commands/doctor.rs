@@ -1840,6 +1840,9 @@ fn report_roster(
             "  {name:<name_width$}   {coordinate:<coordinate_width$}   {entry:<5}   {peers:<13}   {door}",
             name = member.name
         );
+        if let Some(line) = member_inference_line(member) {
+            capsule_runtime::report_println!("  {:name_width$}   {line}", "");
+        }
     }
 
     let edges = admitted
@@ -1867,6 +1870,37 @@ fn report_roster(
         );
     }
     capsule_runtime::report_println!();
+}
+
+/// What a member whose roster entry sets `model`, `effort` or `thinking` runs with, each value
+/// marked `(roster)` or `(manifest)`. `None` for a member that sets no key, which runs its
+/// manifest as written.
+fn member_inference_line(member: &capsule_runtime::AdmittedMember) -> Option<String> {
+    if member.inference.is_empty() {
+        return None;
+    }
+    let inference = member.effective_inference()?;
+    let keys = member.inference.keys();
+    let origin = |key: &str| {
+        if keys.contains(&key) {
+            "(roster)"
+        } else {
+            "(manifest)"
+        }
+    };
+    let model = if inference.model.is_empty() {
+        "harness default"
+    } else {
+        inference.model.as_str()
+    };
+    Some(format!(
+        "runs: model {model} {}, effort {} {}, thinking {} {}",
+        origin("model"),
+        inference.effort.as_deref().unwrap_or("unset"),
+        origin("effort"),
+        inference.thinking.map_or("unset", |mode| mode.wire_name()),
+        origin("thinking"),
+    ))
 }
 
 /// Who may call the capsule's door: the posture line, always, and `W-SEC-032` when `bind_addr`

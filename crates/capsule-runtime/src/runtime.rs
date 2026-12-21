@@ -11003,18 +11003,7 @@ fn stage_model_limits(
         })
         .collect();
     // Every driver the resolver asks for is a choice's, so each is in `drivers`.
-    let lookup = |driver: &str| {
-        drivers.iter().find(|(name, _, _)| *name == driver).map_or(
-            crate::model_limits::DriverManifest {
-                label: "",
-                manifest_yaml: "",
-            },
-            |(_, label, yaml)| crate::model_limits::DriverManifest {
-                label,
-                manifest_yaml: yaml,
-            },
-        )
-    };
+    let lookup = |driver: &str| crate::model_limits::driver_manifest_in(&drivers, driver);
     let resolved = crate::model_limits::resolve_model_limits(inference, context, lookup)?;
     let call_settings = crate::inference_settings::resolve_inference_settings(inference, lookup)
         .map_err(RuntimeError::InferenceSettings)?;

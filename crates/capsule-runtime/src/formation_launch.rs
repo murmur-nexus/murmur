@@ -118,6 +118,15 @@ pub const CAPSULE_SHA256_FLAG: &str = "--capsule-sha256";
 /// workspace from, apart from its `--workdir`.
 pub const STORE_ROOT_FLAG: &str = "--store-root";
 
+/// The hidden `mur run` flag carrying a member's `model` from `roster.yaml`.
+pub const ROSTER_MODEL_FLAG: &str = "--roster-model";
+
+/// The hidden `mur run` flag carrying a member's `effort` from `roster.yaml`.
+pub const ROSTER_EFFORT_FLAG: &str = "--roster-effort";
+
+/// The hidden `mur run` flag carrying a member's `thinking` from `roster.yaml`.
+pub const ROSTER_THINKING_FLAG: &str = "--roster-thinking";
+
 /// The directory under the murmur home that holds every formation's peer directories.
 pub const FORMATIONS_DIR: &str = "formations";
 
@@ -201,6 +210,8 @@ pub(crate) struct PlannedMember {
     /// What its `mur run` runs: for an installed member, the sha256 admission bound it to, handed
     /// to its `mur run` to check; for a `source` member, its folder.
     pub(crate) origin: MemberOrigin,
+    /// The member's `model`, `effort` and `thinking` from `roster.yaml`, handed to its `mur run`.
+    pub(crate) inference: murmur_artifact::RosterInference,
 }
 
 impl PlannedMember {
@@ -227,6 +238,7 @@ impl FormationPlan {
             capsule: member.capsule.clone(),
             version: member.version.clone(),
             origin: member.origin.clone(),
+            inference: member.inference.clone(),
         };
         let entry = roster.entry();
         Self {
@@ -875,7 +887,8 @@ impl Drop for MemberSet {
 
 // ── Starting members ──────────────────────────────────────────────────────────
 
-/// The arguments every member's `mur run` starts with, running in `workdir`. A `source` member
+/// The arguments every member's `mur run` starts with, running in `workdir`, then a flag for each
+/// key the member's roster entry sets, in the order model, effort, thinking. A `source` member
 /// runs its folder's `murmur.yaml`, so its stores, lock and `.env` are its folder's own.
 fn member_args(member: &PlannedMember, workdir: &Path) -> Vec<String> {
     let mut args = vec!["run".to_string()];
@@ -897,6 +910,20 @@ fn member_args(member: &PlannedMember, workdir: &Path) -> Vec<String> {
         ]),
     }
     args.extend(["--workdir".to_string(), workdir.display().to_string()]);
+    let inference = &member.inference;
+    for (flag, value) in [
+        (ROSTER_MODEL_FLAG, inference.model.clone()),
+        (ROSTER_EFFORT_FLAG, inference.effort.clone()),
+        (
+            ROSTER_THINKING_FLAG,
+            inference.thinking.map(|mode| mode.wire_name().to_string()),
+        ),
+    ] {
+        if let Some(value) = value {
+            args.push(flag.to_string());
+            args.push(value);
+        }
+    }
     args
 }
 
@@ -2003,6 +2030,7 @@ mod tests {
             origin: MemberOrigin::Installed {
                 sha256: "ab".repeat(32),
             },
+            inference: murmur_artifact::RosterInference::default(),
         }
     }
 
@@ -2222,6 +2250,56 @@ mod tests {
             ["--workdir", "/tmp/w", "--context", "ctx-1"]
         );
         assert_eq!(source_entry[7..], entry[13..]);
+
+        // A member's roster keys follow the common part, one flag for each key set, in the order
+        // model, effort, thinking; a member that sets none gets the argv above.
+        let mut tuned = member("coder");
+        tuned.inference = murmur_artifact::RosterInference {
+            model: Some("model-a".to_string()),
+            effort: Some("low".to_string()),
+            thinking: Some(murmur_artifact::ThinkingMode::Enabled),
+        };
+        let all = peer_args(&tuned, &options, &workdir);
+        assert_eq!(&all[..9], &peer[..9]);
+        assert_eq!(
+            &all[9..15],
+            [
+                ROSTER_MODEL_FLAG,
+                "model-a",
+                ROSTER_EFFORT_FLAG,
+                "low",
+                ROSTER_THINKING_FLAG,
+                "enabled"
+            ]
+        );
+        assert_eq!(&all[15..], &peer[9..]);
+        tuned.inference.model = None;
+        tuned.inference.thinking = None;
+        let entry = entry_args(&tuned, &options);
+        assert_eq!(&entry[9..11], [ROSTER_EFFORT_FLAG, "low"]);
+        assert!(
+            !entry
+                .iter()
+                .any(|arg| arg == ROSTER_MODEL_FLAG || arg == ROSTER_THINKING_FLAG),
+            "{entry:?}"
+        );
+
+        // A `source` member takes the same flags after its `--workdir`.
+        let mut tuned_source = source("coder");
+        tuned_source.inference = tuned.inference.clone();
+        let source_peer = peer_args(&tuned_source, &options, &workdir);
+        assert_eq!(
+            source_peer[..7],
+            [
+                "run",
+                "--manifest",
+                "/srv/capsules/coder/murmur.yaml",
+                "--workdir",
+                "/home/u/.murmur/formations/frm_x/coder",
+                ROSTER_EFFORT_FLAG,
+                "low",
+            ]
+        );
     }
 
     /// A contained roster passes every member the contained-launch flag; an unconfined one passes

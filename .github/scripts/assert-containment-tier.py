@@ -37,7 +37,7 @@ import tempfile
 
 CLASSES = ("scoped", "sealed")
 EXPLAIN_COMMAND = "run --explain-scope --json"
-EXPLAIN_SCHEMA = 3
+EXPLAIN_SCHEMA = 4
 DOCTOR_COMMAND = "doctor --json"
 DOCTOR_SCHEMA = 1
 # Generous: under load a debug `mur` probing namespaces and a cgroup takes seconds, not minutes.
