@@ -149,7 +149,8 @@ call a member than it holds tasks at once, [`W-ROS-001`](diagnostics.md#w-ros-00
 
 [`mur run --roster`](cli.md#mur-run-roster) launches the admitted roster:
 
-1. **Admit.** The roster is admitted as above. A refusal starts nothing.
+1. **Admit.** A `--workdir` that is not a directory and a `--context` that is not one path
+   segment are refused first, then the roster is admitted as above. A refusal starts nothing.
 2. **Mint.** One formation id and one signing key are minted for this launch. The key exists only
    in the launcher's memory.
 3. **Start the peers.** Every member except the entry member starts at once, as its own
@@ -183,7 +184,7 @@ far apart the members started. The same moment also bounds each peer's wait in s
 | `MURMUR_FORMATION_CHANNEL` | The number of the inherited file descriptor its [formation channel](#formation-channel) is read from |
 | `MURMUR_FORMATION_LIFELINE` | The descriptor of the member's own [lifeline](#launch-stop). Set by the launcher; not for operators |
 | `MURMUR_HOST_WARNINGS_REPORTED` | `1`: the launcher already printed [`W-SEC-013`](diagnostics.md#w-sec-013), so the member does not |
-| Directory | The entry member runs in the roster's project directory, where its `--task` is written. Each peer runs in its own directory under `~/.murmur/formations/` — see [Member directories](#member-directories) |
+| Directory | The entry member runs in the folder `--workdir` names, or in the roster's project directory without it. Each peer runs in its own directory under `~/.murmur/formations/` — see [Member directories](#member-directories) |
 | Stores | The roster's project, for every member: the project store, then the global store, and the project's `murmur.lock` — the stores admission read |
 | Current directory | The launcher's, so a relative `--task` path names the same file |
 | The installed artifact | Exactly the bytes admission bound it to. A member whose installed artifact changed since admission refuses with [`E-RUN-047`](diagnostics.md#e-run-047) |
@@ -192,13 +193,13 @@ far apart the members started. The same moment also bounds each peer's wait in s
 
 | Member | Work folder | Records directories |
 |---|---|---|
-| Entry member | The roster's project directory | `~/.murmur/records/<project>/<ses_id>/` |
+| Entry member | The `--workdir` folder, else the roster's project directory | `~/.murmur/records/<folder>/<ses_id>/`, else `~/.murmur/records/<project>/<ses_id>/` |
 | Each peer | `~/.murmur/formations/<frm_id>/<member>/` | `~/.murmur/records/<home>/.murmur/formations/<frm_id>/<member>/<ses_id>/` |
 
 The runtime creates nothing in a member's work folder; each session's results, `home/` and `tmp/`
 are in its records directory.
 
-`<project>` and `<home>` are those absolute paths without their leading `/` — see
+`<folder>`, `<project>` and `<home>` are those absolute paths without their leading `/` — see
 [Records directory](workdir.md#records-directory).
 
 `~/.murmur/formations/<frm_id>/` also holds `formation.json`, the formation's ownership marker.
@@ -365,8 +366,15 @@ own environment places it in one, so a session resumed by hand never re-adopts a
 | Lifeline | None: nothing winds it down, and its trace has no `formation_ended` |
 | [`W-RUN-007`](diagnostics.md#w-run-007) | Not printed |
 
-`mur run --roster` refuses `--resume` with exit status 2. To run a formation again, launch it
-again: the new launch is a new formation.
+To continue the entry member's conversation in a formation, launch the roster again with the
+`--context` the earlier launch was given: `mur run --roster --context <id>`. The new launch is a
+new formation, and its entry member runs its task under that id. An entry member declaring
+[`lifecycle.conversation: threaded`](manifest.md#lifecycle-conversation) continues the
+conversation the id names, with everything the table above withholds from a hand resume: the new
+formation's id, credentials, callees and lifeline, and
+[`call-member`](runtime-provided-tools.md#call-member). Every peer starts
+fresh, in a new directory under `~/.murmur/formations/<frm_id>/`. `mur run --roster` refuses
+`--resume` with exit status 2: `--context` names the conversation directly.
 
 ## How reachability is enforced { #enforcement }
 

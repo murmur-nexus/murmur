@@ -30,6 +30,10 @@ use super::read_optional_lockfile;
 pub(crate) struct RosterLaunch<'a> {
     /// A project directory or its `roster.yaml`.
     pub(crate) roster: &'a Path,
+    /// `--workdir`: the entry member's folder, as given.
+    pub(crate) workdir: Option<&'a Path>,
+    /// `--context`: the entry member's context id.
+    pub(crate) context: Option<&'a str>,
     pub(crate) task: Option<&'a str>,
     pub(crate) json: bool,
     pub(crate) verbose: bool,
@@ -68,6 +72,11 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
         manifest: None,
         effective_uid: None,
     })?;
+    // Refused here, before admission, so a bad value starts and writes nothing.
+    let entry_workdir = launch.workdir.map(entry_workdir).transpose()?;
+    if let Some(context) = launch.context {
+        capsule_runtime::validate_context_id(context).map_err(CliError::from)?;
+    }
     let project_dir = roster_project_dir(launch.roster)?;
 
     // The stores and the lock `mur run --capsule` resolves a member from, in the same order.
@@ -109,6 +118,8 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
     options.containment = launch.containment.map(str::to_string);
     options.unconfined = stance.is_unconfined();
     options.deadline = deadline;
+    options.entry_workdir = entry_workdir;
+    options.context = launch.context.map(str::to_string);
 
     formation_launch::catch_launcher_signals().map_err(|error| {
         CliError::new(
@@ -183,22 +194,42 @@ fn refuse_inside_a_formation() -> Result<(), CliError> {
     }
 }
 
+/// `--workdir` made absolute against the current directory, as `mur run --workdir` makes it.
+/// `E-IO-003` when it is not an existing directory, the code staging gives a member for it.
+fn entry_workdir(arg: &Path) -> Result<PathBuf, CliError> {
+    let path = absolute(arg)?;
+    if !path.is_dir() {
+        return Err(CliError::new(
+            E_IO_003,
+            format!(
+                "workdir '{}' does not exist or is not a directory",
+                path.display()
+            ),
+        ));
+    }
+    Ok(path)
+}
+
+/// `arg` joined onto the current directory when it is relative.
+fn absolute(arg: &Path) -> Result<PathBuf, CliError> {
+    if arg.is_absolute() {
+        return Ok(arg.to_path_buf());
+    }
+    Ok(std::env::current_dir()
+        .map_err(|source| {
+            CliError::new(
+                E_IO_003,
+                format!("failed to determine current working directory: {source}"),
+            )
+        })?
+        .join(arg))
+}
+
 /// The project directory `--roster` names: the directory itself, or the one holding the
 /// `roster.yaml` it names. A file under any other name is refused, because admission reads only
 /// `<project>/roster.yaml`.
 fn roster_project_dir(arg: &Path) -> Result<PathBuf, CliError> {
-    let path = if arg.is_absolute() {
-        arg.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|source| {
-                CliError::new(
-                    E_IO_003,
-                    format!("failed to determine current working directory: {source}"),
-                )
-            })?
-            .join(arg)
-    };
+    let path = absolute(arg)?;
     if path.is_dir() {
         return Ok(path);
     }

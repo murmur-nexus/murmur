@@ -3007,7 +3007,7 @@ pub fn stage_session(
         crate::conversation::validate_record_segment("context.record_store", record)?;
     }
     if let Some(context_id) = request.context_id.as_deref() {
-        crate::conversation::validate_record_segment("--context", context_id)?;
+        crate::conversation::validate_context_id(context_id)?;
     }
     // An artifact may not claim a name the runtime answers itself. Checked here, ahead of the
     // artifact loop, so the refusal names the collision rather than whatever the registry would

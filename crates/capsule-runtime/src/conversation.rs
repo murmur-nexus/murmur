@@ -166,6 +166,12 @@ pub fn validate_record_store(record_store: &str) -> Result<(), RuntimeError> {
     validate_record_segment("context.record_store", record_store)
 }
 
+/// Whether `context_id` names one conversation under its record store, refused as staging refuses
+/// `--context`.
+pub fn validate_context_id(context_id: &str) -> Result<(), RuntimeError> {
+    validate_record_segment("--context", context_id)
+}
+
 /// The record name a launch writes to: [`manifest_record_store`], or `None` when
 /// `context.record: off` — the switch wins over a `record_store` declared beside it.
 pub(crate) fn resolve_record_name(
