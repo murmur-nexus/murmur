@@ -4349,7 +4349,7 @@ the member, its capsule, the key, the value, and where the value came from:
 | Source | Meaning |
 |---|---|
 | `from roster.yaml` | The member's entry sets the value |
-| `from the manifest` | The manifest writes the value and the roster leaves it alone, but it does not run with a key the roster sets: a manifest's `effort` the roster's `model` does not take, say |
+| `from the manifest` | The manifest writes the value, the roster leaves it alone, and the driver does not take it: a manifest's `effort` the roster's `model` does not take, say. The key is a manifest field such as `inference.compaction.effort` for a value `roster.yaml` cannot set |
 
 What follows `cannot run:` is the launch's own reason:
 
@@ -4357,9 +4357,11 @@ What follows `cannot run:` is the launch's own reason:
 |---|---|
 | The driver does not serve the model | [`E-RUN-068`](#e-run-068) |
 | The model has no output cap | [`E-RUN-052`](#e-run-052) |
+| The compaction cap is above the model's output ceiling | [`E-RUN-054`](#e-run-054) |
+| A model is left no input budget | [`E-RUN-055`](#e-run-055) |
 | The driver does not take the `effort` or `thinking` for the model | [`E-RUN-070`](#e-run-070) |
 | The capsule has no `inference:` block | — |
-| The driver is in neither the project store nor the global store at the version the manifest declares | — |
+| The driver is not in the stores the member's launch reads, at the version it runs: for an installed member, the project store or the global store at the version its manifest declares; for a [source member](roster.md#source-members), its folder's store or the global store at the version its folder's `murmur.lock` pins | — |
 
 Set the key to a value the driver declares for the model, or remove it from the member to run the
 manifest's value. [`mur doctor`](cli.md#doctor-roster) prints, under each member that sets a key,

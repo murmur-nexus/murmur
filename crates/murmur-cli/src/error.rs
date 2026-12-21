@@ -1855,6 +1855,16 @@ impl From<RosterRefusal> for CliError {
                          each member runs — see {}",
                         murmur_artifact::docs_reference_url!("roster/#member-inference")
                     ),
+                    capsule_runtime::InferenceValueSource::Manifest
+                        if !["model", "effort", "thinking"].contains(&key.as_str()) =>
+                    {
+                        format!(
+                            "roster.yaml cannot set {key}; remove model, effort and thinking \
+                             from member '{member}', or run a capsule whose manifest's {key} its \
+                             driver takes — see {}",
+                            murmur_artifact::docs_reference_url!("roster/#member-inference")
+                        )
+                    }
                     capsule_runtime::InferenceValueSource::Manifest => format!(
                         "the manifest's {key} does not run with what roster.yaml sets for member \
                          '{member}'; set `{key}` on the member in roster.yaml to a value its \

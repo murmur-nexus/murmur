@@ -761,8 +761,6 @@ enum Commands {
     },
 }
 
-/// `mur run --parent-workdir-snapshot`'s value: the snapshot JSON a delegating parent's runtime
-/// built. Anything else is a usage error naming the flag.
 fn parse_roster_model(value: &str) -> Result<String, String> {
     if value.trim().is_empty() {
         return Err("must not be blank".to_string());
@@ -782,6 +780,8 @@ fn parse_roster_thinking(value: &str) -> Result<murmur_artifact::ThinkingMode, S
         .ok_or_else(|| format!("'{value}' is not a thinking mode; write enabled or disabled"))
 }
 
+/// `mur run --parent-workdir-snapshot`'s value: the snapshot JSON a delegating parent's runtime
+/// built. Anything else is a usage error naming the flag.
 fn parse_parent_workdir_snapshot(value: &str) -> Result<capsule_runtime::WorkdirSnapshot, String> {
     serde_json::from_str(value).map_err(|error| {
         format!("not a work-folder snapshot as a parent's runtime writes it: {error}")

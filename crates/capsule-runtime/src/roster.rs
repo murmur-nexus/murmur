@@ -5,7 +5,7 @@
 //! Admission launches nothing, writes nothing and contacts no daemon. Its inputs are the roster, the
 //! directory holding it, a [`Registry`] and the lock already read by the caller; the only reads it
 //! makes are the registry lookups and, for a `source` member, its folder's `murmur.yaml` and
-//! `murmur.lock`.
+//! `murmur.lock`, and in check 6 its folder's store and the global store.
 //!
 //! The checks run in a fixed order and the first refusal is returned:
 //!
@@ -35,9 +35,10 @@ use std::path::{Path, PathBuf};
 
 use murmur_artifact::{
     load_roster, load_runtime_manifest, read_lockfile, resolve_roster_path, roster_warning_link,
-    sha256_hex, tool_name_of, ArtifactName, InferenceConfig, LockedSha256, MemberForm, MurmurLock,
-    Registry, RegistryError, Roster, RosterError, RosterInference, RosterMember, RosterReachability,
-    RuntimeManifest, TaskAcceptance, MANIFEST_FILENAME, ROSTER_FILENAME, W_ROS_001,
+    sha256_hex, tool_name_of, ArtifactName, InferenceConfig, LocalRegistry, LockedSha256,
+    MemberForm, MurmurLock, Registry, RegistryError, ResolvedArtifact, Roster, RosterError,
+    RosterInference, RosterMember, RosterReachability, RuntimeManifest, TaskAcceptance,
+    MANIFEST_FILENAME, ROSTER_FILENAME, W_ROS_001,
 };
 use thiserror::Error;
 
@@ -754,19 +755,96 @@ fn admit_source(roster_dir: &Path, source: &str) -> Result<(PathBuf, RuntimeMani
     Ok((folder, manifest))
 }
 
+/// Where a member's drivers resolve from: the stores and lock its own `mur run` resolves them
+/// from. An installed member's are the roster's `registry`, at the versions its manifest declares;
+/// a `source` member's are its folder's store, then the global store, at the versions its folder's
+/// `murmur.lock` pins.
+enum DriverStores<'a> {
+    Roster(&'a dyn Registry),
+    Folder {
+        store: LocalRegistry,
+        lock: Option<MurmurLock>,
+    },
+}
+
+impl<'a> DriverStores<'a> {
+    fn of(member: &AdmittedMember, registry: &'a dyn Registry) -> Self {
+        match &member.origin {
+            MemberOrigin::Installed { .. } => Self::Roster(registry),
+            MemberOrigin::Source { folder, .. } => Self::Folder {
+                store: LocalRegistry::new(folder.join(".murmur").join("artifacts")),
+                // Admission already refused a folder whose lock does not read.
+                lock: read_lockfile(&folder.join(LOCK_FILENAME)).ok(),
+            },
+        }
+    }
+
+    /// The version `driver`, declared at `declared`, resolves at.
+    fn version_of(&self, driver: &str, declared: &str) -> String {
+        match self {
+            Self::Roster(_) => declared.to_string(),
+            Self::Folder { lock, .. } => lock
+                .as_ref()
+                .and_then(|lock| lock.artifact_for(driver))
+                .map_or_else(
+                    || declared.to_string(),
+                    |pinned| pinned.resolved_version.clone(),
+                ),
+        }
+    }
+
+    /// `name@version`, or why it cannot be had.
+    fn resolve(
+        &self,
+        name: &ArtifactName,
+        version: &str,
+        label: &str,
+    ) -> Result<ResolvedArtifact, String> {
+        let not_found = |stores: &str| {
+            format!(
+                "driver {label} is not installed in {stores}, so the values cannot be checked \
+                 against it"
+            )
+        };
+        match self {
+            Self::Roster(registry) => {
+                registry
+                    .resolve(name, version)
+                    .map_err(|error| match error {
+                        RegistryError::NotFound { .. } => not_found("the project or global store"),
+                        other => format!("driver {label}: {other}"),
+                    })
+            }
+            Self::Folder { store, .. } => {
+                let stores = format!("{} or the global store", store.root().display());
+                match store.resolve(name, version) {
+                    Err(RegistryError::NotFound { .. }) => LocalRegistry::from_default_home()
+                        .and_then(|global| global.resolve(name, version)),
+                    other => other,
+                }
+                .map_err(|error| match error {
+                    RegistryError::NotFound { .. } => not_found(&stores),
+                    other => format!("driver {label}: {other}"),
+                })
+            }
+        }
+    }
+}
+
 /// Admission check 6 for one member whose entry sets a key: the checks staging makes, on the
 /// inference [`AdmittedMember::effective_inference`] returns, against each driver it names as
-/// `registry` holds it at the version the member's manifest declares.
+/// the member's [`DriverStores`] hold it.
 fn check_member_inference(
     member: &AdmittedMember,
     registry: &dyn Registry,
 ) -> Result<(), RosterRefusal> {
     let roster = &member.inference;
     let first_key = roster.keys()[0];
+    let stores = DriverStores::of(member, registry);
     let refuse = |key: &str, value: &str, source: InferenceValueSource, reason: String| {
         RosterRefusal::MemberInferenceRefused {
             member: member.name.clone(),
-            coordinate: format!("{}@{}", member.capsule, member.version),
+            coordinate: member.coordinate(),
             key: key.to_string(),
             value: value.to_string(),
             origin: source,
@@ -824,40 +902,22 @@ fn check_member_inference(
                 "its manifest names driver '{written}' but declares no artifacts: entry for it"
             )));
         };
-        let label = format!("{}@{}", declared.name, declared.version);
+        let version = stores.version_of(&declared.name, &declared.version);
+        let label = format!("{}@{version}", declared.name);
         let name = ArtifactName::parse(&declared.name)
             .map_err(|error| unresolvable(format!("driver {label}: {error}")))?;
-        let resolved = registry
-            .resolve(&name, &declared.version)
-            .map_err(|error| {
-                unresolvable(match error {
-                    RegistryError::NotFound { .. } => format!(
-                        "driver {label} is not installed in the project or global store, so the \
-                         values cannot be checked against it"
-                    ),
-                    other => format!("driver {label}: {other}"),
-                })
-            })?;
-        let yaml = extract_manifest_yaml(&declared.name, &declared.version, &resolved.bytes)
+        let resolved = stores
+            .resolve(&name, &version, &label)
+            .map_err(unresolvable)?;
+        let yaml = extract_manifest_yaml(&declared.name, &version, &resolved.bytes)
             .map_err(|error| unresolvable(format!("driver {label}: {error}")))?;
         drivers.push((written, label, yaml));
     }
-    let lookup = |driver: &str| {
-        drivers.iter().find(|(name, _, _)| *name == driver).map_or(
-            crate::model_limits::DriverManifest {
-                label: "",
-                manifest_yaml: "",
-            },
-            |(_, label, yaml)| crate::model_limits::DriverManifest {
-                label,
-                manifest_yaml: yaml,
-            },
-        )
-    };
+    let lookup = |driver: &str| crate::model_limits::driver_manifest_in(&drivers, driver);
 
     // A field the roster does not write is the manifest's, whatever the roster's keys did to the
     // model it is checked against.
-    let attribute = |field: &str, fallback: &str| -> (String, String, InferenceValueSource) {
+    let attribute = |field: &str, value: &str| -> (String, String, InferenceValueSource) {
         let key = match field {
             "inference.model" => "model",
             "inference.effort" => "effort",
@@ -865,7 +925,7 @@ fn check_member_inference(
             other => {
                 return (
                     other.to_string(),
-                    fallback.to_string(),
+                    value.to_string(),
                     InferenceValueSource::Manifest,
                 )
             }
@@ -875,16 +935,39 @@ fn check_member_inference(
         } else {
             InferenceValueSource::Manifest
         };
-        (key.to_string(), fallback.to_string(), source)
+        (key.to_string(), value.to_string(), source)
     };
 
     crate::model_limits::resolve_model_limits(&inference, member.manifest.context.as_ref(), lookup)
         .map_err(|error| {
+            use crate::model_limits::ModelLimitsError;
+            // A choice is the primary or an alternate, each named by its own model field.
+            let model_field = |choice: &str| {
+                inference
+                    .alternates
+                    .iter()
+                    .position(|alternate| alternate.name == choice)
+                    .map_or_else(
+                        || "inference.model".to_string(),
+                        |index| format!("inference.alternates[{index}].model"),
+                    )
+            };
             let (key, value, source) = match &error {
-                crate::model_limits::ModelLimitsError::UnservedModel { field, model, .. } => {
-                    attribute(field, model)
+                ModelLimitsError::UnservedModel { field, model, .. } => attribute(field, model),
+                ModelLimitsError::NoOutputCap { choice, model, .. }
+                | ModelLimitsError::NoInputBudget { choice, model, .. } => {
+                    attribute(&model_field(choice), model)
                 }
-                _ => attribute("inference.model", &inference.model),
+                ModelLimitsError::CompactionCapAboveCeiling {
+                    max_tokens: cap, ..
+                }
+                | ModelLimitsError::CompactionNoInputBudget { cap, .. } => {
+                    attribute("inference.compaction.max_tokens", &cap.to_string())
+                }
+                ModelLimitsError::MalformedTable { .. } => attribute(
+                    &format!("inference.{first_key}"),
+                    &roster_value(roster, first_key),
+                ),
             };
             refuse(&key, &value, source, error.to_string())
         })?;

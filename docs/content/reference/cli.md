@@ -2358,7 +2358,7 @@ changes nothing.
 |---|---|
 | `file: <path>` | The roster admitted |
 | `<name>   <capsule>@<version>   [entry]   <serves peers\|refuses peers>   <authenticated door\|public door>` | One line per member, in roster order. A source member's `<capsule>@<version>` is followed by `from <source>`. `entry` marks the entry member. The last two columns read the member's [`exports.peer_tasks.accept`](manifest.md#field-exports-peer-tasks) and [`network.authentication`](manifest.md#field-network-authentication) |
-| `runs: model <m> (<source>), effort <e> (<source>), thinking <t> (<source>)` | Under a member whose roster entry sets `model`, `effort` or `thinking`: what it will run, each value marked `(roster)` or `(manifest)`, `unset` for a value neither writes. See [A member's model, effort and thinking](roster.md#member-inference) |
+| `runs: model <m> (<source>), effort <e> (<source>), thinking <t> (<source>)` | Under a member whose roster entry sets `model`, `effort` or `thinking`: what it will run, each value marked `(roster)` or `(manifest)`, `unset` for a value neither writes, and `harness default` for a `transport: process` member with no model. See [A member's model, effort and thinking](roster.md#member-inference) |
 | `reachability: none` | No member may call another |
 | `reachability: a → b, …` | The edges the rules declare, ordered by the members' order in the roster |
 | `reachability (all): a → b, …` | The edges `reachability: all` expands to |

@@ -18,6 +18,10 @@ use common::formation::{
     session_dirs, Launcher,
 };
 use common::{publish_to_store, read_whole_trace, ScriptedServer};
+use murmur_artifact::{
+    write_lockfile_atomic, ArtifactName, LocalRegistry, LockOrigin, LockedArtifact, LockedSha256,
+    MurmurLock, Registry, LOCK_VERSION,
+};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -89,6 +93,60 @@ fn project(roster: &str, capsules: &[(&str, String)]) -> TempDir {
 fn member(name: &str, capsule: &str, entry: bool, keys: &str) -> String {
     let entry = if entry { "    entry: true\n" } else { "" };
     format!("  - name: {name}\n    capsule: local/{capsule}\n    version: 0.1.0\n{entry}{keys}")
+}
+
+/// One `members:` entry running the capsule folder `source`, relative to the roster, with `keys`
+/// as further lines.
+fn source_member(name: &str, source: &str, keys: &str) -> String {
+    format!("  - name: {name}\n    source: {source}\n{keys}")
+}
+
+/// A capsule folder at `folder` holding `body` as `worker@0.1.0`'s `murmur.yaml`, and a
+/// `murmur.lock` pinning the driver as `driver_store` holds it.
+fn source_folder(folder: &Path, body: &str, driver_store: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(
+        folder.join("murmur.yaml"),
+        format!("name: worker\nversion: 0.1.0\n{body}"),
+    )
+    .unwrap();
+    let driver = LocalRegistry::new(driver_store)
+        .resolve(&ArtifactName::parse(DRIVER_NAME).unwrap(), DRIVER_VERSION)
+        .unwrap();
+    write_lockfile_atomic(
+        &folder.join("murmur.lock"),
+        &MurmurLock {
+            lock_version: LOCK_VERSION,
+            artifacts: vec![LockedArtifact {
+                name: DRIVER_NAME.to_string(),
+                resolved_version: DRIVER_VERSION.to_string(),
+                sha256: LockedSha256::any(driver.sha256),
+                origin: LockOrigin::Operator,
+                owner_id: None,
+                signer: None,
+                download: None,
+            }],
+        },
+    )
+    .unwrap();
+}
+
+/// The global store under `home`.
+fn global_store(home: &Path) -> PathBuf {
+    home.join(".murmur").join("artifacts")
+}
+
+/// Every file under `from`, copied to the same place under `to`.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 /// `mur <args>` in `project` under `home`, with nothing a formation hands its members inherited
@@ -242,8 +300,9 @@ fn launch(home: &Path, project: &Path) {
 }
 
 /// Two rosters run one capsule on their own model, effort and thinking: each member's requests
-/// and trace carry what its roster entry set, a member that sets nothing runs its manifest, and
-/// `mur doctor` and `mur trace show` name the values and where they came from.
+/// and trace carry what its roster entry set, an installed member and a capsule folder alike, a
+/// member that sets nothing runs its manifest, and `mur doctor` and `mur trace show` name the
+/// values and where they came from.
 #[test]
 fn ns_two_rosters_run_one_capsule_on_their_own_model_effort_and_thinking() {
     let _lock = launch_lock();
@@ -254,12 +313,7 @@ fn ns_two_rosters_run_one_capsule_on_their_own_model_effort_and_thinking() {
     let worker = ScriptedServer::start(Vec::new());
     let first = project(
         &[
-            member(
-                "w1",
-                "worker",
-                false,
-                "    model: model-a\n    effort: low\n",
-            ),
+            source_member("w1", "w1", "    model: model-a\n    effort: low\n"),
             member("w2", "worker", false, ""),
             member(
                 "planner",
@@ -273,6 +327,12 @@ fn ns_two_rosters_run_one_capsule_on_their_own_model_effort_and_thinking() {
             ("planner", agent(&planner.endpoint, DRIVER_VERSION, "")),
             ("worker", agent(&worker.endpoint, DRIVER_VERSION, "")),
         ],
+    );
+    // `w1` runs the worker from a capsule folder beside the roster.
+    source_folder(
+        &first.path().join("w1"),
+        &agent(&worker.endpoint, DRIVER_VERSION, ""),
+        &global_store(home_path),
     );
 
     let doctor = Finished::of(mur(home_path, first.path(), &["doctor"]));
@@ -362,8 +422,9 @@ fn ns_two_rosters_run_one_capsule_on_their_own_model_effort_and_thinking() {
 
 /// A value a member's driver does not take refuses the roster at admission, `E-ROS-009`, naming
 /// the member and the key, whether the roster or the manifest wrote the value, before any session,
-/// formation directory or member process exists. A roster that sets no key is admitted without
-/// its members' drivers being read.
+/// formation directory or member process exists. A capsule folder's driver is read from the
+/// folder's own store. A roster that sets no key is admitted without its members' drivers being
+/// read.
 #[test]
 fn a_value_the_members_driver_does_not_take_is_refused_at_admission() {
     let driver = format!("{}@{DRIVER_VERSION}", DRIVER_NAME);
@@ -372,10 +433,19 @@ fn a_value_the_members_driver_does_not_take_is_refused_at_admission() {
         "{}inference_settings:\n  effort: [low, high]\n  thinking: []\n",
         models()
     );
+    /// Where the driver is installed.
+    enum Driver {
+        /// In the global store, declaring this.
+        Global(String),
+        /// Only in the worker's capsule folder's own store, declaring this.
+        Folder(String),
+        Nowhere,
+    }
     struct Row {
         name: &'static str,
-        /// The driver's declarations, or `None` for a home whose stores hold no driver.
-        declares: Option<String>,
+        driver: Driver,
+        /// Whether `w1` runs the worker from a capsule folder rather than the project store.
+        worker_source: bool,
         /// The worker's manifest `inference:` lines, or `None` for a capsule with no
         /// `inference:` block.
         worker_inference: Option<&'static str>,
@@ -386,93 +456,145 @@ fn a_value_the_members_driver_does_not_take_is_refused_at_admission() {
         /// refusal names the driver. `None` for a roster that is admitted.
         refused: Option<(&'static str, &'static str, &'static str, bool, bool)>,
     }
+    let row = |name, driver, worker_inference, worker_keys, refused| Row {
+        name,
+        driver,
+        worker_source: false,
+        worker_inference,
+        worker_driver: DRIVER_VERSION,
+        worker_keys,
+        planner_keys: "",
+        refused,
+    };
     let rows = [
+        row(
+            "a peer's effort the driver does not declare",
+            Driver::Global(declares.clone()),
+            Some(""),
+            "    effort: max\n",
+            Some(("w1", "effort", "max", false, true)),
+        ),
+        row(
+            "thinking on a driver that declares none",
+            Driver::Global(no_thinking),
+            Some(""),
+            "    thinking: enabled\n",
+            Some(("w1", "thinking", "enabled", false, true)),
+        ),
         Row {
-            name: "a peer's effort the driver does not declare",
-            declares: Some(declares.clone()),
-            worker_inference: Some(""),
-            worker_driver: DRIVER_VERSION,
-            worker_keys: "    effort: max\n",
-            planner_keys: "",
-            refused: Some(("w1", "effort", "max", false, true)),
-        },
-        Row {
-            name: "thinking on a driver that declares none",
-            declares: Some(no_thinking),
-            worker_inference: Some(""),
-            worker_driver: DRIVER_VERSION,
-            worker_keys: "    thinking: enabled\n",
-            planner_keys: "",
-            refused: Some(("w1", "thinking", "enabled", false, true)),
-        },
-        Row {
-            name: "the entry member's model the driver does not serve",
-            declares: Some(declares.clone()),
-            worker_inference: Some(""),
-            worker_driver: DRIVER_VERSION,
-            worker_keys: "",
             planner_keys: "    model: model-z\n",
-            refused: Some(("planner", "model", "model-z", false, true)),
+            ..row(
+                "the entry member's model the driver does not serve",
+                Driver::Global(declares.clone()),
+                Some(""),
+                "",
+                Some(("planner", "model", "model-z", false, true)),
+            )
         },
+        row(
+            "the manifest's effort on the roster's model",
+            Driver::Global(declares.clone()),
+            Some("  effort: high\n"),
+            "    model: model-c\n",
+            Some(("w1", "effort", "high", true, true)),
+        ),
+        row(
+            "the manifest's compaction effort on the roster's model",
+            Driver::Global(declares.clone()),
+            Some("  compaction:\n    effort: high\n"),
+            "    model: model-c\n",
+            Some(("w1", "inference.compaction.effort", "high", true, true)),
+        ),
+        row(
+            "the manifest's compaction cap above the model's output ceiling",
+            Driver::Global(declares.clone()),
+            Some("  compaction:\n    max_tokens: 9000\n"),
+            "    effort: low\n",
+            Some(("w1", "inference.compaction.max_tokens", "9000", true, true)),
+        ),
+        row(
+            "a key on a capsule with no inference block",
+            Driver::Global(declares.clone()),
+            None,
+            "    effort: low\n",
+            Some(("w1", "effort", "low", false, false)),
+        ),
         Row {
-            name: "the manifest's effort on the roster's model",
-            declares: Some(declares.clone()),
-            worker_inference: Some("  effort: high\n"),
-            worker_driver: DRIVER_VERSION,
-            worker_keys: "    model: model-c\n",
-            planner_keys: "",
-            refused: Some(("w1", "effort", "high", true, true)),
-        },
-        Row {
-            name: "a key on a capsule with no inference block",
-            declares: Some(declares.clone()),
-            worker_inference: None,
-            worker_driver: DRIVER_VERSION,
-            worker_keys: "    effort: low\n",
-            planner_keys: "",
-            refused: Some(("w1", "effort", "low", false, false)),
-        },
-        Row {
-            name: "a key on a member whose driver no store holds",
-            declares: Some(declares.clone()),
-            worker_inference: Some(""),
             worker_driver: "9.9.9",
-            worker_keys: "    model: model-a\n",
-            planner_keys: "",
-            refused: Some(("w1", "model", "model-a", false, false)),
+            ..row(
+                "a key on a member whose driver no store holds",
+                Driver::Global(declares.clone()),
+                Some(""),
+                "    model: model-a\n",
+                Some(("w1", "model", "model-a", false, false)),
+            )
+        },
+        row(
+            "no key and no driver anywhere",
+            Driver::Nowhere,
+            Some(""),
+            "",
+            None,
+        ),
+        Row {
+            worker_source: true,
+            ..row(
+                "a capsule folder's effort the driver does not declare",
+                Driver::Global(declares.clone()),
+                Some(""),
+                "    effort: max\n",
+                Some(("w1", "effort", "max", false, true)),
+            )
         },
         Row {
-            name: "no key and no driver anywhere",
-            declares: None,
-            worker_inference: Some(""),
-            worker_driver: DRIVER_VERSION,
-            worker_keys: "",
-            planner_keys: "",
-            refused: None,
+            worker_source: true,
+            ..row(
+                "a capsule folder whose driver only its own store holds",
+                Driver::Folder(declares.clone()),
+                Some(""),
+                "    effort: low\n",
+                None,
+            )
         },
     ];
     for row in rows {
         let name = row.name;
-        let home = match &row.declares {
-            Some(declares) => driver_home(declares),
-            None => TempDir::new().unwrap(),
+        let home = match &row.driver {
+            Driver::Global(declares) => driver_home(declares),
+            Driver::Folder(_) | Driver::Nowhere => TempDir::new().unwrap(),
         };
         let unused = "http://127.0.0.1:9";
         let worker = match row.worker_inference {
             Some(extra) => agent(unused, row.worker_driver, extra),
             None => NO_INFERENCE.to_string(),
         };
+        let planner = ("planner", agent(unused, DRIVER_VERSION, ""));
+        let w1 = if row.worker_source {
+            source_member("w1", "worker", row.worker_keys)
+        } else {
+            member("w1", "worker", false, row.worker_keys)
+        };
         let dir = project(
-            &[
-                member("w1", "worker", false, row.worker_keys),
-                member("planner", "planner", true, row.planner_keys),
-            ]
-            .concat(),
-            &[
-                ("planner", agent(unused, DRIVER_VERSION, "")),
-                ("worker", worker),
-            ],
+            &[w1, member("planner", "planner", true, row.planner_keys)].concat(),
+            &if row.worker_source {
+                vec![planner]
+            } else {
+                vec![planner, ("worker", worker.clone())]
+            },
         );
+        // The folder's own store is `worker/.murmur/artifacts`, apart from the project's.
+        if row.worker_source {
+            let folder = dir.path().join("worker");
+            let driver_store = match &row.driver {
+                Driver::Folder(declares) => {
+                    let store = folder.join(".murmur").join("artifacts");
+                    copy_tree(&global_store(driver_home(declares).path()), &store);
+                    store
+                }
+                Driver::Global(_) | Driver::Nowhere => global_store(home.path()),
+            };
+            source_folder(&folder, &worker, &driver_store);
+        }
 
         let doctor = Finished::of(mur(home.path(), dir.path(), &["doctor"]));
         let Some((member, key, value, from_manifest, names_driver)) = row.refused else {

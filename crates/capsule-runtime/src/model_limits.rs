@@ -196,6 +196,24 @@ pub struct DriverManifest<'a> {
     pub manifest_yaml: &'a str,
 }
 
+/// The [`DriverManifest`] of `driver` among `drivers`, each a name, a `name@version` label and a
+/// bundled `murmur.yaml`; both texts empty for a name `drivers` lacks.
+pub(crate) fn driver_manifest_in<'a, Y: AsRef<str>>(
+    drivers: &'a [(&str, String, Y)],
+    driver: &str,
+) -> DriverManifest<'a> {
+    drivers.iter().find(|(name, _, _)| *name == driver).map_or(
+        DriverManifest {
+            label: "",
+            manifest_yaml: "",
+        },
+        |(_, label, yaml)| DriverManifest {
+            label,
+            manifest_yaml: yaml.as_ref(),
+        },
+    )
+}
+
 /// Why a launch is refused: `E-RUN-052`, `E-RUN-054` for
 /// [`ModelLimitsError::CompactionCapAboveCeiling`], `E-RUN-055` for
 /// [`ModelLimitsError::NoInputBudget`] and [`ModelLimitsError::CompactionNoInputBudget`], or

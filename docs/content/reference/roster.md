@@ -150,12 +150,19 @@ A key needs a capsule with an `inference:` block.
 
 For each member that sets a key, admission applies the keys to the member's manifest and makes the
 checks a launch makes at staging on the result, against every driver that inference names (the
-primary and each alternate), at the version the manifest declares, from the stores admission
-reads:
+primary and each alternate). Each driver is read from where the member's own launch reads it:
+
+| Member | Stores | Version |
+|---|---|---|
+| Installed | The roster's project store, then the global store | The one the packed manifest declares |
+| [Source](#source-members) | The folder's own store, `<folder>/.murmur/artifacts`, then the global store | The one the folder's `murmur.lock` pins |
+
+The checks:
 
 | Check | Launch code |
 |---|---|
-| The driver serves the model, and the model has an output cap | [`E-RUN-068`](diagnostics.md#e-run-068), [`E-RUN-052`](diagnostics.md#e-run-052) |
+| The driver serves each model | [`E-RUN-068`](diagnostics.md#e-run-068) |
+| Each model has an output cap and an input budget, within the driver's limits | [`E-RUN-052`](diagnostics.md#e-run-052), [`E-RUN-054`](diagnostics.md#e-run-054), [`E-RUN-055`](diagnostics.md#e-run-055) |
 | The driver takes the `effort` and `thinking` for the model | [`E-RUN-070`](diagnostics.md#e-run-070) |
 
 A failure, a capsule with no `inference:` block, or a driver no store holds refuses the roster with
