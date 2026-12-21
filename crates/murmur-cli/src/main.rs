@@ -342,8 +342,9 @@ enum Commands {
         /// Takes the roster's project directory or its roster.yaml; given with no value it means
         /// ./roster.yaml. Every member runs as its own `mur run` process: the peers first, each
         /// ready once its door answers, then the entry member. --task, --json,
-        /// --verbose, --no-env-file and --containment are passed through. --deadline bounds the
-        /// whole formation: counted from this launcher's start, every member ends at it.
+        /// --verbose, --no-env-file and --containment are passed through. --workdir and --context
+        /// are passed to the entry member only. --deadline bounds the whole formation: counted
+        /// from this launcher's start, every member ends at it.
         #[arg(
             long,
             num_args = 0..=1,
@@ -357,13 +358,11 @@ enum Commands {
                 "store_root",
                 "spawn_grant_stdin",
                 "system_prompt",
-                "context",
                 "resume",
                 "resume_mode",
                 "forget_session",
                 "lifecycle_task_acceptance",
                 "lifecycle_after_task",
-                "workdir",
                 "bind",
                 "port",
                 "explain_scope",
@@ -451,7 +450,9 @@ enum Commands {
         /// Context id for this run's task, making its conversation record reachable by name.
         /// Two runs given the same id share one record, and a hook granted
         /// capabilities.conversation.read reads what the earlier run left. Must be a single path
-        /// segment. Defaults to a fresh id per task.
+        /// segment. Defaults to a fresh id per task. With --roster, the entry member's task runs
+        /// under it, so an entry member declaring lifecycle.conversation: threaded continues that
+        /// conversation inside the new formation; every other member starts fresh.
         #[arg(long, value_name = "ID")]
         context: Option<String>,
 
@@ -498,8 +499,11 @@ enum Commands {
 
         /// Mount a directory as the capsule's accessible workspace.
         /// The agent can read and write all files within this directory.
-        /// Session artifacts (.murmur/) are created inside it.
-        /// Defaults to a temporary directory if not specified.
+        /// Session records are kept under ~/.murmur/records/, not inside it.
+        /// Defaults to workdir/<session-id>/ beside the manifest.
+        /// With --roster, the entry member's folder: it works there and records under its records
+        /// group, while it resolves its artifact, lock and .env from the roster's project. Every
+        /// other member keeps a directory of its own.
         #[arg(long)]
         workdir: Option<std::path::PathBuf>,
 
@@ -1004,9 +1008,13 @@ fn main() {
             unconfined,
             contained_launch,
             deadline,
+            workdir,
+            context,
             ..
         } => match run_roster(RosterLaunch {
             roster: &roster,
+            workdir: workdir.as_deref(),
+            context: context.as_deref(),
             task: task.as_deref(),
             json,
             verbose,

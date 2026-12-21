@@ -128,8 +128,10 @@ wire two capsules together by hand, with a pinned port and `curl`, see
   [What a door answers](../reference/roster.md#enforcement-door).
 - **Passing files between members.** A peer's directory is in no other member's reach, so content
   goes in the task text — see [Member directories](../reference/roster.md#member-directories).
-- **Resuming a formation.** `mur run --roster` refuses `--resume`, and a member's session resumed
-  by hand belongs to no formation — see
+- **Resuming a whole formation.** `mur run --roster` refuses `--resume`, and a member's session
+  resumed by hand belongs to no formation. Only the entry member's conversation carries over: a new
+  launch given `--context <id>` and `--task` runs a threaded entry member's task in the conversation that id names, with
+  its callees and `call-member`, while every peer starts fresh — see
   [Resuming a member's session](../reference/roster.md#launch-resume).
 
 ## Next { #next }

@@ -30,14 +30,29 @@ const ENABLE_CPU_MEMORY_PIDS: &str = "+memory +pids +cpu";
 /// The default and `io`: what a systemd user scope delegates when its user manager has `io`.
 const ENABLE_WITH_IO: &str = "+memory +pids +cpu +io";
 
+/// Writes `$ENABLE`, when set, to the construction root's `cgroup.subtree_control`, retrying for a
+/// few seconds. The kernel can refuse the write while a child of this shell that ran in the root,
+/// though already reaped, is still counted there.
+macro_rules! enable_controllers {
+    () => {
+        "{ [ -z \"$ENABLE\" ] || { n=0; \
+         until echo \"$ENABLE\" 2>/dev/null > /sys/fs/cgroup/cgroup.subtree_control; do \
+         [ $n -lt 500 ] || { echo 'cgroup.subtree_control write refused' >&2; exit 1; }; \
+         n=$((n+1)); sleep 0.01; done; }; }"
+    };
+}
+
 /// The setup the construction's `sh -c` runs before it `exec`s the test's script: a cgroup2 mount
 /// of the namespace's own root, the wrapper moved into `launcher`, then `$ENABLE` written to the
 /// root's `cgroup.subtree_control` when set.
-const SETUP: &str = "mount -t tmpfs tmpfs /sys/fs && mkdir /sys/fs/cgroup && \
+const SETUP: &str = concat!(
+    "mount -t tmpfs tmpfs /sys/fs && mkdir /sys/fs/cgroup && \
      mount -t cgroup2 cgroup2 /sys/fs/cgroup && mkdir /sys/fs/cgroup/launcher && \
      echo $$ > /sys/fs/cgroup/launcher/cgroup.procs && \
-     { [ -z \"$ENABLE\" ] || echo \"$ENABLE\" > /sys/fs/cgroup/cgroup.subtree_control; } && \
-     exec \"$0\" \"$@\"";
+     ",
+    enable_controllers!(),
+    " && exec \"$0\" \"$@\""
+);
 
 /// [`Construction::WithPids`]'s first setup: the cgroup2 mount as in [`SETUP`], then the wrapper
 /// moved into `outer`, so that the `unshare` it becomes, which stays behind as the pid namespace's
@@ -49,10 +64,13 @@ const SETUP_WITH_PIDS: &str = "mount -t tmpfs tmpfs /sys/fs && mkdir /sys/fs/cgr
      exec unshare -p -f --mount-proc sh -c \"$SETUP_IN_PIDS\" \"$0\" \"$@\"";
 
 /// [`SETUP`] past the mount, run as pid 1 of [`Construction::WithPids`]'s pid namespace.
-const SETUP_IN_PIDS: &str = "mkdir /sys/fs/cgroup/launcher && \
+const SETUP_IN_PIDS: &str = concat!(
+    "mkdir /sys/fs/cgroup/launcher && \
      echo $$ > /sys/fs/cgroup/launcher/cgroup.procs && \
-     { [ -z \"$ENABLE\" ] || echo \"$ENABLE\" > /sys/fs/cgroup/cgroup.subtree_control; } && \
-     exec \"$0\" \"$@\"";
+     ",
+    enable_controllers!(),
+    " && exec \"$0\" \"$@\""
+);
 
 fn mur_path() -> PathBuf {
     assert_cmd::cargo::cargo_bin("mur")

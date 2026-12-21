@@ -363,7 +363,7 @@ pub use retention::{
     StorePlan, StoreRemoval, TruncationError, TruncationMarker, TruncationOutcome,
 };
 // The store a manifest names, so `mur conversation` and a launch resolve it by one rule.
-pub use conversation::{manifest_record_store, validate_record_store};
+pub use conversation::{manifest_record_store, validate_context_id, validate_record_store};
 // The fault a refused truncation reports, so `mur conversation truncate` can name the rule, the
 // position and the tool call in its refusal.
 pub use record_check::{RecordCheck, RecordFault};

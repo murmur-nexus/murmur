@@ -10,7 +10,9 @@
 //! **The launch decides what the entry member does** ([`entry_args`]). Launched with a task, it
 //! runs that one task and exits, which ends the formation. Launched without one, it takes tasks
 //! at its door one after another, with no idle timeout, until the formation is stopped: `mur stop`,
-//! a signal to the launcher, or the deadline.
+//! a signal to the launcher, or the deadline. It works in the roster's project directory, or in
+//! the folder the launch names, and runs in the conversation the launch names, if any; peers work
+//! in directories of their own and always start fresh.
 //!
 //! **Every member holds a lifeline.** Each member is handed the read end of a pipe of its own
 //! ([`crate::lifeline`]), whose write end only the launcher holds and never writes to. A member
@@ -127,9 +129,16 @@ pub const FORMATION_MARKER_FILE: &str = "formation.json";
 pub struct FormationLaunchOptions {
     /// The id every member is launched with, minted once for this launch.
     pub formation_id: FormationId,
-    /// The roster's project directory: the entry member's `--workdir`, and every peer's
-    /// `--store-root`, so every member resolves from the stores admission read.
+    /// The roster's project directory: every member's store root, so every member resolves from
+    /// the stores, the lock and the `.env` admission read. It is the entry member's `--workdir`
+    /// when `entry_workdir` is `None`.
     pub project_dir: PathBuf,
+    /// `--workdir`, passed to the entry member only, with `project_dir` as its `--store-root`: the
+    /// entry member works, records and keeps retention there. `None` runs it in `project_dir`.
+    pub entry_workdir: Option<PathBuf>,
+    /// `--context`, passed to the entry member only: its task runs in the conversation this id
+    /// names. Peers start a fresh context per task.
+    pub context: Option<String>,
     /// `--task`, passed to the entry member only.
     pub task: Option<String>,
     /// `--json`, passed to the entry member only; peers always run with it.
@@ -166,6 +175,8 @@ impl FormationLaunchOptions {
         Self {
             formation_id,
             project_dir,
+            entry_workdir: None,
+            context: None,
             task: None,
             json: false,
             verbose: false,
@@ -902,16 +913,29 @@ pub(crate) fn peer_args(
     args
 }
 
-/// The entry member's arguments after the binary. It runs in the project directory, where its
-/// `--task` is written. Never [`child_launch::READINESS_TOKENS_FLAG`]: the entry's output is the
-/// operator's.
+/// The entry member's arguments after the binary. It runs in `entry_workdir`, resolving from the
+/// project directory through [`STORE_ROOT_FLAG`], or in the project directory itself when no
+/// folder was given. Only it is handed `--context`. Never [`child_launch::READINESS_TOKENS_FLAG`]:
+/// the entry's output is the operator's.
 ///
 /// The launch decides the entry member's lifecycle, whatever its manifest declares. Given a task,
 /// it runs that one task and exits (`single` + `exit`), which ends the formation. Given none, it
 /// takes tasks at its door one after another with no idle timeout (`queue` + `sleep`), until the
 /// formation is stopped.
 pub(crate) fn entry_args(member: &PlannedMember, options: &FormationLaunchOptions) -> Vec<String> {
-    let mut args = member_args(member, &options.project_dir);
+    let mut args = match &options.entry_workdir {
+        Some(workdir) => {
+            let mut args = member_args(member, workdir);
+            args.push(STORE_ROOT_FLAG.to_string());
+            args.push(options.project_dir.display().to_string());
+            args
+        }
+        None => member_args(member, &options.project_dir),
+    };
+    if let Some(context) = &options.context {
+        args.push("--context".to_string());
+        args.push(context.clone());
+    }
     let (task_acceptance, after_task) = match options.task {
         Some(_) => ("single", "exit"),
         None => ("queue", "sleep"),
@@ -2081,6 +2105,28 @@ mod tests {
                 .count(),
             1
         );
+
+        // A given folder and context reach the entry member alone: it works in the folder and
+        // resolves from the project; the peers' argv does not change.
+        options.deadline = None;
+        let peer = peer_args(&coder, &options, &workdir);
+        options.entry_workdir = Some(PathBuf::from("/tmp/w"));
+        options.context = Some("ctx-1".to_string());
+        let entry = entry_args(&member("planner"), &options);
+        assert_eq!(
+            &entry[7..13],
+            [
+                "--workdir",
+                "/tmp/w",
+                STORE_ROOT_FLAG,
+                "/tmp/project",
+                "--context",
+                "ctx-1"
+            ]
+        );
+        assert_eq!(entry.iter().filter(|arg| *arg == "--workdir").count(), 1);
+        assert_eq!(&entry[13..15], ["--lifecycle-task-acceptance", "single"]);
+        assert_eq!(peer_args(&coder, &options, &workdir), peer);
     }
 
     /// A contained roster passes every member the contained-launch flag; an unconfined one passes

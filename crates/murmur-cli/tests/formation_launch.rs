@@ -2109,12 +2109,12 @@ fn refusals_before_anything_starts() {
     );
 
     for conflicting in [
-        &["--workdir", "x"][..],
-        &["--bind", "0.0.0.0"],
+        &["--bind", "0.0.0.0"][..],
         &["--port", "9000"],
         &["--capsule", "local/coder", "--capsule-version", "1.2.0"],
         &["--resume"],
-        &["--context", "ctx"],
+        &["--context", "ctx", "--forget-session"],
+        &["--task", "t", "--output", "out.txt"],
         &["--spawn-grant-stdin"],
         &["--system-prompt", "x"],
         &["--lifecycle-task-acceptance", "queue"],
@@ -2133,6 +2133,32 @@ fn refusals_before_anything_starts() {
         assert!(
             refused.stderr.contains("cannot be used with"),
             "{conflicting:?}: {}",
+            refused.stderr
+        );
+    }
+
+    // A bad --workdir or --context is refused with the code `mur run --capsule` gives it.
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let no_folder = scratch.path().join("absent");
+    for (bad, code) in [
+        (&["--workdir", no_folder.to_str().unwrap()][..], "E-IO-003"),
+        (&["--workdir", file.to_str().unwrap()], "E-IO-003"),
+        (&["--context", "a/b"], "E-CAP-011"),
+    ] {
+        let mut args = vec!["--roster"];
+        args.extend_from_slice(bad);
+        let refused = launch(&args, &[]);
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{bad:?}: {}",
+            refused.stderr
+        );
+        assert!(
+            refused.stderr.contains(&format!("error[{code}]")),
+            "{bad:?}: {}",
             refused.stderr
         );
     }
@@ -2165,6 +2191,12 @@ fn refusals_before_anything_starts() {
     );
 
     assert!(project.sessions().is_empty(), "a refusal created a session");
+    let formations = project.home.path().join(".murmur").join("formations");
+    assert!(
+        !formations.exists(),
+        "a refusal created {}",
+        formations.display()
+    );
     project.assert_no_member_remains(&[], Duration::from_secs(1));
 }
 

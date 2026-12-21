@@ -365,7 +365,8 @@ In `worker`'s trace, the task arrives named for the member that sent it:
 
 `lead`'s answer, and so the formation's, is in `out/result.txt` in its session's
 [records directory](../reference/workdir.md#records-directory). `lead` works in the project
-directory, so that is `~/.murmur/records/<project directory>/<session_id>/`:
+directory unless the launch names another folder with `--workdir`, so that is
+`~/.murmur/records/<project directory>/<session_id>/`:
 
 ```bash
 cat ~/.murmur/records$PWD/ses_01a11002984c7bd0ad3a7b1927d94d5d/out/result.txt
@@ -494,8 +495,20 @@ formation's `entry_member`, `mur token <lead's session>` prints the token its do
 `mur stop frm_<id>` ends the formation; the launcher then exits `143`. See
 [Launching a formation](../reference/cli.md#mur-run-roster).
 
-`mur run --roster` refuses `--resume`, and a member's session resumed by hand belongs to no
-formation. See
+To give `lead` a folder of its own and carry its conversation into a later launch, pass the same
+`--workdir` and `--context` each time:
+
+```bash
+mkdir -p /tmp/w
+mur run --roster --workdir /tmp/w --context c1 --task "first"
+mur run --roster --workdir /tmp/w --context c1 --task "second"
+```
+
+The second launch is a new formation. A `lead` declaring
+[`lifecycle.conversation: threaded`](../reference/manifest.md#lifecycle-conversation) continues
+the conversation `c1` names and can call `worker` again, while `worker` starts fresh. `lead`'s sessions are under `~/.murmur/records/tmp/w/`,
+so read the formation with `mur trace show frm_<id> --workdir /tmp/w`. `mur run --roster` refuses
+`--resume`, and a member's session resumed by hand belongs to no formation. See
 [How a formation ends](../reference/roster.md#launch-stop) and
 [Resuming a member's session](../reference/roster.md#launch-resume).
 
