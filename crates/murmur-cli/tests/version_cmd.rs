@@ -3,6 +3,8 @@
 
 use std::process::Command as StdCommand;
 
+use crate::common;
+
 use assert_cmd::Command;
 use capsule_runtime::{served_wit_level, SERVED_WIT_PACKAGES};
 use serde_json::Value;
@@ -36,6 +38,11 @@ fn head_commit() -> String {
 
 #[test]
 fn version_prints_the_mur_version_the_served_level_and_its_packages() {
+    if common::skip_without_git_history(
+        "version_prints_the_mur_version_the_served_level_and_its_packages",
+    ) {
+        return;
+    }
     let stdout = mur_version(&[]);
     let level = served_wit_level();
     let width = SERVED_WIT_PACKAGES
@@ -59,6 +66,11 @@ fn version_prints_the_mur_version_the_served_level_and_its_packages() {
 
 #[test]
 fn version_json_is_one_object_naming_the_same_level_and_packages() {
+    if common::skip_without_git_history(
+        "version_json_is_one_object_naming_the_same_level_and_packages",
+    ) {
+        return;
+    }
     let stdout = mur_version(&["--json"]);
     assert!(stdout.ends_with("}\n"), "{stdout}");
     let value: Value = serde_json::from_str(&stdout).unwrap();

@@ -502,6 +502,63 @@ pub fn skip_without_host_support(test_name: &str) -> bool {
     capsule_runtime::skip_without_host_support(test_name)
 }
 
+/// Whether this run is a CI run, where a missing prerequisite must fail a test, never skip it.
+pub fn on_ci() -> bool {
+    std::env::var_os("CI").is_some_and(|value| !value.is_empty())
+}
+
+/// Skip guard for a test that starts git, written as
+/// `if common::skip_without_git("test_name") { return; }` before the test starts any program.
+///
+/// Where `git --version` cannot be started (`Permission denied`, not installed) it prints one
+/// `[SKIP] <test>: ...` line naming git and returns true. Under `CI` it returns false, so the
+/// test runs on and fails as it would without the guard.
+pub fn skip_without_git(test_name: &str) -> bool {
+    if on_ci() {
+        return false;
+    }
+    let started = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map_err(|error| error.to_string())
+        .and_then(|output| match output.status.success() {
+            true => Ok(()),
+            false => Err(format!("`git --version` exited with {}", output.status)),
+        });
+    match started {
+        Ok(()) => false,
+        Err(why) => {
+            eprintln!("[SKIP] {test_name}: git cannot run here ({why})");
+            true
+        }
+    }
+}
+
+/// Skip guard for a test that reads the history of the checkout it was built in, written as
+/// `if common::skip_without_git_history("test_name") { return; }`.
+///
+/// Prints one `[SKIP] <test>: ...` line naming git and returns true when git cannot run or the
+/// sources have no commit. Under `CI` it returns false.
+pub fn skip_without_git_history(test_name: &str) -> bool {
+    if on_ci() {
+        return false;
+    }
+    if skip_without_git(test_name) {
+        return true;
+    }
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output();
+    match head {
+        Ok(output) if output.status.success() => false,
+        _ => {
+            eprintln!("[SKIP] {test_name}: the sources have no git history to read a commit from");
+            true
+        }
+    }
+}
+
 /// The containment tiers a scenario runs at on this host: `scoped` always, `sealed` when the host
 /// reaches it. Prints a `[SKIP-HOST]` line for the `sealed` variant when it does not.
 pub fn tiers(test_name: &str) -> Vec<&'static str> {

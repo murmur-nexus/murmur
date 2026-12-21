@@ -239,6 +239,28 @@ mod tests {
         assert!(marked);
     }
 
+    /// Skip guard for a test that starts git: prints one `[SKIP]` line naming git and returns
+    /// true where git cannot run and `CI` is not set. On CI the test runs on and fails.
+    fn skip_without_git(test: &str) -> bool {
+        if std::env::var_os("CI").is_some_and(|value| !value.is_empty()) {
+            return false;
+        }
+        match Command::new("git").arg("--version").output() {
+            Ok(output) if output.status.success() => false,
+            Ok(output) => {
+                eprintln!(
+                    "[SKIP] {test}: git cannot run here (`git --version` exited with {})",
+                    output.status
+                );
+                true
+            }
+            Err(error) => {
+                eprintln!("[SKIP] {test}: git cannot run here ({error})");
+                true
+            }
+        }
+    }
+
     fn isolated_git(dir: &Path) -> Command {
         let mut command = Command::new("git");
         command
@@ -324,6 +346,9 @@ mod tests {
 
     #[test]
     fn a_checkout_of_the_workspace_gives_its_head() {
+        if skip_without_git("a_checkout_of_the_workspace_gives_its_head") {
+            return;
+        }
         let (repo, head) = source_checkout();
         let resolved = resolve(repo.path());
         assert_eq!(resolved.commit, Some(head));
@@ -333,6 +358,9 @@ mod tests {
 
     #[test]
     fn an_unpacked_archive_gives_the_archived_commit() {
+        if skip_without_git("an_unpacked_archive_gives_the_archived_commit") {
+            return;
+        }
         let (repo, head) = source_checkout();
         let unpacked = tempfile::tempdir().unwrap();
         unpack_archive(repo.path(), unpacked.path());
@@ -348,6 +376,11 @@ mod tests {
 
     #[test]
     fn an_archive_unpacked_inside_another_repository_gives_the_archived_commit() {
+        if skip_without_git(
+            "an_archive_unpacked_inside_another_repository_gives_the_archived_commit",
+        ) {
+            return;
+        }
         let (repo, head) = source_checkout();
         let outer = tempfile::tempdir().unwrap();
         std::fs::write(outer.path().join("dotfiles"), "outer\n").unwrap();
@@ -378,6 +411,9 @@ mod tests {
 
     #[test]
     fn vcs_info_wins_over_a_checkout() {
+        if skip_without_git("vcs_info_wins_over_a_checkout") {
+            return;
+        }
         let (repo, head) = source_checkout();
         assert_ne!(head, SHA);
         let vcs_info = repo.path().join("crates/murmur-cli/.cargo_vcs_info.json");
