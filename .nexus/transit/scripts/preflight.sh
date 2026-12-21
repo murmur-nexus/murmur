@@ -162,6 +162,18 @@ check_programs() { # check_programs <program>...
            elif ($extra | contains(" " + $f.program + " ")) then "; extra_programs only allows a program by name, and this one needs more (README.md, \"Extra programs\"): take it out of extra_programs"
            else "" end) end' <<< "$rows")
 }
+# The packages of RSDLC_APT_PACKAGES that dpkg-query says this machine lacks, as "; apt_packages names …", else
+# nothing. Nothing either without dpkg-query, and nothing of a package dpkg-query cannot answer for. Installs nothing.
+apt_missing() {
+  local p said rc lacks="" pkgs=()
+  read -ra pkgs <<< "${RSDLC_APT_PACKAGES:-}"
+  [ "${#pkgs[@]}" != 0 ] && command -v dpkg-query >/dev/null || return 0
+  for p in "${pkgs[@]}"; do
+    said="$(dpkg-query -W -f='${db:Status-Status}' "$p" </dev/null 2>/dev/null)"; rc=$?
+    if { [ "$rc" = 0 ] && [ "$said" != installed ]; } || [ "$rc" = 1 ]; then lacks+="${lacks:+, }$p"; fi
+  done
+  [ -z "$lacks" ] || printf '; apt_packages names packages this machine does not have: %s' "$lacks"
+}
 check_tests() { # check_tests <clone>
   local log="$1.log" said rc secs="${RSDLC_ROUTE_TIMEOUT_SECS:-900}"
   [ -f "$1/Cargo.toml" ] || { note "$trunk has no Cargo.toml: there are no tests to compile"; return; }
@@ -173,7 +185,7 @@ check_tests() { # check_tests <clone>
   case "$rc" in
     0) ok "the tests of $trunk compile" ;;
     124) need "the tests of $trunk did not compile within $secs s (route_timeout_secs): what is built is kept, so start again, or raise it" ;;
-    *) need "the tests of $trunk do not compile: $(cat "$said") (cargo's output: $log)" ;;
+    *) need "the tests of $trunk do not compile: $(cat "$said") (cargo's output: $log)$(apt_missing)" ;;
   esac
   rm -f -- "$said"
 }
