@@ -43,7 +43,7 @@ pub const E_ROS_003: &str = "E-ROS-003"; // two roster members share one name
 pub const E_ROS_004: &str = "E-ROS-004"; // a reachability rule names no member of the roster
 pub const E_ROS_005: &str = "E-ROS-005"; // a reachability rule calls a member that does not serve peers
 pub const E_ROS_006: &str = "E-ROS-006"; // a roster declares peer traffic and a member's door is public
-pub const E_ROS_007: &str = "E-ROS-007"; // a roster member is not installed at its version, or its manifest is unreadable
+pub const E_ROS_007: &str = "E-ROS-007"; // a roster member is not installed at its version, its manifest is unreadable, or its source folder cannot be run
 pub const E_ROS_008: &str = "E-ROS-008"; // a reachability rule calls the entry member
 
 // Scaffolds
@@ -1805,6 +1805,14 @@ impl From<RosterRefusal> for CliError {
                     "install {coordinate} into the project or global store — `mur install \
                      {coordinate}` — or change the member's version in roster.yaml to one `mur \
                      list` shows"
+                ),
+            ),
+            RosterRefusal::SourceUnusable { source_path, .. } => (
+                E_ROS_007,
+                format!(
+                    "`source: {source_path}` names a folder relative to the directory holding \
+                     roster.yaml; it must hold the capsule's murmur.yaml and the murmur.lock that \
+                     pins its artifacts, which `mur install` run in that folder writes"
                 ),
             ),
             RosterRefusal::MemberLockConflict { .. } => (

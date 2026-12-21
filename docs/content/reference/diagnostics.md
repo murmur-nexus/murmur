@@ -119,13 +119,13 @@ section that explains it.
 | `E-REG-016` | An attestation published beside a payload, or kept beside it in a store, does not verify against it; nothing was stored | [E-REG-016](#e-reg-016) |
 | `E-REG-017` | A skill artifact holds no root `SKILL.md`: it was built before skills followed the Agent Skills standard; nothing was stored or installed | [E-REG-017](#e-reg-017) |
 | `E-REG-018` | The scope is not in `registry.scopes.allow`; nothing was fetched | [E-REG-018](#e-reg-018) |
-| `E-ROS-001` | `roster.yaml` is missing, unreadable, or does not have the roster shape, or names a member's capsule by a bare name | [E-ROS-001](#e-ros-001) |
+| `E-ROS-001` | `roster.yaml` is missing, unreadable, or does not have the roster shape, names a member's capsule by a bare name, or gives a member both or neither of `capsule` and `source` | [E-ROS-001](#e-ros-001) |
 | `E-ROS-002` | A roster marks no member `entry: true`, or more than one | [E-ROS-002](#e-ros-002) |
 | `E-ROS-003` | Two roster members share one `name` | [E-ROS-003](#e-ros-003) |
 | `E-ROS-004` | A `reachability` rule names a member the roster does not have | [E-ROS-004](#e-ros-004) |
 | `E-ROS-005` | A `reachability` rule calls a member that does not declare `exports.peer_tasks.accept: true` | [E-ROS-005](#e-ros-005) |
 | `E-ROS-006` | A roster with peer traffic has a member with no `network.authentication` | [E-ROS-006](#e-ros-006) |
-| `E-ROS-007` | A roster member is not installed at its version, or its packed `murmur.yaml` cannot be read | [E-ROS-007](#e-ros-007) |
+| `E-ROS-007` | A roster member is not installed at its version, its packed `murmur.yaml` cannot be read, or its `source` folder cannot be run | [E-ROS-007](#e-ros-007) |
 | `E-ROS-008` | A `reachability` rule lists the entry member in `to` | [E-ROS-008](#e-ros-008) |
 | `E-RUN-001` | Capsule crashed, compile failure, missing component export, execution deadline exceeded (`capabilities.limits.deadline_seconds`), or resource limit exceeded (`capabilities.limits.memory_bytes`/`table_elements`) | [Execution limits](resource-limits.md#execution-limits) |
 | `E-RUN-002` | Missing WASI import (linker error) | — |
@@ -4249,6 +4249,9 @@ error[E-ROS-001]: roster.yaml: members[1].version (member 'coder'): 'latest' is 
 | A `capsule` that is a bare name, such as `crew-lead` | Name the capsule by its full name, as `mur list` shows it: `local/crew-lead` for one installed from its `.mur.zip` file |
 | A `capsule` that is not a valid artifact name | Name the capsule as `mur list` shows it |
 | A `version` that is blank, `latest`, `stable` or `edge` | Write the exact installed version |
+| A member with both `capsule` and `source`, or neither | Give it `capsule` with `version` for an installed member, or `source` for a capsule folder — see [Source members](roster.md#source-members) |
+| A `version` beside `source` | Remove `version`: a source member runs what its folder's `murmur.lock` pins |
+| A `source` that is blank, absolute or not a string | Write the folder's path relative to the directory holding `roster.yaml` |
 | A `reachability` string other than `all` | Write `all` or a list of rules |
 | A rule with an empty `to`, or one listing its own `from` | List at least one other member |
 
@@ -4286,10 +4289,20 @@ roster's reachability. A capsule that declares `network.authentication` cannot a
 
 ### E-ROS-007 — a member cannot be resolved { #e-ros-007 }
 
-The message names the member and its `capsule@version`. The capsule is in neither the project
-store nor the global store at that version, its bytes do not match the hash the store recorded for
-them, or its packed `murmur.yaml` cannot be read or parsed. Install the capsule at that version
-with `mur install <capsule>@<version>`, or change the member's `version` to one `mur list` shows.
+For an installed member, the message names the member and its `capsule@version`. The capsule is
+in neither the project store nor the global store at that version, its bytes do not match the hash
+the store recorded for them, or its packed `murmur.yaml` cannot be read or parsed. Install the
+capsule at that version with `mur install <capsule>@<version>`, or change the member's `version` to
+one `mur list` shows.
+
+For a [source member](roster.md#source-members), the message names the member and its `source`:
+
+| Fault | Fix |
+|---|---|
+| The path cannot be read, or is not a directory | Correct `source`, relative to the directory holding `roster.yaml` |
+| The folder holds no `murmur.yaml`, or it does not parse | Point `source` at the capsule's own folder, or fix its `murmur.yaml` |
+| The folder holds no `murmur.lock`, or it does not parse | Run `mur install` in the folder |
+| `murmur.lock` pins no entry for an artifact the `murmur.yaml` declares | Run `mur install` in the folder |
 
 ### E-ROS-008 — a rule calls the entry member { #e-ros-008 }
 

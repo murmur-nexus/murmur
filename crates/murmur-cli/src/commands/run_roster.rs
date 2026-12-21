@@ -296,7 +296,11 @@ fn announce(formation: &RunningFormation, deadline: Option<SessionDeadline>, jso
             "\n  peer   {name:<width$}  {coordinate}  pid {pid}  {session}  {url}\n         \
              {blank:<width$}  workdir {workdir}",
             name = peer.name,
-            coordinate = format_args!("{}@{}", peer.capsule, peer.version),
+            coordinate = capsule_runtime::member_coordinate(
+                &peer.capsule,
+                &peer.version,
+                peer.source.as_deref()
+            ),
             pid = peer.pid,
             session = peer.session_id,
             url = peer.url,
@@ -328,8 +332,14 @@ fn refused(
             format!("the formation reached its --deadline{limit} before its entry member started");
         for member in &failure.failed {
             message.push_str(&format!(
-                "\n  '{}' ({}@{}): {}",
-                member.name, member.capsule, member.version, member.reason
+                "\n  '{}' ({}): {}",
+                member.name,
+                capsule_runtime::member_coordinate(
+                    &member.capsule,
+                    &member.version,
+                    member.source.as_deref()
+                ),
+                member.reason
             ));
         }
         message.push_str(&format!(

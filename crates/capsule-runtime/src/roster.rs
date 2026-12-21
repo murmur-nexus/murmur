@@ -2,9 +2,10 @@
 //! `murmur.lock`, and either bound to exact artifacts with its reachability expanded into edges, or
 //! refused whole.
 //!
-//! Admission launches nothing, writes nothing and contacts no daemon. Its inputs are the roster, a
-//! [`Registry`] and the lock already read by the caller; the only reads it makes are the registry
-//! lookups.
+//! Admission launches nothing, writes nothing and contacts no daemon. Its inputs are the roster, the
+//! directory holding it, a [`Registry`] and the lock already read by the caller; the only reads it
+//! makes are the registry lookups and, for a `source` member, its folder's `murmur.yaml` and
+//! `murmur.lock`.
 //!
 //! The checks run in a fixed order and the first refusal is returned:
 //!
@@ -12,7 +13,9 @@
 //! 2. exactly one member is the entry member;
 //! 3. every rule's `from` and `to` names a member;
 //! 4. no rule calls the entry member;
-//! 5. each member resolves, its packed manifest parses, and `murmur.lock` agrees with it;
+//! 5. each member resolves, its packed manifest parses, and `murmur.lock` agrees with it; a
+//!    `source` member's folder holds a `murmur.yaml` that parses and a `murmur.lock` that pins
+//!    every registry artifact that manifest declares;
 //! 6. every member an explicit rule calls serves peers;
 //! 7. when any edge exists, every member's door requires authentication.
 //!
@@ -27,9 +30,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use murmur_artifact::{
-    load_roster, resolve_roster_path, roster_warning_link, sha256_hex, ArtifactName, LockedSha256,
-    MurmurLock, Registry, RegistryError, Roster, RosterError, RosterReachability, RuntimeManifest,
-    TaskAcceptance, ROSTER_FILENAME, W_ROS_001,
+    load_roster, load_runtime_manifest, read_lockfile, resolve_roster_path, roster_warning_link,
+    sha256_hex, ArtifactName, LockedSha256, MemberForm, MurmurLock, Registry, RegistryError,
+    Roster, RosterError, RosterReachability, RuntimeManifest, TaskAcceptance, MANIFEST_FILENAME,
+    ROSTER_FILENAME, W_ROS_001,
 };
 use thiserror::Error;
 
@@ -45,25 +49,72 @@ pub struct AdmittedRoster {
     edges: Vec<RosterEdge>,
 }
 
-/// One member, bound to the artifact admission resolved for it.
+/// The lock file a `source` member's folder must hold.
+const LOCK_FILENAME: &str = "murmur.lock";
+
+/// One member, bound to what admission resolved for it.
 #[derive(Debug, Clone)]
 pub struct AdmittedMember {
     /// The member's name within the roster.
     pub name: String,
-    /// The artifact name the member runs.
+    /// The artifact name the member runs. For a `source` member, its manifest's `name`.
     pub capsule: String,
-    /// The exact version `roster.yaml` pins.
+    /// The exact version `roster.yaml` pins. For a `source` member, its manifest's `version`.
     pub version: String,
     /// Whether this is the roster's entry member.
     pub entry: bool,
-    /// SHA-256 of the artifact bytes admission resolved and checked, as 64 lowercase hex
-    /// characters. Whatever starts this member must start these bytes and no others.
-    pub sha256: String,
-    /// The member's packed `murmur.yaml`, parsed.
+    /// Where the member's capsule comes from.
+    pub origin: MemberOrigin,
+    /// The member's `murmur.yaml`, parsed: the packed one, or the one in its `source` folder.
     pub manifest: RuntimeManifest,
 }
 
+/// Where an admitted member's capsule comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberOrigin {
+    /// An installed artifact.
+    Installed {
+        /// SHA-256 of the artifact bytes admission resolved and checked, as 64 lowercase hex
+        /// characters. Whatever starts this member must start these bytes and no others.
+        sha256: String,
+    },
+    /// A capsule folder, run as the folder is at launch: nothing binds its bytes.
+    Source {
+        /// The folder, canonical.
+        folder: PathBuf,
+        /// `source` as `roster.yaml` writes it, for display.
+        source: String,
+    },
+}
+
+impl MemberOrigin {
+    /// `source` as written, for a `source` member.
+    #[must_use]
+    pub fn source(&self) -> Option<&str> {
+        match self {
+            Self::Installed { .. } => None,
+            Self::Source { source, .. } => Some(source),
+        }
+    }
+}
+
+/// How a member's capsule is printed: `capsule@version`, and for a `source` member its manifest's
+/// `name@version` followed by the folder as `roster.yaml` writes it.
+#[must_use]
+pub fn member_coordinate(capsule: &str, version: &str, source: Option<&str>) -> String {
+    match source {
+        None => format!("{capsule}@{version}"),
+        Some(source) => format!("{capsule}@{version} from {source}"),
+    }
+}
+
 impl AdmittedMember {
+    /// [`member_coordinate`] of this member.
+    #[must_use]
+    pub fn coordinate(&self) -> String {
+        member_coordinate(&self.capsule, &self.version, self.origin.source())
+    }
+
     /// Whether the member's door requires authentication: its manifest declares
     /// `network.authentication`.
     #[must_use]
@@ -88,6 +139,8 @@ pub struct CallerOverflow {
     pub member: String,
     pub capsule: String,
     pub version: String,
+    /// `source` as `roster.yaml` writes it, for a `source` member.
+    pub source: Option<String>,
     /// Every member with an edge into `member`, in roster order. Never empty.
     pub callers: Vec<String>,
     pub task_acceptance: TaskAcceptance,
@@ -143,6 +196,16 @@ pub enum RosterRefusal {
     MemberUnresolvable {
         member: String,
         coordinate: String,
+        reason: String,
+    },
+    /// A `source` member's folder cannot be run: `source_path` is `source` as written, `reason`
+    /// what is wrong with the folder it names.
+    #[error(
+        "{ROSTER_FILENAME}: member '{member}' (source {source_path}) cannot be admitted: {reason}"
+    )]
+    SourceUnusable {
+        member: String,
+        source_path: String,
         reason: String,
     },
     /// `conflict` is [`murmur_artifact::LockedArtifact::conflict_with`]'s own text.
@@ -258,6 +321,7 @@ impl AdmittedRoster {
                     member: member.name.clone(),
                     capsule: member.capsule.clone(),
                     version: member.version.clone(),
+                    source: member.origin.source().map(str::to_string),
                     sufficient_queue_depth: callers.len().saturating_sub(1).max(1),
                     callers,
                     task_acceptance: lifecycle.task_acceptance,
@@ -327,9 +391,14 @@ pub fn caller_overflow_fix(overflow: &CallerOverflow) -> String {
         count => format!("all {count} members that may call it are held"),
     };
     format!(
-        "{} ({}@{}): set {setting} in its murmur.yaml so {held} at once, or narrow its callers \
-         in {ROSTER_FILENAME} (warning[{W_ROS_001}])",
-        overflow.member, overflow.capsule, overflow.version,
+        "{} ({}): set {setting} in its murmur.yaml so {held} at once, or narrow its callers in \
+         {ROSTER_FILENAME} (warning[{W_ROS_001}])",
+        overflow.member,
+        member_coordinate(
+            &overflow.capsule,
+            &overflow.version,
+            overflow.source.as_deref()
+        ),
     )
 }
 
@@ -338,7 +407,7 @@ pub fn caller_overflow_fix(overflow: &CallerOverflow) -> String {
 /// Every [`murmur_artifact::RosterError`], a missing file included, is
 /// [`RosterRefusal::Malformed`]; a caller that treats a missing roster as "no formation" checks
 /// [`resolve_roster_path`] first. `lock` is the project's `murmur.lock`, already read; admission
-/// never reads, creates or rewrites it.
+/// never reads, creates or rewrites it. A `source` member resolves from `project_dir`.
 pub fn admit_roster_file(
     project_dir: &Path,
     registry: &dyn Registry,
@@ -355,15 +424,17 @@ pub fn admit_roster_file(
             hint,
         }
     })?;
-    let mut admitted = admit_roster(&roster, registry, lock)?;
+    let mut admitted = admit_roster(&roster, project_dir, registry, lock)?;
     admitted.source = Some(path);
     Ok(admitted)
 }
 
 /// Admit `roster`: run every check in the module's order and return the first refusal, or bind
-/// each member to the artifact `registry` resolves for this host's platform.
+/// each installed member to the artifact `registry` resolves for this host's platform and each
+/// `source` member to its folder under `roster_dir`, the directory holding `roster.yaml`.
 pub fn admit_roster(
     roster: &Roster,
+    roster_dir: &Path,
     registry: &dyn Registry,
     lock: Option<&MurmurLock>,
 ) -> Result<AdmittedRoster, RosterRefusal> {
@@ -424,59 +495,30 @@ pub fn admit_roster(
 
     let mut members = Vec::with_capacity(roster.members.len());
     for member in &roster.members {
-        let coordinate = format!("{}@{}", member.capsule, member.version);
-        let unresolvable = |reason: String| RosterRefusal::MemberUnresolvable {
-            member: member.name.clone(),
-            coordinate: coordinate.clone(),
-            reason,
-        };
-
-        let capsule = ArtifactName::parse(&member.capsule)
-            .map_err(|error| unresolvable(error.to_string()))?;
-        let resolved = registry
-            .resolve(&capsule, &member.version)
-            .map_err(|error| {
-                unresolvable(match error {
-                    RegistryError::NotFound { .. } => {
-                        "not installed in the project or global store".to_string()
-                    }
-                    other => other.to_string(),
-                })
-            })?;
-        // The store's `.sha256` sidecar is what the lock compares against, so the bytes have to
-        // be the ones it describes before either is trusted.
-        let actual = sha256_hex(&resolved.bytes);
-        if actual != resolved.sha256 {
-            return Err(unresolvable(format!(
-                "the stored bytes hash to {actual}, but the store records {}",
-                resolved.sha256
-            )));
-        }
-        let manifest_yaml =
-            extract_manifest_yaml(&member.capsule, &member.version, &resolved.bytes)
-                .map_err(|error| unresolvable(error.to_string()))?;
-        let manifest = RuntimeManifest::from_yaml_str(&manifest_yaml).map_err(|error| {
-            unresolvable(format!("its packed murmur.yaml does not parse: {error}"))
-        })?;
-
-        if let Some(pinned) = lock.and_then(|lock| lock.artifact_for(&member.capsule)) {
-            let incoming = LockedSha256::any(resolved.sha256.clone());
-            if let Some(conflict) = pinned.conflict_with(&member.version, &incoming) {
-                return Err(RosterRefusal::MemberLockConflict {
-                    member: member.name.clone(),
-                    capsule: member.capsule.clone(),
-                    conflict,
-                });
+        members.push(match &member.form {
+            MemberForm::Installed { capsule, version } => {
+                admit_installed(&member.name, capsule, version, member.entry, registry, lock)?
             }
-        }
-
-        members.push(AdmittedMember {
-            name: member.name.clone(),
-            capsule: member.capsule.clone(),
-            version: member.version.clone(),
-            entry: member.entry,
-            sha256: resolved.sha256,
-            manifest,
+            MemberForm::Source { source } => {
+                let (folder, manifest) = admit_source(roster_dir, source).map_err(|reason| {
+                    RosterRefusal::SourceUnusable {
+                        member: member.name.clone(),
+                        source_path: source.clone(),
+                        reason,
+                    }
+                })?;
+                AdmittedMember {
+                    name: member.name.clone(),
+                    capsule: manifest.name.clone(),
+                    version: manifest.version.clone(),
+                    entry: member.entry,
+                    origin: MemberOrigin::Source {
+                        folder,
+                        source: source.clone(),
+                    },
+                    manifest,
+                }
+            }
         });
     }
 
@@ -550,6 +592,109 @@ pub fn admit_roster(
     })
 }
 
+/// An installed member: resolved through `registry`, its bytes checked against the store's hash,
+/// its packed manifest parsed, and the project's `lock` agreeing with it.
+fn admit_installed(
+    name: &str,
+    capsule_name: &str,
+    version: &str,
+    entry: bool,
+    registry: &dyn Registry,
+    lock: Option<&MurmurLock>,
+) -> Result<AdmittedMember, RosterRefusal> {
+    let coordinate = format!("{capsule_name}@{version}");
+    let unresolvable = |reason: String| RosterRefusal::MemberUnresolvable {
+        member: name.to_string(),
+        coordinate: coordinate.clone(),
+        reason,
+    };
+
+    let capsule =
+        ArtifactName::parse(capsule_name).map_err(|error| unresolvable(error.to_string()))?;
+    let resolved = registry.resolve(&capsule, version).map_err(|error| {
+        unresolvable(match error {
+            RegistryError::NotFound { .. } => {
+                "not installed in the project or global store".to_string()
+            }
+            other => other.to_string(),
+        })
+    })?;
+    // The store's `.sha256` sidecar is what the lock compares against, so the bytes have to be the
+    // ones it describes before either is trusted.
+    let actual = sha256_hex(&resolved.bytes);
+    if actual != resolved.sha256 {
+        return Err(unresolvable(format!(
+            "the stored bytes hash to {actual}, but the store records {}",
+            resolved.sha256
+        )));
+    }
+    let manifest_yaml = extract_manifest_yaml(capsule_name, version, &resolved.bytes)
+        .map_err(|error| unresolvable(error.to_string()))?;
+    let manifest = RuntimeManifest::from_yaml_str(&manifest_yaml)
+        .map_err(|error| unresolvable(format!("its packed murmur.yaml does not parse: {error}")))?;
+
+    if let Some(pinned) = lock.and_then(|lock| lock.artifact_for(capsule_name)) {
+        let incoming = LockedSha256::any(resolved.sha256.clone());
+        if let Some(conflict) = pinned.conflict_with(version, &incoming) {
+            return Err(RosterRefusal::MemberLockConflict {
+                member: name.to_string(),
+                capsule: capsule_name.to_string(),
+                conflict,
+            });
+        }
+    }
+
+    Ok(AdmittedMember {
+        name: name.to_string(),
+        capsule: capsule_name.to_string(),
+        version: version.to_string(),
+        entry,
+        origin: MemberOrigin::Installed {
+            sha256: resolved.sha256,
+        },
+        manifest,
+    })
+}
+
+/// A `source` member's folder, canonical, and its `murmur.yaml`, parsed, or why the folder cannot
+/// be run. The folder's `murmur.lock` must exist, so the member's `mur run` never writes one into
+/// it, and must pin every registry artifact the manifest declares. The stores are not read: the
+/// member's dependencies are checked when it starts, as an installed member's are.
+fn admit_source(roster_dir: &Path, source: &str) -> Result<(PathBuf, RuntimeManifest), String> {
+    let written = roster_dir.join(source);
+    let folder = std::fs::canonicalize(&written)
+        .map_err(|error| format!("{} cannot be read: {error}", written.display()))?;
+    if !folder.is_dir() {
+        return Err(format!("{} is not a directory", folder.display()));
+    }
+    let manifest_path = folder.join(MANIFEST_FILENAME);
+    if !manifest_path.is_file() {
+        return Err(format!("{} holds no {MANIFEST_FILENAME}", folder.display()));
+    }
+    let manifest = load_runtime_manifest(&manifest_path)
+        .map_err(|error| format!("its {MANIFEST_FILENAME} does not parse: {error}"))?;
+    let lock_path = folder.join(LOCK_FILENAME);
+    if !lock_path.is_file() {
+        return Err(format!(
+            "{} holds no {LOCK_FILENAME} pinning the artifacts its {MANIFEST_FILENAME} declares",
+            folder.display()
+        ));
+    }
+    let lock = read_lockfile(&lock_path)
+        .map_err(|error| format!("its {LOCK_FILENAME} does not parse: {error}"))?;
+    if let Some(unpinned) = manifest
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.source.is_none() && lock.artifact_for(&artifact.name).is_none())
+    {
+        return Err(format!(
+            "its {LOCK_FILENAME} pins no '{}', which its {MANIFEST_FILENAME} declares",
+            unpinned.name
+        ));
+    }
+    Ok((folder, manifest))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -619,8 +764,10 @@ mod tests {
     fn member(name: &str, version: &str, entry: bool) -> RosterMember {
         RosterMember {
             name: name.to_string(),
-            capsule: format!("local/{name}"),
-            version: version.to_string(),
+            form: MemberForm::Installed {
+                capsule: format!("local/{name}"),
+                version: version.to_string(),
+            },
             entry,
         }
     }
@@ -697,17 +844,22 @@ mod tests {
     }
 
     fn refusal(roster: &Roster, store: &LocalRegistry, lock: Option<&MurmurLock>) -> RosterRefusal {
-        admit_roster(roster, store, lock).expect_err("the roster should be refused")
+        admit_roster(roster, Path::new("."), store, lock).expect_err("the roster should be refused")
     }
 
     #[test]
     fn s1_admits_members_in_order_bound_to_their_hashes_with_explicit_edges() {
         let f = formation();
-        let admitted = admit_roster(&f.roster, &f.store, None).unwrap();
+        let admitted = admit_roster(&f.roster, Path::new("."), &f.store, None).unwrap();
         let names: Vec<_> = admitted.members().iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["planner", "coder", "reviewer"]);
         for member in admitted.members() {
-            assert_eq!(member.sha256, f.hashes[member.name.as_str()]);
+            assert_eq!(
+                member.origin,
+                MemberOrigin::Installed {
+                    sha256: f.hashes[member.name.as_str()].clone()
+                }
+            );
             assert_eq!(
                 member.manifest.name,
                 murmur_artifact::tool_name_of(&member.capsule)
@@ -742,7 +894,7 @@ mod tests {
             rule("planner", &["reviewer", "coder"]),
             rule("planner", &["coder"]),
         ]);
-        let admitted = admit_roster(&f.roster, &f.store, None).unwrap();
+        let admitted = admit_roster(&f.roster, Path::new("."), &f.store, None).unwrap();
         assert_eq!(
             edges(&admitted),
             [
@@ -767,7 +919,7 @@ mod tests {
             members: vec![member("solo", "1.0.0", true)],
             reachability: RosterReachability::Closed,
         };
-        let admitted = admit_roster(&roster, &store, None).unwrap();
+        let admitted = admit_roster(&roster, Path::new("."), &store, None).unwrap();
         assert!(admitted.edges().is_empty());
         assert!(!admitted.declares_peer_traffic());
         assert_eq!(admitted.entry().name, "solo");
@@ -792,7 +944,7 @@ mod tests {
                 .collect(),
             reachability: RosterReachability::All,
         };
-        let admitted = admit_roster(&roster, &store, None).unwrap();
+        let admitted = admit_roster(&roster, Path::new("."), &store, None).unwrap();
         // `a` is the entry member: it calls `b`, and nothing calls it.
         assert_eq!(edges(&admitted), [("a", "b")]);
         assert!(matches!(admitted.reachability(), RosterReachability::All));
@@ -806,7 +958,7 @@ mod tests {
                 &manifest(name, "1.0.0", serves, false),
             );
         }
-        let admitted = admit_roster(&roster, &store, None).unwrap();
+        let admitted = admit_roster(&roster, Path::new("."), &store, None).unwrap();
         assert!(admitted.edges().is_empty());
     }
 
@@ -971,7 +1123,7 @@ mod tests {
         ];
         for reachability in reachabilities {
             f.roster.reachability = reachability;
-            let admitted = admit_roster(&f.roster, &f.store, None).unwrap();
+            let admitted = admit_roster(&f.roster, Path::new("."), &f.store, None).unwrap();
             let entry = admitted.entry().name.clone();
             assert!(admitted.declares_peer_traffic());
             assert!(
@@ -990,7 +1142,7 @@ mod tests {
             for (index, member) in f.roster.members.iter_mut().enumerate() {
                 member.entry = index == entry;
             }
-            let admitted = admit_roster(&f.roster, &f.store, None).unwrap();
+            let admitted = admit_roster(&f.roster, Path::new("."), &f.store, None).unwrap();
             let entry = admitted.entry().name.as_str();
             let pairs = edges(&admitted);
             assert_eq!(pairs.len(), 4, "{pairs:?}");
@@ -1018,7 +1170,7 @@ mod tests {
                 rule("planner", &["coder"]),
                 rule("reviewer", &["coder"]),
             ]);
-            admit_roster(&f.roster, &f.store, None).unwrap();
+            admit_roster(&f.roster, Path::new("."), &f.store, None).unwrap();
         }
     }
 
@@ -1054,10 +1206,227 @@ mod tests {
         );
     }
 
+    /// A `source` member's folder, under the roster's directory or beside it, and what admission
+    /// reads of it.
+    #[test]
+    fn a_source_member_is_admitted_from_its_folder_or_refused_naming_it() {
+        const TOOL: &str = "local/tool-x";
+        let lead_manifest = format!(
+            "name: lead\nversion: 0.4.0\nartifacts:\n  - name: {TOOL}\n    version: 1.0.0\n    \
+             runtime: tool\n{SERVES}{AUTHENTICATED}"
+        );
+        let pins_tool = lock_pinning("tool-x", "1.0.0", &sha256_hex(b"tool"));
+        let pins_other = lock_pinning("other", "1.0.0", &sha256_hex(b"other"));
+
+        enum Folder<'a> {
+            /// The lead's `murmur.yaml` and, when given, a `murmur.lock` holding this lock.
+            Capsule(Option<&'a MurmurLock>),
+            /// This `murmur.yaml` text and a lock pinning the tool.
+            ManifestText(&'static str),
+            File,
+            Empty,
+        }
+
+        /// The case, where the folder sits under the temp root, `source` as written, the folder,
+        /// and `Ok(())` or a needle the refusal's reason holds.
+        type Case<'a> = (&'a str, &'a str, &'a str, Folder<'a>, Result<(), &'a str>);
+        let cases: Vec<Case> = vec![
+            (
+                "beside the roster",
+                "capsules/lead",
+                "../capsules/lead",
+                Folder::Capsule(Some(&pins_tool)),
+                Ok(()),
+            ),
+            (
+                "under the roster",
+                "preset/lead",
+                "lead",
+                Folder::Capsule(Some(&pins_tool)),
+                Ok(()),
+            ),
+            (
+                "missing",
+                "capsules/lead",
+                "../capsules/gone",
+                Folder::Capsule(Some(&pins_tool)),
+                Err("cannot be read"),
+            ),
+            (
+                "a file",
+                "capsules/lead",
+                "../capsules/lead",
+                Folder::File,
+                Err("not a directory"),
+            ),
+            (
+                "no murmur.yaml",
+                "capsules/lead",
+                "../capsules/lead",
+                Folder::Empty,
+                Err("holds no murmur.yaml"),
+            ),
+            (
+                "unparsable murmur.yaml",
+                "capsules/lead",
+                "../capsules/lead",
+                Folder::ManifestText("name: [\n"),
+                Err("does not parse"),
+            ),
+            (
+                "no murmur.lock",
+                "capsules/lead",
+                "../capsules/lead",
+                Folder::Capsule(None),
+                Err("holds no murmur.lock"),
+            ),
+            (
+                "a lock missing a declared artifact",
+                "capsules/lead",
+                "../capsules/lead",
+                Folder::Capsule(Some(&pins_other)),
+                Err(TOOL),
+            ),
+        ];
+        for (case, at, source, folder, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let roster_dir = root.path().join("preset");
+            fs::create_dir_all(&roster_dir).unwrap();
+            let store = LocalRegistry::new(roster_dir.join(".murmur").join("artifacts"));
+            let coder_sha = install(
+                &store,
+                "coder",
+                "1.2.0",
+                &manifest("coder", "1.2.0", true, true),
+            );
+            let place = root.path().join(at);
+            match folder {
+                Folder::Capsule(lock) => {
+                    fs::create_dir_all(&place).unwrap();
+                    fs::write(place.join("murmur.yaml"), &lead_manifest).unwrap();
+                    if let Some(lock) = lock {
+                        murmur_artifact::write_lockfile_atomic(&place.join("murmur.lock"), lock)
+                            .unwrap();
+                    }
+                }
+                Folder::ManifestText(text) => {
+                    fs::create_dir_all(&place).unwrap();
+                    fs::write(place.join("murmur.yaml"), text).unwrap();
+                    murmur_artifact::write_lockfile_atomic(&place.join("murmur.lock"), &pins_tool)
+                        .unwrap();
+                }
+                Folder::File => {
+                    fs::create_dir_all(place.parent().unwrap()).unwrap();
+                    fs::write(&place, "not a folder").unwrap();
+                }
+                Folder::Empty => fs::create_dir_all(&place).unwrap(),
+            }
+            let roster = Roster {
+                members: vec![
+                    RosterMember {
+                        name: "lead".to_string(),
+                        form: MemberForm::Source {
+                            source: source.to_string(),
+                        },
+                        entry: true,
+                    },
+                    member("coder", "1.2.0", false),
+                    // A second member may run the same folder, as two may run one capsule.
+                    RosterMember {
+                        name: "lead-two".to_string(),
+                        form: MemberForm::Source {
+                            source: source.to_string(),
+                        },
+                        entry: false,
+                    },
+                ],
+                reachability: RosterReachability::Rules(vec![rule("lead", &["coder"])]),
+            };
+            // The roster's own lock pins the source manifest's name, scoped, at another version:
+            // a source member is not checked against it.
+            let roster_lock = lock_pinning("lead", "9.9.9", &sha256_hex(b"elsewhere"));
+            let before = snapshot(root.path());
+
+            // The test process's current directory is not the roster's, so a `source` resolved
+            // from it would not be found.
+            let outcome = admit_roster(&roster, &roster_dir, &store, Some(&roster_lock));
+            assert_eq!(
+                snapshot(root.path()),
+                before,
+                "{case}: admission wrote nothing"
+            );
+            match (outcome, expected) {
+                (Ok(admitted), Ok(())) => {
+                    let canonical = fs::canonicalize(&place).unwrap();
+                    for name in ["lead", "lead-two"] {
+                        let lead = admitted.member(name).unwrap();
+                        assert_eq!(
+                            (lead.capsule.as_str(), lead.version.as_str()),
+                            ("lead", "0.4.0"),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            lead.origin,
+                            MemberOrigin::Source {
+                                folder: canonical.clone(),
+                                source: source.to_string(),
+                            },
+                            "{case}"
+                        );
+                        assert!(lead.manifest.accepts_peer_tasks(), "{case}");
+                    }
+                    assert_eq!(admitted.entry().name, "lead");
+                    assert_eq!(
+                        admitted.member("coder").unwrap().origin,
+                        MemberOrigin::Installed { sha256: coder_sha },
+                        "{case}"
+                    );
+                    assert_eq!(edges(&admitted), [("lead", "coder")], "{case}");
+                }
+                (
+                    Err(RosterRefusal::SourceUnusable {
+                        member,
+                        source_path,
+                        reason,
+                    }),
+                    Err(needle),
+                ) => {
+                    assert_eq!(member, "lead", "{case}");
+                    assert_eq!(source_path, source, "{case}");
+                    assert!(reason.contains(needle), "{case}: {reason}");
+                }
+                (outcome, expected) => {
+                    panic!(
+                        "{case}: expected {expected:?}, got {:?}",
+                        outcome.map(|_| ())
+                    )
+                }
+            }
+        }
+    }
+
+    /// Every file under `root` with its bytes, and every directory.
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut seen = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    seen.insert(path.clone(), None);
+                    pending.push(path);
+                } else {
+                    seen.insert(path.clone(), Some(fs::read(&path).unwrap()));
+                }
+            }
+        }
+        seen
+    }
+
     #[test]
     fn s9_an_uninstalled_or_unreadable_member_is_refused_naming_its_coordinate() {
         let mut f = formation();
-        f.roster.members[1].version = "9.9.9".to_string();
+        f.roster.members[1] = member("coder", "9.9.9", false);
         match refusal(&f.roster, &f.store, None) {
             RosterRefusal::MemberUnresolvable {
                 member, coordinate, ..
@@ -1102,7 +1471,7 @@ mod tests {
     fn s10_the_lock_verifies_a_member_it_pins() {
         let f = formation();
         let agreeing = lock_pinning("coder", "1.2.0", &f.hashes["coder"]);
-        admit_roster(&f.roster, &f.store, Some(&agreeing)).unwrap();
+        admit_roster(&f.roster, Path::new("."), &f.store, Some(&agreeing)).unwrap();
 
         for lock in [
             lock_pinning("coder", "1.2.0", &"0".repeat(64)),
@@ -1193,6 +1562,11 @@ mod tests {
                 coordinate: "a@1".into(),
                 reason: "r".into(),
             },
+            RosterRefusal::SourceUnusable {
+                member: "a".into(),
+                source_path: "../a".into(),
+                reason: "r".into(),
+            },
             RosterRefusal::MemberLockConflict {
                 member: "a".into(),
                 capsule: "a".into(),
@@ -1252,7 +1626,7 @@ mod tests {
                 .collect(),
             reachability,
         };
-        let admitted = admit_roster(&roster, &store, None).unwrap();
+        let admitted = admit_roster(&roster, Path::new("."), &store, None).unwrap();
         (dir, admitted)
     }
 
@@ -1279,6 +1653,7 @@ mod tests {
                 member: "reviewer".to_string(),
                 capsule: "local/reviewer".to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 callers: WORKERS.iter().map(ToString::to_string).collect(),
                 task_acceptance: TaskAcceptance::Queue,
                 queue_depth: 1,
@@ -1420,7 +1795,7 @@ mod tests {
             ],
             reachability: RosterReachability::Rules(vec![rule("lead", &["shut"])]),
         };
-        match admit_roster(&roster, &store, None) {
+        match admit_roster(&roster, Path::new("."), &store, None) {
             Err(RosterRefusal::MemberUnresolvable { member, reason, .. }) => {
                 assert_eq!(member, "shut");
                 assert!(reason.contains("lifecycle.queue_depth"), "{reason}");

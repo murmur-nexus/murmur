@@ -40,8 +40,9 @@ Every key is listed below. Any other key, at any level, is refused with
 | `roster_version` | integer | yes | Must be `1`. |
 | `members` | list | yes | At least one entry. Order matters: admission reports faults in this order. |
 | `members[].name` | string | yes | The member's name within this roster. Matches `^[a-z][a-z0-9-]{0,31}$`. Unique within the roster. |
-| `members[].capsule` | string | yes | The installed capsule the member runs, by its full name, `<scope>/<name>` — see [Artifact names](../concepts/registry.md#artifact-names). A capsule installed from its `.mur.zip` file is `local/<name>`. A bare name is refused with [`E-ROS-001`](diagnostics.md#e-ros-001) and a hint naming its scoped forms. Two members may run the same capsule. |
-| `members[].version` | string | yes | The exact version of `capsule`. Not blank, and not `latest`, `stable` or `edge`. An unquoted number such as `1.10` reads as its text, as `artifacts[].version` does in `murmur.yaml`. |
+| `members[].capsule` | string | no | Required for an installed member. The installed capsule the member runs, by its full name, `<scope>/<name>` — see [Artifact names](../concepts/registry.md#artifact-names). A capsule installed from its `.mur.zip` file is `local/<name>`. A bare name is refused with [`E-ROS-001`](diagnostics.md#e-ros-001) and a hint naming its scoped forms. Two members may run the same capsule. |
+| `members[].version` | string | no | Required with `capsule`. The exact version of `capsule`. Not blank, and not `latest`, `stable` or `edge`. An unquoted number such as `1.10` reads as its text, as `artifacts[].version` does in `murmur.yaml`. Refused beside `source`. |
+| `members[].source` | string | no | Required for a source member. A folder holding the member's `murmur.yaml` and `murmur.lock`, relative to the directory holding `roster.yaml`. May climb out of it with `..`. Not blank and not absolute. Refused beside `capsule` or `version`. Two members may name the same folder. See [Source members](#source-members). |
 | `members[].entry` | boolean | no | `true` on exactly one member. Default: `false`. |
 | `reachability` | `all` or list | no | Which members may call which. Default: no member may call another. An empty list means the same. |
 | `reachability[].from` | string | yes | The calling member. |
@@ -49,9 +50,27 @@ Every key is listed below. Any other key, at any level, is refused with
 
 A key written with no value, such as `entry:`, is the same as an absent key.
 
+Every member has exactly one of two forms. A member with both, or with neither, is refused with
+[`E-ROS-001`](diagnostics.md#e-ros-001).
+
+| Form | Keys | Runs |
+|---|---|---|
+| Installed member | `capsule` and `version` | An installed artifact — see [Members and versions](#members) |
+| Source member | `source` | The capsule folder it names — see [Source members](#source-members) |
+
+```yaml
+members:
+  - name: lead
+    source: ../capsules/lead
+    entry: true
+  - name: helper
+    capsule: local/helper
+    version: 1.0.0
+```
+
 ## Members and versions { #members }
 
-A member is a capsule at an exact version. Admission looks it up in the project store
+An installed member is a capsule at an exact version. Admission looks it up in the project store
 (`.murmur/artifacts/`) and then the global store (`~/.murmur/artifacts/`), the order
 `mur run --capsule` uses, and binds the member to the sha256 of the artifact it found. Install
 each member first with `mur install`.
@@ -63,7 +82,25 @@ The `murmur.yaml` beside the roster is a member only when a member names its cap
 When the project's `murmur.lock` pins a member's capsule, the version and hash admission resolved
 must match the pin, or the roster is refused with [`E-REG-005`](diagnostics.md#index). A capsule
 the lock does not pin is admitted at the version the roster names. Admission never creates or
-changes `murmur.lock`.
+changes `murmur.lock`. A [source member](#source-members) is never checked against it.
+
+## Source members { #source-members }
+
+A source member runs a capsule folder that is never built or installed, as `mur run` run by hand
+in that folder runs it. Its folder is `<directory holding roster.yaml>/<source>`, whatever the
+current directory.
+
+| What | For a source member |
+|---|---|
+| Name and version | Its folder's `murmur.yaml` `name` and `version`, shown as `name@version from <source>` in `mur doctor` and in launch output |
+| Admission | The folder exists, holds a `murmur.yaml` that parses, and holds a `murmur.lock` that parses and pins every artifact that `murmur.yaml` declares without `source:`. Otherwise [`E-ROS-007`](diagnostics.md#e-ros-007) |
+| Files its manifest names by relative path | Read from its folder, such as `inference.system_prompt_file` |
+| Stores and lock | Its folder's: `.murmur/artifacts/` in the folder, then the global store, and the folder's `murmur.lock`. Whether its artifacts are installed is checked when it starts, as for an installed member |
+| `.env` | Its folder's workspace root's |
+| Bytes | Not bound at admission: it runs its folder as the folder is at launch |
+| Its folder | Never written to |
+
+Run `mur install` in the folder to write its `murmur.lock`.
 
 ## The entry member { #entry-member }
 
@@ -133,13 +170,13 @@ at the first failure. Within a check, members are taken in roster order.
 | 3 | Exactly one member has `entry: true` | [`E-ROS-002`](diagnostics.md#e-ros-002) |
 | 4 | Every rule's `from` and `to` names a member | [`E-ROS-004`](diagnostics.md#e-ros-004) |
 | 5 | No rule lists the entry member in `to` | [`E-ROS-008`](diagnostics.md#e-ros-008) |
-| 6 | Each member is installed at its version, and its packed `murmur.yaml` parses | [`E-ROS-007`](diagnostics.md#e-ros-007) |
-| 6 | `murmur.lock` agrees with each member it pins | [`E-REG-005`](diagnostics.md#index) |
+| 6 | Each installed member is installed at its version, and its packed `murmur.yaml` parses. Each [source member](#source-members)'s folder holds a `murmur.yaml` that parses and a `murmur.lock` that pins its artifacts | [`E-ROS-007`](diagnostics.md#e-ros-007) |
+| 6 | `murmur.lock` agrees with each installed member it pins | [`E-REG-005`](diagnostics.md#index) |
 | 7 | Every member a rule calls serves peers | [`E-ROS-005`](diagnostics.md#e-ros-005) |
 | 8 | With any edge, every member's door requires authentication | [`E-ROS-006`](diagnostics.md#e-ros-006) |
 
-Checks 1–5 read no store, so a roster with a structural fault is refused even when no member is
-installed. Check 6 takes each member in turn through both rows before the next.
+Checks 1–5 read no store and no source folder, so a roster with a structural fault is refused even
+when no member is installed. Check 6 takes each member in turn through both rows before the next.
 
 An admitted roster is then compared against each called member's `lifecycle`. When more members may
 call a member than it holds tasks at once, [`W-ROS-001`](diagnostics.md#w-ros-001) names it and the
@@ -154,7 +191,8 @@ call a member than it holds tasks at once, [`W-ROS-001`](diagnostics.md#w-ros-00
 2. **Mint.** One formation id and one signing key are minted for this launch. The key exists only
    in the launcher's memory.
 3. **Start the peers.** Every member except the entry member starts at once, as its own
-   `mur run --capsule <capsule> --capsule-version <version> --json` process, bound to `127.0.0.1`,
+   `mur run --capsule <capsule> --capsule-version <version> --json` process — a source member as
+   `mur run --manifest <folder>/murmur.yaml --json` — bound to `127.0.0.1`,
    in a [directory of its own](#member-directories), with its own
    [formation channel](#formation-channel) already holding its credentials. A peer takes work only
    at its door.
@@ -185,9 +223,9 @@ far apart the members started. The same moment also bounds each peer's wait in s
 | `MURMUR_FORMATION_LIFELINE` | The descriptor of the member's own [lifeline](#launch-stop). Set by the launcher; not for operators |
 | `MURMUR_HOST_WARNINGS_REPORTED` | `1`: the launcher already printed [`W-SEC-013`](diagnostics.md#w-sec-013), so the member does not |
 | Directory | The entry member runs in the folder `--workdir` names, or in the roster's project directory without it. Each peer runs in its own directory under `~/.murmur/formations/` — see [Member directories](#member-directories) |
-| Stores | The roster's project, for every member: the project store, then the global store, and the project's `murmur.lock` — the stores admission read |
+| Stores | For an installed member, the roster's project: the project store, then the global store, and the project's `murmur.lock` — the stores admission read. For a [source member](#source-members), its folder's |
 | Current directory | The launcher's, so a relative `--task` path names the same file |
-| The installed artifact | Exactly the bytes admission bound it to. A member whose installed artifact changed since admission refuses with [`E-RUN-047`](diagnostics.md#e-run-047) |
+| The installed artifact | For an installed member, exactly the bytes admission bound it to. A member whose installed artifact changed since admission refuses with [`E-RUN-047`](diagnostics.md#e-run-047). A source member runs its folder as it is at launch |
 
 ### Member directories { #member-directories }
 

@@ -1815,7 +1815,7 @@ fn report_roster(
     let coordinates: Vec<String> = admitted
         .members()
         .iter()
-        .map(|member| format!("{}@{}", member.capsule, member.version))
+        .map(capsule_runtime::AdmittedMember::coordinate)
         .collect();
     let name_width = admitted
         .members()

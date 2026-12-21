@@ -33,7 +33,7 @@ pub const ROSTER_VERSION: u64 = 1;
 pub const MAX_MEMBER_NAME_LEN: usize = 32;
 
 const TOP_LEVEL_KEYS: &[&str] = &["roster_version", "members", "reachability"];
-const MEMBER_KEYS: &[&str] = &["name", "capsule", "version", "entry"];
+const MEMBER_KEYS: &[&str] = &["name", "capsule", "version", "source", "entry"];
 const RULE_KEYS: &[&str] = &["from", "to"];
 
 /// The `reachability` string that expands to every pair of members that both serve peers, except
@@ -61,14 +61,31 @@ pub struct Roster {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterMember {
     /// The member's name within this roster, matching `^[a-z][a-z0-9-]{0,31}$`. Distinct from
-    /// `capsule`: two members may run the same capsule.
+    /// the capsule it runs: two members may run the same capsule.
     pub name: String,
-    /// The installed artifact name the member runs.
-    pub capsule: String,
-    /// The exact version, as written. Never blank and never a reserved alias.
-    pub version: String,
+    /// What the member runs: an installed artifact or a capsule folder.
+    pub form: MemberForm,
     /// `entry: true`. `false` when the key is absent.
     pub entry: bool,
+}
+
+/// The two things a member can run. A member declares exactly one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberForm {
+    /// `capsule` with `version`: an installed artifact.
+    Installed {
+        /// The full artifact name.
+        capsule: String,
+        /// The exact version, as written. Never blank and never a reserved alias.
+        version: String,
+    },
+    /// `source`: a folder holding the capsule's `murmur.yaml` and the `murmur.lock` that pins its
+    /// artifacts.
+    Source {
+        /// The path as written: relative to the directory holding `roster.yaml`, never blank and
+        /// never absolute. It may climb out of that directory with `..`.
+        source: String,
+    },
 }
 
 /// The declared `reachability`, before admission expands it into edges.
@@ -246,8 +263,10 @@ impl Roster {
         let texts: VersionTexts = serde_norway::from_str(input)
             .map_err(|err| malformed(format!("{ROSTER_FILENAME}: members[].version: {err}")))?;
         for (member, text) in members.iter_mut().zip(texts.members) {
-            if let Some(text) = text.version {
-                member.version = text;
+            if let (MemberForm::Installed { version, .. }, Some(text)) =
+                (&mut member.form, text.version)
+            {
+                *version = text;
             }
         }
 
@@ -309,30 +328,88 @@ fn parse_member(index: usize, entry: &Value) -> Result<RosterMember, RosterError
     };
     let label = Some(name.as_str());
 
-    let capsule = match present(fields.get("capsule")) {
-        None => return Err(fault(&format!("{path}.capsule"), label, "is required")),
-        Some(Value::String(capsule)) => {
+    let form = match (
+        present(fields.get("capsule")),
+        present(fields.get("source")),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(fault(
+                &path,
+                label,
+                &format!("declares both `capsule` and `source`; {MEMBER_FORMS}"),
+            ))
+        }
+        (None, None) if present(fields.get("version")).is_some() => {
+            return Err(fault(
+                &format!("{path}.capsule"),
+                label,
+                &format!("is required beside `version`; {MEMBER_FORMS}"),
+            ))
+        }
+        (None, None) => {
+            return Err(fault(
+                &path,
+                label,
+                &format!("declares neither `capsule` nor `source`; {MEMBER_FORMS}"),
+            ))
+        }
+        (None, Some(source)) => parse_source(&path, label, source, fields)?,
+        (Some(capsule), None) => MemberForm::Installed {
+            capsule: parse_capsule(&path, label, capsule)?,
+            version: parse_version(&path, label, present(fields.get("version")))?,
+        },
+    };
+
+    let entry = match present(fields.get("entry")) {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(fault(
+                &format!("{path}.entry"),
+                label,
+                &format!(
+                    "must be true or false, found {}",
+                    describe_yaml_shape(other)
+                ),
+            ))
+        }
+    };
+
+    Ok(RosterMember { name, form, entry })
+}
+
+/// The two member forms, as a refusal states them so its reader learns the fix.
+const MEMBER_FORMS: &str = "a member is either an installed artifact, named by `capsule` with \
+                            `version`, or a capsule folder beside the roster, named by `source`";
+
+fn parse_capsule(path: &str, label: Option<&str>, capsule: &Value) -> Result<String, RosterError> {
+    match capsule {
+        Value::String(capsule) => {
             if let Err(error) = ArtifactName::parse(capsule) {
                 return Err(RosterError::Malformed {
                     message: fault_message(&format!("{path}.capsule"), label, &error.to_string()),
                     hint: error.hint(),
                 });
             }
-            capsule.clone()
+            Ok(capsule.clone())
         }
-        Some(other) => {
-            return Err(fault(
-                &format!("{path}.capsule"),
-                label,
-                &format!("must be a string, found {}", describe_yaml_shape(other)),
-            ))
-        }
-    };
+        other => Err(fault(
+            &format!("{path}.capsule"),
+            label,
+            &format!("must be a string, found {}", describe_yaml_shape(other)),
+        )),
+    }
+}
 
-    // Only a string can be blank or a reserved alias. A number or boolean is a version by its
-    // text, which `Roster::from_yaml_str` reads afterwards.
-    let version = match present(fields.get("version")) {
-        None => return Err(fault(&format!("{path}.version"), label, "is required")),
+// Only a string can be blank or a reserved alias. A number or boolean is a version by its text,
+// which `Roster::from_yaml_str` reads afterwards.
+fn parse_version(
+    path: &str,
+    label: Option<&str>,
+    version: Option<&Value>,
+) -> Result<String, RosterError> {
+    match version {
+        None => Err(fault(&format!("{path}.version"), label, "is required")),
         Some(Value::String(version)) => {
             if version.trim().is_empty() {
                 return Err(fault(
@@ -351,43 +428,69 @@ fn parse_member(index: usize, entry: &Value) -> Result<RosterMember, RosterError
                     ),
                 ));
             }
-            version.clone()
+            Ok(version.clone())
         }
-        Some(Value::Number(number)) => number.to_string(),
-        Some(Value::Bool(flag)) => flag.to_string(),
-        Some(other) => {
+        Some(Value::Number(number)) => Ok(number.to_string()),
+        Some(Value::Bool(flag)) => Ok(flag.to_string()),
+        Some(other) => Err(fault(
+            &format!("{path}.version"),
+            label,
+            &format!(
+                "must be a version string, found {}",
+                describe_yaml_shape(other)
+            ),
+        )),
+    }
+}
+
+/// A `source` member: a relative path, and no `version`, since the folder's `murmur.lock` pins
+/// what it runs.
+fn parse_source(
+    path: &str,
+    label: Option<&str>,
+    source: &Value,
+    fields: &serde_norway::Mapping,
+) -> Result<MemberForm, RosterError> {
+    let key = format!("{path}.source");
+    let source = match source {
+        Value::String(source) if source.trim().is_empty() => {
             return Err(fault(
-                &format!("{path}.version"),
+                &key,
+                label,
+                "must not be blank; name the capsule folder relative to roster.yaml",
+            ))
+        }
+        Value::String(source) if Path::new(source).has_root() => {
+            return Err(fault(
+                &key,
                 label,
                 &format!(
-                    "must be a version string, found {}",
+                    "'{source}' is absolute; a source is relative to the directory holding \
+                     roster.yaml, so the roster travels with its folder"
+                ),
+            ))
+        }
+        Value::String(source) => source.clone(),
+        other => {
+            return Err(fault(
+                &key,
+                label,
+                &format!(
+                    "must be a folder path, found {}",
                     describe_yaml_shape(other)
                 ),
             ))
         }
     };
-
-    let entry = match present(fields.get("entry")) {
-        None => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(other) => {
-            return Err(fault(
-                &format!("{path}.entry"),
-                label,
-                &format!(
-                    "must be true or false, found {}",
-                    describe_yaml_shape(other)
-                ),
-            ))
-        }
-    };
-
-    Ok(RosterMember {
-        name,
-        capsule,
-        version,
-        entry,
-    })
+    if present(fields.get("version")).is_some() {
+        return Err(fault(
+            &format!("{path}.version"),
+            label,
+            "is not allowed beside `source`: a source member runs what its folder's murmur.lock \
+             pins; give `version` only to a member named by `capsule`",
+        ));
+    }
+    Ok(MemberForm::Source { source })
 }
 
 fn parse_rule(index: usize, rule: &Value) -> Result<ReachabilityRule, RosterError> {
@@ -561,8 +664,10 @@ reachability:
     fn member(name: &str, capsule: &str, version: &str, entry: bool) -> RosterMember {
         RosterMember {
             name: name.to_string(),
-            capsule: capsule.to_string(),
-            version: version.to_string(),
+            form: MemberForm::Installed {
+                capsule: capsule.to_string(),
+                version: version.to_string(),
+            },
             entry,
         }
     }
@@ -617,6 +722,30 @@ reachability:
         );
     }
 
+    /// A `source` member keeps its path as written, and the version texts of the installed members
+    /// around it still land on their own members.
+    #[test]
+    fn a_source_member_parses_beside_installed_members() {
+        let roster = Roster::from_yaml_str(
+            "roster_version: 1\nmembers:\n  - {name: lead, source: ../capsules/lead, entry: true}\n  \
+             - {name: coder, capsule: local/coder, version: 1.10}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            roster.members,
+            vec![
+                RosterMember {
+                    name: "lead".to_string(),
+                    form: MemberForm::Source {
+                        source: "../capsules/lead".to_string(),
+                    },
+                    entry: true,
+                },
+                member("coder", "local/coder", "1.10", false),
+            ]
+        );
+    }
+
     #[test]
     fn absent_and_empty_reachability_are_closed_and_all_is_all() {
         let base =
@@ -643,7 +772,14 @@ reachability:
                 "roster_version: 1\nmembers:\n  - name: a\n    capsule: local/a\n    version: {written}\n"
             ))
             .unwrap();
-            assert_eq!(roster.members[0].version, read, "{written}");
+            assert_eq!(
+                roster.members[0].form,
+                MemberForm::Installed {
+                    capsule: "local/a".to_string(),
+                    version: read.to_string(),
+                },
+                "{written}"
+            );
         }
     }
 
@@ -740,6 +876,47 @@ reachability:
                 &["members[0].entry", "true or false"],
             ),
             ("- a\n".to_string(), &["roster.yaml", "must be a mapping"]),
+            (
+                s1_with_coder_line("source: ../coder"),
+                &[
+                    "members[1]",
+                    "member 'coder'",
+                    "both `capsule` and `source`",
+                ],
+            ),
+            (
+                S1.replace("    capsule: local/coder\n    version: 1.2.0\n", ""),
+                &[
+                    "members[1]",
+                    "member 'coder'",
+                    "neither `capsule` nor `source`",
+                ],
+            ),
+            (
+                S1.replace("    capsule: local/coder\n", "    source: ../coder\n"),
+                &["members[1].version", "member 'coder'", "beside `source`"],
+            ),
+            (
+                S1.replace(
+                    "    capsule: local/coder\n    version: 1.2.0\n",
+                    "    source: /srv/coder\n",
+                ),
+                &["members[1].source", "member 'coder'", "absolute"],
+            ),
+            (
+                S1.replace(
+                    "    capsule: local/coder\n    version: 1.2.0\n",
+                    "    source: \"  \"\n",
+                ),
+                &["members[1].source", "member 'coder'", "blank"],
+            ),
+            (
+                S1.replace(
+                    "    capsule: local/coder\n    version: 1.2.0\n",
+                    "    source: [a]\n",
+                ),
+                &["members[1].source", "member 'coder'", "folder path"],
+            ),
         ];
         for (input, needles) in cases {
             let message = refusal(&input);
