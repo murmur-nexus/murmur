@@ -499,8 +499,8 @@ enum Commands {
 
         /// Mount a directory as the capsule's accessible workspace.
         /// The agent can read and write all files within this directory.
-        /// Session artifacts (.murmur/) are created inside it.
-        /// Defaults to a temporary directory if not specified.
+        /// Session records are kept under ~/.murmur/records/, not inside it.
+        /// Defaults to workdir/<session-id>/ beside the manifest.
         /// With --roster, the entry member's folder: it works there and records under its records
         /// group, while it resolves its artifact, lock and .env from the roster's project. Every
         /// other member keeps a directory of its own.

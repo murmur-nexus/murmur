@@ -367,8 +367,9 @@ own environment places it in one, so a session resumed by hand never re-adopts a
 | [`W-RUN-007`](diagnostics.md#w-run-007) | Not printed |
 
 To continue the entry member's conversation in a formation, launch the roster again with the
-`--context` the earlier launch was given: `mur run --roster --context <id>`. The new launch is a
-new formation, and its entry member runs its task under that id. An entry member declaring
+`--context` the earlier launch was given: `mur run --roster --context <id> --task <next task>`. The
+new launch is a new formation, and its entry member runs the `--task` task under that id; a task
+sent to its door carries its own context id. An entry member declaring
 [`lifecycle.conversation: threaded`](manifest.md#lifecycle-conversation) continues the
 conversation the id names, with everything the table above withholds from a hand resume: the new
 formation's id, credentials, callees and lifeline, and

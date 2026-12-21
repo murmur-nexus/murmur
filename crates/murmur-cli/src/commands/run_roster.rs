@@ -25,6 +25,7 @@ use crate::error::{CliError, E_IO_003, E_ROS_001, E_RUN_045, E_RUN_046, E_RUN_05
 use crate::stores::FallbackRegistry;
 
 use super::read_optional_lockfile;
+use super::run::absolutise;
 
 /// What `mur run --roster` was given: the roster, and the flags it passes through.
 pub(crate) struct RosterLaunch<'a> {
@@ -194,10 +195,10 @@ fn refuse_inside_a_formation() -> Result<(), CliError> {
     }
 }
 
-/// `--workdir` made absolute against the current directory, as `mur run --workdir` makes it.
-/// `E-IO-003` when it is not an existing directory, the code staging gives a member for it.
+/// `--workdir` made absolute as `mur run --workdir` makes it. `E-IO-003` when it is not an
+/// existing directory, the code staging gives a member for it.
 fn entry_workdir(arg: &Path) -> Result<PathBuf, CliError> {
-    let path = absolute(arg)?;
+    let path = absolutise(arg);
     if !path.is_dir() {
         return Err(CliError::new(
             E_IO_003,
@@ -210,26 +211,22 @@ fn entry_workdir(arg: &Path) -> Result<PathBuf, CliError> {
     Ok(path)
 }
 
-/// `arg` joined onto the current directory when it is relative.
-fn absolute(arg: &Path) -> Result<PathBuf, CliError> {
-    if arg.is_absolute() {
-        return Ok(arg.to_path_buf());
-    }
-    Ok(std::env::current_dir()
-        .map_err(|source| {
-            CliError::new(
-                E_IO_003,
-                format!("failed to determine current working directory: {source}"),
-            )
-        })?
-        .join(arg))
-}
-
 /// The project directory `--roster` names: the directory itself, or the one holding the
 /// `roster.yaml` it names. A file under any other name is refused, because admission reads only
 /// `<project>/roster.yaml`.
 fn roster_project_dir(arg: &Path) -> Result<PathBuf, CliError> {
-    let path = absolute(arg)?;
+    let path = if arg.is_absolute() {
+        arg.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| {
+                CliError::new(
+                    E_IO_003,
+                    format!("failed to determine current working directory: {source}"),
+                )
+            })?
+            .join(arg)
+    };
     if path.is_dir() {
         return Ok(path);
     }

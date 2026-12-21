@@ -2494,7 +2494,7 @@ mur run --roster [<path>] [--task <path-or-text>] [--json]
 | Flag | Default | Description |
 |---|---|---|
 | `--manifest` | `./murmur.yaml` | Path to the capsule manifest |
-| `--roster` | `./roster.yaml` when the flag is given with no value | Launch the formation a [roster](roster.md) declares: for one task with `--task`, else until it is stopped. Takes the project directory or the `roster.yaml` inside it; any other file name refuses with [`E-ROS-001`](diagnostics.md#e-ros-001). Passes `--task`, `--json`, `--verbose`, `--no-env-file`, `--containment`, `--unconfined` and `--deadline` through to its members, and `--workdir` and `--context` to the entry member only; cannot be combined with any other flag. See [Launching a formation](#mur-run-roster) |
+| `--roster` | `./roster.yaml` when the flag is given with no value | Launch the formation a [roster](roster.md) declares: for one task with `--task`, else until it is stopped. Takes the project directory or the `roster.yaml` inside it; any other file name refuses with [`E-ROS-001`](diagnostics.md#e-ros-001). Passes `--task`, `--json`, `--verbose`, `--no-env-file`, `--containment`, `--unconfined` and `--deadline` through to its members, and `--workdir` and `--context` to the entry member only. See [Launching a formation](#mur-run-roster) |
 | `--capsule` | — | Run an installed artifact by its full name, `<scope>/<name>`, instead of a project directory; a bare name is refused with [`E-REG-007`](diagnostics.md#e-reg-007). Requires `--capsule-version`, and cannot be combined with an explicitly given `--manifest`. The capsule is resolved from the project store `<dir>/.murmur/artifacts`, where `<dir>` is `--workdir` when it is given and the current directory otherwise, then from the global store `~/.murmur/artifacts`. It is staged from the artifact bytes in memory: no `murmur.yaml` is read from disk, no `murmur.lock` is read or written, and the relative paths its manifest names are read from inside the package — see [Paths a manifest names](manifest.md#manifest-relative-paths). This is the form a parent capsule's runtime launches a delegated child on |
 | `--capsule-version` | — | Version of the `--capsule` artifact. Required with `--capsule` |
 | `--spawn-grant-stdin` | off | Read one line from standard input as this launch's spawn approval, and present it when the session registers with `mur-roost`. Set by a parent capsule's runtime when it launches a delegated child. Standard input rather than an argument or an environment variable, both of which any process running as the same user can read out of `/proc` |
@@ -2827,7 +2827,7 @@ follows it and `CancelTask` reaches it. No peer ever calls the entry member.
 |---|---|
 | `--task` | The entry member |
 | `--workdir` | The entry member, made absolute against the launcher's current directory. The entry member works in this folder, and its sessions' records and [retention](manifest.md#trace-retain) are this folder's [records group](workdir.md#records-directory); it still resolves its artifact, `murmur.lock` and `.env` from the roster's project directory. Without it, the entry member works in the project directory. A path that does not exist or is not a directory refuses with `E-IO-003` before anything starts |
-| `--context` | The entry member. Its task runs under this context id, so an entry member declaring [`lifecycle.conversation: threaded`](manifest.md#lifecycle-conversation) continues the [conversation](workdir.md#the-conversation-record) that id names inside the new formation, with its callees and [`call-member`](runtime-provided-tools.md#call-member). Peers start a fresh context per task. An id that is not one path segment refuses with [`E-CAP-011`](diagnostics.md#e-cap-011) before anything starts |
+| `--context` | The entry member. Its `--task` task runs under this context id (a task sent to its door carries its own), so an entry member declaring [`lifecycle.conversation: threaded`](manifest.md#lifecycle-conversation) continues the [conversation](workdir.md#the-conversation-record) that id names inside the new formation, with its callees and [`call-member`](runtime-provided-tools.md#call-member). Peers start a fresh context per task. An id that is not one path segment refuses with [`E-CAP-011`](diagnostics.md#e-cap-011) before anything starts |
 | `--json` | The entry member. Peers always run with `--json` |
 | `--verbose` | The entry member |
 | `--no-env-file` | Every member. The launcher itself never loads `.env` |
@@ -2838,7 +2838,8 @@ follows it and `CancelTask` reaches it. No peer ever calls the entry member.
 `--roster` cannot be combined with `--manifest`, `--capsule`, `--capsule-version`,
 `--spawn-grant-stdin`, `--system-prompt`, `--resume`, `--resume-mode`, `--forget-session`,
 `--output`, `--lifecycle-task-acceptance`, `--lifecycle-after-task`, `--bind`, `--port`,
-`--parent-pid` or `--explain-scope`: each exits with status 2.
+`--parent-pid` or `--explain-scope`: each exits with status 2. `--door-key-file` has no effect on a
+formation.
 
 Standard output under `--json` carries exactly two lines:
 

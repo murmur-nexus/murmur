@@ -325,7 +325,8 @@ fn ns_a_resumed_lead_still_calls_its_member_and_its_member_starts_fresh() {
         &manifest(
             &worker.server.endpoint,
             &format!(
-                "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n\
+                "lifecycle:\n  task_acceptance: queue\n  after_task: sleep\n  \
+                 conversation: threaded\n\
                  exports:\n  peer_tasks:\n    accept: true\n{door}"
             ),
         ),
@@ -422,7 +423,8 @@ fn ns_a_resumed_lead_still_calls_its_member_and_its_member_starts_fresh() {
     assert!(session_dirs(&common::records_group(home.path(), project.path())).is_empty());
     assert!(relative_paths(folder.path()).is_empty());
 
-    // The worker started fresh in a directory of the second formation.
+    // The worker started fresh in a directory of the second formation. It is threaded, so a
+    // context carried over from the first launch would put that launch's turns in its request.
     let worker_requests = worker.requests();
     assert_eq!(worker_requests.len(), 2, "{worker_requests:?}");
     let fresh = &worker_requests[1];

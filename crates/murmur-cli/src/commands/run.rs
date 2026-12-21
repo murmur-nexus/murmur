@@ -64,7 +64,7 @@ pub(crate) fn workdir_root(project_dir: &Path, workdir_arg: Option<&Path>) -> Pa
 }
 
 /// `dir` made absolute against the current directory, unchanged when it already is.
-fn absolutise(dir: &Path) -> PathBuf {
+pub(crate) fn absolutise(dir: &Path) -> PathBuf {
     if dir.is_absolute() {
         dir.to_path_buf()
     } else {

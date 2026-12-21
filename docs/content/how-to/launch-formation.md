@@ -499,6 +499,7 @@ To give `lead` a folder of its own and carry its conversation into a later launc
 `--workdir` and `--context` each time:
 
 ```bash
+mkdir -p /tmp/w
 mur run --roster --workdir /tmp/w --context c1 --task "first"
 mur run --roster --workdir /tmp/w --context c1 --task "second"
 ```
