@@ -8,12 +8,13 @@ use capsule_runtime::served_wit_level;
 use console::style;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use murmur_artifact::{
-    is_reserved_version, load_manifest_from_artifact_bytes, load_runtime_manifest, read_lockfile,
-    resolve_manifest_path, sha256_hex, verify_sha256, version_fit, write_lockfile_atomic,
-    ArtifactMeta, ArtifactName, ArtifactRef, ArtifactRefError, FitSubject, LocalRegistry,
-    LockOrigin, LockedDownload, LockedSha256, LockfileError, Manifest, MurmurLock, Registry,
-    RegistryError, ResolvedArtifact, VersionFit, LOCAL_SCOPE, LOCK_VERSION, MANIFEST_FILENAME,
-    MURMUR_SCOPE, W_REG_005, W_REG_006, W_REG_008,
+    is_reserved_version, load_manifest_from_artifact_bytes, load_roster, load_runtime_manifest,
+    read_lockfile, resolve_manifest_path, resolve_roster_path, sha256_hex, verify_sha256,
+    version_fit, write_lockfile_atomic, ArtifactMeta, ArtifactName, ArtifactRef, ArtifactRefError,
+    FitSubject, LocalRegistry, LockOrigin, LockedDownload, LockedSha256, LockfileError, Manifest,
+    MemberForm, MurmurLock, Registry, RegistryError, ResolvedArtifact, Roster, RosterError,
+    VersionFit, LOCAL_SCOPE, LOCK_VERSION, MANIFEST_FILENAME, MURMUR_SCOPE, ROSTER_FILENAME,
+    W_REG_005, W_REG_006, W_REG_008,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -429,12 +430,69 @@ fn keep_in_global_store(
     }
 }
 
-/// Store a payload `name`'s source served and checked, and pin it in `lock_path` when given.
+/// What `murmur.lock` is to a payload an install stores.
+#[derive(Clone, Copy)]
+enum LockRole<'a> {
+    /// The lock at this path pins the payload: its entry is checked, then written.
+    Pin(&'a Path),
+    /// The lock at this path holds the payload to its entry for the same version, and is never
+    /// written: a roster member.
+    Hold(&'a Path),
+    /// No lock is checked or written: a global install, or a capsule's pin.
+    Ignore,
+}
+
+impl<'a> LockRole<'a> {
+    /// [`LockRole::Pin`] for a project install, [`LockRole::Ignore`] for a global one.
+    fn pin_in(lock_path: Option<&'a Path>) -> Self {
+        lock_path.map_or(Self::Ignore, Self::Pin)
+    }
+
+    /// The lock this role reads, whether or not it writes it.
+    fn path(self) -> Option<&'a Path> {
+        match self {
+            Self::Pin(path) | Self::Hold(path) => Some(path),
+            Self::Ignore => None,
+        }
+    }
+}
+
+/// Where and on what terms an install stores a payload, beyond the store itself.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    lock: LockRole<'a>,
+    /// Keep a copy of a payload received from a source in the global store
+    /// ([`keep_in_global_store`]): a project install.
+    keep_global: bool,
+    /// `<scope>/<name>@<version>` of the capsule whose pin this payload is.
+    pinned_by: Option<&'a str>,
+}
+
+impl<'a> Target<'a> {
+    /// A named reference: pinned in, and kept globally for, the project whose lock is
+    /// `lock_path`; neither for a global install.
+    fn named(lock_path: Option<&'a Path>) -> Self {
+        Self {
+            lock: LockRole::pin_in(lock_path),
+            keep_global: lock_path.is_some(),
+            pinned_by: None,
+        }
+    }
+
+    /// ` (pinned by <capsule>)`, the tail of a pin's `Installed` line; empty otherwise.
+    fn pinned_suffix(&self) -> String {
+        self.pinned_by
+            .map(|capsule| format!(" (pinned by {capsule})"))
+            .unwrap_or_default()
+    }
+}
+
+/// Store a payload `name`'s source served and checked, on the terms `target` gives.
 fn install_resolved(
     local_registry: &LocalRegistry,
     name: &ArtifactName,
     resolved: Resolved,
-    lock_path: Option<&Path>,
+    target: Target<'_>,
 ) -> Result<Stored, CliError> {
     let meta = source_meta(
         name,
@@ -447,16 +505,17 @@ fn install_resolved(
         meta,
         &resolved.bytes,
         &resolved.sha256,
-        lock_path,
+        target,
         &resolved.attestation,
         resolved.bundle.as_deref(),
         resolved.download,
     )?;
     capsule_runtime::report_println!(
-        "Installed {name}@{} from {}{}",
+        "Installed {name}@{} from {}{}{}",
         resolved.version,
         resolved.source,
-        attested_suffix(&resolved.attestation)
+        attested_suffix(&resolved.attestation),
+        target.pinned_suffix()
     );
     print_warnings(&attestation_warnings(
         name,
@@ -470,15 +529,16 @@ fn install_resolved(
         name: name.to_string(),
         version: resolved.version,
         payload: resolved.bytes,
+        pinned_by: target.pinned_by.map(str::to_string),
     })
 }
 
 /// Write `meta`'s payload, which a source served, to `local_registry`, with `bundle` beside it
-/// when its attestation verified, and, when `lock_path` is given, pin it there with the owner id
-/// `meta` records, the signer `attestation` names and the `download` location, and keep a copy in
-/// the global store ([`keep_in_global_store`]). A payload of the version `lock_path` pins whose
-/// bytes disagree with the pin is refused with `E-REG-005` before anything is stored; another
-/// version re-pins.
+/// when its attestation verified. The lock `target` reads holds a payload of the version it pins
+/// to the pinned bytes, refusing a disagreement with `E-REG-005` before anything is stored; a
+/// [`LockRole::Pin`] lock then pins it with the owner id `meta` records, the signer `attestation`
+/// names and the `download` location, another version re-pinning. A copy is kept in the global
+/// store ([`keep_in_global_store`]) when `target` says so.
 ///
 /// Returns the `signer` the lock entry recorded before this pin, for the signer-change warning,
 /// and the warning lines of a copy the global store did not take.
@@ -488,7 +548,7 @@ fn store_and_pin(
     meta: ArtifactMeta,
     bytes: &[u8],
     sha256: &str,
-    lock_path: Option<&Path>,
+    target: Target<'_>,
     attestation: &AttestationState,
     bundle: Option<&[u8]>,
     download: Option<LockedDownload>,
@@ -497,18 +557,19 @@ fn store_and_pin(
     let name = meta.name.to_string();
     let version = meta.version.clone();
     let owner_id = meta.owner_id;
-    let recorded = recorded_signer(lock_path, &name)?;
-    if let Some(lock_path) = lock_path {
+    let recorded = recorded_signer(target.lock.path(), &name)?;
+    if let Some(lock_path) = target.lock.path() {
         check_lock_conflict(lock_path, &name, &version, &pin, LockCheck::PinOnly)?;
     }
     local_registry
         .store_installed_attested(meta.clone(), bytes, sha256, bundle)
         .map_err(|error| store_error(error, &name, &version))?;
-    let kept = match lock_path {
-        Some(_) => keep_in_global_store(local_registry, &meta, bytes, sha256, bundle),
-        None => Vec::new(),
+    let kept = if target.keep_global {
+        keep_in_global_store(local_registry, &meta, bytes, sha256, bundle)
+    } else {
+        Vec::new()
     };
-    if let Some(lock_path) = lock_path {
+    if let LockRole::Pin(lock_path) = target.lock {
         if let Some(adoption) = upsert_lock_entry(
             lock_path,
             &name,
@@ -537,7 +598,7 @@ fn install_github_release(
     tag: &str,
     store: &LocalRegistry,
     lock_path: Option<&Path>,
-    stored: &mut Vec<Stored>,
+    batch: &mut Batch,
 ) -> Result<(), RefError> {
     let scope = github_scope(owner, repo)?;
     let sources = Sources::load()?;
@@ -570,7 +631,7 @@ fn install_github_release(
     let total = payloads.len();
     let mut failures = Vec::new();
     for payload in payloads {
-        let install = || -> Result<Stored, CliError> {
+        let install = || -> Result<(Stored, Option<CapsulePins>), RefError> {
             let manifest = load_manifest_from_artifact_bytes(&payload.bytes).map_err(|error| {
                 native_payload_refusal(&error, &scope, &payload.bytes).unwrap_or_else(|| {
                     CliError::new(
@@ -596,7 +657,7 @@ fn install_github_release(
             let bundle = match source.fetch(tag, &bundle_file) {
                 Ok(bundle) => Some(bundle),
                 Err(SourceError::NotFound(_)) => None,
-                Err(error) => return Err(unanswered(error)),
+                Err(error) => return Err(unanswered(error).into()),
             };
             let state = match &bundle {
                 None => AttestationState::Absent,
@@ -609,10 +670,14 @@ fn install_github_release(
                             id: source.repo_id().map_err(unanswered)?,
                         }),
                     };
-                    attestation::assess(Some(bundle), &expected, attestation::trusted_root()?)
-                        .map_err(|reason| {
-                            attestation::refusal(&format!("{name}@{version}"), &label, &reason)
-                        })?
+                    attestation::assess(
+                        Some(bundle),
+                        &expected,
+                        attestation::trusted_root().map_err(CliError::from)?,
+                    )
+                    .map_err(|reason| {
+                        attestation::refusal(&format!("{name}@{version}"), &label, &reason)
+                    })?
                 }
             };
             let download = source
@@ -626,6 +691,7 @@ fn install_github_release(
                         .as_ref()
                         .and_then(|_| source.asset_id(tag, &bundle_file)),
                 });
+            let pins = checked_pins(&name, &version, &payload.bytes)?;
             let keep = bundle.filter(|_| matches!(state, AttestationState::Verified { .. }));
             let meta = source_meta(&name, &version, &manifest, Some(owner_id));
             let (recorded, kept) = store_and_pin(
@@ -633,7 +699,7 @@ fn install_github_release(
                 meta,
                 &payload.bytes,
                 &sha256,
-                lock_path,
+                Target::named(lock_path),
                 &state,
                 keep.as_deref(),
                 download,
@@ -650,15 +716,19 @@ fn install_github_release(
                 recorded.as_deref(),
             ));
             print_warnings(&kept);
-            Ok(Stored {
-                name: name.to_string(),
-                version,
-                payload: payload.bytes.clone(),
-            })
+            Ok((
+                Stored {
+                    name: name.to_string(),
+                    version,
+                    payload: payload.bytes.clone(),
+                    pinned_by: None,
+                },
+                pins,
+            ))
         };
         match install() {
-            Ok(installed) => stored.push(installed),
-            Err(error) => failures.push((payload.file, error)),
+            Ok((installed, pins)) => batch.add(installed, pins, store, lock_path),
+            Err(error) => failures.push(error.naming(&payload.file)),
         }
     }
     if failures.is_empty() {
@@ -670,15 +740,11 @@ fn install_github_release(
         "{} of {total} assets of github:{owner}/{repo}@{tag} failed to install:",
         failures.len()
     );
-    for (file, error) in &failures {
-        capsule_runtime::report_eprintln!();
-        capsule_runtime::report_eprintln!("  {file}");
-        for line in error.to_string().lines() {
-            capsule_runtime::report_eprintln!("    {line}");
-        }
+    for failure in &failures {
+        failure.print();
     }
     let summary = CliError::new(
-        failures[0].1.code,
+        failures[0].error.code,
         format!(
             "{} of {total} assets of github:{owner}/{repo}@{tag} failed to install",
             failures.len()
@@ -709,6 +775,8 @@ pub(crate) struct Stored {
     name: String,
     version: String,
     payload: bytes::Bytes,
+    /// `<scope>/<name>@<version>` of the capsule whose pin brought this payload in.
+    pinned_by: Option<String>,
 }
 
 impl Stored {
@@ -880,14 +948,20 @@ struct InstallReport {
 struct InstalledArtifact {
     name: String,
     version: String,
+    /// `<scope>/<name>@<version>` of the capsule whose pin this is; omitted for anything else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_by: Option<String>,
 }
 
 /// One failure of an [`InstallReport`]: the [`CliError`]'s fields, and what it belongs to.
 #[derive(Debug, Serialize)]
 struct FailedInstall {
-    /// `name@version`, the reference as given or a release asset's file name; `None` for a
-    /// refusal of the whole command.
+    /// `name@version`, the reference as given, a release asset's file name, a roster member or a
+    /// capsule's pin; `None` for a refusal of the whole command.
     subject: Option<String>,
+    /// `<scope>/<name>@<version>` of the capsule whose pin `subject` is; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_by: Option<String>,
     stage: FailedStage,
     code: &'static str,
     message: String,
@@ -906,8 +980,19 @@ enum FailedStage {
 
 impl InstallReport {
     fn fail(&mut self, subject: Option<String>, stage: FailedStage, error: &CliError) {
+        self.fail_pinned(subject, None, stage, error);
+    }
+
+    fn fail_pinned(
+        &mut self,
+        subject: Option<String>,
+        pinned_by: Option<String>,
+        stage: FailedStage,
+        error: &CliError,
+    ) {
         self.failed.push(FailedInstall {
             subject,
+            pinned_by,
             stage,
             code: error.code,
             message: error.message.clone(),
@@ -920,6 +1005,7 @@ impl InstallReport {
             .extend(stored.iter().map(|item| InstalledArtifact {
                 name: item.name.clone(),
                 version: item.version.clone(),
+                pinned_by: item.pinned_by.clone(),
             }));
     }
 
@@ -929,20 +1015,59 @@ impl InstallReport {
         }
     }
 
+    /// Records each of `failures` as an install failure.
+    fn failed(&mut self, failures: &[Failure]) {
+        for failure in failures {
+            self.fail_pinned(
+                Some(failure.subject.clone()),
+                failure.pinned_by.clone(),
+                FailedStage::Install,
+                &failure.error,
+            );
+        }
+    }
+
     /// Records the failure of the reference `text`, each failed asset on its own for a `github:`
-    /// release, and returns the one error that names it.
+    /// release and the pin for a capsule a pin refused, and returns the one error that names it.
     fn reference_failed(&mut self, text: &str, error: RefError) -> CliError {
         match error {
             RefError::Whole(error) => {
                 self.fail(Some(text.to_string()), FailedStage::Install, &error);
                 error
             }
+            RefError::Pin(failure) => {
+                self.failed(std::slice::from_ref(&failure));
+                failure.error
+            }
             RefError::Assets { summary, assets } => {
-                for (file, error) in &assets {
-                    self.fail(Some(file.clone()), FailedStage::Install, error);
-                }
+                self.failed(&assets);
                 summary
             }
+        }
+    }
+}
+
+/// One subject that failed to install: a release asset, a roster member or a capsule's pin.
+struct Failure {
+    /// What the report names: an asset's file name or `<scope>/<name>@<version>`.
+    subject: String,
+    /// `<scope>/<name>@<version>` of the capsule whose pin `subject` is.
+    pinned_by: Option<String>,
+    error: CliError,
+}
+
+impl Failure {
+    /// Prints the subject, and the capsule that pins it, with the error indented under them.
+    fn print(&self) {
+        capsule_runtime::report_eprintln!();
+        match &self.pinned_by {
+            Some(capsule) => {
+                capsule_runtime::report_eprintln!("  {} (pinned by {capsule})", self.subject)
+            }
+            None => capsule_runtime::report_eprintln!("  {}", self.subject),
+        }
+        for line in self.error.to_string().lines() {
+            capsule_runtime::report_eprintln!("    {line}");
         }
     }
 }
@@ -950,12 +1075,28 @@ impl InstallReport {
 /// Why one reference failed to install.
 enum RefError {
     Whole(CliError),
+    /// A capsule was refused, before anything of it was stored, for one of its pins.
+    Pin(Failure),
     /// Assets of a `github:` release failed, each already reported to stderr with its error;
     /// `summary` counts them.
     Assets {
         summary: CliError,
-        assets: Vec<(String, CliError)>,
+        assets: Vec<Failure>,
     },
+}
+
+impl RefError {
+    /// The failure of `subject`, or of the pin that refused it.
+    fn naming(self, subject: &str) -> Failure {
+        match self {
+            Self::Pin(failure) => failure,
+            Self::Whole(error) | Self::Assets { summary: error, .. } => Failure {
+                subject: subject.to_string(),
+                pinned_by: None,
+                error,
+            },
+        }
+    }
 }
 
 impl From<CliError> for RefError {
@@ -1019,49 +1160,87 @@ fn install(
     report: &mut InstallReport,
 ) -> Result<Ended, CliError> {
     // Refusals that need no store come first, so a refused install creates nothing: every
-    // reference is parsed before any is installed.
+    // reference is parsed, and the files a no-argument install reads are loaded, before any is
+    // installed.
     let mut parsed = artifact_refs
         .iter()
         .map(|text| InstallRef::parse(text))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut roster = None;
+    let mut has_manifest = true;
     if parsed.is_empty() && !global {
         let root = find_project_root()?;
-        load_runtime_manifest(&resolve_manifest_path(&root))
-            .map_err(|error| manifest_error_naming_installed(error, &root))?;
+        let manifest_path = resolve_manifest_path(&root);
+        let roster_path = resolve_roster_path(&root);
+        has_manifest = manifest_path.exists() || !roster_path.exists();
+        if has_manifest {
+            load_runtime_manifest(&manifest_path)
+                .map_err(|error| manifest_error_naming_installed(error, &root))?;
+        }
+        if roster_path.exists() {
+            roster = Some(load_install_roster(&roster_path)?);
+        }
     }
     let (store, project_root) = determine_store(global)?;
     let project_root_path = project_root.as_deref();
 
     match parsed.len() {
-        0 => install_manifest_deps(&store, &project_root, no_precompile, frozen, report),
+        0 => match (roster, project_root_path) {
+            (Some(roster), Some(root)) => Ok(install_root(
+                has_manifest.then_some(&project_root),
+                (root, &roster),
+                &store,
+                no_precompile,
+                frozen,
+                report,
+            )),
+            _ => install_manifest_deps(&store, &project_root, no_precompile, frozen, report),
+        },
         1 => {
-            let mut stored = Vec::new();
-            let installed =
-                install_single(parsed.remove(0), &store, project_root_path, &mut stored);
+            let mut batch = Batch::default();
+            let installed = install_single(parsed.remove(0), &store, project_root_path, &mut batch);
             compile_stored(
-                stored.iter().map(Stored::item),
+                batch.stored.iter().map(Stored::item),
                 no_precompile,
                 project_root_path,
             );
-            let mut pinned_failures = fetch_pinned_for(&stored);
-            report.stored(&stored);
+            let mut pinned_failures = fetch_pinned_for(&batch.stored);
+            report.stored(&batch.stored);
             if let Err(error) = installed {
                 let error = report.reference_failed(&artifact_refs[0], error);
+                report.failed(&batch.failures);
                 // A release with a failed asset still stored the others, whose downloads can fail.
                 report.pinned_failed(&pinned_failures);
+                if !batch.failures.is_empty() {
+                    capsule_runtime::report_eprintln!("{error}");
+                    batch.report_failures("pinned artifacts");
+                }
                 if !pinned_failures.is_empty() {
                     report_pinned_failures(&pinned_failures);
                 }
-                print_stored_credential_needs(&stored);
-                return Ok(Ended::Failed(error));
+                print_stored_credential_needs(&batch.stored);
+                return Ok(if batch.failures.is_empty() {
+                    Ended::Failed(error)
+                } else {
+                    Ended::Reported
+                });
             }
             keep_host_facts(no_precompile, project_root_path);
             keep_token_table(no_precompile);
+            report.failed(&batch.failures);
             report.pinned_failed(&pinned_failures);
+            if !batch.failures.is_empty() {
+                batch.report_failures("pinned artifacts");
+                if !pinned_failures.is_empty() {
+                    report_pinned_failures(&pinned_failures);
+                }
+                print_stored_credential_needs(&batch.stored);
+                return Ok(Ended::Reported);
+            }
             if pinned_failures.len() > 1 {
                 report_pinned_failures(&pinned_failures);
             }
-            print_stored_credential_needs(&stored);
+            print_stored_credential_needs(&batch.stored);
             Ok(match pinned_failures.len() {
                 0 => Ended::Installed,
                 1 => Ended::Failed(pinned_failures.remove(0).1),
@@ -1082,7 +1261,7 @@ fn install(
 /// `mur install <ref> <ref>...`: installs each reference in argument order, one after another,
 /// then compiles every payload they stored as one batch. A reference that fails does not stop the
 /// ones after it; once every other is stored, pinned and compiled, the report names each failed
-/// reference, in argument order.
+/// reference, in argument order, then each capsule's pin that failed.
 fn install_several(
     artifact_refs: &[String],
     parsed: Vec<InstallRef>,
@@ -1091,23 +1270,28 @@ fn install_several(
     no_precompile: bool,
     report: &mut InstallReport,
 ) -> Ended {
-    let mut stored = Vec::new();
+    let mut batch = Batch::default();
     let mut failures = Vec::new();
     for (text, parsed) in artifact_refs.iter().zip(parsed) {
-        if let Err(error) = install_single(parsed, store, project_root, &mut stored) {
+        if let Err(error) = install_single(parsed, store, project_root, &mut batch) {
             failures.push((text, report.reference_failed(text, error)));
         }
     }
-    compile_stored(stored.iter().map(Stored::item), no_precompile, project_root);
-    let pinned_failures = fetch_pinned_for(&stored);
-    report.stored(&stored);
+    compile_stored(
+        batch.stored.iter().map(Stored::item),
+        no_precompile,
+        project_root,
+    );
+    let pinned_failures = fetch_pinned_for(&batch.stored);
+    report.stored(&batch.stored);
+    report.failed(&batch.failures);
     report.pinned_failed(&pinned_failures);
     if failures.len() < artifact_refs.len() {
         keep_host_facts(no_precompile, project_root);
         keep_token_table(no_precompile);
     }
-    if failures.is_empty() && pinned_failures.is_empty() {
-        print_stored_credential_needs(&stored);
+    if failures.is_empty() && batch.failures.is_empty() && pinned_failures.is_empty() {
+        print_stored_credential_needs(&batch.stored);
         return Ended::Installed;
     }
 
@@ -1126,11 +1310,437 @@ fn install_several(
             }
         }
     }
+    batch.report_failures("pinned artifacts");
     if !pinned_failures.is_empty() {
         report_pinned_failures(&pinned_failures);
     }
-    print_stored_credential_needs(&stored);
+    print_stored_credential_needs(&batch.stored);
     Ended::Reported
+}
+
+/// `mur install` with no reference in a project root holding `roster.yaml`: the artifacts of its
+/// `murmur.yaml` first when `manifest_root` is given ([`install_manifest_deps`]), then the
+/// roster's members and their pins ([`install_roster`]). Each part runs whatever the other ended
+/// with.
+fn install_root(
+    manifest_root: Option<&Option<PathBuf>>,
+    (root, roster): (&Path, &Roster),
+    store: &LocalRegistry,
+    no_precompile: bool,
+    frozen: bool,
+    report: &mut InstallReport,
+) -> Ended {
+    let manifest = match manifest_root {
+        None => Ended::Installed,
+        Some(project_root) => {
+            install_manifest_deps(store, project_root, no_precompile, frozen, report)
+                .unwrap_or_else(|error| {
+                    report.fail(None, FailedStage::Install, &error);
+                    Ended::Failed(error)
+                })
+        }
+    };
+    let members = install_roster(root, roster, store, no_precompile, report);
+    match (manifest, members) {
+        (Ended::Installed, members) => members,
+        (Ended::Failed(error), Ended::Installed) => Ended::Failed(error),
+        (Ended::Failed(error), _) => {
+            capsule_runtime::report_eprintln!("{error}");
+            Ended::Reported
+        }
+        (Ended::Reported, _) => Ended::Reported,
+    }
+}
+
+/// `roster.yaml` at `path`, refused as admission refuses it when it does not load.
+fn load_install_roster(path: &Path) -> Result<Roster, CliError> {
+    load_roster(path).map_err(|error| {
+        let hint = match &error {
+            RosterError::Malformed { hint, .. } => hint.clone(),
+            RosterError::NotFound { .. } | RosterError::Read { .. } => None,
+        };
+        CliError::from(capsule_runtime::RosterRefusal::Malformed {
+            message: error.to_string(),
+            hint,
+        })
+    })
+}
+
+/// The roster part of a no-argument install in `root`: each member that runs an installed
+/// capsule, in roster order, then that capsule's pins, all into `store`, the roster folder's
+/// store that admission reads, skipping what `report` already lists as installed. A member is held
+/// to the entry `root`'s `murmur.lock` has for its version, which is never written. A `source:`
+/// member has nothing to install. A member or pin that fails does not stop the others; the report
+/// names each.
+fn install_roster(
+    root: &Path,
+    roster: &Roster,
+    store: &LocalRegistry,
+    no_precompile: bool,
+    report: &mut InstallReport,
+) -> Ended {
+    let lock_path = root.join("murmur.lock");
+    let lock = match read_lock_if_any(&lock_path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            report.fail(None, FailedStage::Install, &error);
+            return Ended::Failed(error);
+        }
+    };
+    let mut batch = Batch::default();
+    batch.tried.extend(
+        report
+            .installed
+            .iter()
+            .map(|item| format!("{}@{}", item.name, item.version)),
+    );
+    for member in &roster.members {
+        let MemberForm::Installed { capsule, version } = &member.form else {
+            continue;
+        };
+        let coordinate = format!("{capsule}@{version}");
+        let name = match artifact_name_arg(capsule) {
+            Ok(name) => name,
+            Err(error) => {
+                batch.attempted += 1;
+                batch.failures.push(Failure {
+                    subject: coordinate,
+                    pinned_by: None,
+                    error,
+                });
+                continue;
+            }
+        };
+        if batch.has(&name, version) {
+            continue;
+        }
+        batch.attempted += 1;
+        let target = Target {
+            lock: LockRole::Hold(&lock_path),
+            keep_global: true,
+            pinned_by: None,
+        };
+        match install_unlocked(&name, version, store, target, lock.as_ref(), true) {
+            Ok((stored, pins)) => batch.add(stored, pins, store, Some(&lock_path)),
+            Err(error) => {
+                batch.tried.insert(coordinate.clone());
+                batch.failures.push(error.naming(&coordinate));
+            }
+        }
+    }
+    if batch.attempted == 0 {
+        capsule_runtime::report_println!("No installed members in {ROSTER_FILENAME}.");
+    }
+
+    compile_stored(
+        batch.stored.iter().map(Stored::item),
+        no_precompile,
+        Some(root),
+    );
+    keep_token_table(no_precompile);
+    let pinned_failures = fetch_pinned_for(&batch.stored);
+    report.stored(&batch.stored);
+    report.failed(&batch.failures);
+    report.pinned_failed(&pinned_failures);
+    batch.report_failures("roster members and pinned artifacts");
+    if !pinned_failures.is_empty() {
+        report_pinned_failures(&pinned_failures);
+    }
+    print_stored_credential_needs(&batch.stored);
+    if batch.failures.is_empty() && pinned_failures.is_empty() {
+        Ended::Installed
+    } else {
+        Ended::Reported
+    }
+}
+
+/// What one command stored, in install order, and what a capsule's pins or a roster's members
+/// brought in that failed.
+#[derive(Default)]
+struct Batch {
+    stored: Vec<Stored>,
+    /// Each pin or roster member that failed, in install order.
+    failures: Vec<Failure>,
+    /// `<scope>/<name>@<version>` of each pin or member tried and failed, and of each artifact
+    /// an earlier part of the command installed, so a second mention is not tried again.
+    tried: std::collections::BTreeSet<String>,
+    /// How many pins and members were tried.
+    attempted: usize,
+}
+
+impl Batch {
+    /// Whether this command already stored `name@version`, or tried it as a pin or member.
+    fn has(&self, name: &ArtifactName, version: &str) -> bool {
+        self.stored
+            .iter()
+            .any(|item| item.name == name.as_str() && item.version == version)
+            || self.tried.contains(&format!("{name}@{version}"))
+    }
+
+    /// Adds `stored`, then installs each of the capsule's `pins` into `store`, once per command.
+    /// `lock_path` is the lock of the project being installed into, read for the owner ids it
+    /// records and never written for a pin; a project install keeps a pin received from a source
+    /// in the global store too.
+    fn add(
+        &mut self,
+        stored: Stored,
+        pins: Option<CapsulePins>,
+        store: &LocalRegistry,
+        lock_path: Option<&Path>,
+    ) {
+        self.stored.push(stored);
+        let Some(CapsulePins { capsule, pins }) = pins else {
+            return;
+        };
+        let lock = lock_path.and_then(|path| read_lock_if_any(path).ok().flatten());
+        for pin in pins {
+            if self.has(&pin.name, &pin.version) {
+                continue;
+            }
+            self.attempted += 1;
+            let target = Target {
+                lock: LockRole::Ignore,
+                keep_global: lock_path.is_some(),
+                pinned_by: Some(&capsule),
+            };
+            let coordinate = format!("{}@{}", pin.name, pin.version);
+            match install_unlocked(&pin.name, &pin.version, store, target, lock.as_ref(), false) {
+                Ok((stored, _)) => self.stored.push(stored),
+                Err(error) => {
+                    self.tried.insert(coordinate.clone());
+                    let mut failure = error.naming(&coordinate);
+                    failure.pinned_by = Some(capsule.clone());
+                    self.failures.push(failure);
+                }
+            }
+        }
+    }
+
+    /// The `<K> of <N> <what> failed to install:` report on stderr, naming each failure; nothing
+    /// when none failed.
+    fn report_failures(&self, what: &str) {
+        if self.failures.is_empty() {
+            return;
+        }
+        capsule_runtime::report_eprintln!();
+        capsule_runtime::report_eprintln!(
+            "{} of {} {what} failed to install:",
+            self.failures.len(),
+            self.attempted
+        );
+        for failure in &self.failures {
+            failure.print();
+        }
+    }
+}
+
+/// One artifact a capsule package's packed `murmur.yaml` pins: an `artifacts:` entry with no
+/// `source:`, at the version it lists.
+pub(crate) struct Pin {
+    pub(crate) name: ArtifactName,
+    pub(crate) version: String,
+}
+
+/// A capsule package an install is storing, and its pins, every scope already allowed.
+struct CapsulePins {
+    /// `<scope>/<name>@<version>`.
+    capsule: String,
+    pins: Vec<Pin>,
+}
+
+/// The pins of the payload `name@version` whose bytes are `bytes`, in manifest order, when its
+/// packed `murmur.yaml` declares `runtime: capsule`; `None` for any other payload. The packed
+/// manifest is parsed as `mur run --capsule` parses it, and a capsule's manifest that does not
+/// parse is the error that launch would give.
+pub(crate) fn capsule_pins(
+    name: &str,
+    version: &str,
+    bytes: &[u8],
+) -> Result<Option<Vec<Pin>>, CliError> {
+    let Ok(yaml) = capsule_runtime::artifact::extract_manifest_yaml(name, version, bytes) else {
+        return Ok(None);
+    };
+    if !Manifest::from_yaml_str(&yaml).is_ok_and(|manifest| manifest.runtime == "capsule") {
+        return Ok(None);
+    }
+    let manifest = murmur_artifact::RuntimeManifest::from_yaml_str(&yaml)
+        .map_err(super::runtime_manifest_error_to_cli)?;
+    manifest
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.source.is_none())
+        .map(|artifact| {
+            Ok(Pin {
+                name: artifact
+                    .artifact_name()
+                    .map_err(|error| CliError::new(E_IO_003, error.to_string()))?,
+                version: artifact.version.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, CliError>>()
+        .map(Some)
+}
+
+/// [`capsule_pins`] of `name@version`, with the scope of every pin outside `local` checked
+/// against `registry.scopes.allow`, wherever its bytes would come from. A refused scope refuses
+/// the capsule with `E-REG-018` naming the pin and the capsule, before anything of it is stored
+/// and with no request to that scope.
+fn checked_pins(
+    name: &ArtifactName,
+    version: &str,
+    bytes: &[u8],
+) -> Result<Option<CapsulePins>, RefError> {
+    let Some(pins) = capsule_pins(name.as_str(), version, bytes)? else {
+        return Ok(None);
+    };
+    let capsule = format!("{name}@{version}");
+    if pins.iter().any(|pin| !pin.name.is_local()) {
+        let sources = Sources::load()?;
+        for pin in pins.iter().filter(|pin| !pin.name.is_local()) {
+            let coordinate = format!("{}@{}", pin.name, pin.version);
+            let target = format!("{coordinate} (pinned by {capsule})");
+            if let Err(error) = sources.check_scope(pin.name.scope(), &target) {
+                return Err(RefError::Pin(Failure {
+                    subject: coordinate,
+                    pinned_by: Some(capsule),
+                    error,
+                }));
+            }
+        }
+    }
+    Ok(Some(CapsulePins { capsule, pins }))
+}
+
+/// Installs `name@version` into `store` with no `murmur.lock` entry written: a capsule's pin, or a
+/// roster member. Taken from `store` when it already holds it, else copied from the global store,
+/// else fetched from its scope's source, with the fit, owner and attestation checks of
+/// `mur install <scope>/<name>@<version>`; `lock` is read for the owner ids it records. A `local/`
+/// artifact comes from a store or not at all. With `follow`, a capsule's pins are read and their
+/// scopes checked before it is stored, and returned for the caller to install.
+fn install_unlocked(
+    name: &ArtifactName,
+    version: &str,
+    store: &LocalRegistry,
+    target: Target<'_>,
+    lock: Option<&MurmurLock>,
+    follow: bool,
+) -> Result<(Stored, Option<CapsulePins>), RefError> {
+    let pins_of = |bytes: &[u8]| -> Result<Option<CapsulePins>, RefError> {
+        if follow {
+            checked_pins(name, version, bytes)
+        } else {
+            Ok(None)
+        }
+    };
+    let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
+    let in_global = global_store.root() == store.root();
+    match store.resolve(name, version) {
+        Ok(held) => {
+            let label = if in_global {
+                "the global store"
+            } else {
+                "the project store"
+            };
+            verify_sha256(name.as_str(), version, &held.bytes, &held.sha256)
+                .map_err(CliError::from)?;
+            let pins = pins_of(&held.bytes)?;
+            let stored = keep_held(name, version, held, store, label, target, lock)?;
+            return Ok((stored, pins));
+        }
+        Err(RegistryError::NotFound { .. }) => {}
+        Err(error) => return Err(store_error(error, name.as_str(), version).into()),
+    }
+    if !in_global {
+        match global_store.resolve(name, version) {
+            Ok(resolved) => {
+                verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
+                    .map_err(CliError::from)?;
+                if let VersionFit::Unserved(mismatched) = version_fit(
+                    &FitSubject::stored(&resolved.meta, Some(&resolved.bytes)),
+                    served_wit_level(),
+                ) {
+                    return Err(level_mismatch(name.as_str(), version, mismatched).into());
+                }
+                let pins = pins_of(&resolved.bytes)?;
+                let stored = install_from_global_store(
+                    name,
+                    version,
+                    resolved,
+                    &global_store,
+                    store,
+                    target,
+                    lock,
+                )?;
+                return Ok((stored, pins));
+            }
+            Err(RegistryError::NotFound { .. }) => {}
+            Err(error) => return Err(store_error(error, name.as_str(), version).into()),
+        }
+    }
+    if name.is_local() {
+        return Err(local_store_miss(name, Some(version)).into());
+    }
+    let sources = Sources::load()?;
+    let source = sources.source_for(name, Some(version))?;
+    let resolved = resolve(
+        &*source,
+        name,
+        Some(version),
+        ExplicitVersion::FitChecked,
+        lock,
+    )
+    .map_err(install_resolve_error)?;
+    let pins = pins_of(&resolved.bytes)?;
+    let stored = install_resolved(store, name, resolved, target)?;
+    Ok((stored, pins))
+}
+
+/// `name@version`, which the store it is installed into (`label` in messages) already holds as
+/// `held`, kept where it is: held to the fit, the owner id `lock` records, the lock entry
+/// `target` holds it to and its stored attestation, and nothing written.
+fn keep_held(
+    name: &ArtifactName,
+    version: &str,
+    held: ResolvedArtifact,
+    store: &LocalRegistry,
+    label: &str,
+    target: Target<'_>,
+    lock: Option<&MurmurLock>,
+) -> Result<Stored, CliError> {
+    if let VersionFit::Unserved(mismatched) = version_fit(
+        &FitSubject::stored(&held.meta, Some(&held.bytes)),
+        served_wit_level(),
+    ) {
+        return Err(level_mismatch(name.as_str(), version, mismatched));
+    }
+    let owner_id = held.meta.owner_id;
+    check_stored_owner(name, version, label, owner_id, lock)?;
+    if let Some(lock_path) = target.lock.path() {
+        let pin = LockedSha256::any(&held.sha256);
+        check_lock_conflict(lock_path, name.as_str(), version, &pin, LockCheck::PinOnly)?;
+    }
+    let (state, _) =
+        check_stored_attestation(store, label, name, version, &held.sha256, owner_id, lock)?;
+    let recorded = recorded_signer(target.lock.path(), name.as_str())?;
+    capsule_runtime::report_println!(
+        "Installed {name}@{version}, already in {}{}{}",
+        store_display(store),
+        attested_suffix(&state),
+        target.pinned_suffix()
+    );
+    print_warnings(&attestation_warnings(
+        name,
+        version,
+        label,
+        &state,
+        recorded.as_deref(),
+    ));
+    Ok(Stored {
+        name: name.to_string(),
+        version: version.to_string(),
+        payload: held.bytes,
+        pinned_by: target.pinned_by.map(str::to_string),
+    })
 }
 
 /// What `mur install <ref>` names, read from the reference's text alone.
@@ -1180,7 +1790,8 @@ impl InstallRef {
     }
 }
 
-/// Walk up from CWD to find the directory containing murmur.yaml.
+/// Walk up from CWD to the nearest directory holding `murmur.yaml` or `roster.yaml`: a project,
+/// or a formation folder.
 pub(crate) fn find_project_root() -> Result<PathBuf, CliError> {
     let cwd = std::env::current_dir().map_err(|e| {
         CliError::new(
@@ -1190,7 +1801,7 @@ pub(crate) fn find_project_root() -> Result<PathBuf, CliError> {
     })?;
     let mut current = cwd;
     loop {
-        if resolve_manifest_path(&current).exists() {
+        if resolve_manifest_path(&current).exists() || resolve_roster_path(&current).exists() {
             return Ok(current);
         }
         match current.parent() {
@@ -1199,7 +1810,8 @@ pub(crate) fn find_project_root() -> Result<PathBuf, CliError> {
                 return Err(CliError::with_hint(
                     E_IO_001,
                     format!(
-                        "no project root found (no {MANIFEST_FILENAME} in current or parent directories)"
+                        "no project root found (no {MANIFEST_FILENAME} or {ROSTER_FILENAME} in \
+                         current or parent directories)"
                     ),
                     "use `mur install -g <ref>` to install into the global store instead",
                 ));
@@ -1223,28 +1835,23 @@ fn determine_store(global: bool) -> Result<(LocalRegistry, Option<PathBuf>), Cli
 }
 
 /// Installs the one reference `parsed` into `store`, printing an `Installed` line for each
-/// payload it stores and pushing that payload onto `stored` for the caller to compile.
+/// payload it stores and adding that payload, and the pins of a capsule, to `batch` for the caller
+/// to compile.
 fn install_single(
     parsed: InstallRef,
     store: &LocalRegistry,
     project_root: Option<&Path>,
-    stored: &mut Vec<Stored>,
+    batch: &mut Batch,
 ) -> Result<(), RefError> {
     let lock_path = project_root.map(|r| r.join("murmur.lock"));
     let (name, version) = match parsed {
         InstallRef::File(path) => {
-            stored.push(install_from_local_file(&path, store, lock_path.as_deref())?);
+            let (stored, pins) = install_from_local_file(&path, store, lock_path.as_deref())?;
+            batch.add(stored, pins, store, lock_path.as_deref());
             return Ok(());
         }
         InstallRef::GitHubRelease { owner, repo, tag } => {
-            return install_github_release(
-                &owner,
-                &repo,
-                &tag,
-                store,
-                lock_path.as_deref(),
-                stored,
-            );
+            return install_github_release(&owner, &repo, &tag, store, lock_path.as_deref(), batch);
         }
         InstallRef::Name { name, version } => (name, version),
     };
@@ -1263,15 +1870,19 @@ fn install_single(
                 served_wit_level(),
             ) {
                 VersionFit::Fits => {
-                    stored.push(install_from_global_store(
+                    verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
+                        .map_err(CliError::from)?;
+                    let pins = checked_pins(&name, version, &resolved.bytes)?;
+                    let stored = install_from_global_store(
                         &name,
                         version,
                         resolved,
                         &global_store,
                         store,
-                        lock_path.as_deref(),
+                        Target::named(lock_path.as_deref()),
                         lock.as_ref(),
-                    )?);
+                    )?;
+                    batch.add(stored, pins, store, lock_path.as_deref());
                     return Ok(());
                 }
                 VersionFit::Unserved(mismatched) => {
@@ -1296,25 +1907,24 @@ fn install_single(
         lock.as_ref(),
     )
     .map_err(install_resolve_error)?;
-    stored.push(install_resolved(
-        store,
-        &name,
-        resolved,
-        lock_path.as_deref(),
-    )?);
+    let pins = checked_pins(&name, &resolved.version, &resolved.bytes)?;
+    let stored = install_resolved(store, &name, resolved, Target::named(lock_path.as_deref()))?;
+    batch.add(stored, pins, store, lock_path.as_deref());
     Ok(())
 }
 
 /// Copy `name@version`, which `global_store` holds as `resolved`, into `store` with its
-/// attestation and pin it. No source is contacted; the owner id the stored payload records is
-/// checked against `lock`, and the stored attestation is verified offline.
+/// attestation, and pin it when `target` pins. No source is contacted; the owner id the stored
+/// payload records is checked against `lock`, and the stored attestation is verified offline. A
+/// pinning lock takes no version it does not already pin; a holding lock only the bytes it pins
+/// for this version.
 fn install_from_global_store(
     name: &ArtifactName,
     version: &str,
     resolved: ResolvedArtifact,
     global_store: &LocalRegistry,
     store: &LocalRegistry,
-    lock_path: Option<&Path>,
+    target: Target<'_>,
     lock: Option<&MurmurLock>,
 ) -> Result<Stored, CliError> {
     verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
@@ -1327,14 +1937,18 @@ fn install_from_global_store(
         lock,
     )?;
     let pin = LockedSha256::any(&resolved.sha256);
-    if let Some(lock_path) = lock_path {
-        check_lock_conflict(
+    match target.lock {
+        LockRole::Pin(lock_path) => check_lock_conflict(
             lock_path,
             name.as_str(),
             version,
             &pin,
             LockCheck::VersionAndPin,
-        )?;
+        )?,
+        LockRole::Hold(lock_path) => {
+            check_lock_conflict(lock_path, name.as_str(), version, &pin, LockCheck::PinOnly)?
+        }
+        LockRole::Ignore => {}
     }
     let owner_id = resolved.meta.owner_id;
     let (state, bundle) = check_stored_attestation(
@@ -1357,7 +1971,7 @@ fn install_from_global_store(
             bundle.as_deref(),
         )
         .map_err(|error| store_error(error, name.as_str(), version))?;
-    if let Some(lock_path) = lock_path {
+    if let LockRole::Pin(lock_path) = target.lock {
         if let Some(adoption) = upsert_lock_entry(
             lock_path,
             name.as_str(),
@@ -1373,11 +1987,12 @@ fn install_from_global_store(
 
     let display = store_display(store);
     capsule_runtime::report_println!(
-        "Installed {name}@{version} \u{2192} {display}/{}/{}/{version}/{}-{version}.mur.zip{}",
+        "Installed {name}@{version} \u{2192} {display}/{}/{}/{version}/{}-{version}.mur.zip{}{}",
         name.scope(),
         name.name(),
         name.name(),
-        attested_suffix(&state)
+        attested_suffix(&state),
+        target.pinned_suffix()
     );
     print_warnings(&attestation_warnings(
         name,
@@ -1390,6 +2005,7 @@ fn install_from_global_store(
         name: name.to_string(),
         version: version.to_string(),
         payload: resolved.bytes,
+        pinned_by: target.pinned_by.map(str::to_string),
     })
 }
 
@@ -1628,6 +2244,7 @@ fn install_manifest_deps(
         .extend(successes.iter().map(|(i, _)| InstalledArtifact {
             name: full_names[*i].to_string(),
             version: artifacts[*i].version.clone(),
+            pinned_by: None,
         }));
 
     // Upsert murmur.lock sequentially (not inside the parallel fetch loop) so concurrent
@@ -2333,15 +2950,16 @@ fn fetch_locked(
 }
 
 /// Install a `.mur.zip` sitting on this filesystem into `store`, as `local/<packed name>`, and pin
-/// it in the project's `murmur.lock` when `lock_path` is given.
+/// it in the project's `murmur.lock` when `lock_path` is given. Returns the pins of a capsule
+/// package, every scope already checked, for the caller to install.
 ///
 /// A file can claim no other scope: a scope says whose artifact it is, and nothing in a file on
 /// disk shows that it came from the owner it would name.
-pub(crate) fn install_from_local_file(
+fn install_from_local_file(
     path_str: &str,
     store: &LocalRegistry,
     lock_path: Option<&Path>,
-) -> Result<Stored, CliError> {
+) -> Result<(Stored, Option<CapsulePins>), RefError> {
     let bytes = std::fs::read(path_str)
         .map_err(|e| CliError::new(E_IO_003, format!("failed to read {path_str}: {e}")))?;
 
@@ -2360,6 +2978,7 @@ pub(crate) fn install_from_local_file(
             format!("{path_str} declares a name that cannot be installed: {error}"),
         )
     })?;
+    let pins = checked_pins(&name, &manifest.version, &bytes)?;
     let sha256 = sha256_hex(&bytes);
     let meta = ArtifactMeta {
         name: name.clone(),
@@ -2391,11 +3010,15 @@ pub(crate) fn install_from_local_file(
     }
 
     capsule_runtime::report_println!("Installed {name}@{} from {path_str}", manifest.version);
-    Ok(Stored {
-        name: name.to_string(),
-        version: manifest.version,
-        payload: bytes.into(),
-    })
+    Ok((
+        Stored {
+            name: name.to_string(),
+            version: manifest.version,
+            payload: bytes.into(),
+            pinned_by: None,
+        },
+        pins,
+    ))
 }
 
 fn is_local_path(s: &str) -> bool {

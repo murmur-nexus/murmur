@@ -1802,8 +1802,9 @@ impl From<RosterRefusal> for CliError {
             RosterRefusal::MemberUnresolvable { coordinate, .. } => (
                 E_ROS_007,
                 format!(
-                    "install {coordinate} into the project or global store — `mur install \
-                     {coordinate}` — or change the member's version in roster.yaml to one `mur \
+                    "run `mur install` with no argument in the folder holding roster.yaml, which \
+                     installs {coordinate} and every other member with what each pins into that \
+                     folder's store, or change the member's version in roster.yaml to one `mur \
                      list` shows"
                 ),
             ),

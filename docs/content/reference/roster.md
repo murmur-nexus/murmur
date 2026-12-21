@@ -72,8 +72,11 @@ members:
 
 An installed member is a capsule at an exact version. Admission looks it up in the project store
 (`.murmur/artifacts/`) and then the global store (`~/.murmur/artifacts/`), the order
-`mur run --capsule` uses, and binds the member to the sha256 of the artifact it found. Install
-each member first with `mur install`.
+`mur run --capsule` uses, and binds the member to the sha256 of the artifact it found.
+`mur install` with no argument in the roster's folder installs every member, and every artifact
+each one pins, into that folder's store; see
+[Capsules and rosters](installing-artifacts.md#capsules-and-rosters). The roster's folder is then
+the project root of every command run in or below it, whether or not it holds a `murmur.yaml`.
 
 The `murmur.yaml` beside the roster is a member only when a member names its capsule.
 

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use capsule_runtime::murmur_home::{
     audit_murmur_home, wide_entry_warning, HomeEntryKind, HomeEntryState,
@@ -2670,17 +2670,20 @@ pub(crate) fn run_doctor(
             )),
             DoctorBlock::Project,
         ),
-        Ok(cwd) if resolve_roster_path(&cwd).exists() && !resolve_manifest_path(&cwd).exists() => {
-            let checked = check_formation(&cwd);
-            if programs.is_some() && checked.is_ok() {
-                capsule_runtime::report_println!(
-                    "Programs: not probed \u{2014} run mur doctor --programs in a member's project"
-                );
-                capsule_runtime::report_println!();
+        Ok(_) => match formation_root() {
+            Some(root) => {
+                let checked = check_formation(&root);
+                if programs.is_some() && checked.is_ok() {
+                    capsule_runtime::report_println!(
+                        "Programs: not probed \u{2014} run mur doctor --programs in a member's \
+                         project"
+                    );
+                    capsule_runtime::report_println!();
+                }
+                (checked, DoctorBlock::Roster)
             }
-            (checked, DoctorBlock::Roster)
-        }
-        Ok(_) => (check_project(bind_addr, programs), DoctorBlock::Project),
+            None => (check_project(bind_addr, programs), DoctorBlock::Project),
+        },
     };
     if !json {
         let (total_pass, findings) = checked?;
@@ -2808,6 +2811,14 @@ fn artifact_attestation(
         Ok(AttestationState::Unverifiable(reason)) | Err(reason) => failed(reason),
         Ok(AttestationState::Absent) => failed("no bundle".to_string()),
     })
+}
+
+/// The project root [`find_project_root`] finds when it is a formation folder: it holds
+/// `roster.yaml` and no `murmur.yaml`.
+fn formation_root() -> Option<PathBuf> {
+    find_project_root()
+        .ok()
+        .filter(|root| !resolve_manifest_path(root).exists())
 }
 
 /// Check every artifact the current project declares against the stores a session

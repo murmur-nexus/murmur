@@ -184,27 +184,9 @@ Set credentials.OPENAI_API_KEY in ~/.murmur/config.yaml
 Each member reads the key from [`credentials:`](../reference/config.md#credentials) at launch, and
 neither prints [`W-SEC-027`](../reference/diagnostics.md#w-sec-027).
 
-Install the driver both members declare:
-
-=== "Anthropic"
-
-    ```bash
-    mur install -g murmur/driver-anthropic@{{ v.murmur_driver_anthropic }}
-    ```
-
-=== "OpenAI"
-
-    ```bash
-    mur install -g murmur/driver-openai@{{ v.murmur_driver_openai }}
-    ```
-
-```text
-Installed murmur/driver-openai@{{ v.murmur_driver_openai }} from github:murmur-nexus/murmur-artifacts
-```
-
---8<-- "includes/mur-pull-info.md"
-
-Build each member and install it into the global store, where `mur run --roster` looks for it:
+Build each member and install it into the global store, where `mur run --roster` looks for it.
+Installing a member also installs the driver its `murmur.yaml` pins, so the scaffold's
+`mur install -g murmur/driver-…` line can be skipped:
 
 ```bash
 mur build crew/lead && mur install -g crew/lead/crew-lead-0.1.0.mur.zip
@@ -214,9 +196,17 @@ mur build crew/worker && mur install -g crew/worker/crew-worker-0.1.0.mur.zip
 ```text
 Built artifact: crew/lead/crew-lead-0.1.0.mur.zip
 Installed local/crew-lead@0.1.0 from crew/lead/crew-lead-0.1.0.mur.zip
+Installed murmur/driver-openai@{{ v.murmur_driver_openai }} from github:murmur-nexus/murmur-artifacts (pinned by local/crew-lead@0.1.0)
 Built artifact: crew/worker/crew-worker-0.1.0.mur.zip
 Installed local/crew-worker@0.1.0 from crew/worker/crew-worker-0.1.0.mur.zip
+Installed murmur/driver-openai@{{ v.murmur_driver_openai }}, already in ~/.murmur/artifacts (pinned by local/crew-worker@0.1.0)
 ```
+
+--8<-- "includes/mur-pull-info.md"
+
+A roster whose members are published capsules needs no build: `mur install` with no argument in
+the `crew` directory installs every member and what each pins into `crew/.murmur/artifacts/`. See
+[Capsules and rosters](../reference/installing-artifacts.md#capsules-and-rosters).
 
 A member can instead run its folder without being built or installed: name it in `roster.yaml`
 with `source: lead`, the folder relative to `roster.yaml`, in place of `capsule:` and `version:`.
