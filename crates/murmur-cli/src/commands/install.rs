@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -1388,17 +1389,22 @@ fn install_roster(
         }
     };
     let mut batch = Batch::default();
-    batch.tried.extend(
+    batch.listed.extend(
         report
             .installed
             .iter()
             .map(|item| format!("{}@{}", item.name, item.version)),
     );
+    // Deduplicated apart from `batch`: a member an earlier part installed still has pins to read.
+    let mut members = BTreeSet::new();
     for member in &roster.members {
         let MemberForm::Installed { capsule, version } = &member.form else {
             continue;
         };
         let coordinate = format!("{capsule}@{version}");
+        if !members.insert(coordinate.clone()) {
+            continue;
+        }
         let name = match artifact_name_arg(capsule) {
             Ok(name) => name,
             Err(error) => {
@@ -1411,9 +1417,6 @@ fn install_roster(
                 continue;
             }
         };
-        if batch.has(&name, version) {
-            continue;
-        }
         batch.attempted += 1;
         let target = Target {
             lock: LockRole::Hold(&lock_path),
@@ -1423,7 +1426,6 @@ fn install_roster(
         match install_unlocked(&name, version, store, target, lock.as_ref(), true) {
             Ok((stored, pins)) => batch.add(stored, pins, store, Some(&lock_path)),
             Err(error) => {
-                batch.tried.insert(coordinate.clone());
                 batch.failures.push(error.naming(&coordinate));
             }
         }
@@ -1461,20 +1463,24 @@ struct Batch {
     stored: Vec<Stored>,
     /// Each pin or roster member that failed, in install order.
     failures: Vec<Failure>,
-    /// `<scope>/<name>@<version>` of each pin or member tried and failed, and of each artifact
-    /// an earlier part of the command installed, so a second mention is not tried again.
-    tried: std::collections::BTreeSet<String>,
+    /// `<scope>/<name>@<version>` of each pin that failed, so a second mention is not tried again.
+    tried: BTreeSet<String>,
+    /// `<scope>/<name>@<version>` of each artifact an earlier part of the command installed and
+    /// reported.
+    listed: BTreeSet<String>,
     /// How many pins and members were tried.
     attempted: usize,
 }
 
 impl Batch {
-    /// Whether this command already stored `name@version`, or tried it as a pin or member.
+    /// Whether this command already stored `name@version`, or tried it as a pin.
     fn has(&self, name: &ArtifactName, version: &str) -> bool {
+        let coordinate = format!("{name}@{version}");
         self.stored
             .iter()
             .any(|item| item.name == name.as_str() && item.version == version)
-            || self.tried.contains(&format!("{name}@{version}"))
+            || self.tried.contains(&coordinate)
+            || self.listed.contains(&coordinate)
     }
 
     /// Adds `stored`, then installs each of the capsule's `pins` into `store`, once per command.
@@ -1488,11 +1494,27 @@ impl Batch {
         store: &LocalRegistry,
         lock_path: Option<&Path>,
     ) {
-        self.stored.push(stored);
+        if !self
+            .listed
+            .contains(&format!("{}@{}", stored.name, stored.version))
+        {
+            self.stored.push(stored);
+        }
         let Some(CapsulePins { capsule, pins }) = pins else {
             return;
         };
-        let lock = lock_path.and_then(|path| read_lock_if_any(path).ok().flatten());
+        let lock = match lock_path.map(read_lock_if_any).transpose() {
+            Ok(lock) => lock.flatten(),
+            Err(error) => {
+                self.attempted += 1;
+                self.failures.push(Failure {
+                    subject: capsule,
+                    pinned_by: None,
+                    error,
+                });
+                return;
+            }
+        };
         for pin in pins {
             if self.has(&pin.name, &pin.version) {
                 continue;
@@ -1536,9 +1558,9 @@ impl Batch {
 
 /// One artifact a capsule package's packed `murmur.yaml` pins: an `artifacts:` entry with no
 /// `source:`, at the version it lists.
-pub(crate) struct Pin {
-    pub(crate) name: ArtifactName,
-    pub(crate) version: String,
+struct Pin {
+    name: ArtifactName,
+    version: String,
 }
 
 /// A capsule package an install is storing, and its pins, every scope already allowed.
@@ -1552,11 +1574,7 @@ struct CapsulePins {
 /// packed `murmur.yaml` declares `runtime: capsule`; `None` for any other payload. The packed
 /// manifest is parsed as `mur run --capsule` parses it, and a capsule's manifest that does not
 /// parse is the error that launch would give.
-pub(crate) fn capsule_pins(
-    name: &str,
-    version: &str,
-    bytes: &[u8],
-) -> Result<Option<Vec<Pin>>, CliError> {
+fn capsule_pins(name: &str, version: &str, bytes: &[u8]) -> Result<Option<Vec<Pin>>, CliError> {
     let Ok(yaml) = capsule_runtime::artifact::extract_manifest_yaml(name, version, bytes) else {
         return Ok(None);
     };
@@ -1651,30 +1669,8 @@ fn install_unlocked(
         Err(error) => return Err(store_error(error, name.as_str(), version).into()),
     }
     if !in_global {
-        match global_store.resolve(name, version) {
-            Ok(resolved) => {
-                verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
-                    .map_err(CliError::from)?;
-                if let VersionFit::Unserved(mismatched) = version_fit(
-                    &FitSubject::stored(&resolved.meta, Some(&resolved.bytes)),
-                    served_wit_level(),
-                ) {
-                    return Err(level_mismatch(name.as_str(), version, mismatched).into());
-                }
-                let pins = pins_of(&resolved.bytes)?;
-                let stored = install_from_global_store(
-                    name,
-                    version,
-                    resolved,
-                    &global_store,
-                    store,
-                    target,
-                    lock,
-                )?;
-                return Ok((stored, pins));
-            }
-            Err(RegistryError::NotFound { .. }) => {}
-            Err(error) => return Err(store_error(error, name.as_str(), version).into()),
+        if let Some(found) = copy_from_global_store(name, version, store, target, lock, follow)? {
+            return Ok(found);
         }
     }
     if name.is_local() {
@@ -1693,6 +1689,40 @@ fn install_unlocked(
     let pins = pins_of(&resolved.bytes)?;
     let stored = install_resolved(store, name, resolved, target)?;
     Ok((stored, pins))
+}
+
+/// `name@version` copied from the global store into `store`, held to the fit and its sha256, with
+/// a capsule's pins checked first when `follow`; `None` when the global store does not hold it.
+fn copy_from_global_store(
+    name: &ArtifactName,
+    version: &str,
+    store: &LocalRegistry,
+    target: Target<'_>,
+    lock: Option<&MurmurLock>,
+    follow: bool,
+) -> Result<Option<(Stored, Option<CapsulePins>)>, RefError> {
+    let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
+    let resolved = match global_store.resolve(name, version) {
+        Ok(resolved) => resolved,
+        Err(RegistryError::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(store_error(error, name.as_str(), version).into()),
+    };
+    if let VersionFit::Unserved(mismatched) = version_fit(
+        &FitSubject::stored(&resolved.meta, Some(&resolved.bytes)),
+        served_wit_level(),
+    ) {
+        return Err(level_mismatch(name.as_str(), version, mismatched).into());
+    }
+    verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
+        .map_err(CliError::from)?;
+    let pins = if follow {
+        checked_pins(name, version, &resolved.bytes)?
+    } else {
+        None
+    };
+    let stored =
+        install_from_global_store(name, version, resolved, &global_store, store, target, lock)?;
+    Ok(Some((stored, pins)))
 }
 
 /// `name@version`, which the store it is installed into (`label` in messages) already holds as
@@ -1863,37 +1893,19 @@ fn install_single(
 
     // scope/name@version — the global store first, the scope's source on a miss
     if let Some(version) = version {
-        let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
-        match global_store.resolve(&name, version) {
-            Ok(resolved) => match version_fit(
-                &FitSubject::stored(&resolved.meta, Some(&resolved.bytes)),
-                served_wit_level(),
-            ) {
-                VersionFit::Fits => {
-                    verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
-                        .map_err(CliError::from)?;
-                    let pins = checked_pins(&name, version, &resolved.bytes)?;
-                    let stored = install_from_global_store(
-                        &name,
-                        version,
-                        resolved,
-                        &global_store,
-                        store,
-                        Target::named(lock_path.as_deref()),
-                        lock.as_ref(),
-                    )?;
-                    batch.add(stored, pins, store, lock_path.as_deref());
-                    return Ok(());
-                }
-                VersionFit::Unserved(mismatched) => {
-                    return Err(level_mismatch(name.as_str(), version, mismatched).into());
-                }
-            },
-            Err(RegistryError::NotFound { .. }) if name.is_local() => {
-                return Err(local_store_miss(&name, Some(version)).into());
-            }
-            Err(RegistryError::NotFound { .. }) => {}
-            Err(error) => return Err(store_error(error, name.as_str(), version).into()),
+        if let Some((stored, pins)) = copy_from_global_store(
+            &name,
+            version,
+            store,
+            Target::named(lock_path.as_deref()),
+            lock.as_ref(),
+            true,
+        )? {
+            batch.add(stored, pins, store, lock_path.as_deref());
+            return Ok(());
+        }
+        if name.is_local() {
+            return Err(local_store_miss(&name, Some(version)).into());
         }
     }
 

@@ -204,9 +204,13 @@ Installed murmur/driver-openai@{{ v.murmur_driver_openai }}, already in ~/.murmu
 
 --8<-- "includes/mur-pull-info.md"
 
-A roster whose members are published capsules needs no build: `mur install` with no argument in
-the `crew` directory installs every member and what each pins into `crew/.murmur/artifacts/`. See
-[Capsules and rosters](../reference/installing-artifacts.md#capsules-and-rosters).
+A roster whose members are published capsules needs no build. This installs every member and what
+each pins into `crew/.murmur/artifacts/` (see
+[Capsules and rosters](../reference/installing-artifacts.md#capsules-and-rosters)):
+
+```bash
+cd crew && mur install
+```
 
 A member can instead run its folder without being built or installed: name it in `roster.yaml`
 with `source: lead`, the folder relative to `roster.yaml`, in place of `capsule:` and `version:`.

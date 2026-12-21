@@ -1199,8 +1199,8 @@ fn report_env_requirements(
     lock: Option<&MurmurLock>,
     findings: &mut Findings,
 ) {
-    // The project root is the workspace root here: `find_project_root` returns the nearest
-    // ancestor holding a `murmur.yaml`, which is the same directory a run reads its `.env` from.
+    // The project root is the workspace root here: it holds the `murmur.yaml` being checked, and a
+    // run reads its `.env` from the same directory.
     let (environment, dotenv_error) = EnvironmentNames::for_workspace(project_root);
     let Some(report) = env_requirements_report(
         runtime_manifest,

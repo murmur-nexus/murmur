@@ -854,7 +854,7 @@ Behavior:
     Adopted ana/some-tool@1.2.3 as operator-declared (it was pulled at runtime by session ses_0190a1b2c3d4...)
     ```
 
-5. For a payload whose packed `murmur.yaml` declares `runtime: capsule`, install every artifact its `artifacts:` lists with no `source:`, at the version listed, into the same store — whichever form stored the capsule, `-g` included — and with no argument in a root holding `roster.yaml`, each member first. Each [scope these pins name](installing-artifacts.md#capsules-and-rosters) is checked before the capsule is stored. A pin is never written to `murmur.lock`. Each pin prints the `Installed` line of the form that stored it, ending with the capsule that pinned it:
+5. Install the pins of each capsule package named by a reference or a roster member, into the store the capsule went to; see [Capsules and rosters](installing-artifacts.md#capsules-and-rosters). Each pin prints the `Installed` line of the form that stored it, ending with the capsule that pinned it:
 
     ```text
     Installed ana/helper-capsule@0.1.0 from github:ana/murmur-artifacts
@@ -1300,7 +1300,7 @@ murmur/tool-git          {{ v.murmur_tool_git }}    tool     murmur:tool/run@0.2
 
 ### `mur list --json` { #mur-list-json }
 
-Print what the project runs with and what is only installed, as one pretty-printed JSON object. The rows are the ones the table prints for the same flags, then one row for each `artifacts:` entry of the project's `murmur.yaml` that no listed row matches.
+Print what the project runs with and what is only installed, as one pretty-printed JSON object. The rows are the ones the table prints for the same flags, then one row for each `artifacts:` entry of the project's `murmur.yaml` that no listed row matches. A formation directory with no `murmur.yaml` declares no entries.
 
 ```bash
 mur list --all --json
@@ -1384,7 +1384,7 @@ An empty listing has an empty `artifacts` array and exits `0`. A `murmur.yaml` t
 
 ## `mur doctor`
 
-Check that every artifact declared in the current project's `murmur.yaml` is available to a session — the same project-store-then-global-store resolution `mur run` performs before staging. In a formation directory, check that its `roster.yaml` is admitted.
+Check that every artifact declared in the current project's `murmur.yaml` is available to a session — the same project-store-then-global-store resolution `mur run` performs before staging. In a formation directory, or below one, check that its `roster.yaml` is admitted.
 
 ```bash
 mur doctor [--bind <ADDR>] [--json] [--programs [<NAMES>]]
@@ -2326,8 +2326,9 @@ project store and then the global store, checking each one against `murmur.lock`
 [Admission order](roster.md#admission). Nothing is launched and no file is written. Without a
 `roster.yaml` there is no block.
 
-In a formation directory, one holding `roster.yaml` and no `murmur.yaml`, the `Roster` block is
-the whole check of the directory. It admits the roster exactly as `mur run --roster <dir>` does, from the
+When the [project root](installing-artifacts.md#local-artifact-cache) is a formation directory,
+one holding `roster.yaml` and no `murmur.yaml`, the `Roster` block is the whole check of that
+directory, from inside it or from any directory below it. It admits the roster exactly as `mur run --roster <dir>` does, from the
 directory's own `.murmur/artifacts` store, then the global store, and against the directory's
 `murmur.lock`:
 

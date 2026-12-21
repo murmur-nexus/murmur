@@ -4299,9 +4299,10 @@ roster's reachability. A capsule that declares `network.authentication` cannot a
 
 For an installed member, the message names the member and its `capsule@version`. The capsule is
 in neither the project store nor the global store at that version, its bytes do not match the hash
-the store recorded for them, or its packed `murmur.yaml` cannot be read or parsed. Install the
-capsule at that version with `mur install <capsule>@<version>`, or change the member's `version` to
-one `mur list` shows.
+the store recorded for them, or its packed `murmur.yaml` cannot be read or parsed. Run
+`mur install` with no argument in the folder holding `roster.yaml`, which
+[installs every member and its pins](installing-artifacts.md#capsules-and-rosters), or change the
+member's `version` to one `mur list` shows.
 
 For a [source member](roster.md#source-members), the message names the member and its `source`:
 

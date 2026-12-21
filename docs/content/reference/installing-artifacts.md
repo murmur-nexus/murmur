@@ -273,6 +273,7 @@ Installing a capsule package, a payload whose packed `murmur.yaml` declares `run
 | `murmur.lock` | Never holds a pin, and a roster install writes no entry. A member whose version the roster folder's `murmur.lock` pins must match that entry's bytes, or fails with `E-REG-005` |
 | Once | A pin or member named by several capsules or members is installed once per command |
 | Depth | A pin's own packed manifest is not read, and `capabilities.spawn.allow` children are not installed |
+| Project dependencies | A capsule that a project's `murmur.yaml` lists under `artifacts:` is installed without its pins, unless `roster.yaml` also names it as a member. `mur install <scope>/<name>@<version>` installs them |
 | Global copy | A project install keeps a pin it downloaded in the global store, as [above](#local-artifact-cache) |
 | Failure | A pin or member that fails does not stop the others or remove the capsule; `mur install` exits 1. `mur install --json` names the capsule in [`pinned_by`](cli.md#mur-install-json) |
 

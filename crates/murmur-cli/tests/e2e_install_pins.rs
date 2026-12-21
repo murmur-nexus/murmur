@@ -337,4 +337,39 @@ fn install_in_a_roster_folder_fills_that_folder_with_every_member_and_its_pins()
     let doctor = common::json_document(&output);
     assert_eq!(doctor["exit_code"], 0, "{doctor:#}");
     assert!(!doctor.to_string().contains("E-ROS-007"), "{doctor:#}");
+
+    let output = mur(home.path(), &crew, &stub, &["list", "--json"]);
+    assert_exit(&output, 0);
+
+    // A member that `murmur.yaml` beside the roster also declares still brings its pins.
+    let both = parent.path().join("both");
+    fs::create_dir_all(&both).unwrap();
+    fs::write(
+        both.join("murmur.yaml"),
+        format!(
+            "name: both\nversion: 0.0.1\nartifacts:\n  - name: {CAPSULE}\n    version: \
+             {VERSION}\n    runtime: tool\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        both.join("roster.yaml"),
+        format!(
+            "roster_version: 1\nmembers:\n  - name: lead\n    capsule: {CAPSULE}\n    version: \
+             {VERSION}\n    entry: true\n"
+        ),
+    )
+    .unwrap();
+    let output = mur(home.path(), &both, &stub, &["install", "--json"]);
+    assert_exit(&output, 0);
+    let report = common::json_document(&output);
+    assert_eq!(
+        installed(&report),
+        vec![
+            json!([CAPSULE, VERSION, null]),
+            json!([DRIVER, VERSION, capsule]),
+            json!([TOOL, VERSION, capsule]),
+        ],
+        "{report:#}"
+    );
 }
