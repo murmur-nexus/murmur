@@ -422,4 +422,35 @@ mod tests {
         assert_eq!(resolved.commit.as_deref(), Some(SHA));
         assert_eq!(resolved.watched, [vcs_info]);
     }
+
+    /// With `CI=true` a git that cannot be started fails the tests that start it, so a runner
+    /// that lost git never reports them as passed. Run as a child of this binary with one
+    /// unrunnable `git` as the whole `PATH`.
+    #[test]
+    fn on_ci_a_git_that_cannot_run_fails_the_checkout_tests() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(&git, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "build_commit::tests::a_checkout_of_the_workspace_gives_its_head",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PATH", dir.path())
+            .env("CI", "true")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        assert!(
+            stdout.contains("test result: FAILED. 0 passed; 1 failed"),
+            "{stdout}"
+        );
+    }
 }
