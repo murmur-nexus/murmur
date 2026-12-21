@@ -657,8 +657,8 @@ fn admit_installed(
 }
 
 /// A `source` member's folder, canonical, and its `murmur.yaml`, parsed, or why the folder cannot
-/// be run. The folder's `murmur.lock` must exist, so the member's `mur run` never writes one into
-/// it, and must pin every registry artifact the manifest declares. The stores are not read: the
+/// be run. The folder's `murmur.lock` must exist, so the member's `mur run` never creates one
+/// there, and must pin every registry artifact the manifest declares. The stores are not read: the
 /// member's dependencies are checked when it starts, as an installed member's are.
 fn admit_source(roster_dir: &Path, source: &str) -> Result<(PathBuf, RuntimeManifest), String> {
     let written = roster_dir.join(source);

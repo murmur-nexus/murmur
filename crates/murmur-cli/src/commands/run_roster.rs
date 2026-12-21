@@ -357,8 +357,9 @@ fn refused(
         E_RUN_045,
         failure.to_string(),
         "the formation was not launched, and nothing it started is still running; fix the member \
-         named above and launch again. `mur run --capsule <capsule> --capsule-version <version>` \
-         runs one member on its own and shows its whole output",
+         named above and launch again. To see a member's whole output, run it on its own: `mur run \
+         --capsule <capsule> --capsule-version <version>`, or `mur run --manifest \
+         <source>/murmur.yaml` for a source member",
     ))
 }
 

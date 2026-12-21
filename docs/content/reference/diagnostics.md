@@ -1803,10 +1803,11 @@ error[E-RUN-045]: the formation could not be launched
       error[E-RUN-008]: missing artifacts: murmur/driver-anthropic@9.9.9
         hint: run `mur install` to install all manifest dependencies
   stopped: coder (pid 529088), reviewer (pid 529091)
-  hint: the formation was not launched, and nothing it started is still running; fix the member named above and launch again. `mur run --capsule <capsule> --capsule-version <version>` runs one member on its own and shows its whole output
+  hint: the formation was not launched, and nothing it started is still running; fix the member named above and launch again. To see a member's whole output, run it on its own: `mur run --capsule <capsule> --capsule-version <version>`, or `mur run --manifest <source>/murmur.yaml` for a source member
 ```
 
-Each failed member is named as `'<name>' (<capsule>@<version>)`, in roster order, with one reason:
+Each failed member is named as `'<name>' (<capsule>@<version>)`, or `'<name>' (<capsule>@<version> from <source>)`
+for a [source member](roster.md#source-members), in roster order, with one reason:
 
 | Reason | Means |
 |---|---|

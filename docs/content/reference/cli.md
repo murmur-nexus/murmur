@@ -2310,8 +2310,9 @@ the block is one `not reported` line.
 ### Roster { #doctor-roster }
 
 When a [`roster.yaml`](roster.md) sits beside the project's `murmur.yaml`, `mur doctor` admits it
-and prints a `Roster` block ahead of the checklist. It resolves every member from the project
-store and then the global store, and checks each one against `murmur.lock`, as described in
+and prints a `Roster` block ahead of the checklist. It resolves every installed member from the
+project store and then the global store, checking each one against `murmur.lock`, and reads every
+[source member](roster.md#source-members)'s folder, as described in
 [Admission order](roster.md#admission). Nothing is launched and no file is written. Without a
 `roster.yaml` there is no block.
 
@@ -2337,7 +2338,7 @@ changes nothing.
 | Line | Meaning |
 |---|---|
 | `file: <path>` | The roster admitted |
-| `<name>   <capsule>@<version>   [entry]   <serves peers\|refuses peers>   <authenticated door\|public door>` | One line per member, in roster order. `entry` marks the entry member. The last two columns read the member's [`exports.peer_tasks.accept`](manifest.md#field-exports-peer-tasks) and [`network.authentication`](manifest.md#field-network-authentication) |
+| `<name>   <capsule>@<version>   [entry]   <serves peers\|refuses peers>   <authenticated door\|public door>` | One line per member, in roster order. A source member's `<capsule>@<version>` is followed by `from <source>`. `entry` marks the entry member. The last two columns read the member's [`exports.peer_tasks.accept`](manifest.md#field-exports-peer-tasks) and [`network.authentication`](manifest.md#field-network-authentication) |
 | `reachability: none` | No member may call another |
 | `reachability: a → b, …` | The edges the rules declare, ordered by the members' order in the roster |
 | `reachability (all): a → b, …` | The edges `reachability: all` expands to |
@@ -2807,8 +2808,9 @@ set `MURMUR_SUPERVISOR_WORKERS` to the CPU count.
 ### Launching a formation (`--roster`) { #mur-run-roster }
 
 `mur run --roster` launches every member of the formation a project's
-[`roster.yaml`](roster.md) declares. Each member is a `mur run --capsule <capsule> --capsule-version <version>` process of its own; the
-launcher runs no session itself. The order and the rules are in
+[`roster.yaml`](roster.md) declares. Each member is a `mur run` process of its own: `--capsule <capsule>
+--capsule-version <version>` for an installed member, `--manifest <folder>/murmur.yaml` for a
+[source member](roster.md#source-members). The launcher runs no session itself. The order and the rules are in
 [Launching a formation](roster.md#launch).
 
 What the entry member does, and when the formation ends, depends on `--task`:

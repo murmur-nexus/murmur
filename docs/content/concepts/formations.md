@@ -3,10 +3,11 @@
 ## What a formation is { #what }
 
 A formation is a group of capsules on one machine that work on tasks together. Its members are
-declared in a `roster.yaml` in the project directory: each is a capsule at an exact version, one
-of them is the **entry member** that receives the formation's tasks, and the roster says which
-members may call which. [`mur doctor`](../reference/cli.md#doctor-roster) checks a roster against
-the installed capsules. See the [Roster Schema](../reference/roster.md).
+declared in a `roster.yaml` in the project directory: each is an installed capsule at an exact
+version or a [capsule folder](../reference/roster.md#source-members), one of them is the **entry
+member** that receives the formation's tasks, and the roster says which members may call which.
+[`mur doctor`](../reference/cli.md#doctor-roster) checks a roster against the capsules it names. See
+the [Roster Schema](../reference/roster.md).
 
 `mur run --roster` launches a roster:
 

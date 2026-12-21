@@ -96,9 +96,9 @@ current directory.
 | Admission | The folder exists, holds a `murmur.yaml` that parses, and holds a `murmur.lock` that parses and pins every artifact that `murmur.yaml` declares without `source:`. Otherwise [`E-ROS-007`](diagnostics.md#e-ros-007) |
 | Files its manifest names by relative path | Read from its folder, such as `inference.system_prompt_file` |
 | Stores and lock | Its folder's: `.murmur/artifacts/` in the folder, then the global store, and the folder's `murmur.lock`. Whether its artifacts are installed is checked when it starts, as for an installed member |
-| `.env` | Its folder's workspace root's |
+| `.env` | The `.env` in its folder |
 | Bytes | Not bound at admission: it runs its folder as the folder is at launch |
-| Its folder | Never written to |
+| Writes to its folder | None from the launch. A member granted [`capabilities.install`](manifest.md#field-install) records what it pulls or removes in the folder's `murmur.lock` |
 
 Run `mur install` in the folder to write its `murmur.lock`.
 
