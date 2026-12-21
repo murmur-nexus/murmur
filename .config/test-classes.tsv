@@ -6826,6 +6826,9 @@ murmur-cli::cli_m_z	user_scope::with_the_setting_off_nothing_changes	isolation	e
 murmur-cli::cli_m_z	version_cmd::dash_dash_version_is_unchanged	capsule	e2e	beta-all	false
 murmur-cli::cli_m_z	version_cmd::version_json_is_one_object_naming_the_same_level_and_packages	capsule	e2e	beta-all	false
 murmur-cli::cli_m_z	version_cmd::version_prints_the_mur_version_the_served_level_and_its_packages	capsule	e2e	beta-all	false
+murmur-cli::cli_m_z	version_cmd_without_git::a_test_that_reads_no_commit_runs_without_git	capsule	e2e	beta-all	false
+murmur-cli::cli_m_z	version_cmd_without_git::on_ci_a_checkout_without_history_fails_the_commit_test	capsule	e2e	beta-all	false
+murmur-cli::cli_m_z	version_cmd_without_git::on_ci_a_git_that_cannot_run_fails_the_commit_test	capsule	e2e	beta-all	false
 murmur-cli::cli_m_z	wasm_roots::a_contained_session_without_host_paths_has_todays_preopens	isolation	e2e	beta-all	false
 murmur-cli::cli_m_z	wasm_roots::a_read_only_subtree_is_refused_through_a_read_write_host_path	isolation	e2e	beta-all	false
 murmur-cli::cli_m_z	wasm_roots::an_unconfined_read_only_subtree_is_refused_through_the_whole_host	isolation	e2e	beta-all	false
