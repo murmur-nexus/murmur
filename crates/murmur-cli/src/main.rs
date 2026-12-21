@@ -336,6 +336,22 @@ enum Commands {
         )]
         store_root: Option<PathBuf>,
 
+        /// The model to run in place of the manifest's inference.model. Set by `mur run --roster`
+        /// on a member whose roster.yaml entry sets `model`.
+        #[arg(long, value_name = "MODEL", hide = true, value_parser = parse_roster_model)]
+        roster_model: Option<String>,
+
+        /// The effort to run in place of the manifest's inference.effort, read as the manifest
+        /// reads it. Set by `mur run --roster` on a member whose roster.yaml entry sets `effort`.
+        #[arg(long, value_name = "EFFORT", hide = true, value_parser = parse_roster_effort)]
+        roster_effort: Option<String>,
+
+        /// The thinking mode (enabled|disabled) to run in place of the manifest's
+        /// inference.thinking. Set by `mur run --roster` on a member whose roster.yaml entry sets
+        /// `thinking`.
+        #[arg(long, value_name = "MODE", hide = true, value_parser = parse_roster_thinking)]
+        roster_thinking: Option<murmur_artifact::ThinkingMode>,
+
         /// Launch the formation a roster declares. With --task the entry member runs that one
         /// task, then every member stops; without, the entry member takes tasks at its door until
         /// the formation is stopped (mur stop <frm_id>, a signal, or --deadline).
@@ -356,6 +372,9 @@ enum Commands {
                 "capsule_version",
                 "capsule_sha256",
                 "store_root",
+                "roster_model",
+                "roster_effort",
+                "roster_thinking",
                 "spawn_grant_stdin",
                 "system_prompt",
                 "resume",
@@ -744,6 +763,25 @@ enum Commands {
 
 /// `mur run --parent-workdir-snapshot`'s value: the snapshot JSON a delegating parent's runtime
 /// built. Anything else is a usage error naming the flag.
+fn parse_roster_model(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("must not be blank".to_string());
+    }
+    Ok(value.to_string())
+}
+
+fn parse_roster_effort(value: &str) -> Result<String, String> {
+    match murmur_artifact::effort_value_problem(value) {
+        None => Ok(value.to_string()),
+        Some(problem) => Err(problem),
+    }
+}
+
+fn parse_roster_thinking(value: &str) -> Result<murmur_artifact::ThinkingMode, String> {
+    murmur_artifact::ThinkingMode::from_wire(value)
+        .ok_or_else(|| format!("'{value}' is not a thinking mode; write enabled or disabled"))
+}
+
 fn parse_parent_workdir_snapshot(value: &str) -> Result<capsule_runtime::WorkdirSnapshot, String> {
     serde_json::from_str(value).map_err(|error| {
         format!("not a work-folder snapshot as a parent's runtime writes it: {error}")
@@ -1036,6 +1074,9 @@ fn main() {
             capsule_version,
             capsule_sha256,
             store_root,
+            roster_model,
+            roster_effort,
+            roster_thinking,
             roster: None,
             spawn_grant_stdin,
             task,
@@ -1099,6 +1140,11 @@ fn main() {
                 contained_launch,
             },
             explain_scope,
+            murmur_artifact::RosterInference {
+                model: roster_model,
+                effort: roster_effort,
+                thinking: roster_thinking,
+            },
         ),
         Commands::Conversation { command } => match command {
             ConversationCommand::Ls {

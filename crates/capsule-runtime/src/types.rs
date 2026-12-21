@@ -983,6 +983,13 @@ impl StagedSession {
         &self.scope_report
     }
 
+    /// Records which of the primary's `model`, `effort` and `thinking` the session's
+    /// `roster.yaml` entry set, as `session_start.effective_grants.inference.from_roster`. Staging
+    /// is handed the inference with those keys already applied, so only the launcher knows them.
+    pub fn record_inference_from_roster(&mut self, keys: &[&str]) {
+        self.scope_report.set_inference_from_roster(keys);
+    }
+
     /// Every door token this session minted, operator first, then the declared credentials by
     /// name. Empty for a capsule that declares no `network.authentication`.
     pub fn door_tokens(&self) -> Vec<(String, crate::door_auth::DoorToken)> {

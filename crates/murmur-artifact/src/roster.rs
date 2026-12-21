@@ -22,6 +22,7 @@ use thiserror::Error;
 use crate::artifact_name::ArtifactName;
 use crate::manifest::describe_yaml_shape;
 use crate::registry::is_reserved_version;
+use crate::runtime_manifest::{effort_value_problem, InferenceConfig, ThinkingMode};
 
 /// Filename of a project's formation roster, read from the directory that holds `murmur.yaml`.
 pub const ROSTER_FILENAME: &str = "roster.yaml";
@@ -33,7 +34,9 @@ pub const ROSTER_VERSION: u64 = 1;
 pub const MAX_MEMBER_NAME_LEN: usize = 32;
 
 const TOP_LEVEL_KEYS: &[&str] = &["roster_version", "members", "reachability"];
-const MEMBER_KEYS: &[&str] = &["name", "capsule", "version", "source", "entry"];
+const MEMBER_KEYS: &[&str] = &[
+    "name", "capsule", "version", "source", "entry", "model", "effort", "thinking",
+];
 const RULE_KEYS: &[&str] = &["from", "to"];
 
 /// The `reachability` string that expands to every pair of members that both serve peers, except
@@ -67,6 +70,57 @@ pub struct RosterMember {
     pub form: MemberForm,
     /// `entry: true`. `false` when the key is absent.
     pub entry: bool,
+    /// The member's `model`, `effort` and `thinking`; empty when it sets none.
+    pub inference: RosterInference,
+}
+
+/// A member's `model`, `effort` and `thinking`: each one set takes the place of the member's
+/// manifest's `inference.model`, `inference.effort` or `inference.thinking`, and each one left
+/// out keeps the manifest's value. Alternates and a compaction block's own model are never
+/// touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RosterInference {
+    /// Never blank.
+    pub model: Option<String>,
+    /// A value [`effort_value_problem`] accepts.
+    pub effort: Option<String>,
+    pub thinking: Option<ThinkingMode>,
+}
+
+impl RosterInference {
+    /// Whether no key is set, so the member runs exactly what its manifest says.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.effort.is_none() && self.thinking.is_none()
+    }
+
+    /// The keys that are set, as `roster.yaml` names them, in the order `model`, `effort`,
+    /// `thinking`.
+    #[must_use]
+    pub fn keys(&self) -> Vec<&'static str> {
+        [
+            ("model", self.model.is_some()),
+            ("effort", self.effort.is_some()),
+            ("thinking", self.thinking.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+
+    /// Writes every set key over `inference`'s own. The only place roster keys meet a manifest:
+    /// admission checks, and `mur run` stages, what this returns.
+    pub fn apply_to(&self, inference: &mut InferenceConfig) {
+        if let Some(model) = &self.model {
+            inference.model.clone_from(model);
+        }
+        if let Some(effort) = &self.effort {
+            inference.effort = Some(effort.clone());
+        }
+        if let Some(thinking) = self.thinking {
+            inference.thinking = Some(thinking);
+        }
+    }
 }
 
 /// The two things a member can run. A member declares exactly one.
@@ -375,7 +429,87 @@ fn parse_member(index: usize, entry: &Value) -> Result<RosterMember, RosterError
         }
     };
 
-    Ok(RosterMember { name, form, entry })
+    let inference = parse_inference(&path, label, fields)?;
+
+    Ok(RosterMember {
+        name,
+        form,
+        entry,
+        inference,
+    })
+}
+
+/// A member's `model`, `effort` and `thinking`, read with the manifest's own rules for each.
+fn parse_inference(
+    path: &str,
+    label: Option<&str>,
+    fields: &serde_norway::Mapping,
+) -> Result<RosterInference, RosterError> {
+    let model = match present(fields.get("model")) {
+        None => None,
+        Some(Value::String(model)) if model.trim().is_empty() => {
+            return Err(fault(
+                &format!("{path}.model"),
+                label,
+                "must not be blank; leave the key out to keep the manifest's inference.model",
+            ))
+        }
+        Some(Value::String(model)) => Some(model.clone()),
+        Some(other) => {
+            return Err(fault(
+                &format!("{path}.model"),
+                label,
+                &format!(
+                    "must be a model name string, found {}",
+                    describe_yaml_shape(other)
+                ),
+            ))
+        }
+    };
+    let effort = match present(fields.get("effort")) {
+        None => None,
+        Some(Value::String(effort)) => match effort_value_problem(effort) {
+            None => Some(effort.clone()),
+            Some(problem) => return Err(fault(&format!("{path}.effort"), label, &problem)),
+        },
+        Some(other) => {
+            return Err(fault(
+                &format!("{path}.effort"),
+                label,
+                &format!(
+                    "must be a string, the provider's own effort word; found {}",
+                    describe_yaml_shape(other)
+                ),
+            ))
+        }
+    };
+    let thinking = match present(fields.get("thinking")) {
+        None => None,
+        Some(value) => {
+            let mode = match value {
+                Value::String(word) => ThinkingMode::from_wire(word),
+                _ => None,
+            };
+            if mode.is_none() {
+                let found = match value {
+                    Value::String(word) => format!("'{word}'"),
+                    other => describe_yaml_shape(other).to_string(),
+                };
+                return Err(fault(
+                    &format!("{path}.thinking"),
+                    label,
+                    &format!("must be enabled or disabled, found {found}"),
+                ));
+            }
+            mode
+        }
+    };
+
+    Ok(RosterInference {
+        model,
+        effort,
+        thinking,
+    })
 }
 
 /// The two member forms, as a refusal states them so its reader learns the fix.
@@ -669,6 +803,7 @@ reachability:
                 version: version.to_string(),
             },
             entry,
+            inference: RosterInference::default(),
         }
     }
 
@@ -720,14 +855,32 @@ reachability:
                 },
             ])
         );
+
+        // A member's model, effort and thinking: `null` is unset, the rest is kept as written.
+        let roster = Roster::from_yaml_str(&s1_with_coder_line(
+            "model: null\n    effort: low\n    thinking: disabled",
+        ))
+        .unwrap();
+        let inference = &roster.members[1].inference;
+        assert_eq!(
+            inference,
+            &RosterInference {
+                model: None,
+                effort: Some("low".to_string()),
+                thinking: Some(ThinkingMode::Disabled),
+            }
+        );
+        assert_eq!(inference.keys(), ["effort", "thinking"]);
+        assert!(roster.members[0].inference.is_empty());
     }
 
-    /// A `source` member keeps its path as written, and the version texts of the installed members
-    /// around it still land on their own members.
+    /// A `source` member keeps its path and its model, effort and thinking as written, and the
+    /// version texts of the installed members around it still land on their own members.
     #[test]
     fn a_source_member_parses_beside_installed_members() {
         let roster = Roster::from_yaml_str(
-            "roster_version: 1\nmembers:\n  - {name: lead, source: ../capsules/lead, entry: true}\n  \
+            "roster_version: 1\nmembers:\n  - {name: lead, source: ../capsules/lead, entry: true, \
+             model: model-a, effort: low}\n  \
              - {name: coder, capsule: local/coder, version: 1.10}\n",
         )
         .unwrap();
@@ -740,6 +893,11 @@ reachability:
                         source: "../capsules/lead".to_string(),
                     },
                     entry: true,
+                    inference: RosterInference {
+                        model: Some("model-a".to_string()),
+                        effort: Some("low".to_string()),
+                        thinking: None,
+                    },
                 },
                 member("coder", "local/coder", "1.10", false),
             ]
@@ -916,6 +1074,30 @@ reachability:
                     "    source: [a]\n",
                 ),
                 &["members[1].source", "member 'coder'", "folder path"],
+            ),
+            (
+                s1_with_coder_line("effort: very high"),
+                &["members[1].effort", "member 'coder'"],
+            ),
+            (
+                s1_with_coder_line("effort: 3"),
+                &["members[1].effort", "member 'coder'"],
+            ),
+            (
+                s1_with_coder_line("effort: \"\""),
+                &["members[1].effort", "member 'coder'"],
+            ),
+            (
+                s1_with_coder_line("thinking: maybe"),
+                &["members[1].thinking", "member 'coder'", "'maybe'"],
+            ),
+            (
+                s1_with_coder_line("model: \"\""),
+                &["members[1].model", "member 'coder'"],
+            ),
+            (
+                s1_with_coder_line("model: [a]"),
+                &["members[1].model", "member 'coder'"],
             ),
         ];
         for (input, needles) in cases {

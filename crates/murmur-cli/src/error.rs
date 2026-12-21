@@ -45,6 +45,7 @@ pub const E_ROS_005: &str = "E-ROS-005"; // a reachability rule calls a member t
 pub const E_ROS_006: &str = "E-ROS-006"; // a roster declares peer traffic and a member's door is public
 pub const E_ROS_007: &str = "E-ROS-007"; // a roster member is not installed at its version, its manifest is unreadable, or its source folder cannot be run
 pub const E_ROS_008: &str = "E-ROS-008"; // a reachability rule calls the entry member
+pub const E_ROS_009: &str = "E-ROS-009"; // a member's model, effort or thinking is one its driver does not take
 
 // Scaffolds
 pub const E_NEW_002: &str = "E-NEW-002"; // mur new --roster was given a name that is, or derives, an invalid artifact name
@@ -1839,6 +1840,28 @@ impl From<RosterRefusal> for CliError {
                      that declares network.authentication cannot also declare \
                      capabilities.spawn.allow (E-MAN-003)"
                 ),
+            ),
+            RosterRefusal::MemberInferenceRefused {
+                member,
+                key,
+                origin,
+                ..
+            } => (
+                E_ROS_009,
+                match origin {
+                    capsule_runtime::InferenceValueSource::Roster => format!(
+                        "set `{key}` on member '{member}' in roster.yaml to a value its driver \
+                         takes, or remove it to run the manifest's value; `mur doctor` shows what \
+                         each member runs — see {}",
+                        murmur_artifact::docs_reference_url!("roster/#member-inference")
+                    ),
+                    capsule_runtime::InferenceValueSource::Manifest => format!(
+                        "the manifest's {key} does not run with what roster.yaml sets for member \
+                         '{member}'; set `{key}` on the member in roster.yaml to a value its \
+                         driver takes for that model, or choose another model — see {}",
+                        murmur_artifact::docs_reference_url!("roster/#member-inference")
+                    ),
+                },
             ),
         };
         CliError::with_hint(code, message, hint)

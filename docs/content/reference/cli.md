@@ -109,7 +109,7 @@ loses its key.
 | `list --json` | 1 | [`mur list --json`](#mur-list-json) |
 | `precompile --json` | 1 | [`mur precompile`](#mur-precompile) |
 | `ps --json` | 1 | [`mur ps --json`](#mur-ps-json) |
-| `run --explain-scope --json` | 3 | The `--explain-scope` row of [`mur run`](#mur-run). Schema 3 carries `inference`. A `mur` reporting 3 or higher honours the [`effort` and `thinking`](manifest.md#inference-effort-thinking) keys; one reporting a lower number warns [`W-SEC-019`](diagnostics.md#w-sec-019) and runs without them |
+| `run --explain-scope --json` | 4 | The `--explain-scope` row of [`mur run`](#mur-run). Schema 3 carries `inference`; schema 4 adds `inference.from_roster`, the keys a [roster member](roster.md#member-inference) set. A `mur` reporting 3 or higher honours the [`effort` and `thinking`](manifest.md#inference-effort-thinking) keys; one reporting a lower number warns [`W-SEC-019`](diagnostics.md#w-sec-019) and runs without them |
 | `run --json` | 1 | [Readiness line](#mur-run-json) |
 | `run --output` | 1 | The `--output` row of [`mur run`](#mur-run) |
 | `run --roster --json` | 1 | [Launching a formation](#mur-run-roster) |
@@ -2358,6 +2358,7 @@ changes nothing.
 |---|---|
 | `file: <path>` | The roster admitted |
 | `<name>   <capsule>@<version>   [entry]   <serves peers\|refuses peers>   <authenticated door\|public door>` | One line per member, in roster order. A source member's `<capsule>@<version>` is followed by `from <source>`. `entry` marks the entry member. The last two columns read the member's [`exports.peer_tasks.accept`](manifest.md#field-exports-peer-tasks) and [`network.authentication`](manifest.md#field-network-authentication) |
+| `runs: model <m> (<source>), effort <e> (<source>), thinking <t> (<source>)` | Under a member whose roster entry sets `model`, `effort` or `thinking`: what it will run, each value marked `(roster)` or `(manifest)`, `unset` for a value neither writes. See [A member's model, effort and thinking](roster.md#member-inference) |
 | `reachability: none` | No member may call another |
 | `reachability: a → b, …` | The edges the rules declare, ordered by the members' order in the roster |
 | `reachability (all): a → b, …` | The edges `reachability: all` expands to |
@@ -2366,7 +2367,7 @@ changes nothing.
 
 A refused roster is an error: its code goes to stderr with a hint, the hint is added as a `Fix:`
 entry, and the exit code is `1`. The codes are [`E-ROS-001`](diagnostics.md#e-ros-001) to
-[`E-ROS-008`](diagnostics.md#e-ros-008), and [`E-REG-005`](diagnostics.md#index) for a member
+[`E-ROS-009`](diagnostics.md#e-ros-009), and [`E-REG-005`](diagnostics.md#index) for a member
 `murmur.lock` pins at another version or hash.
 
 **Output — an admitted roster:**

@@ -113,8 +113,8 @@ pub use registry_warnings::{
 };
 pub use roster::{
     load_roster, member_name_format_error, resolve_roster_path, MemberForm, ReachabilityRule,
-    Roster, RosterError, RosterMember, RosterReachability, MAX_MEMBER_NAME_LEN, REACHABILITY_ALL,
-    ROSTER_FILENAME, ROSTER_VERSION,
+    Roster, RosterError, RosterInference, RosterMember, RosterReachability, MAX_MEMBER_NAME_LEN,
+    REACHABILITY_ALL, ROSTER_FILENAME, ROSTER_VERSION,
 };
 pub use roster_warnings::{roster_warning_link, W_ROS_001};
 pub use runtime_manifest::{

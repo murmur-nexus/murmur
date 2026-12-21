@@ -271,6 +271,35 @@ struct TraceRecord {
 struct TraceGrants {
     #[serde(default)]
     unconfined: Option<TraceUnconfined>,
+    #[serde(default)]
+    inference: Option<TraceInference>,
+}
+
+/// `effective_grants.inference`: the primary's effort and thinking, and the keys `roster.yaml`
+/// set.
+#[derive(Debug, Default, Clone, Deserialize)]
+struct TraceInference {
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    from_roster: Vec<String>,
+}
+
+impl TraceInference {
+    /// The line `mur trace show` prints under `model:`, or `None` when the roster set no key.
+    fn roster_line(&self) -> Option<String> {
+        if self.from_roster.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "effort {}, thinking {}; roster.yaml set {}",
+            self.effort.as_deref().unwrap_or("unset"),
+            self.thinking.as_deref().unwrap_or("unset"),
+            self.from_roster.join(", ")
+        ))
+    }
 }
 
 /// `effective_grants.unconfined`: who an unconfined session's commands ran as.
@@ -2137,6 +2166,8 @@ struct TraceMetrics {
     containment_achieved: Option<String>,
     /// Who an unconfined session's commands ran as; `None` on a contained one.
     unconfined: Option<TraceUnconfined>,
+    /// The effort and thinking in use and the keys `roster.yaml` set, when it set any.
+    roster_inference: Option<String>,
     /// `effective_grants_sha256` of a light record; `None` on a full one.
     light_grants_sha256: Option<String>,
     /// Whether `session_start` says `trace_records: "on_failure"`: a full record that a `mur run`
@@ -3646,6 +3677,11 @@ fn compute_metrics(
             tools_declared: ss.tools_declared,
             containment_declared: ss.containment_declared,
             containment_achieved: ss.containment_achieved,
+            roster_inference: ss
+                .effective_grants
+                .as_ref()
+                .and_then(|grants| grants.inference.as_ref())
+                .and_then(TraceInference::roster_line),
             unconfined: match ss.effective_grants {
                 Some(grants) => grants.unconfined,
                 None => ss.unconfined,
@@ -4200,6 +4236,9 @@ fn print_show(m: &TraceMetrics) {
     }
     capsule_runtime::report_println!("capsule:    {} v{}", m.capsule_name, m.capsule_version);
     capsule_runtime::report_println!("model:      {}", m.model);
+    if let Some(line) = &m.roster_inference {
+        capsule_runtime::report_println!("inference:  {line}");
+    }
     capsule_runtime::report_println!("status:     {}", m.exit_status);
     if m.ending_recorded {
         capsule_runtime::report_println!("duration:   {}", fmt_dur(m.duration_ms));

@@ -44,6 +44,9 @@ Every key is listed below. Any other key, at any level, is refused with
 | `members[].version` | string | no | Required with `capsule`. The exact version of `capsule`. Not blank, and not `latest`, `stable` or `edge`. An unquoted number such as `1.10` reads as its text, as `artifacts[].version` does in `murmur.yaml`. Refused beside `source`. |
 | `members[].source` | string | no | Required for a source member. A folder holding the member's `murmur.yaml` and `murmur.lock`, relative to the directory holding `roster.yaml`. May climb out of it with `..`. Not blank and not absolute. Refused beside `capsule` or `version`. Two members may name the same folder. See [Source members](#source-members). |
 | `members[].entry` | boolean | no | `true` on exactly one member. Default: `false`. |
+| `members[].model` | string | no | The model the member runs in place of its manifest's `inference.model`. Not blank. See [A member's model, effort and thinking](#member-inference). |
+| `members[].effort` | string | no | The `effort` the member runs in place of its manifest's `inference.effort`. One word of at most 64 bytes, as [`inference.effort`](manifest.md#inference-effort-thinking) is read. |
+| `members[].thinking` | `enabled` or `disabled` | no | The `thinking` the member runs in place of its manifest's `inference.thinking`. |
 | `reachability` | `all` or list | no | Which members may call which. Default: no member may call another. An empty list means the same. |
 | `reachability[].from` | string | yes | The calling member. |
 | `reachability[].to` | list of strings | yes | The members `from` may call. At least one, never `from` itself, and never the entry member. |
@@ -104,6 +107,72 @@ current directory.
 | Writes to its folder | None from the launch. A member granted [`capabilities.install`](manifest.md#field-install) records what it pulls or removes in the folder's `murmur.lock` |
 
 Run `mur install` in the folder to write its `murmur.lock`.
+
+## A member's model, effort and thinking { #member-inference }
+
+A member's `model`, `effort` and `thinking` run one capsule on a model and settings of the roster's
+choosing, without editing or republishing the capsule. Two members, or two rosters, may run one
+capsule on different models.
+
+```yaml
+members:
+  - name: quick-review
+    capsule: local/reviewer
+    version: 1.0.0
+    model: model-a
+    effort: low
+  - name: careful-review
+    capsule: local/reviewer
+    version: 1.0.0
+    model: model-b
+    effort: high
+    thinking: enabled
+```
+
+| Key | Takes the place of |
+|---|---|
+| `model` | [`inference.model`](manifest.md#inference-config) |
+| `effort` | [`inference.effort`](manifest.md#inference-effort-thinking) |
+| `thinking` | [`inference.thinking`](manifest.md#inference-effort-thinking) |
+
+A key the member sets replaces the manifest's value everywhere the session reads it: every request
+the agent sends, a compaction call that inherits the primary's values, `--explain-scope` and the
+trace. A key the member leaves out keeps the manifest's value. A member that sets no key runs
+exactly what its manifest says. The keys never change:
+
+- `inference.alternates`;
+- an `inference.compaction` block that names its own `model`;
+- `inference.max_tokens`, `inference.driver` and its `config`.
+
+A key needs a capsule with an `inference:` block.
+
+### The admission check { #member-inference-admission }
+
+For each member that sets a key, admission applies the keys to the member's manifest and makes the
+checks a launch makes at staging on the result, against every driver that inference names (the
+primary and each alternate), at the version the manifest declares, from the stores admission
+reads:
+
+| Check | Launch code |
+|---|---|
+| The driver serves the model, and the model has an output cap | [`E-RUN-068`](diagnostics.md#e-run-068), [`E-RUN-052`](diagnostics.md#e-run-052) |
+| The driver takes the `effort` and `thinking` for the model | [`E-RUN-070`](diagnostics.md#e-run-070) |
+
+A failure, a capsule with no `inference:` block, or a driver no store holds refuses the roster with
+[`E-ROS-009`](diagnostics.md#e-ros-009). The refusal names the member, the key, the value, and
+whether the value came from `roster.yaml` or from the manifest: a manifest's `effort` the roster's
+`model` does not take is the manifest's value. A member that sets no key is admitted without its
+driver being read. Each member's own launch makes the same checks again at staging.
+
+### Where the value in use shows { #member-inference-record }
+
+| Where | What it shows |
+|---|---|
+| [`mur doctor`](cli.md#mur-doctor) | Under each member that sets a key, one line with the model, effort and thinking it runs, each marked `(roster)` or `(manifest)` |
+| `session_start.model` and every `inference` line's `model`, `effort` and `thinking` | The values the session runs |
+| [`session_start.effective_grants.inference.from_roster`](observability-schemas.md#effective-grants-inference) | The keys the roster set, in the order `model`, `effort`, `thinking`; `[]` when none |
+| [`mur run --explain-scope --json`](cli.md#mur-run) | The same `inference` object |
+| [`mur trace show`](cli.md#mur-trace-show) | An `inference:` line under `model:` naming the effort and thinking and the keys the roster set, for a session whose roster set any |
 
 ## The entry member { #entry-member }
 
@@ -175,8 +244,9 @@ at the first failure. Within a check, members are taken in roster order.
 | 5 | No rule lists the entry member in `to` | [`E-ROS-008`](diagnostics.md#e-ros-008) |
 | 6 | Each installed member is installed at its version, and its packed `murmur.yaml` parses. Each [source member](#source-members)'s folder holds a `murmur.yaml` that parses and a `murmur.lock` that pins its artifacts | [`E-ROS-007`](diagnostics.md#e-ros-007) |
 | 6 | `murmur.lock` agrees with each installed member it pins | [`E-REG-005`](diagnostics.md#index) |
-| 7 | Every member a rule calls serves peers | [`E-ROS-005`](diagnostics.md#e-ros-005) |
-| 8 | With any edge, every member's door requires authentication | [`E-ROS-006`](diagnostics.md#e-ros-006) |
+| 7 | Each member that sets `model`, `effort` or `thinking` runs values its driver takes | [`E-ROS-009`](diagnostics.md#e-ros-009) |
+| 8 | Every member a rule calls serves peers | [`E-ROS-005`](diagnostics.md#e-ros-005) |
+| 9 | With any edge, every member's door requires authentication | [`E-ROS-006`](diagnostics.md#e-ros-006) |
 
 Checks 1–5 read no store and no source folder, so a roster with a structural fault is refused even
 when no member is installed. Check 6 takes each member in turn through both rows before the next.
@@ -228,6 +298,7 @@ far apart the members started. The same moment also bounds each peer's wait in s
 | Directory | The entry member runs in the folder `--workdir` names, or in the roster's project directory without it. Each peer runs in its own directory under `~/.murmur/formations/` — see [Member directories](#member-directories) |
 | Stores | For an installed member, the roster's project: the project store, then the global store, and the project's `murmur.lock` — the stores admission read. For a [source member](#source-members), its folder's |
 | Current directory | The launcher's, so a relative `--task` path names the same file |
+| Roster keys | `--roster-model`, `--roster-effort` and `--roster-thinking`, in that order, for exactly the keys its entry sets. A member that sets none gets none — see [A member's model, effort and thinking](#member-inference) |
 | The installed artifact | For an installed member, exactly the bytes admission bound it to. A member whose installed artifact changed since admission refuses with [`E-RUN-047`](diagnostics.md#e-run-047). A source member runs its folder as it is at launch |
 
 ### Member directories { #member-directories }

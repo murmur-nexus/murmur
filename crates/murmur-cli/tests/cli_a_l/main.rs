@@ -99,6 +99,8 @@ mod e2e_capsule_instructions;
 mod e2e_formation_lead_folder;
 #[path = "../e2e_install_pins.rs"]
 mod e2e_install_pins;
+#[path = "../e2e_roster_member_inference.rs"]
+mod e2e_roster_member_inference;
 #[path = "../e2e_roster_source_member.rs"]
 mod e2e_roster_source_member;
 #[path = "../egress_namespace_probe.rs"]

@@ -127,6 +127,7 @@ section that explains it.
 | `E-ROS-006` | A roster with peer traffic has a member with no `network.authentication` | [E-ROS-006](#e-ros-006) |
 | `E-ROS-007` | A roster member is not installed at its version, its packed `murmur.yaml` cannot be read, or its `source` folder cannot be run | [E-ROS-007](#e-ros-007) |
 | `E-ROS-008` | A `reachability` rule lists the entry member in `to` | [E-ROS-008](#e-ros-008) |
+| `E-ROS-009` | A roster member's `model`, `effort` or `thinking` runs a value its driver does not take | [E-ROS-009](#e-ros-009) |
 | `E-RUN-001` | Capsule crashed, compile failure, missing component export, execution deadline exceeded (`capabilities.limits.deadline_seconds`), or resource limit exceeded (`capabilities.limits.memory_bytes`/`table_elements`) | [Execution limits](resource-limits.md#execution-limits) |
 | `E-RUN-002` | Missing WASI import (linker error) | — |
 | `E-RUN-003` | A `lock_version` other than `3`, a lock entry not named `<scope>/<name>`, missing lock entry, a lock entry that pins per-platform hashes (`sha256.platforms`), or a malformed `origin` / `session` pair. For a missing entry, the hint lists any installed artifact with a close name | [Lockfile](workdir.md#lockfile-murmurlock) |
@@ -4331,6 +4332,39 @@ entry member's own task. The caller, as a callee, then needs
 [`exports.peer_tasks.accept: true`](manifest.md#field-exports-peer-tasks) in its `murmur.yaml`.
 `reachability: all` never pairs a member with the entry member as its callee, so it never raises
 this code.
+
+### E-ROS-009 — a member's model, effort or thinking is one its driver does not take { #e-ros-009 }
+
+```text
+error[E-ROS-009]: roster.yaml: member 'w1' (local/worker@0.1.0): effort 'max' from roster.yaml cannot run: inference.effort is 'max', which driver local/murmur-driver-anthropic@0.1.4 does not take for model 'test-model'; it takes: low, high
+  hint: set `effort` on member 'w1' in roster.yaml to a value its driver takes, or remove it to run the manifest's value; `mur doctor` shows what each member runs — see https://docs.murmur.nexus/reference/roster/#member-inference
+```
+
+A member that sets `model`, `effort` or `thinking` in `roster.yaml` runs its manifest's inference
+with those keys in place of its own. Admission checks that inference against every driver it names,
+as a launch does at staging — see
+[A member's model, effort and thinking](roster.md#member-inference-admission). The message names
+the member, its capsule, the key, the value, and where the value came from:
+
+| Source | Meaning |
+|---|---|
+| `from roster.yaml` | The member's entry sets the value |
+| `from the manifest` | The manifest writes the value and the roster leaves it alone, but it does not run with a key the roster sets: a manifest's `effort` the roster's `model` does not take, say |
+
+What follows `cannot run:` is the launch's own reason:
+
+| Reason | The launch code it matches |
+|---|---|
+| The driver does not serve the model | [`E-RUN-068`](#e-run-068) |
+| The model has no output cap | [`E-RUN-052`](#e-run-052) |
+| The driver does not take the `effort` or `thinking` for the model | [`E-RUN-070`](#e-run-070) |
+| The capsule has no `inference:` block | — |
+| The driver is in neither the project store nor the global store at the version the manifest declares | — |
+
+Set the key to a value the driver declares for the model, or remove it from the member to run the
+manifest's value. [`mur doctor`](cli.md#doctor-roster) prints, under each member that sets a key,
+the model, effort and thinking it runs and where each came from. A member that sets no key never
+raises this code.
 
 ---
 

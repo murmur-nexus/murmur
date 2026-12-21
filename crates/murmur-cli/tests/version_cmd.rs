@@ -119,7 +119,7 @@ fn version_json_is_one_object_naming_the_same_level_and_packages() {
         "    \"list --json\": 1,\n",
         "    \"precompile --json\": 1,\n",
         "    \"ps --json\": 1,\n",
-        "    \"run --explain-scope --json\": 3,\n",
+        "    \"run --explain-scope --json\": 4,\n",
         "    \"run --json\": 1,\n",
         "    \"run --output\": 1,\n",
         "    \"run --roster --json\": 1,\n",
