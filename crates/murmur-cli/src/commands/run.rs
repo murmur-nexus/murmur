@@ -734,9 +734,17 @@ pub(crate) fn run_run(
             }
             inference
         });
+        // The default prompt `stage_session` would apply, which `--system-prompt` replaces.
+        let default_system_prompt = match (&reported_inference, system_prompt_arg) {
+            (Some(inference), None) => {
+                capsule_runtime::default_system_prompt_file(&manifest_files, inference)
+            }
+            _ => None,
+        };
         let manifest_file_rows = capsule_runtime::manifest_file_reports(
             &manifest_files,
             reported_inference.as_ref(),
+            default_system_prompt,
             runtime_manifest.artifacts.iter().filter_map(|artifact| {
                 artifact
                     .source

@@ -675,6 +675,9 @@ These fields name a file by path:
 - `inference.compaction.system_prompt_file`
 - `artifacts[].source`, for a [local-source artifact](#local-source-skills)
 
+An agent capsule that sets no prompt source also reads `instructions.md` beside `murmur.yaml` as its
+[default system prompt](#default-system-prompt), resolved the same way.
+
 A relative path resolves against the manifest, wherever the manifest came from:
 
 | Launch | A relative path is read from | Shown as |
@@ -696,6 +699,13 @@ path with a `..` component is refused as naming a path outside the installed pac
 ```text
 Manifest files
   inference.system_prompt_file: ./instructions.md -> local/my-agent@0.1.0!/instructions.md
+```
+
+The default system prompt prints as `default_system_prompt` in the same slot:
+
+```text
+Manifest files
+  default_system_prompt: instructions.md -> local/my-agent@0.1.0!/instructions.md
 ```
 
 #### `artifacts` { #field-artifacts }
@@ -1647,9 +1657,9 @@ model. These fields are read under both transports:
 |---|---|---:|---|
 | `inference.transport` | `http \| process` | no | Default: `http`. `http` routes every call through a WASM driver artifact; `process` runs a harness CLI as a subprocess. See [Inference configuration](#inference-config). |
 | `inference.max_turns` | integer | no | Maximum LLM inference calls per task. Default: no cap. Must be > 0. A hook's counted `run-inference` call is one of them: it is in `task_end.turns`, and an attempt [reopened](../concepts/session-loop.md#task-reopening-commit_policy-reopen-task) after it is handed only the turns the task has left. See [Turn cap](#inference-max-turns). |
-| `inference.system_prompt` | string | no | Text injected verbatim as the `system` parameter on every inference call. At most one of `system_prompt`, `system_prompt_file` and `system_prompt_artifact` may be set. |
-| `inference.system_prompt_file` | string | no | Path to a file whose content is injected as the system prompt. A relative path resolves against the manifest — see [Paths a manifest names](#manifest-relative-paths). |
-| `inference.system_prompt_artifact` | string | no | The `name`, as written, of an artifact declared in `artifacts:` whose payload is bound as the system prompt — see [`inference.system_prompt_artifact`](#inference-system-prompt-artifact). |
+| `inference.system_prompt` | string | no | Text injected verbatim as the `system` parameter on every inference call. At most one of `system_prompt`, `system_prompt_file` and `system_prompt_artifact` may be set. Default when none is set: `instructions.md` beside `murmur.yaml`, if present — see [Default system prompt](#default-system-prompt). |
+| `inference.system_prompt_file` | string | no | Path to a file whose content is injected as the system prompt. A relative path resolves against the manifest — see [Paths a manifest names](#manifest-relative-paths). Default: none, or `instructions.md` as the [default system prompt](#default-system-prompt). |
+| `inference.system_prompt_artifact` | string | no | The `name`, as written, of an artifact declared in `artifacts:` whose payload is bound as the system prompt — see [`inference.system_prompt_artifact`](#inference-system-prompt-artifact). Default: none. Setting it turns off the [default system prompt](#default-system-prompt). |
 | `inference.instruction_files` | list of strings | no | Default: none. Files in the work folder appended to the system prompt at launch, each as one labelled block after the manifest's own prompt. Each entry must be a relative path with no `..` component; an empty, absolute or escaping entry fails with `E-MAN-003`. See [`inference.instruction_files`](#inference-instruction-files). |
 
 These fields are read under `transport: http`. Setting any of them except `inference.model`,
@@ -2912,9 +2922,43 @@ Rules:
   `mur run` exits with `E-RUN-009` before making any API call.
 - **File content is used verbatim** — whitespace is preserved and no trimming is applied. Inline
   `system_prompt` text is trimmed at parse time.
-- With no prompt source set, no `system` parameter is emitted.
+- With no prompt source set and no [default system prompt](#default-system-prompt), no `system`
+  parameter is emitted.
 - **A run can override whatever is declared here.** [`mur run --system-prompt`](cli.md#mur-run)
-  replaces all three sources for that invocation only and leaves `murmur.yaml` untouched.
+  replaces all three sources, and the default, for that invocation only and leaves `murmur.yaml`
+  untouched.
+
+#### Default system prompt { #default-system-prompt }
+
+An agent capsule that sets none of `system_prompt`, `system_prompt_file` and
+`system_prompt_artifact` uses the file `instructions.md` beside its `murmur.yaml` as its system
+prompt, exactly as `system_prompt_file: instructions.md` would:
+
+```text
+my-agent/
+├── murmur.yaml        # inference: block, no prompt key
+└── instructions.md    # the system prompt
+```
+
+| Step | What happens |
+|---|---|
+| `mur build` | Packs `instructions.md` into the `.mur.zip` with no `requires_files:` entry. |
+| `mur run --manifest <path>` | Reads it from the folder holding `murmur.yaml`. |
+| `mur run --capsule <scope>/<name> --capsule-version <version>` | Reads it from the installed package. |
+| `mur run --explain-scope` | Prints a `default_system_prompt` row under `Manifest files` — see [Paths a manifest names](#manifest-relative-paths). |
+| [`mur doctor`](cli.md#mur-doctor) | Prints `System prompt: instructions.md`. |
+| `mur deploy` | Uploads it beside `murmur.yaml`. |
+
+Rules:
+
+- **The name is exact**: `instructions.md`, lowercase, at the root beside `murmur.yaml`. A file in
+  a subfolder is not read.
+- **The work folder and the current directory are never searched.** A project's own
+  `instructions.md` never becomes a capsule's prompt. Files in the work folder such as `AGENTS.md`
+  reach the prompt only through [`inference.instruction_files`](#inference-instruction-files).
+- **A declared source wins.** Any of the three prompt keys, or `mur run --system-prompt` (an empty
+  value included), turns the default off.
+- **Missing or unreadable** at launch fails with `E-RUN-009`, as for `system_prompt_file`.
 
 ### `inference.instruction_files` { #inference-instruction-files }
 

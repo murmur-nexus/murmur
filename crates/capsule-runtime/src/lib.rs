@@ -211,7 +211,8 @@ pub use gateway_credential::{
     alternate_drivers, gateway_credential_reports, GatewayCredentialReport,
 };
 pub use manifest_files::{
-    manifest_file_reports, InstalledCapsule, ManifestFileReport, ManifestFiles,
+    default_system_prompt_file, manifest_file_reports, InstalledCapsule, ManifestFileReport,
+    ManifestFiles, DEFAULT_SYSTEM_PROMPT_KEY,
 };
 // `mur run --explain-scope` derives an allowlisted interpreter's runtime directories through the
 // same function `stage_session` does, so the report and the session's grants name one set.

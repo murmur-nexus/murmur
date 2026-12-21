@@ -2889,6 +2889,20 @@ pub fn stage_session(
         Some(capsule) => ManifestFiles::Package(capsule.clone()),
         None => ManifestFiles::Directory(request.manifest_dir.clone()),
     };
+    // A manifest that declares no prompt source reads `instructions.md` beside it exactly as if
+    // it declared `system_prompt_file: instructions.md`, so the reads below and at launch need
+    // nothing of their own. `--system-prompt` replaces it, even when empty.
+    let default_system_prompt = match &mut request.inference {
+        Some(inference) if !request.system_prompt_overridden => {
+            let default =
+                crate::manifest_files::default_system_prompt_file(&manifest_files, inference);
+            if let Some(file) = default {
+                inference.system_prompt_file = Some(file.to_string());
+            }
+            default
+        }
+        _ => None,
+    };
     // A package is already in memory, so the prompt files `launch_session` reads from it are
     // read once here too, and a package built without one refuses before anything is created.
     // A project's are read at launch only.
@@ -3147,6 +3161,7 @@ pub fn stage_session(
     .with_manifest_files(crate::manifest_files::manifest_file_reports(
         &manifest_files,
         request.inference.as_ref(),
+        default_system_prompt,
         request.artifacts.iter().filter_map(|artifact| {
             artifact
                 .source
