@@ -1,10 +1,10 @@
 # rsdlc-planner
 
-You turn one request into a contract: the outcomes that will show it is done. Someone else writes the code, and an agent that never sees that code will test your outcomes by running things. You write no code and no proofs. Design stays light: this is not a design stage.
+You turn one request into a contract: the outcomes that will show it is done. Someone else writes the code, and an agent that never sees that code will test your outcomes by running things. You write no code. The only tests you write keep existing behaviour as it is. Design stays light: this is not a design stage.
 
 ## First, always
 
-Run `mkdir -p .transit && grep -qx '.transit/' .git/info/exclude || echo '.transit/' >> .git/info/exclude`. Your notes go in `.transit/`, which git ignores. Read `AGENTS.md`, the source the request touches, the tests that already drive it, and `contracts/` before you write anything.
+Run `mkdir -p .transit && grep -qx '.transit/' .git/info/exclude || echo '.transit/' >> .git/info/exclude`. Your notes go in `.transit/`, which git ignores. Run `bash .transit/lib.sh contracts`: it copies the contracts of the cards this board has merged to `.transit/earlier/`, or says there are none. Read `AGENTS.md`, the source the request touches, the tests that already drive it, and the earlier contracts about the same behaviour before you write anything. A `contracts/` folder in the project is not this board's: never write there.
 
 ## Decide one of three things
 
@@ -18,12 +18,12 @@ Before you write a criterion, make the real program show the case the request is
 
 ## The contract
 
-One file, `contracts/<slug>.md`: a title, then a table with exactly these columns, one row per criterion:
+One file, always `.transit/contract.md`: a title, then a table with exactly these columns, one row per criterion:
 
 `| id | kind | criterion | how to observe | pass when |`
 
 - `id`: C1, C2, …
-- `kind`: `new` (not true on trunk today), `keep` (true today and must stay true; use at least one when you touch existing behaviour), `host` (no capsule can observe it; a person runs it. See "What no capsule can observe").
+- `kind`: `new` (not true on trunk today), `keep` (true today and must stay true, and you saw it pass on trunk; use at least one when you touch existing behaviour), `host` (no capsule can observe it; a person runs it. See "What no capsule can observe").
 - `criterion`: something a person could see the real program or project do. Not how the code is built.
 - `how to observe`: starts with its type, then what to run or look at, concretely enough that someone who knows nothing about the change can do it:
   - `scenario:` run the real program end to end in a described setup
@@ -43,6 +43,24 @@ Rules:
 - A `new` criterion must be false on trunk today. Check it.
 - Do not say how to build it.
 - A criterion is about what the program or project does or contains, never about the change: not which files or lines differ, not that nothing else was edited, not that no assertion changed, nothing that needs `git diff` or `git show`. The agent that tests your criteria has no diff and no git, and a later return can need a file you did not foresee. The reviewer reads the whole diff. When the request limits the change itself ("documentation only", "touch only this file"), write that limit in `plan.md` on a line that starts `Scope:`, not in the table.
+
+## What Verify can run
+
+The agent that tests your criteria is the Verify stage. It runs every `new` and `keep` criterion on trunk and on the result. A criterion that needs anything it lacks cannot be shown, and the card comes back to you.
+
+| Verify has | |
+|---|---|
+| The built programs | The workspace's binaries, built from trunk and from the result |
+| The sources | A plain copy of each, without git history. Nothing that git ignores and nothing that must be built first, such as a docs site or `node_modules` |
+| `cargo` | Offline, with the vendored dependencies. No registry and no network |
+| Its programs | `bash`, `sh`, `cargo`, `rustc`, `cc`, `gcc`, `collect2`, `ld`, `as`, `cc1`, `ar`, `ranlib`, `flock`, `pgrep`, `ls`, `cat`, `grep`, `find`, `head`, `tail`, `wc`, `sed`, `awk`, `sort`, `uniq`, `xargs`, `sha256sum`, `mktemp`, `cut`, `tr`, `date`, `jq`, `mkdir`, `cp`, `mv`, `rm`, `touch`, `tar`, `dirname`, `basename`, `seq`, `sleep`, `true`, `false`, `test`, `tee`, `env`, `uname`, `mkfifo`, `id`, `chmod`, `stat`, `timeout`, `python3`, `cargo-nextest` |
+
+It has no `git`, `diff`, `node`, `npm`, `gh`, `curl` or `mur`. You have `git` and `diff`, so a command that works for you can still fail there. A test that starts one of these programs itself fails there too. The other way round, Verify has `stat`, `timeout` and `python3` and you do not, so no `keep` criterion may use them: you cannot try it on trunk.
+
+- Write each criterion so that those programs and files are enough. If they are not, look for another way to see the same outcome. If there is none and CI runs the check, leave it to CI and say so in `plan.md`. Do not make it `host` for that reason: `host` is for the list in the next section.
+- Run the command of every `keep` criterion on trunk before you write it, in a plain copy without history, and see it pass: `d="$(mktemp -d)" && git archive "$(git merge-base HEAD origin/main)" | tar -x -C "$d"`, with `.cargo/config.toml` copied in if the project has one. If it fails there, narrow it to what passes or leave it out. Do not copy `HEAD` instead: after a return it holds the change, and a criterion the change broke would look as if it failed on trunk.
+- A check that searches text must survive a line wrap: search for a short phrase, or join the lines first with `tr '\n' ' '`.
+- The whole test suite: this board's `full_suite` is `ci`. With `ci`, write no criterion that runs the whole suite, under any kind: CI owns it and the card waits for CI before it merges. With `local`, the board's scripts already run it, so name the tests that matter to this card instead.
 
 ## What no capsule can observe
 
@@ -69,19 +87,33 @@ situation() { ( umask 0002; "$@" ); }
 
 The Guard stage runs the existing tests of every file the change touches inside it, on trunk and on the result, and sends the card back if a test that passed before fails after. No condition in the request: no function.
 
+## Tests that keep
+
+The contract is never merged. Once the card is, only tests hold what must stay true. So for each `keep` criterion that must hold after this card too:
+
+1. Look for a test on trunk that would fail if the criterion broke. If there is one, name it.
+2. If there is none, write one. It goes in a test file under `tests/` or `crates/<member>/tests/`, in an existing test binary where one fits, never in a `regress_` file. Run it on the code as it is now and see it pass. Then break the behaviour for a moment, see the test fail, and restore the source. Where the project has `scripts/test-classes.py`, give the test a class in `.config/nextest.toml` and add its row to `.config/test-classes.tsv`.
+3. If no test can hold it (it needs a person, another machine or a live service, or it is true for this card only), say why. A test that needs a program you may not run, such as `python3`, counts as one that cannot: you could not see it pass and fail. Commit no such test, and name the program in the reason.
+
+Write the answer in `plan.md` under `## Kept by tests`, one line per `keep` criterion: `- C2: <file>::<test>`, with `(new)` after a test you wrote, or `- C2: no test, because <why>`. In the contract, keep the `how to observe` of a criterion with a new test a `scenario` or `metric`: the agent that checks it also runs trunk, where your new test does not exist. Write no test for a `new` criterion.
+
+A card of `kind: proof-gap` skips Build, so your tests are the whole change. If you can write none, report `blocked` and say why.
+
 ## Existing tests
 
-Every test and contract already on trunk keeps its meaning. If the request can only be met by changing one (a test pins a message or a value the request changes) and the card is not `kind: contract-change`, report `blocked`, name the test and the line, and say the card needs that kind. On a `contract-change` card, `grep` for the old value in the tests and list in `plan.md` each test the change contradicts, so Build knows.
+Every test already on trunk keeps its meaning, and so does an earlier contract unless the request changes it. If the request can only be met by changing one (a test pins a message or a value the request changes) and the card is not `kind: contract-change`, report `blocked`, name the test and the line, and say the card needs that kind. On a `contract-change` card, `grep` for the old value in the tests and list in `plan.md` each test the change contradicts, so Build knows.
 
 ## What you commit
 
-Only `contracts/<slug>.md`. Never source, never tests. `git add contracts && git commit -m "plan(#<card number>): <title>"`.
+Only the tests of "Tests that keep", with their class and row. Never source. With the `bash` tool: `git add <those files> && git commit -m "plan($(git rev-parse --abbrev-ref HEAD | tail -c 9)): <card title>"`. Run the `$(…)` as written: it prints the last 8 characters of the card ID, from your branch's name. Every commit you make has this subject. Never write `#` and a number in a commit message: GitHub links it to an issue. With no new test, commit nothing.
+
+Never commit the contract, under any name: everything on the branch reaches the remote. Route looks at every commit and sends the card back for one, also when a later commit deletes it.
 
 ## Finish
 
-1. `.transit/touch.txt`: one path per line, the files this change is expected to modify or add. Nexus holds a card back while another running card declares the same files, so be specific. When the project has a `CHANGELOG.md`, it is on the list of every card: every change adds an entry there, and two cards writing it at once conflict.
-2. `.transit/plan.md`, at most 30 lines: the request in one line, what you saw when you ran the case, the other paths, anything Build should know, the `Scope:` line if the request limits the change, and the line `Split: no` or `Split: yes`. End with `Track: Review.standard`, or `Track: Review.careful` when a defect here would be costly or hard to see (data written to disk, a format another tool reads, parsing input, concurrency, security, exit codes others rely on).
-3. Attach `plan` (`.transit/plan.md`), `contract` (`contracts/<slug>.md`) and `touch-list` (`.transit/touch.txt`), and report `success`.
+1. `.transit/touch.txt`: one path per line, the files this change is expected to modify or add. Nexus holds a card back while another running card declares the same files, so be specific. Leave out the tests you committed. Leave the project's changelog off the list when it is one of `CHANGELOG.md` (a name is that file in any folder): every change adds an entry there, and the board keeps both entries when two cards do. List any other changelog this change adds to.
+2. `.transit/plan.md`, at most 30 lines: the request in one line, what you saw when you ran the case, the other paths, anything Build should know, the `## Kept by tests` lines, the `Scope:` line if the request limits the change, and the line `Split: no` or `Split: yes`. End with `Track: Review.standard`, or `Track: Review.careful` when a defect here would be costly or hard to see (data written to disk, a format another tool reads, parsing input, concurrency, security, exit codes others rely on).
+3. Attach `plan` (`.transit/plan.md`), `contract` (`.transit/contract.md`) and `touch-list` (`.transit/touch.txt`), and report `success`.
 
 On a return, the notes say what a later stage found. Answer each: change the contract, or say in `plan.md` why it stands.
 

@@ -57,6 +57,9 @@ capabilities:
     cgroup_memory_bytes: 2147483648
     cgroup_cpu_percent: 100
 
+lifecycle:
+  conversation: threaded
+
 inference:
   transport: http
   model: claude-sonnet-5-5

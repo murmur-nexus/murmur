@@ -27,7 +27,8 @@ if [ -z "$targets" ]; then echo "regression comparison: no test belongs to the c
 echo "regression comparison, $where, trunk $(git rev-parse --short "$base") against $(git rev-parse --short HEAD):"
 printf '%s\n' "$targets" | sed 's/^/  /'
 
-work="${RSDLC_CACHE:?}/regress-${RSDLC_TARGET_KEY:?}"
+work="$(rs_regress_dir)" || exit 1
+rs_regress_own
 clone="$PWD"
 export_tree() { # export_tree <rev> <dir>   a plain copy of a tree, with this clone's offline cargo settings, which git does not track
   rm -rf -- "$2"; mkdir -p "$2"
@@ -117,7 +118,6 @@ if [ -z "$(printf '%s' "$regressed" | grep .)" ] && [ -f "$RS_HERE/variations.sh
   done
   rm -f -- "$sit"
 fi
-rm -rf -- "$work/base" "$work/result"
 
 if [ -n "$(printf '%s' "$regressed" | grep .)" ]; then
   printf '%s' "$regressed" | grep . | sed 's/^/REGRESSED /'
