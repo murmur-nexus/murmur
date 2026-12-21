@@ -521,6 +521,9 @@ fn a_git_work_folder_shows_only_what_the_agent_changed() {
     if common::skip_without_host_support("a_git_work_folder_shows_only_what_the_agent_changed") {
         return;
     }
+    if common::skip_without_git("a_git_work_folder_shows_only_what_the_agent_changed") {
+        return;
+    }
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "--quiet"]);
     fs::write(repo.path().join("README.md"), "# repo\n").unwrap();

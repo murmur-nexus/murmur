@@ -5,6 +5,8 @@
 //! reads no global or system configuration, so a signing or hook setting on the host cannot
 //! change a commit or a tag.
 
+use crate::common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -83,6 +85,9 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn a_version_no_tag_carries_passes() {
+    if common::skip_without_git("a_version_no_tag_carries_passes") {
+        return;
+    }
     let repo = repo_at("1.1.0-dev");
     let output = check(repo.path());
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -94,6 +99,9 @@ fn a_version_no_tag_carries_passes() {
 
 #[test]
 fn a_lightweight_tag_on_head_passes() {
+    if common::skip_without_git("a_lightweight_tag_on_head_passes") {
+        return;
+    }
     let repo = repo_at("1.0.0");
     git(repo.path(), &["tag", "v1.0.0"]);
     let output = check(repo.path());
@@ -102,6 +110,9 @@ fn a_lightweight_tag_on_head_passes() {
 
 #[test]
 fn an_annotated_tag_on_head_passes() {
+    if common::skip_without_git("an_annotated_tag_on_head_passes") {
+        return;
+    }
     let repo = repo_at("1.0.0");
     git(repo.path(), &["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
     let output = check(repo.path());
@@ -110,6 +121,11 @@ fn an_annotated_tag_on_head_passes() {
 
 #[test]
 fn a_commit_past_the_tag_with_its_version_fails_naming_the_tag_and_the_next_dev() {
+    if common::skip_without_git(
+        "a_commit_past_the_tag_with_its_version_fails_naming_the_tag_and_the_next_dev",
+    ) {
+        return;
+    }
     let repo = repo_at("1.0.0");
     git(repo.path(), &["tag", "v1.0.0"]);
     let tagged = git(repo.path(), &["rev-parse", "HEAD"]);
@@ -130,6 +146,9 @@ fn a_commit_past_the_tag_with_its_version_fails_naming_the_tag_and_the_next_dev(
 
 #[test]
 fn reopening_main_at_the_next_minor_dev_passes() {
+    if common::skip_without_git("reopening_main_at_the_next_minor_dev_passes") {
+        return;
+    }
     let repo = repo_at("1.0.0");
     git(repo.path(), &["tag", "v1.0.0"]);
     commit_manifest(repo.path(), &workspace_manifest("1.1.0-dev"), "reopen");
@@ -139,6 +158,9 @@ fn reopening_main_at_the_next_minor_dev_passes() {
 
 #[test]
 fn a_version_outside_workspace_package_is_not_read() {
+    if common::skip_without_git("a_version_outside_workspace_package_is_not_read") {
+        return;
+    }
     let repo = repo_at("1.0.0");
     git(repo.path(), &["tag", "v1.0.0"]);
     commit_manifest(
@@ -156,6 +178,9 @@ fn a_version_outside_workspace_package_is_not_read() {
 
 #[test]
 fn outside_a_git_repository_is_a_usage_error() {
+    if common::skip_without_git("outside_a_git_repository_is_a_usage_error") {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("Cargo.toml"), workspace_manifest("1.0.0")).unwrap();
     let output = check(dir.path());

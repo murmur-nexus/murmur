@@ -115,6 +115,8 @@ mod unknown_manifest_keys;
 mod user_scope;
 #[path = "../version_cmd.rs"]
 mod version_cmd;
+#[path = "../version_cmd_without_git.rs"]
+mod version_cmd_without_git;
 #[path = "../wasm_roots.rs"]
 mod wasm_roots;
 #[path = "../wit_contracts.rs"]

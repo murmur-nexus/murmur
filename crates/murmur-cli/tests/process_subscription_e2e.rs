@@ -516,7 +516,10 @@ impl E2eCapsule {
     ///
     /// `name` must be unique within this binary: it keys the harness session map under the
     /// shared scratch `$HOME`.
-    fn launch(name: &str, mock: &MockEndpoint) -> Self {
+    fn launch(name: &str, mock: &MockEndpoint) -> Option<Self> {
+        if common::skip_without_git(name) {
+            return None;
+        }
         let prereqs = prereqs();
         scratch_home();
 
@@ -547,14 +550,14 @@ impl E2eCapsule {
             .recv_timeout(Duration::from_secs(120))
             .expect("timed out waiting for the capsule URL");
 
-        Self {
+        Some(Self {
             url,
             records_dir,
             repo,
             context_id: format!("ctx-{name}"),
             _home: home,
             _project: project,
-        }
+        })
     }
 
     /// Submit a task with `SendMessage` under this capsule's one context, returning its id.
@@ -982,7 +985,9 @@ fn a_coding_task_edits_a_file_through_the_bridge_and_completes() {
     let mock = MockEndpoint::start(&format!(
         r#"call:{{"name":"{EDITOR_NAME}","args":{{"operation":"write_file","dest_path":"{target}","content":"{marker}\n"}}}}"#
     ));
-    let capsule = E2eCapsule::launch("e2e-edit", &mock);
+    let Some(capsule) = E2eCapsule::launch("e2e-edit", &mock) else {
+        return;
+    };
     let before = capsule.repo_tree();
 
     let mut watch = Watch::open(&capsule.url);
@@ -1110,7 +1115,9 @@ fn a_coding_task_edits_a_file_through_the_bridge_and_completes() {
 #[ignore = "needs the real claude CLI, the real driver in the local store, and python3"]
 fn a_second_task_in_the_same_context_resumes_the_same_session() {
     let mock = MockEndpoint::start("text");
-    let capsule = E2eCapsule::launch("e2e-resume", &mock);
+    let Some(capsule) = E2eCapsule::launch("e2e-resume", &mock) else {
+        return;
+    };
 
     let mut watch = Watch::open(&capsule.url);
     let first = capsule.submit("msg-1", &format!("Remember the word {SECRET}."));
@@ -1170,7 +1177,9 @@ fn a_second_task_in_the_same_context_resumes_the_same_session() {
 #[ignore = "needs the real claude CLI, the real driver in the local store, and python3"]
 fn a_cancel_mid_turn_ends_canceled_and_the_next_task_still_resumes() {
     let mock = MockEndpoint::start("slow");
-    let capsule = E2eCapsule::launch("e2e-cancel", &mock);
+    let Some(capsule) = E2eCapsule::launch("e2e-cancel", &mock) else {
+        return;
+    };
 
     let mut watch = Watch::open(&capsule.url);
     let task = capsule.submit("msg-slow", "Count slowly.");
@@ -1250,7 +1259,9 @@ fn a_mocked_429_ends_failed_with_a_quota_reason() {
 /// One failing-turn case: the scenario, the failure kind it must be reported as.
 fn assert_turn_failure(name: &str, scenario: &str, kind: &str) {
     let mock = MockEndpoint::start(scenario);
-    let capsule = E2eCapsule::launch(name, &mock);
+    let Some(capsule) = E2eCapsule::launch(name, &mock) else {
+        return;
+    };
 
     let mut watch = Watch::open(&capsule.url);
     let task = capsule.submit("msg-fail", "Do the thing.");

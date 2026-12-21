@@ -239,6 +239,28 @@ mod tests {
         assert!(marked);
     }
 
+    /// Skip guard for a test that starts git: prints one `[SKIP]` line naming git and returns
+    /// true where git cannot run and `CI` is not set. On CI the test runs on and fails.
+    fn skip_without_git(test: &str) -> bool {
+        if std::env::var_os("CI").is_some_and(|value| !value.is_empty()) {
+            return false;
+        }
+        match Command::new("git").arg("--version").output() {
+            Ok(output) if output.status.success() => false,
+            Ok(output) => {
+                eprintln!(
+                    "[SKIP] {test}: git cannot run here (`git --version` exited with {})",
+                    output.status
+                );
+                true
+            }
+            Err(error) => {
+                eprintln!("[SKIP] {test}: git cannot run here ({error})");
+                true
+            }
+        }
+    }
+
     fn isolated_git(dir: &Path) -> Command {
         let mut command = Command::new("git");
         command
@@ -324,6 +346,9 @@ mod tests {
 
     #[test]
     fn a_checkout_of_the_workspace_gives_its_head() {
+        if skip_without_git("a_checkout_of_the_workspace_gives_its_head") {
+            return;
+        }
         let (repo, head) = source_checkout();
         let resolved = resolve(repo.path());
         assert_eq!(resolved.commit, Some(head));
@@ -333,6 +358,9 @@ mod tests {
 
     #[test]
     fn an_unpacked_archive_gives_the_archived_commit() {
+        if skip_without_git("an_unpacked_archive_gives_the_archived_commit") {
+            return;
+        }
         let (repo, head) = source_checkout();
         let unpacked = tempfile::tempdir().unwrap();
         unpack_archive(repo.path(), unpacked.path());
@@ -348,6 +376,11 @@ mod tests {
 
     #[test]
     fn an_archive_unpacked_inside_another_repository_gives_the_archived_commit() {
+        if skip_without_git(
+            "an_archive_unpacked_inside_another_repository_gives_the_archived_commit",
+        ) {
+            return;
+        }
         let (repo, head) = source_checkout();
         let outer = tempfile::tempdir().unwrap();
         std::fs::write(outer.path().join("dotfiles"), "outer\n").unwrap();
@@ -378,6 +411,9 @@ mod tests {
 
     #[test]
     fn vcs_info_wins_over_a_checkout() {
+        if skip_without_git("vcs_info_wins_over_a_checkout") {
+            return;
+        }
         let (repo, head) = source_checkout();
         assert_ne!(head, SHA);
         let vcs_info = repo.path().join("crates/murmur-cli/.cargo_vcs_info.json");
@@ -385,5 +421,36 @@ mod tests {
         let resolved = resolve(repo.path());
         assert_eq!(resolved.commit.as_deref(), Some(SHA));
         assert_eq!(resolved.watched, [vcs_info]);
+    }
+
+    /// With `CI=true` a git that cannot be started fails the tests that start it, so a runner
+    /// that lost git never reports them as passed. Run as a child of this binary with one
+    /// unrunnable `git` as the whole `PATH`.
+    #[test]
+    fn on_ci_a_git_that_cannot_run_fails_the_checkout_tests() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(&git, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "build_commit::tests::a_checkout_of_the_workspace_gives_its_head",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PATH", dir.path())
+            .env("CI", "true")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        assert!(
+            stdout.contains("test result: FAILED. 0 passed; 1 failed"),
+            "{stdout}"
+        );
     }
 }
