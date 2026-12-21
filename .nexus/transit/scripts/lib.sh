@@ -23,6 +23,29 @@ rs_data() { local p; p="$(rs_project)"; [ -n "$p" ] && printf '%s/.nexus/transit
 # From a confirm_check, where only $workspace is known.
 rs_project_from_workspace() { printf '%s' "${RSDLC_PROJECT:-${workspace%-clones/*}}"; }
 
+# The folder the regression comparison of this clone works in: both trees and both sides' target folders. After stack_env.
+rs_regress_dir() { printf '%s/regress-%s' "${RSDLC_CACHE:?}" "${RSDLC_TARGET_KEY:?}"; }
+# Removes that folder and what an earlier removal left of one. It is renamed first, so the next run never meets half of it.
+# With `detach` the removal outlives this script: `set -m` gives it its own process group, which the SIGKILL after a stop
+# does not reach, and it holds none of this script's output, whose end Nexus waits for.
+rs_regress_drop() { # rs_regress_drop [detach]
+  local dir how="${1:-}" remove='rm -rf -- "$@" || { chmod -R u+rwx "$@"; rm -rf -- "$@"; }'   # a test can leave a folder it may not write
+  dir="$(rs_regress_dir)" || return 1
+  [ ! -d "$dir" ] || mv -- "$dir" "$dir.gone.$$" 2>/dev/null
+  set -- "$dir".gone.*
+  [ -e "$1" ] || return 0
+  if [ "$how" = detach ]; then ( set -m; bash -c "$remove" rm "$@" </dev/null >/dev/null 2>&1 & )
+  else bash -c "$remove" rm "$@" </dev/null >/dev/null 2>&1; fi
+}
+# Has this script remove the folder however it ends, unless the script that started it does. Starts without an old one.
+rs_regress_own() {
+  [ -z "${RS_REGRESS_OWNED:-}" ] || return 0
+  export RS_REGRESS_OWNED=1
+  trap 'rs_regress_drop' EXIT
+  trap 'trap - EXIT; rs_regress_drop detach; exit 1' INT TERM HUP
+  rs_regress_drop
+}
+
 rs_note() { # rs_note <text>
   local p; p="$(rs_project)"; [ -z "$p" ] && return 0
   nexus transit log add "$1" --card "${card_id:-}" --project "$p" >/dev/null 2>&1 || true
@@ -42,6 +65,14 @@ rs_no_signing() {
   export "GIT_CONFIG_KEY_$n=commit.gpgsign" "GIT_CONFIG_VALUE_$n=false" "GIT_CONFIG_COUNT=$((n + 1))"
 }
 rs_no_signing
+
+# The card in a commit subject: the last 8 characters of its ID. The first ones are a timestamp, which cards share.
+rs_card_ref() { printf '%s' "${card_id:?}" | tail -c 8; }
+
+# Takes `#12` apart in <file>. GitHub links it to issue 12, and `fixes #12` in a merged commit closes that issue.
+rs_unlink_numbers() { # rs_unlink_numbers <file>
+  sed -i -E 's/^([[:space:]]*)#([0-9])/\1\2/; s/([^[:alnum:]&])#([0-9])/\1# \2/g' "$1"
+}
 
 # Before a push: signs the branch's new commits off for their author (RSDLC_SIGNOFF=on), then makes them again when one
 # holds a signature. Trees, authors, author dates and messages stay.
@@ -121,6 +152,120 @@ rs_fetch_ref() { # rs_fetch_ref <work folder> <ref the call writes> [jq options]
   rs_gh_repo "$1" || return 1
   rs_gh "$1" "$(rs_gh_calls "${@:3}")" >/dev/null || return 1
   git fetch -q --no-tags --update-shallow "$1/repo" "+$2:$2"
+}
+
+# The changelog files (RSDLC_CHANGELOG_FILES) are left out of the touch lock, so two cards can add to one at once. A name
+# with a / is that path from the repository root; one without is that file name in any folder, as in .gitattributes.
+rs_is_changelog() { # rs_is_changelog <path>
+  local c
+  for c in ${RSDLC_CHANGELOG_FILES:-}; do
+    case "$c" in */*) [ "$1" != "${c#/}" ] || return 0 ;; *) [ "${1##*/}" != "$c" ] || return 0 ;; esac
+  done
+  return 1
+}
+# Gives the files that match a pattern git's built-in union driver in this clone, which keeps both sides, and takes it from
+# every other file an earlier call named. With RSDLC_CHANGELOG_FILES it also holds for Nexus's own rebase, before Build.
+rs_changelog_attributes() { # rs_changelog_attributes [pattern...]
+  local file c
+  file="$(git rev-parse --git-path info/attributes)"; mkdir -p "$(dirname "$file")"
+  { [ ! -f "$file" ] || sed -e '/^# changelogs: begin$/,/^# changelogs: end$/d' -e '$a\' "$file"
+    echo "# changelogs: begin"
+    for c in "$@"; do printf '%s merge=union\n' "$c"; done
+    echo "# changelogs: end"; } > "$file.new" && mv "$file.new" "$file"
+}
+# Prints <path> with what trunk and the card each added since <base>, trunk's first. Returns 1 when one side changed or
+# removed a line where the other side added, a conflict somebody has to read, and when the file is not text.
+rs_changelog_merge() { # rs_changelog_merge <base> <path>
+  local d=.transit/changelog
+  git cat-file -e "origin/$STACK_TRUNK:$2" 2>/dev/null && git cat-file -e "HEAD:$2" 2>/dev/null || return 1
+  git cat-file blob "$1:$2" 2>/dev/null | sed -e '$a\' > "$d/base"
+  git cat-file blob "origin/$STACK_TRUNK:$2" | sed -e '$a\' > "$d/trunk"
+  git cat-file blob "HEAD:$2" | sed -e '$a\' > "$d/card"
+  git merge-file -p --diff3 --marker-size=40 "$d/trunk" "$d/base" "$d/card" > "$d/merged" 2>/dev/null
+  [ $? -lt 128 ] || return 1   # below that it is the number of conflicts
+  rs_changelog_join < "$d/merged"
+}
+# Rebases the card onto trunk and keeps both sides' changelog entries. Returns 1, with the rebase stopped, on any other
+# conflict. Only a file whose two changes can be joined gets the union driver; the rest conflict as git has them.
+rs_rebase() { # rs_rebase [git rebase option...]
+  local base f n=0 joined=()
+  mkdir -p .transit/changelog; rm -f -- .transit/changelog/*.path
+  base="$(git merge-base HEAD "origin/$STACK_TRUNK")"
+  while IFS= read -r f; do
+    rs_is_changelog "$f" || continue
+    n=$((n + 1))
+    rs_changelog_merge "$base" "$f" > ".transit/changelog/$n" || continue
+    printf '%s\n' "$f" > ".transit/changelog/$n.path"; joined+=("\"/$f\"")
+  done < <(comm -12 <(git -c core.quotePath=false log --format= --no-renames --name-only "$base..HEAD" 2>/dev/null | sort -u) \
+                    <(git -c core.quotePath=false diff --no-renames --name-only "$base" "origin/$STACK_TRUNK" 2>/dev/null | sort -u))
+  rs_changelog_attributes "${joined[@]}"
+  git rebase -q "$@" "origin/$STACK_TRUNK" >/dev/null 2>&1 || return 1
+  rs_changelog_keep
+}
+# After the rebase. Git replays commit by commit, so an entry the card reworded in a later commit would stand there twice:
+# the file gets the text rs_rebase worked out from the whole change. Uncommitted work stays as it is, and uncommitted.
+rs_changelog_keep() {
+  local p f files=()
+  rs_changelog_attributes ${RSDLC_CHANGELOG_FILES:-}
+  [ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$STACK_TRUNK")" ] || return 0
+  for p in .transit/changelog/*.path; do
+    [ -f "$p" ] || continue
+    f="$(cat "$p")"
+    [ ! -L "$f" ] && git diff --quiet HEAD -- "$f" && ! cmp -s "${p%.path}" "$f" || continue
+    cp -- "${p%.path}" "$f" && files+=("$f")
+  done
+  [ "${#files[@]}" -eq 0 ] || git commit -q --amend --no-edit --allow-empty --only -- "${files[@]}"
+}
+# Reads that merge and prints the file. Where both sides added lines, the lines they share at the top are printed once. The
+# rest of each side is cut into runs: the entries before its first heading, then a heading with all that is under it. The
+# deepest run goes first and trunk's before the card's, so every entry stays under the heading it was written under.
+# Returns 1 on a hunk whose base is not empty.
+rs_changelog_join() {
+  awk '
+    # depth: 2 for "## ", 99 for a line that is no heading, such as a # line in a code block
+    function add(a, i, s) {
+      if (s ~ /^[ \t]*(```|~~~)/) fence = !fence
+      a[i] = s ""   # a string: 1.1 and 1.10 are two lines
+      a[i, "depth"] = !fence && match(s, /^#+[ \t]/) ? RLENGTH - 1 : 99
+    }
+    function empty(s) { return s == "" || s == "\r" }
+    function gap() { print(last ~ /\r$/ ? "\r" : "") }   # a blank line that ends as the line before it does
+    # Prints a run without the blank lines at its end, and one blank line before it where it needs one to stand apart.
+    function part(a, from, to,   i, end) {
+      for (end = to; end >= from && empty(a[end]);) end--
+      if (end >= from) {
+        if (!empty(last) && !empty(a[from]) && (a[from, "depth"] < 99 ? cut || seam : cut && a[from] !~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]/)) gap()
+        for (i = from; i <= end; i++) print a[i]
+        last = a[end]; seam = 1; cut = 0
+      }
+      if (end < to) cut = 1
+    }
+    function run(a, from, to,   i) {
+      for (i = from + 1; i <= to && a[i, "depth"] >= a[from, "depth"];) i++
+      part(a, from, i - 1); return i
+    }
+    function hunk(   p, i, j, blank) {
+      for (p = 0; p < t && p < n && T[p + 1] == C[p + 1];) { last = T[++p]; print last }
+      blank = (t > p && empty(T[t])) || (n > p && empty(C[n]))
+      seam = cut = 0; i = j = p + 1
+      while (i <= t || j <= n) {
+        if (j > n || (i <= t && T[i, "depth"] >= C[j, "depth"])) i = run(T, i, t); else j = run(C, j, n)
+      }
+      if (blank && !empty(last)) { gap(); last = "" }
+    }
+    function bar(c,   s) { s = c; while (length(s) < 40) s = s c; return s }
+    BEGIN { o = bar("<"); b = bar("|"); e = bar("="); c = bar(">"); last = "" }
+    { k = substr($0, 1, 40) }
+    side == 0 && k == o { side = 1; t = n = fence = 0; next }
+    side == 1 && k == b { side = 2; next }
+    side == 2 && k == e && length($0) < 42 { side = 3; fence = 0; next }
+    side == 2 { bad = 1; exit 1 }
+    side == 3 && k == c { hunk(); side = 0; next }
+    side == 1 { add(T, ++t, $0); next }
+    side == 3 { add(C, ++n, $0); next }
+    { print; last = $0 }
+    END { exit bad }
+  '
 }
 
 # Plan's commit subjects start `plan(` or `plan:`.
@@ -400,10 +545,11 @@ rs_coverage_raise() { # rs_coverage_raise <pct> [capsule]   keep the higher of t
 
 # The contract is a table: | id | kind | claim | proof | threshold |, kind one of new, keep, host, perf.
 rs_rows() {
-  # Read from both ends, so a pipe inside the claim does not shift columns.
+  # Read from both ends, so a pipe inside the claim does not shift columns. An id has a digit after the C, so a
+  # header such as `Criterion` or `Contract` is not a row.
   awk -F'|' '
     function trim(s){gsub(/^[ \t]+|[ \t]+$/,"",s); gsub(/`/,"",s); return s}
-    /^\|[ \t]*C[A-Za-z0-9_-]*[ \t]*\|/ {
+    /^\|[ \t]*C[0-9][A-Za-z0-9_-]*[ \t]*\|/ {
       claim=""; for (i=4; i<=NF-3; i++) claim = claim (i>4 ? "|" : "") $i
       print trim($2) "|" trim($3) "|" trim($(NF-2)) "|" trim($(NF-1)) "|" trim(claim)
     }
@@ -458,7 +604,7 @@ rs_count_tests() { # rs_count_tests <command>
 # Prints "none <command>" or "unknown <command>" for each `test (guard)` command that is not seen to run a test.
 rs_guard_tests() { # rs_guard_tests <contract>
   local cmd n
-  grep -E '^\|[[:space:]]*C[A-Za-z0-9_-]*[[:space:]]*\|' "$1" | grep -F 'test (guard)' | grep -oE '`cargo (nextest run|test)( [^`]*)?`' | tr -d '`' |
+  grep -E '^\|[[:space:]]*C[0-9][A-Za-z0-9_-]*[[:space:]]*\|' "$1" | grep -F 'test (guard)' | grep -oE '`cargo (nextest run|test)( [^`]*)?`' | tr -d '`' |
     while IFS= read -r cmd; do
       if n="$(rs_count_tests "$cmd")"; then [ "$n" != 0 ] || echo "none $cmd"
       else echo "unknown $cmd"; fi
@@ -476,9 +622,30 @@ rs_verification() { # rs_verification <verification.md>
   printf '````\n\n</details>\n\n'
 }
 
-rs_contracts() {
-  { git diff --name-only origin/$STACK_TRUNK -- contracts 2>/dev/null; git ls-files -o --exclude-standard -- contracts 2>/dev/null; } | sort -u | grep '\.md$' || true
+# The card's contract, in the clone's git-ignored .transit/. Prints nothing when there is none.
+RS_CONTRACT=.transit/contract.md
+rs_contracts() { [ ! -f "$RS_CONTRACT" ] || echo "$RS_CONTRACT"; }
+
+# Contracts in the commits the board would push, as "<short sha> <path>": the card's contract under any name,
+# or a contract table under contracts/. Every commit counts, so one added and then deleted is found too, and so is one a merge commit adds.
+rs_committed_contracts() {
+  local want="" c blob path
+  [ ! -f "$RS_CONTRACT" ] || want="$(git hash-object -- "$RS_CONTRACT")"
+  for c in $(git rev-list --reverse "origin/$STACK_TRUNK..HEAD"); do
+    git -c core.quotePath=false diff-tree -c --no-commit-id --no-renames --diff-filter=AM -r --root "$c" | while IFS=$'\t' read -r blob path; do
+      blob="$(awk '{ print $(NF-1) }' <<< "$blob")"   # a merge commit's line names one blob per parent before its own
+      if [ "$blob" != "$want" ]; then
+        case "$path" in contracts/*.md) ;; *) continue ;; esac
+        [ -n "$(rs_rows <(git cat-file blob "$blob"))" ] || continue
+      fi
+      echo "$(git rev-parse --short "$c") $path"
+    done
+  done
 }
+
+# Where Observe puts the contracts of merged cards for Plan to read, outside /tmp and the clones: one folder per board,
+# named after the folder that holds the board's clones.
+rs_contract_shelf() { printf '%s/contracts/%s' "${RSDLC_VERIFY_DIR:?}" "$(printf '%s' "$1" | tr / _)"; }
 
 rs_lint() {
   local cardkind="${kind:-}"   # the card's kind, before `kind` below becomes a claim's
@@ -564,12 +731,12 @@ rs_verify_seal() {
   return $bad
 }
 
-# A card may add to existing tests and contracts, not weaken them, unless its kind is contract-change.
+# A card may add to existing tests, not weaken them, unless its kind is contract-change.
 rs_weakened() {
   [ "${kind:-}" = contract-change ] && return 0
   local st p n src gone added ignored
   git diff --name-status --no-renames "origin/$STACK_TRUNK" 2>/dev/null | while read -r st p; do
-    printf '%s' "$p" | grep -Eq '^(contracts/|(crates/[^/]+/)?tests/)' || continue
+    printf '%s' "$p" | grep -Eq '^(crates/[^/]+/)?tests/' || continue
     printf '%s' "$p" | grep -Eq '(^|/)tests/(golden|fixtures)/' && continue
     case "$st" in
       D) echo "$p: deleted" ;;
@@ -661,4 +828,13 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${1:-}" = lock ]; then
   mkdir -p .transit
   { echo "# regress proofs this card added (sha256  path)"; rs_regress_files | xargs -r sha256sum; } > .transit/proof-lock.txt
   cat .transit/proof-lock.txt
+fi
+
+# `lib.sh contracts`, run first by Plan: copies the contracts of merged cards to .transit/earlier/.
+if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${1:-}" = contracts ]; then
+  cd "$(git rev-parse --show-toplevel)" || exit 2
+  shelf="$(rs_contract_shelf "$(dirname "$(pwd -P)")")"
+  mkdir -p .transit/earlier && rm -f -- .transit/earlier/*.md
+  cp "$shelf/"*.md .transit/earlier/ 2>/dev/null || { echo "no earlier contracts on this board"; exit 0; }
+  ls .transit/earlier
 fi

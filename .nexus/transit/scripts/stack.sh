@@ -5,7 +5,7 @@
 [ -f "$(dirname "${BASH_SOURCE[0]}")/env.sh" ] && . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 STACK_TRUNK="${RSDLC_TRUNK:-main}"
 # Paths only Plan may change, in the root package and in workspace members.
-STACK_PROTECTED_RE='^(contracts/|(crates/[^/]+/)?tests/|AGENTS\.md$|rust-toolchain)'
+STACK_PROTECTED_RE='^((crates/[^/]+/)?tests/|AGENTS\.md$|rust-toolchain)'
 # Paths only Review may add; matched before STACK_PROTECTED_RE.
 STACK_REGRESS_RE='^(tests|crates/[^/]+/tests)/regress_[^/]*\.rs$'
 # Test registries: whoever adds a test file declares it there.
@@ -66,7 +66,8 @@ stack_distrust_seed() {
 
 # A project with class-* nextest profiles decides what runs where; a plain `cargo test` in a capsule
 # would skip isolation tests and still pass.
-stack_classes() { [ -f .config/nextest.toml ] && grep -q '^\[profile\.class-capsule\]' .config/nextest.toml && command -v cargo-nextest >/dev/null; }
+stack_has_classes() { [ -f .config/nextest.toml ] && grep -q '^\[profile\.class-capsule\]' .config/nextest.toml; }
+stack_classes() { stack_has_classes && command -v cargo-nextest >/dev/null; }
 stack_class_args() { sed -n 's/^args = \[\(.*\)\]/\1/p' .config/test-classes.toml 2>/dev/null | head -n 1 | tr -d '",'; }
 stack_added_test_files() { git diff --name-only --no-renames --diff-filter=A "origin/$STACK_TRUNK" 2>/dev/null | grep -E '^(crates/[^/]+/)?tests/[^/]+\.rs$'; }
 # New test files that no test binary compiles.
@@ -148,6 +149,14 @@ stack_classlist_lost() {
 stack_compile() {
   if stack_classes; then cargo nextest run --profile class-capsule $(stack_class_args) --no-run 2>&1; return; fi
   cargo test --workspace --no-run --all-targets -q 2>&1
+}
+# Why a compile failed, in one line: the missing library, the first error and where it is.
+stack_compile_why() { # stack_compile_why <log>
+  {
+    grep -m1 -oE "cannot find -l[^ :]+|unable to find library -l[^ :]+|The system library .* was not found" "$1"
+    grep -m1 -E '^error(\[E[0-9]+\])?: ' "$1"
+    grep -m1 -E '^ +--> ' "$1" | sed 's/^ *--> /at /'
+  } | tr -s '\r\n' ' ' | sed 's/ $//' | cut -c1-400
 }
 stack_fmt() { cargo fmt --all --check 2>&1; }
 # Seeds mur's build cache from the host build, for large workspaces only.

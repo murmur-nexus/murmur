@@ -55,7 +55,7 @@ ship_check() (
   fi
   if [ -n "$behind" ] || [ "$(git rev-parse HEAD)" != "$remote_tip" ]; then
     before="$(git rev-parse HEAD)"
-    if [ -n "$behind" ] && ! git rebase -q origin/$STACK_TRUNK >/dev/null 2>&1; then
+    if [ -n "$behind" ] && ! rs_rebase; then
       git rebase --abort >/dev/null 2>&1
       rs_note "Ship: trunk moved and PR #$num no longer rebases cleanly. A person (or the operator) re-plans it on the new trunk: nexus transit restart $number Plan"
       echo "pull request #$num conflicts with $STACK_TRUNK" >&2; exit 2
@@ -151,7 +151,8 @@ err="$D/seals/$card_id.ship.err"
 merged="$(rs_merged_pr 2>"$err")"
 case $? in
   0) rs_note "Ship: pull request #${merged%% *} for this card is already merged; nothing to publish."; rs_deliver change "${merged#* }"; exit 0 ;;
-  2) rs_note "Ship: the host could not read this card's pull requests ($(rs_why "$err")); the check hands the card to the rescue capsule when it fails too."; exit 0 ;;
+  2) [ ! -f .transit/pr-body.md ] || rs_unlink_numbers .transit/pr-body.md   # the rescue capsule sends this file as it is
+     rs_note "Ship: the host could not read this card's pull requests ($(rs_why "$err")); the check hands the card to the rescue capsule when it fails too."; exit 0 ;;
 esac
 report="$(nexus transit deliverables "$card_id" --kind verification --json --project "$(rs_project)" 2>/dev/null | jq -r '[.deliverables[] | select(.state=="current") | .path] | last // empty')"
 if [ -f .transit/pr-body.md ]; then
@@ -163,6 +164,7 @@ if [ -f .transit/pr-body.md ]; then
   else
     rs_note "Ship: no verification report was found to put in the pull request."
   fi
+  rs_unlink_numbers .transit/pr-body.md
 fi
 rs_push_branch >/dev/null 2>"$err" || { rs_note "Ship: the host could not push $branch ($(rs_why "$err")); the rescue capsule will."; exit 0; }
 
@@ -174,7 +176,7 @@ publish() { # publish <work folder>
   mine="$(rs_pr_list open)" || return 1
   pr="$(jq -r '.[0].number // empty' <<< "$mine")"
   if [ -z "$pr" ]; then
-    out="$(rs_gh "$d" "$(rs_gh_calls --arg h "$branch" --arg b "$STACK_TRUNK" --arg t "${commit_type:-chore}(#$number): $title" \
+    out="$(rs_gh "$d" "$(rs_gh_calls --arg h "$branch" --arg b "$STACK_TRUNK" --arg t "${commit_type:-chore}: $title" \
       '[{op: "pr_create", head: $h, base: $b, title: $t, body_file: "pr-body.md"}]')" 2>"$d/why")"; rc=$?
     # The pull request is open, and GitHub kept another body than the one sent.
     if [ "$rc" != 0 ] && [ "$(rs_gh_kind "$out")" = body_mismatch ]; then pr="$(rs_gh_data "$out" 0 | jq -r '.number // empty')"; fi

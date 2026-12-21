@@ -4,9 +4,9 @@
 # Not here, because Nexus does it: `nexus transit preset install` (install and settings), `nexus transit restart <card> Plan`
 # (trunk moved under a card), `nexus transit cost` (spend), `nexus transit needs` (who waits, with the commands).
 #   start [daemon|run|tick]      check what the board needs (preflight.sh), then start Transit with the environment the capsules need
-#   preflight                    only the check: the programs, the GitHub token's permissions, and Transit's own fetch
+#   preflight                    only the check: the programs, here and inside the capsules, the GitHub token, Transit's fetch, and the trunk's tests
 #   operator setup|start|stop    the standing operator capsule
-cmd_start() (
+board_env() {   # the board's settings and toolchain. Sets here, the board folder, and project
   # Capsules get only the variables their manifest lists, so the daemon must hold them first.
   here="$(cd "$(dirname "$0")/.." && pwd)"
   project="$(cd "$here/../.." && pwd)"
@@ -15,11 +15,15 @@ cmd_start() (
   export RUSTUP_HOME="${RSDLC_RUSTUP_HOME:-${RUSTUP_HOME:-$HOME/.rustup}}"
   export CARGO_HOME="${RSDLC_CARGO_HOME:-${CARGO_HOME:-$HOME/.cargo}}"
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(rustup show active-toolchain 2>/dev/null | cut -d' ' -f1)}"
-  [ -n "$RUSTUP_TOOLCHAIN" ] || { echo "board.sh start: no active rust toolchain; set RUSTUP_TOOLCHAIN" >&2; exit 1; }
+  [ -n "$RUSTUP_TOOLCHAIN" ] || { echo "board.sh $cmd: no active rust toolchain; set RUSTUP_TOOLCHAIN" >&2; exit 1; }
   export RSDLC_PERF_LOCK="${RSDLC_PERF_LOCK:-/tmp/rsdlc-perf.lock}"
   export RSDLC_TRUNK="${RSDLC_TRUNK:-${RSDLC_TRUNK_BRANCH:-main}}"   # the branch cards merge into (board.conf)
+}
+
+cmd_start() (
+  board_env
   mode="${1:-daemon}"
-  [ -z "${RSDLC_VERIFY_DIR:-}" ] || mkdir -p "$RSDLC_VERIFY_DIR/bundles" "$RSDLC_VERIFY_DIR/work"
+  [ -z "${RSDLC_VERIFY_DIR:-}" ] || mkdir -p "$RSDLC_VERIFY_DIR/bundles" "$RSDLC_VERIFY_DIR/work" "$RSDLC_VERIFY_DIR/contracts"
   bash "$here/scripts/preflight.sh" || exit 1
   case "$mode" in
     daemon) exec nexus transit daemon --project "$project" "${@:2}" ;;
@@ -66,6 +70,6 @@ cmd_operator() (
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   start|operator) "cmd_$cmd" "$@" ;;
-  preflight) exec bash "$(dirname "$0")/preflight.sh" ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  preflight) board_env; exec bash "$here/scripts/preflight.sh" ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
