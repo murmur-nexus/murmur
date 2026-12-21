@@ -770,7 +770,7 @@ Reserved versions rejected:
 Fetch and install artifacts from the global store, the configured sources, or a file. `mur install` is the canonical way to seed a project's dependencies before `mur run` — equivalent to `npm install` or `cargo fetch` in those ecosystems.
 
 ```bash
-# Install all artifacts declared in the project manifest (reads murmur.yaml in or above CWD)
+# Install what the project root runs: its murmur.yaml's artifacts, its roster.yaml's members
 mur install
 
 # Install exactly what murmur.lock pins, never writing murmur.lock (CI)
@@ -795,8 +795,8 @@ mur install --json [<ref>...]
 
 | Form | Behavior |
 |---|---|
-| `mur install` (no args) | Reads `murmur.yaml` in or above CWD; fetches all declared artifacts in parallel into the project-local store (`.murmur/artifacts/` next to the manifest) |
-| `mur install --frozen` | Installs the manifest's artifacts at exactly the versions and hashes `murmur.lock` pins, and never writes `murmur.lock`. Refused with [`E-REG-005`](workdir.md#lockfile-murmurlock) before anything is fetched when there is no `murmur.lock`, when a declared artifact has no entry, or when its `murmur.yaml` version is not the one its entry pins; an artifact whose bytes disagree with its entry, fails with `E-REG-005` before it is stored. Takes no reference or `-g` (exit status 2) |
+| `mur install` (no args) | In the [project root](installing-artifacts.md#local-artifact-cache), the nearest directory at or above CWD holding `murmur.yaml` or `roster.yaml`: fetches every artifact `murmur.yaml` declares in parallel, then installs every member `roster.yaml` names with what each pins, in roster order (see [Capsules and rosters](installing-artifacts.md#capsules-and-rosters)). Either file alone installs its part; with both, `murmur.yaml`'s artifacts come first. Everything goes into the project-local store, `.murmur/artifacts/` in the project root |
+| `mur install --frozen` | Installs `murmur.yaml`'s artifacts at exactly the versions and hashes `murmur.lock` pins, and never writes `murmur.lock`. Refused with [`E-REG-005`](workdir.md#lockfile-murmurlock) before anything is fetched when there is no `murmur.lock`, when a declared artifact has no entry, or when its `murmur.yaml` version is not the one its entry pins; an artifact whose bytes disagree with its entry, fails with `E-REG-005` before it is stored. A `roster.yaml` in the same root installs as without the flag. Takes no reference or `-g` (exit status 2) |
 | `mur install <scope/name@version>` | Fetches a specific artifact into the project-local store. A `local/` artifact is taken from the global store only; no source is asked. A version that does not [fit this `mur`](installing-artifacts.md#version-selection) is refused with [`E-WIT-LEVEL-001`](diagnostics.md#e-wit-level-001) before anything is fetched |
 | `mur install <scope/name>` | Fetches the newest version that [fits this `mur`](installing-artifacts.md#version-selection) from the source of the scope |
 | `mur install github:<owner>/<repo>@<tag>` | Fetches every asset of a GitHub release into the project-local store, each under the repository's scope |
@@ -804,7 +804,7 @@ mur install --json [<ref>...]
 | `mur install <ref> <ref>...` | Installs each reference in the order given, then compiles them together; see [Several references](#mur-install-several) |
 | `mur install -g <ref>` | Fetches into the global store (`~/.murmur/artifacts/`) |
 | `mur install --json` | Prints one JSON object on standard output, and every other line on standard error; see [JSON output](#mur-install-json). Combines with every form above |
-| `mur install --no-precompile` | Installs without compiling and without keeping host facts; a project install then writes nothing under `~/.murmur` except the [global-store copy](installing-artifacts.md#local-artifact-cache) of each payload it downloads. Without the flag, `mur install` compiles each WASM tool, driver and hook it installs into [`~/.murmur/compiled/`](config.md#murmur-home-permissions), for this machine and this `mur` build, so the first `mur run` loads it instead of compiling it. With no arguments that includes each manifest artifact already in the store, and one whose compiled form is already there is not compiled again. A compile that fails does not fail the install or change its output; that artifact compiles on its first launch. In a project it also keeps the [host facts](containment.md#host-facts) of the manifest's `capabilities.shell.allow` binaries, Behavior step 6 below |
+| `mur install --no-precompile` | Installs without compiling and without keeping host facts; a project install then writes nothing under `~/.murmur` except the [global-store copy](installing-artifacts.md#local-artifact-cache) of each payload it downloads. Without the flag, `mur install` compiles each WASM tool, driver and hook it installs into [`~/.murmur/compiled/`](config.md#murmur-home-permissions), for this machine and this `mur` build, so the first `mur run` loads it instead of compiling it. With no arguments that includes each manifest artifact already in the store, and one whose compiled form is already there is not compiled again. A compile that fails does not fail the install or change its output; that artifact compiles on its first launch. In a project it also keeps the [host facts](containment.md#host-facts) of the manifest's `capabilities.shell.allow` binaries, Behavior step 7 below |
 
 `mur install` (no args) is the standard pre-run step. It reads `murmur.yaml`, resolves every artifact listed in it, and if an artifact is in neither the project store nor the global store it fetches it from the [source of its scope](installing-artifacts.md#sources-and-scopes), by the [download location](workdir.md#lock-download) its `murmur.lock` entry records when there is one. A pinned version that does not [fit this `mur`](installing-artifacts.md#version-selection) is refused. An install refused for any reason before its first write leaves the project as it was, with no `.murmur/artifacts/` created. See [Resolution order](config.md#resolution-order). `--registry` is refused with exit status 2 and a hint naming that order.
 
@@ -854,15 +854,24 @@ Behavior:
     Adopted ana/some-tool@1.2.3 as operator-declared (it was pulled at runtime by session ses_0190a1b2c3d4...)
     ```
 
-5. Compile each WASM tool, driver and hook for this machine into `~/.murmur/compiled/`, unless `--no-precompile` is given (see the table above). Everything one command installs is compiled together, as many artifacts at a time as there are CPUs available to `mur`. Unless `--no-precompile` is given, it also writes the `cl100k` tokenizer tables to [`~/.murmur/token_tables/`](config.md#murmur-home-permissions) when no file this `mur` trusts is there, so no launch builds them in its own process. When another process is already writing the file, it waits for that file instead of writing it again. A write that fails prints one line, `could not write the shared token table at <path>: <cause>; each launch builds the tables in process instead`, and changes neither the output nor the exit status
-6. Keep the [host facts](containment.md#host-facts) of each `capabilities.shell.allow` binary in `~/.murmur/host_facts/`, worked out as a `mur run` of the project without `--workdir` would work them out, so the first launch keeps them instead of running each interpreter. Project installs only, and not with `--no-precompile`. When at least one binary's facts are kept, install prints one line after the lines reporting what it installed:
+5. Install the pins of each capsule package named by a reference or a roster member, into the store the capsule went to; see [Capsules and rosters](installing-artifacts.md#capsules-and-rosters). Each pin prints the `Installed` line of the form that stored it, ending with the capsule that pinned it:
+
+    ```text
+    Installed ana/helper-capsule@0.1.0 from github:ana/murmur-artifacts
+    Installed ana/driver-anthropic@1.0.0 from github:ana/murmur-artifacts (pinned by ana/helper-capsule@0.1.0)
+    Installed ana/tool-search@1.0.0, already in ~/.murmur/artifacts (pinned by ana/helper-capsule@0.1.0)
+    ```
+
+    A pin or member that fails does not stop the others. The report on standard error, `<K> of <N> pinned artifacts failed to install:` (`<K> of <N> roster members and pinned artifacts failed to install:` for a roster), names each with its error, a pin as `<pin> (pinned by <capsule>)`, and `mur install` exits 1
+6. Compile each WASM tool, driver and hook for this machine into `~/.murmur/compiled/`, unless `--no-precompile` is given (see the table above). Everything one command installs is compiled together, as many artifacts at a time as there are CPUs available to `mur`. Unless `--no-precompile` is given, it also writes the `cl100k` tokenizer tables to [`~/.murmur/token_tables/`](config.md#murmur-home-permissions) when no file this `mur` trusts is there, so no launch builds them in its own process. When another process is already writing the file, it waits for that file instead of writing it again. A write that fails prints one line, `could not write the shared token table at <path>: <cause>; each launch builds the tables in process instead`, and changes neither the output nor the exit status
+7. Keep the [host facts](containment.md#host-facts) of each `capabilities.shell.allow` binary in `~/.murmur/host_facts/`, worked out as a `mur run` of the project without `--workdir` would work them out, so the first launch keeps them instead of running each interpreter. Project installs only, and not with `--no-precompile`. When at least one binary's facts are kept, install prints one line after the lines reporting what it installed:
 
     ```text
     Kept host facts for 3 allowlisted binaries
     ```
 
     A binary that is not a recognised interpreter is kept too, and counts in that line. A binary that is not on `PATH`, or an interpreter that does not answer, is skipped without a message and never fails the install; the first launch works out what install could not
-7. For each `runtime: tool` artifact it stored and pinned whose own `murmur.yaml` [pins a download](manifest.md#artifact-programs-download) of a program, fetch the download for this host's platform into `~/.murmur/programs/<sha256>/` — see [Pinned program downloads](containment.md#pinned-program-downloads). Every entry point does this: no arguments (artifacts already in the store included), references, a `.mur.zip` file and `-g`. A runtime pull never does. One line per program:
+8. For each `runtime: tool` artifact it stored and pinned whose own `murmur.yaml` [pins a download](manifest.md#artifact-programs-download) of a program, fetch the download for this host's platform into `~/.murmur/programs/<sha256>/` — see [Pinned program downloads](containment.md#pinned-program-downloads). Every entry point does this: no arguments (artifacts already in the store included), references, a `.mur.zip` file and `-g`. A runtime pull never does. One line per program:
 
     | Line | When |
     |---|---|
@@ -872,7 +881,7 @@ Behavior:
     | `  <program> (<artifact>): no pinned download for <platform>; a host program of that name is used if the capsule grants it` | The tool pins downloads for other platforms only |
 
     A download that cannot be fetched ([`E-REG-013`](diagnostics.md#e-reg-013)), does not match its sha256 ([`E-REG-014`](diagnostics.md#e-reg-014)) or cannot be unpacked ([`E-REG-015`](diagnostics.md#e-reg-015)) is reported under its artifact on standard error and makes `mur install` exit 1; nothing of it is stored, and the artifact stays installed and pinned, so the next `mur install` retries it
-8. For each artifact it installed whose own packed `murmur.yaml` declares an [`auth:` block](manifest.md#artifact-auth) that needs a credential, print a block naming the credential and how to provide it. The blocks are the last lines on standard output, after every line above, one per artifact in install order: argument order for references, release order within a `github:` release, manifest order with no arguments (artifacts already in the store included). Each block follows one empty line:
+9. For each artifact it installed whose own packed `murmur.yaml` declares an [`auth:` block](manifest.md#artifact-auth) that needs a credential, print a block naming the credential and how to provide it. The blocks are the last lines on standard output, after every line above, one per artifact in install order: argument order for references, release order within a `github:` release, manifest order with no arguments (artifacts already in the store included). Each block follows one empty line:
 
     ```text
     murmur/tool-tavily@1.0.0 needs a credential (required)
@@ -911,7 +920,7 @@ With more than one reference, `mur install`:
 1. Parses every reference first. One that cannot be parsed, such as a name that is not `<scope>/<name>`, refuses the whole command before anything is installed
 2. Installs each reference in the order given, printing its `Installed` lines before the next reference starts
 3. Compiles every WASM artifact the command installed, as many at a time as there are CPUs available to `mur`
-4. Keeps host facts once, as in Behavior step 6, when at least one reference was installed
+4. Keeps host facts once, as in Behavior step 7, when at least one reference was installed
 5. When any reference failed, prints a report on standard error naming each failed reference with its error, in the order given, and exits 1. A reference that fails does not stop the ones after it. Standard output:
 
     ```text
@@ -928,7 +937,7 @@ With more than one reference, `mur install`:
         error[E-IO-003]: failed to read ./missing.mur.zip: No such file or directory (os error 2)
     ```
 
-6. Prints the credential block of each installed artifact that declares one, as in Behavior step 8
+6. Prints the credential block of each installed artifact that declares one, as in Behavior step 9
 
 ### Output streams and JSON output { #mur-install-json }
 
@@ -937,7 +946,7 @@ Every failure report and `error[…]` line goes to standard error, whatever stan
 | Lines | Without `--json` | With `--json` |
 |---|---|---|
 | `Installed …`, `Updated murmur.lock: …`, `Adopted …`, pinned-download lines, `Kept host facts …`, the `installed <N> artifacts` line after a failure, credential blocks | Standard output | Standard error |
-| `<K> of <N> artifacts failed to install:`, `<K> of <N> references failed to install:`, `<K> of <N> assets of github:<owner>/<repo>@<tag> failed to install:` and `<K> pinned downloads failed:` reports, each `error[…]` line and its hint, warnings, progress | Standard error | Standard error |
+| `<K> of <N> artifacts failed to install:`, `<K> of <N> references failed to install:`, `<K> of <N> pinned artifacts failed to install:`, `<K> of <N> roster members and pinned artifacts failed to install:`, `<K> of <N> assets of github:<owner>/<repo>@<tag> failed to install:` and `<K> pinned downloads failed:` reports, each `error[…]` line and its hint, warnings, progress | Standard error | Standard error |
 | The JSON object | — | Standard output |
 
 **JSON output** (`--json`) — exactly one line on standard output, printed on exit 0 and exit 1 alike. A usage error (exit 2) prints none:
@@ -948,11 +957,12 @@ Every failure report and `error[…]` line goes to standard error, whatever stan
 
 | Field | Type | Description |
 |---|---|---|
-| `installed[]` | array | One entry per artifact installed, in install order: manifest order with no arguments, argument order for references, release order within a `github:` release. With no arguments, a `murmur.lock` that cannot be written leaves the stored artifacts listed beside the failure |
+| `installed[]` | array | One entry per artifact installed, in install order: manifest order with no arguments, then roster order; argument order for references; release order within a `github:` release. A capsule's pins follow it, in the order its manifest lists them. With no arguments, a `murmur.lock` that cannot be written leaves the stored artifacts listed beside the failure |
 | `installed[].name`, `installed[].version` | string | The full name and the version as stored |
+| `installed[].pinned_by`, `failed[].pinned_by` | string | `<scope>/<name>@<version>` of the capsule whose pin brought the entry in. Omitted on every other entry |
 | `failed[]` | array | One entry per failure, in the order the text report names them; with references, the pinned-download failures follow |
-| `failed[].subject` | string or `null` | `name@version` with no arguments and for a pinned download; the reference as given; the asset's file name for a failed asset of a `github:` release, which has one entry per failed asset; `null` when the error belongs to the whole command, such as a reference that does not parse, no `murmur.yaml`, a `--frozen` refusal or, with no arguments, a `murmur.lock` that cannot be written |
-| `failed[].stage` | string | `pinned_download` for a program download Behavior step 7 fetches, else `install` |
+| `failed[].subject` | string or `null` | `name@version` with no arguments, for a pinned download, a roster member and a capsule's pin; the reference as given; the asset's file name for a failed asset of a `github:` release, which has one entry per failed asset; `null` when the error belongs to the whole command, such as a reference that does not parse, no `murmur.yaml`, a `--frozen` refusal or, with no arguments, a `murmur.lock` that cannot be written |
+| `failed[].stage` | string | `pinned_download` for a program download Behavior step 8 fetches, else `install` |
 | `failed[].code` | string | The error code, as in `error[<code>]` |
 | `failed[].message` | string | The error's message, without `error[<code>]: ` and without the hint |
 | `failed[].hint` | string or `null` | The hint, without `hint: `; `null` when the error has none |
@@ -1290,7 +1300,7 @@ murmur/tool-git          {{ v.murmur_tool_git }}    tool     murmur:tool/run@0.2
 
 ### `mur list --json` { #mur-list-json }
 
-Print what the project runs with and what is only installed, as one pretty-printed JSON object. The rows are the ones the table prints for the same flags, then one row for each `artifacts:` entry of the project's `murmur.yaml` that no listed row matches.
+Print what the project runs with and what is only installed, as one pretty-printed JSON object. The rows are the ones the table prints for the same flags, then one row for each `artifacts:` entry of the project's `murmur.yaml` that no listed row matches. A formation directory with no `murmur.yaml` declares no entries.
 
 ```bash
 mur list --all --json
@@ -1374,7 +1384,7 @@ An empty listing has an empty `artifacts` array and exits `0`. A `murmur.yaml` t
 
 ## `mur doctor`
 
-Check that every artifact declared in the current project's `murmur.yaml` is available to a session — the same project-store-then-global-store resolution `mur run` performs before staging. In a formation directory, check that its `roster.yaml` is admitted.
+Check that every artifact declared in the current project's `murmur.yaml` is available to a session — the same project-store-then-global-store resolution `mur run` performs before staging. In a formation directory, or below one, check that its `roster.yaml` is admitted.
 
 ```bash
 mur doctor [--bind <ADDR>] [--json] [--programs [<NAMES>]]
@@ -2316,8 +2326,9 @@ project store and then the global store, checking each one against `murmur.lock`
 [Admission order](roster.md#admission). Nothing is launched and no file is written. Without a
 `roster.yaml` there is no block.
 
-In a formation directory, one holding `roster.yaml` and no `murmur.yaml`, the `Roster` block is
-the whole check of the directory. It admits the roster exactly as `mur run --roster <dir>` does, from the
+When the [project root](installing-artifacts.md#local-artifact-cache) is a formation directory,
+one holding `roster.yaml` and no `murmur.yaml`, the `Roster` block is the whole check of that
+directory, from inside it or from any directory below it. It admits the roster exactly as `mur run --roster <dir>` does, from the
 directory's own `.murmur/artifacts` store, then the global store, and against the directory's
 `murmur.lock`:
 

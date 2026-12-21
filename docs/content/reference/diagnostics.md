@@ -4078,6 +4078,13 @@ or pinned. The message names the file whose list refuses the scope:
 | `<project>/.murmur/config.yaml allows only …` or `… allows no scope` | Add the scope to the project file's list. A project file only narrows the global list |
 | `/etc/murmur/config.yaml allows only …` or `… allows no scope` | Ask the host's administrator: that file is the ceiling for every user |
 
+A capsule whose [pin](installing-artifacts.md#capsules-and-rosters) names a refused scope is
+refused whole, before anything of it is stored; the message names the pin and the capsule:
+
+```text
+error[E-REG-018]: zed/tool-x@1.0.0 (pinned by ana/helper-capsule@0.1.0) cannot be fetched: the scope 'zed' is not allowed, because /home/<user>/.murmur/config.yaml allows only ana, murmur
+```
+
 A runtime pull refused for this reason fails as a tool error carrying the same message.
 [`mur config scopes`](cli.md#mur-config-scopes) prints the scopes allowed and what each file sets.
 
@@ -4292,9 +4299,10 @@ roster's reachability. A capsule that declares `network.authentication` cannot a
 
 For an installed member, the message names the member and its `capsule@version`. The capsule is
 in neither the project store nor the global store at that version, its bytes do not match the hash
-the store recorded for them, or its packed `murmur.yaml` cannot be read or parsed. Install the
-capsule at that version with `mur install <capsule>@<version>`, or change the member's `version` to
-one `mur list` shows.
+the store recorded for them, or its packed `murmur.yaml` cannot be read or parsed. Run
+`mur install` with no argument in the folder holding `roster.yaml`, which
+[installs every member and its pins](installing-artifacts.md#capsules-and-rosters), or change the
+member's `version` to one `mur list` shows.
 
 For a [source member](roster.md#source-members), the message names the member and its `source`:
 

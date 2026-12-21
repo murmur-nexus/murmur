@@ -258,7 +258,12 @@ fn run_list_json(global: bool, all: bool, contract: Option<&str>) -> Result<(), 
 /// The project's `artifacts:` entries, each at the `murmur.lock` pin when the lock pins its name,
 /// else at its `version:`. Refuses as `mur run` does on a manifest or lock it cannot read.
 fn declared_entries(root: &std::path::Path) -> Result<Vec<DeclaredEntry>, CliError> {
-    let manifest = load_runtime_manifest(&resolve_manifest_path(root))
+    let manifest_path = resolve_manifest_path(root);
+    // A formation folder declares no artifacts of its own.
+    if !manifest_path.exists() {
+        return Ok(Vec::new());
+    }
+    let manifest = load_runtime_manifest(&manifest_path)
         .map_err(|error| super::manifest_error_naming_installed(error, root))?;
     let lock = super::read_optional_lockfile(root)?;
     Ok(manifest
