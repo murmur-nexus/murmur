@@ -2958,7 +2958,7 @@ Rules:
   reach the prompt only through [`inference.instruction_files`](#inference-instruction-files).
 - **A declared source wins.** Any of the three prompt keys, or `mur run --system-prompt` (an empty
   value included), turns the default off.
-- **Missing or unreadable** at launch fails with `E-RUN-009`, as for `system_prompt_file`.
+- **No `instructions.md`** means no system prompt. A file that exists but cannot be read fails the launch with `E-RUN-009`, as for `system_prompt_file`.
 
 ### `inference.instruction_files` { #inference-instruction-files }
 
