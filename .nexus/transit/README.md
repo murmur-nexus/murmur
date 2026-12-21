@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.21.0
+# runtime-rust-sdlc 0.25.0
 
 A Transit board that takes one change to a Rust command line project from request to merged code. It
 spends most of its effort checking that the result is real: it runs the program built from main and
@@ -25,8 +25,10 @@ pushes holds one, so a project may ignore `contracts/` or use a folder of that n
 
 ## What you need
 
-- `mur` from murmur v0.16.0 or later, and a nexus newer than 0.3.0
+- `mur` from murmur v0.16.0 or later, and nexus 0.5.0 or later
 - rustup with `rustfmt` and `clippy`, `git`, `jq` and a C compiler
+- The system libraries the project links, such as `libseccomp-dev`. Name them in `apt_packages`
+  ("System packages")
 - A Claude Code login, or an Anthropic API key
 - A GitHub token for the project's repository
 
@@ -46,13 +48,46 @@ first compile can take as long as a full build; later ones compile only what cha
 
 ## Size a new project
 
-Each capsule has a memory limit and a CPU limit. A run that needs more memory than its limit is
-killed, and one that needs more CPU gets slower. Let one card measure the project:
+Each capsule has a memory limit, and may have a CPU limit. A run that needs more memory than its limit
+is killed, and one held to a CPU limit gets slower when it needs more.
 
-1. Install with the defaults, and run one card through the board.
-2. Run `nexus transit capacity --project <project>`. Under `suggested limits` it shows what each
-   stage used at its peak, and suggests a limit for each.
-3. Run the command on its `apply` line, and commit what changed.
+The defaults fit the host. Every CPU and memory setting is `auto`:
+
+| Setting | On `auto` |
+|---|---|
+| `<stage>_cpu_percent` | No CPU limit: the kernel shares the cores among the capsules running |
+| `<stage>_memory_bytes` | The host's total memory less `capacity.memory_reserve`, divided by `max_concurrent_capsules`, rounded down to 512 MiB |
+
+Each machine works `auto` out when it installs, so the capsule manifests are files of each machine.
+On a 32 vCPU host with 128 GiB, each capsule may use 42 GiB. Where the host gives no memory figure,
+a memory setting on `auto` is 2 GiB. Each capsule runs cargo with as many jobs as the smaller of
+Build's and Review's CPU in cores; on `auto`, the host's vCPUs divided by `max_concurrent_capsules`.
+
+Set a number when:
+
+- the host is shared with other work, and the board should use less of it;
+- you know what a stage needs. Murmur uses these for Build, Review and Verify:
+
+```sh
+nexus transit preset install <this folder> --project <project> \
+  --set build_cpu_percent=600 --set build_memory_bytes=10737418240 \
+  --set review_cpu_percent=600 --set review_memory_bytes=10737418240 \
+  --set verify_cpu_percent=600 --set verify_memory_bytes=10737418240
+```
+
+The board never changes a number you give: every later install keeps it. `--set <name>=auto` gives
+the setting back to the host.
+
+A new project needs nothing more. When the kernel kills a run at a memory limit on `auto`, the board
+raises that stage's limit, runs the card again, and keeps the new limit for the next run in
+`.nexus/transit/learned-limits.json`, which install keeps out of git. A limit you give with `--set` is never
+raised: the card stalls with the `--set` that gives the stage more. `nexus transit capacity` lists
+what the board learned under `learned limits`; delete the file, or an entry, to undo it.
+
+To measure a project, run one card through the board, then `nexus transit capacity --project
+<project>`. Under `suggested limits` it shows what each stage used at its peak, and suggests a limit
+for each. A suggestion for a setting on `auto` is for information only. For a number, it names the
+`--set` that applies it, and the command on its `apply` line applies them all; commit what changed.
 
 The stage then starts again with no measured run, because the capsule's manifest changed. Until 3 runs
 are measured, the scheduler expects the new CPU limit, and the memory that `expected_memory` in
@@ -65,17 +100,9 @@ are measured, the scheduler expects the new CPU limit, and the memory that `expe
 
 A memory peak includes cached files, so a build can reach a small limit without needing more.
 
-For a large workspace, start with larger limits. Murmur uses these for Build, Review and Verify:
-
-```sh
-nexus transit preset install <this folder> --project <project> \
-  --set build_cpu_percent=600 --set build_memory_bytes=10737418240 \
-  --set review_cpu_percent=600 --set review_memory_bytes=10737418240 \
-  --set verify_cpu_percent=600 --set verify_memory_bytes=10737418240
-```
-
-`capacity` does not size Route, which is a script. A cold build of a large workspace needs
-`--set route_timeout_secs=3600`.
+`capacity` does not size Route, which is a script. `route_timeout_secs` is 3600 by default, enough
+for a cold build of a large workspace; give a larger number with `--set route_timeout_secs=<seconds>`
+when Route needs more.
 
 ## Extra programs
 
@@ -99,6 +126,27 @@ and any other program that needs more than its name.
 `board.sh start` checks most programs with `<program> --version`. When that fails on this machine too,
 as it does for `openssl` and `tmux`, the program cannot be checked: the start prints a `note` and goes
 on.
+
+## System packages
+
+`apt_packages` names the Debian or Ubuntu packages this machine must have for the project to compile,
+such as a library the project links: `libseccomp-dev`. It is recorded in the project, like every
+setting.
+
+| To | Do |
+|---|---|
+| Name packages | Install again with `--set apt_packages=libseccomp-dev,zlib1g-dev` |
+| Name none | Install again with `--set apt_packages=` |
+| See what a project names | `nexus transit preset needs runtime-rust-sdlc --project <project> --json`, or `--repo <url>`, under `systemPackages` |
+
+Each item must be an apt package name: lower-case letters, digits, `+`, `-` and `.`, starting with a
+letter or digit, at least two characters. The install refuses anything else, such as `-y`, `foo;rm`,
+`http://x` or `libfoo=1.0`, and writes nothing.
+
+nexus installs none of these packages and needs no root. A person, or the program that prepares the
+machine, reads them from `preset needs` and installs them. When the tests of the trunk do not compile,
+`board.sh preflight` and `board.sh start` add the packages that `dpkg-query` says this machine does not
+have to the `MISSING` line. On a machine without `dpkg-query` they add nothing.
 
 ## Build output
 

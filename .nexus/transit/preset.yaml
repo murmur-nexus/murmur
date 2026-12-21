@@ -1,4 +1,4 @@
-# runtime-rust-sdlc 0.21.0. Overview: README.md. Design: DESIGN.md. Settings: package.yaml.
+# runtime-rust-sdlc 0.25.0. Overview: README.md. Design: DESIGN.md. Settings: package.yaml.
 version: 2
 name: "Rust SDLC: plan, build, review, verify, ship"
 description: "A person approves a card; Plan writes outcome criteria; Route picks the track; Build writes code; Review reads the diff; Guard checks nothing broke; Verify tests the outcome without seeing the diff; Ship merges; Observe checks main."
@@ -101,8 +101,8 @@ stages:
       type: roster
       roster: { manifest: "capsules/set1-process/planner/murmur.yaml" }
       template: templates/briefing.md
-      model: claude-sonnet-5-5
-      effort: high
+      model: claude-opus-5-5
+      effort: medium
       thinking: enabled
       stage_intent: |
         Turn the request into a contract and the proofs that judge it, red first. Light design only.
@@ -166,7 +166,7 @@ stages:
       roster: { manifest: "capsules/set1-process/builder/murmur.yaml" }
       template: templates/briefing.md
       model: claude-sonnet-5-5
-      effort: medium
+      effort: high
       thinking: enabled
       stage_intent: |
         Make the contract true with the smallest change. Never touch the contract or anything under tests/, and
@@ -202,7 +202,7 @@ stages:
           roster: { manifest: "capsules/set1-process/reviewer/murmur.yaml" }
           template: templates/briefing.md
           model: claude-sonnet-5-5
-          effort: high
+          effort: medium
           thinking: enabled
           stage_intent: &review_intent |
             Review the diff. Run .transit/gate.sh review, then read the whole diff against trunk and go through every
@@ -220,7 +220,7 @@ stages:
           roster: { manifest: "capsules/set1-process/reviewer/murmur.yaml" }
           template: templates/briefing.md
           model: claude-opus-5-5
-          effort: xhigh
+          effort: medium
           thinking: enabled
           stage_intent: *review_intent
           timeout_secs: 14400
@@ -273,7 +273,7 @@ stages:
       roster: { manifest: "capsules/set1-process/verifier/murmur.yaml" }
       template: templates/verify-briefing.md
       model: claude-sonnet-5-5
-      effort: high
+      effort: medium
       thinking: enabled
       stage_intent: |
         Test whether the built result meets each criterion, and prove what you saw. Everything you get is in
@@ -322,8 +322,8 @@ stages:
           type: roster
           roster: { manifest: "capsules/set1-process/shipper/murmur.yaml" }
           template: templates/briefing.md
-          model: claude-haiku-5-5   # a mechanical step: the smallest model, at low effort
-          effort: low
+          model: claude-haiku-5-5   # a mechanical step: the smallest model, at the normal (medium) effort
+          effort: medium
           thinking: enabled
           stage_intent: |
             The host could not publish or merge this card's pull request. Through the github tool: make sure the branch
