@@ -21,6 +21,8 @@
 
 A change to a protected path from the wrong owner is a violation. Route seals the protected files after Plan, and Guard checks them against those hashes.
 
+Build may also add a new test when the request asks for one, or for a regression no existing test would catch, with its registry line and `.config/test-classes.tsv` row. It changes or removes an existing test only where the kind of card allows that and the request names the lines.
+
 - Never edit `.nexus/`; it is the board's own setup.
 - Comment only what the code cannot say. No history: no rounds, versions or card numbers.
 
