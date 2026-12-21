@@ -3234,6 +3234,19 @@ fn check_project(
         );
     }
 
+    // Informational: the default prompt is no check, so it is neither a finding nor counted.
+    if let Some(file) = runtime_manifest.inference.as_ref().and_then(|inference| {
+        capsule_runtime::default_system_prompt_file(
+            &capsule_runtime::ManifestFiles::Directory(project_root.clone()),
+            inference,
+        )
+    }) {
+        capsule_runtime::report_println!(
+            "  System prompt: {file} (default: the manifest sets no system_prompt, \
+             system_prompt_file or system_prompt_artifact)"
+        );
+    }
+
     // Align every check line on the widest "name@version" reference string.
     let col_width = runtime_manifest
         .artifacts

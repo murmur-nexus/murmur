@@ -20,6 +20,7 @@ use crate::manifest::{
 use crate::manifest_path::{resolve_manifest_path, MANIFEST_FILENAME};
 use crate::payload_shape::{select_root_wasm_from_entries, PayloadShapeError};
 use crate::registry::RuntimeType;
+use crate::runtime_manifest::{RuntimeManifest, DEFAULT_SYSTEM_PROMPT_FILE};
 use crate::wit_contract::extract_wit_contracts;
 use crate::wit_level::WitLevel;
 use crate::zip_guard::{sanitize_entry_path, ZipGuardError};
@@ -304,7 +305,7 @@ fn check_artifact_folder(
     // Everything that decides *what* ships — name validation, per-entry path safety, curation
     // and archive-name collisions — happens here, and is the same computation the build lints
     // read. Nothing downstream re-derives the entry list.
-    let plan = plan_packed_entries(source_dir, &manifest, output_path)?;
+    let plan = plan_packed_entries(source_dir, &manifest, &manifest_yaml, output_path)?;
     Ok((manifest, plan))
 }
 
@@ -372,14 +373,20 @@ fn write_packed_entries<W: Write + Seek>(
 pub(crate) fn plan_packed_entries(
     source_dir: &Path,
     manifest: &Manifest,
+    manifest_yaml: &str,
     output_path: Option<&Path>,
 ) -> Result<PackedPlan, BuildError> {
     validate_artifact_name(&manifest.name)?;
 
     // Which companion files an artifact needs is the artifact's own declaration
-    // (`requires_files:`), not something this function infers from the role.
+    // (`requires_files:`), not something this function infers from the role. The one
+    // exception is the default system prompt, which ships because the runtime reads it.
     for required in &manifest.requires_files {
         check_declared_entry(source_dir, required)?;
+    }
+    let default_prompt = default_system_prompt_entry(source_dir, manifest, manifest_yaml);
+    if let Some(entry) = default_prompt {
+        check_declared_entry(source_dir, entry)?;
     }
 
     let output_abs = output_path.map(absolute_normalized).transpose()?;
@@ -396,7 +403,8 @@ pub(crate) fn plan_packed_entries(
     // riding along in every published `.mur.zip`. Order is manifest-first, then declaration
     // order: deterministic, and the same shape hand-rolled release packaging already produces.
     let declared = std::iter::once(MANIFEST_FILENAME)
-        .chain(manifest.requires_files.iter().map(String::as_str));
+        .chain(manifest.requires_files.iter().map(String::as_str))
+        .chain(default_prompt);
     let mut entries: Vec<PackedEntry> = Vec::new();
     let mut shadowed: Vec<ShadowedDeclaration> = Vec::new();
     let mut packed: HashSet<PathBuf> = HashSet::new();
@@ -443,6 +451,26 @@ pub(crate) fn plan_packed_entries(
     }
 
     Ok(PackedPlan { entries, shadowed })
+}
+
+/// [`DEFAULT_SYSTEM_PROMPT_FILE`] when the runtime will read it as the system prompt: an agent
+/// capsule whose manifest declares no prompt source, with the file beside its `murmur.yaml`.
+/// A manifest the runtime parser refuses adds nothing here; the runtime reports it at launch.
+fn default_system_prompt_entry(
+    source_dir: &Path,
+    manifest: &Manifest,
+    manifest_yaml: &str,
+) -> Option<&'static str> {
+    if manifest.runtime != "capsule" {
+        return None;
+    }
+    let runtime_manifest = RuntimeManifest::from_yaml_str_without_secrets(manifest_yaml).ok()?;
+    if runtime_manifest.inference?.declares_system_prompt() {
+        return None;
+    }
+    // A symlink counts as present so that `check_declared_entry` refuses it.
+    let metadata = fs::symlink_metadata(source_dir.join(DEFAULT_SYSTEM_PROMPT_FILE)).ok()?;
+    (metadata.is_file() || metadata.file_type().is_symlink()).then_some(DEFAULT_SYSTEM_PROMPT_FILE)
 }
 
 /// The name a declared file is written under inside the archive.
@@ -733,6 +761,134 @@ mod tests {
         (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
             .collect()
+    }
+
+    /// `instructions.md` ships without a `requires_files:` entry exactly when the runtime reads
+    /// it as the system prompt: an agent capsule that declares no prompt source.
+    #[cfg(unix)]
+    #[test]
+    fn instructions_md_is_packed_only_when_it_is_the_default_prompt() {
+        fn manifest(runtime: &str, requires: &str, inference: Option<&str>) -> String {
+            let inference = inference.map_or(String::new(), |prompt| {
+                format!(
+                    "inference:\n  model: test-model\n{prompt}  driver:\n    artifact: murmur/driver-anthropic\n"
+                )
+            });
+            format!(
+                "name: probe\nversion: 0.1.0\nruntime: {runtime}\nexecution: static\n{requires}\
+                 artifacts:\n  - name: local/my-skill\n    version: 1.0.0\n    runtime: skill\n\
+                 \x20 - name: murmur/driver-anthropic\n    version: 0.1.0\n    runtime: driver\n    \
+                 gateway:\n      endpoint: http://127.0.0.1:8080\n      keyless: true\n{inference}"
+            )
+        }
+        enum Prompt {
+            File,
+            Absent,
+            Symlink,
+        }
+        enum Expected {
+            Entries(&'static [&'static str]),
+            Symlinked,
+        }
+        use Expected::{Entries, Symlinked};
+        let packed: &[&str] = &[MANIFEST_FILENAME, DEFAULT_SYSTEM_PROMPT_FILE];
+        let not_packed: &[&str] = &[MANIFEST_FILENAME];
+        let other_file: &[&str] = &[MANIFEST_FILENAME, "other.md"];
+        let cases: [(&str, String, Prompt, Expected); 9] = [
+            (
+                "no prompt key",
+                manifest("capsule", "", Some("")),
+                Prompt::File,
+                Entries(packed),
+            ),
+            (
+                "system_prompt_file",
+                manifest(
+                    "capsule",
+                    "requires_files: [other.md]\n",
+                    Some("  system_prompt_file: other.md\n"),
+                ),
+                Prompt::File,
+                Entries(other_file),
+            ),
+            (
+                "system_prompt_artifact",
+                manifest(
+                    "capsule",
+                    "",
+                    Some("  system_prompt_artifact: local/my-skill\n"),
+                ),
+                Prompt::File,
+                Entries(not_packed),
+            ),
+            (
+                "blank inline system_prompt",
+                manifest("capsule", "", Some("  system_prompt: \"   \"\n")),
+                Prompt::File,
+                Entries(packed),
+            ),
+            (
+                "no inference block",
+                manifest("capsule", "", None),
+                Prompt::File,
+                Entries(not_packed),
+            ),
+            (
+                "runtime: tool",
+                manifest("tool", "", Some("")),
+                Prompt::File,
+                Entries(not_packed),
+            ),
+            (
+                "already in requires_files",
+                manifest("capsule", "requires_files: [instructions.md]\n", Some("")),
+                Prompt::File,
+                Entries(packed),
+            ),
+            (
+                "no instructions.md",
+                manifest("capsule", "", Some("")),
+                Prompt::Absent,
+                Entries(not_packed),
+            ),
+            (
+                "symlinked instructions.md",
+                manifest("capsule", "", Some("")),
+                Prompt::Symlink,
+                Symlinked,
+            ),
+        ];
+        for (label, yaml, prompt, expected) in cases {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join(MANIFEST_FILENAME), &yaml).unwrap();
+            fs::write(dir.path().join("other.md"), "other\n").unwrap();
+            let prompt_path = dir.path().join(DEFAULT_SYSTEM_PROMPT_FILE);
+            match prompt {
+                Prompt::File => fs::write(&prompt_path, "Be brief.\n").unwrap(),
+                Prompt::Absent => {}
+                Prompt::Symlink => {
+                    std::os::unix::fs::symlink(dir.path().join("other.md"), &prompt_path).unwrap()
+                }
+            }
+            let out = dir.path().join("probe.mur.zip");
+            match (build_artifact(dir.path(), &out, &[]), expected) {
+                (Ok(_), Entries(want)) => {
+                    let names = entry_names(&out);
+                    let names: Vec<&str> = names
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| *name != BUILD_INFO_FILE)
+                        .collect();
+                    assert_eq!(names, want, "{label}");
+                }
+                (Err(err), Symlinked) => assert!(
+                    matches!(&err, BuildError::SymlinkedRequiredFile { entry, .. } if entry == DEFAULT_SYSTEM_PROMPT_FILE),
+                    "{label}: {err}"
+                ),
+                (Ok(_), Symlinked) => panic!("{label}: the build succeeded"),
+                (Err(err), Entries(_)) => panic!("{label}: {err}"),
+            }
+        }
     }
 
     /// The shape the project's own release packaging builds by hand (`zip -j out.mur.zip

@@ -108,12 +108,32 @@ enum Location {
     Outside,
 }
 
+/// [`ManifestFileReport::key`] of the row for [`murmur_artifact::DEFAULT_SYSTEM_PROMPT_FILE`] when
+/// it is the system prompt because the manifest declares none.
+pub const DEFAULT_SYSTEM_PROMPT_KEY: &str = "default_system_prompt";
+
+/// [`murmur_artifact::DEFAULT_SYSTEM_PROMPT_FILE`] when it is the capsule's system prompt: the
+/// manifest declares no prompt source and `files` holds the file at its root. `files` is the
+/// manifest folder or the installed package, never the workdir.
+///
+/// A `mur run --system-prompt` override is the caller's to exclude: it replaces whatever this
+/// returns.
+#[must_use]
+pub fn default_system_prompt_file(
+    files: &ManifestFiles,
+    inference: &murmur_artifact::InferenceConfig,
+) -> Option<&'static str> {
+    let file = murmur_artifact::DEFAULT_SYSTEM_PROMPT_FILE;
+    (!inference.declares_system_prompt() && files.contains(file)).then_some(file)
+}
+
 /// One declared path and where it resolves, as `--explain-scope` and
 /// `session_start.effective_grants.manifest_files` record it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ManifestFileReport {
     /// The manifest key: `inference.system_prompt_file`, `inference.compaction.system_prompt_file`
-    /// or `artifacts[<name>].source`.
+    /// or `artifacts[<name>].source`; or [`DEFAULT_SYSTEM_PROMPT_KEY`] for the file read as the
+    /// system prompt because no key names one.
     pub key: String,
     /// The path as the manifest spells it.
     pub declared: String,
@@ -155,6 +175,19 @@ impl ManifestFiles {
                     BASE_INSTALLED_PACKAGE,
                 ),
             },
+        }
+    }
+
+    /// Whether `declared` names a file: a regular file on the host, or an entry of the package.
+    /// Reads no file's contents.
+    #[must_use]
+    pub fn contains(&self, declared: &str) -> bool {
+        match (self.locate(declared).0, self) {
+            (Location::Host(path), _) => fs::metadata(path).is_ok_and(|meta| meta.is_file()),
+            (Location::Entry(entry), Self::Package(capsule)) => open_package(&capsule.package)
+                .and_then(|mut archive| package_entries(&mut archive))
+                .is_ok_and(|entries| entries.iter().any(|candidate| candidate.name == entry)),
+            (Location::Outside, _) | (Location::Entry(_), Self::Directory(_)) => false,
         }
     }
 
@@ -524,11 +557,14 @@ fn read_host_skill_source(path: &Path) -> Result<LocalSkill, RuntimeError> {
 /// local-source entry of `sources` (`(name, source)`, in manifest order). Reads nothing.
 ///
 /// `inference` is the configuration the launch resolves prompts from, so a `--system-prompt`
-/// override that clears `system_prompt_file` leaves its row out.
+/// override that clears `system_prompt_file` leaves its row out. `default_system_prompt`, what
+/// [`default_system_prompt_file`] returned for a launch without that override, takes the
+/// `inference.system_prompt_file` slot as a [`DEFAULT_SYSTEM_PROMPT_KEY`] row; never both.
 #[must_use]
 pub fn manifest_file_reports<'a>(
     files: &ManifestFiles,
     inference: Option<&murmur_artifact::InferenceConfig>,
+    default_system_prompt: Option<&str>,
     sources: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<ManifestFileReport> {
     let row = |key: String, declared: &str| {
@@ -542,7 +578,9 @@ pub fn manifest_file_reports<'a>(
     };
     let mut rows = Vec::new();
     if let Some(inference) = inference {
-        if let Some(path) = &inference.system_prompt_file {
+        if let Some(path) = default_system_prompt {
+            rows.push(row(DEFAULT_SYSTEM_PROMPT_KEY.to_string(), path));
+        } else if let Some(path) = &inference.system_prompt_file {
             rows.push(row("inference.system_prompt_file".to_string(), path));
         }
         if let Some(path) = inference
@@ -963,6 +1001,7 @@ mod tests {
         let rows = manifest_file_reports(
             &house(),
             Some(&inference),
+            None,
             [
                 ("house", "skills/house"),
                 ("abs", "/opt/pdf-helper/SKILL.md"),
@@ -998,10 +1037,79 @@ mod tests {
             ]
         );
         let folder = ManifestFiles::Directory(PathBuf::from("/src/house"));
-        let rows = manifest_file_reports(&folder, Some(&inference), []);
+        let rows = manifest_file_reports(&folder, Some(&inference), None, []);
         assert_eq!(rows[0].resolved, "/src/house/./instructions.md");
         assert_eq!(rows[0].base, BASE_MANIFEST_FOLDER);
-        assert!(manifest_file_reports(&folder, None, []).is_empty());
+        assert!(manifest_file_reports(&folder, None, None, []).is_empty());
+    }
+
+    /// The default prompt is `instructions.md` at the root of the manifest folder or package, and
+    /// only for a manifest that declares no prompt source.
+    #[test]
+    fn the_default_prompt_is_a_root_instructions_md_beside_an_undeclared_prompt() {
+        let bare = murmur_artifact::RuntimeManifest::from_yaml_str(
+            "name: cap\nversion: 0.1.0\nartifacts:\n  - name: murmur/driver-anthropic\n    \
+             version: 0.1.0\n    runtime: driver\n    gateway:\n      endpoint: \
+             http://127.0.0.1:8080\n      keyless: true\ninference:\n  model: test-model\n  \
+             driver:\n    artifact: murmur/driver-anthropic\n",
+        )
+        .unwrap()
+        .inference
+        .unwrap();
+        let declared = |set: fn(&mut murmur_artifact::InferenceConfig)| {
+            let mut inference = bare.clone();
+            set(&mut inference);
+            inference
+        };
+        let inline = declared(|i| i.system_prompt = Some("Be brief.".to_string()));
+        let file = declared(|i| i.system_prompt_file = Some("other.md".to_string()));
+        let artifact = declared(|i| i.system_prompt_artifact = Some("local/skill".to_string()));
+
+        let with_file = tempfile::tempdir().unwrap();
+        fs::write(with_file.path().join("instructions.md"), "Folder text.").unwrap();
+        let with_dir = tempfile::tempdir().unwrap();
+        fs::create_dir(with_dir.path().join("instructions.md")).unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let folder = |dir: &tempfile::TempDir| ManifestFiles::Directory(dir.path().to_path_buf());
+        let nested = ManifestFiles::Package(package(&[
+            ("murmur.yaml", b"name: house\n"),
+            ("prompts/instructions.md", b"Nested."),
+        ]));
+
+        let cases: [(&str, ManifestFiles, &murmur_artifact::InferenceConfig, bool); 9] = [
+            ("package root", house(), &bare, true),
+            ("package, nested only", nested, &bare, false),
+            ("package, inline prompt", house(), &inline, false),
+            ("package, prompt file", house(), &file, false),
+            ("package, prompt artifact", house(), &artifact, false),
+            ("folder with the file", folder(&with_file), &bare, true),
+            ("folder, prompt file", folder(&with_file), &file, false),
+            (
+                "folder holding a directory",
+                folder(&with_dir),
+                &bare,
+                false,
+            ),
+            ("empty folder", folder(&empty), &bare, false),
+        ];
+        for (label, files, inference, expected) in cases {
+            assert_eq!(
+                default_system_prompt_file(&files, inference),
+                expected.then_some("instructions.md"),
+                "{label}"
+            );
+        }
+
+        let rows = manifest_file_reports(&house(), Some(&bare), Some("instructions.md"), []);
+        assert_eq!(
+            rows,
+            vec![ManifestFileReport {
+                key: DEFAULT_SYSTEM_PROMPT_KEY.to_string(),
+                declared: "instructions.md".to_string(),
+                resolved: "local/house@0.1.0!/instructions.md".to_string(),
+                base: BASE_INSTALLED_PACKAGE,
+            }]
+        );
     }
 
     #[test]

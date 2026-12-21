@@ -1402,6 +1402,21 @@ pub struct InferenceConfig {
     pub retry: InferenceRetry,
 }
 
+/// The file beside `murmur.yaml` that is an agent capsule's system prompt when its manifest
+/// declares none of `system_prompt`, `system_prompt_file` and `system_prompt_artifact`.
+pub const DEFAULT_SYSTEM_PROMPT_FILE: &str = "instructions.md";
+
+impl InferenceConfig {
+    /// Whether the manifest names a system prompt source: an inline prompt, a prompt file or a
+    /// prompt artifact. When it names none, [`DEFAULT_SYSTEM_PROMPT_FILE`] is the prompt if the
+    /// capsule ships one.
+    pub fn declares_system_prompt(&self) -> bool {
+        self.system_prompt.is_some()
+            || self.system_prompt_file.is_some()
+            || self.system_prompt_artifact.is_some()
+    }
+}
+
 /// `inference.retry`: the bounds on making a `transport: http` driver call again after a
 /// transient failure. Every key is optional and takes its default when omitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

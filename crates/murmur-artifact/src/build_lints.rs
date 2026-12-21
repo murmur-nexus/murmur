@@ -79,7 +79,7 @@ pub fn lint_build_warnings(
             path: manifest_path.display().to_string(),
             source,
         })?;
-    let plan = plan_packed_entries(source_dir, &manifest, Some(output_path))?;
+    let plan = plan_packed_entries(source_dir, &manifest, &manifest_yaml, Some(output_path))?;
 
     let mut warnings = lint_plan(&manifest, &plan);
     warnings.extend(undeclared_upstream_key(&manifest_yaml));

@@ -93,6 +93,8 @@ mod doctor_json;
 mod doctor_memory_bound;
 #[path = "../doctor_programs.rs"]
 mod doctor_programs;
+#[path = "../e2e_capsule_instructions.rs"]
+mod e2e_capsule_instructions;
 #[path = "../e2e_formation_lead_folder.rs"]
 mod e2e_formation_lead_folder;
 #[path = "../e2e_install_pins.rs"]

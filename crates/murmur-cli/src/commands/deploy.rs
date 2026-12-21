@@ -1314,6 +1314,9 @@ fn collect_spawn_closure(
 ///   - `inference.compaction.system_prompt_file` — path to a local file for the
 ///     compaction system prompt
 ///
+/// Also `instructions.md` beside the manifest when it is the default system prompt
+/// ([`capsule_runtime::default_system_prompt_file`]), so the deployed capsule keeps it.
+///
 /// Fields NOT checked (not local file paths):
 ///   - `inference.system_prompt` — inline string content
 ///   - `inference.compaction.system_prompt` — inline string content
@@ -1348,6 +1351,12 @@ fn collect_manifest_files(
                 spf,
                 manifest_dir,
             )?);
+        }
+
+        let manifest_files = capsule_runtime::ManifestFiles::Directory(manifest_dir.to_path_buf());
+        if let Some(file) = capsule_runtime::default_system_prompt_file(&manifest_files, inference)
+        {
+            files.push((manifest_dir.join(file), file.to_string()));
         }
     }
 
@@ -7244,6 +7253,47 @@ mod tests {
             "error should mention the missing filename, got: {}",
             err.message
         );
+    }
+
+    /// `instructions.md` ships beside the manifest only when it is the default system prompt.
+    #[test]
+    fn collect_manifest_files_ships_instructions_md_only_as_the_default_prompt() {
+        let yaml = |prompt: &str| {
+            format!(
+                "name: cap\nversion: 0.1.0\nartifacts:\n  - name: murmur/driver-anthropic\n    \
+                 version: 0.1.0\n    runtime: driver\n    gateway:\n      \
+                 endpoint: http://localhost:8080\n      keyless: true\n\
+                 inference:\n  model: test\n{prompt}  driver:\n    artifact: murmur/driver-anthropic\n"
+            )
+        };
+        let cases = [
+            ("no prompt key", yaml(""), true, true),
+            (
+                "inline system_prompt",
+                yaml("  system_prompt: Be brief.\n"),
+                true,
+                false,
+            ),
+            ("no instructions.md", yaml(""), false, false),
+        ];
+        for (label, yaml, write_file, shipped) in cases {
+            let dir = tempdir().unwrap();
+            let instructions = dir.path().join("instructions.md");
+            if write_file {
+                fs::write(&instructions, "You are an assistant.").unwrap();
+            }
+            let manifest = RuntimeManifest::from_yaml_str(&yaml).unwrap();
+
+            let files = collect_manifest_files(&manifest, dir.path())
+                .unwrap_or_else(|error| panic!("{label}: {}", error.message));
+
+            let expected = if shipped {
+                vec![(instructions, "instructions.md".to_string())]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(files, expected, "{label}");
+        }
     }
 
     #[test]
