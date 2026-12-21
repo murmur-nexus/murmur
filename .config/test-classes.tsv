@@ -5894,6 +5894,7 @@ murmur-cli::cli_a_l	dev_version_script::a_version_outside_workspace_package_is_n
 murmur-cli::cli_a_l	dev_version_script::an_annotated_tag_on_head_passes	capsule	integration	beta-all	false
 murmur-cli::cli_a_l	dev_version_script::outside_a_git_repository_is_a_usage_error	capsule	integration	beta-all	false
 murmur-cli::cli_a_l	dev_version_script::reopening_main_at_the_next_minor_dev_passes	capsule	integration	beta-all	false
+murmur-cli::cli_a_l	dev_version_script_without_git::on_ci_a_git_that_cannot_run_fails_every_dev_version_test	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	doctor_interface_versions::a_declared_stale_artifact_is_an_error	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	doctor_interface_versions::a_package_this_mur_does_not_serve_is_named	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	doctor_interface_versions::a_recorded_level_newer_than_this_mur_knows_is_named	isolation	e2e	beta-all	false

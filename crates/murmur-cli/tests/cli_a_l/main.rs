@@ -83,6 +83,8 @@ mod deploy_spawn;
 mod deploy_teardown;
 #[path = "../dev_version_script.rs"]
 mod dev_version_script;
+#[path = "../dev_version_script_without_git.rs"]
+mod dev_version_script_without_git;
 #[path = "../doctor_interface_versions.rs"]
 mod doctor_interface_versions;
 #[path = "../doctor_json.rs"]
