@@ -28,6 +28,7 @@ section that explains it.
 | `E-BLD-010` | An artifact's `auth:` block is malformed | [E-BLD-010](#e-bld-010) |
 | `E-BLD-011` | An artifact's `auth:` block names an `api_key` or `oauth2` method and the manifest has no `upstream_auth:` block | [E-BLD-011](#e-bld-011) |
 | `E-BLD-012` | A roster folder's private member cannot be packed: its folder is outside the roster folder or is the roster folder, it holds no `murmur.yaml` or `murmur.lock`, its lock does not pin what its manifest declares at that version, or an artifact names its own `source:` | [E-BLD-012](#e-bld-012) |
+| `E-BLD-013` | `mur build` was given a folder whose `murmur.yaml` declares `runtime: preset`, which nexus packs; nothing was written | [E-BLD-013](#e-bld-013) |
 | `E-CAP-001` | A `capabilities.network.allow` entry could not be parsed | [E-CAP-001](#e-cap-001) |
 | `E-CAP-002` | A `filesystem.scope` is not relative to the workdir, or escapes it via `..` | [E-CAP-002](#e-cap-002) |
 | `E-CAP-003` | Declared containment floor (`advisory`\|`scoped`\|`sealed`) is not achievable on this host, or a declared provider tool needs `sealed` and the effective floor is below it | [E-CAP-003](#e-cap-003) |
@@ -122,6 +123,7 @@ section that explains it.
 | `E-REG-018` | The scope is not in `registry.scopes.allow`; nothing was fetched | [E-REG-018](#e-reg-018) |
 | `E-REG-019` | A roster archive's packed `murmur-summary.json` is missing or is not the summary its files give; nothing was stored or indexed | [E-REG-019](#e-reg-019) |
 | `E-REG-020` | An artifact's `requires.mur` is a later release than the running `mur`; nothing was stored or launched | [E-REG-020](#e-reg-020) |
+| `E-REG-021` | A preset archive holds an entry named from `/` or with a `..` component, a symlink, two entries naming one path, or more bytes than the decompression ceiling; nothing was stored | [E-REG-021](#e-reg-021) |
 | `E-ROS-001` | `roster.yaml` is missing, unreadable, or does not have the roster shape, names a member's capsule by a bare name, or gives a member both or neither of `capsule` and `source` | [E-ROS-001](#e-ros-001) |
 | `E-ROS-002` | A roster marks no member `entry: true`, or more than one | [E-ROS-002](#e-ros-002) |
 | `E-ROS-003` | Two roster members share one `name` | [E-ROS-003](#e-ros-003) |
@@ -3261,6 +3263,17 @@ error[E-BLD-012]: roster member 'lead' (source ../lead) cannot be packed: its fo
 | `its artifact '<name>' declares a source: folder` | Publish that artifact and pin it by version: no other machine has the folder |
 | `mur build of its folder refuses it: …` | Fix what `mur build` of that folder alone reports |
 
+### E-BLD-013 — a preset folder given to `mur build` { #e-bld-013 }
+
+```text
+error[E-BLD-013]: preset-review/murmur.yaml declares runtime: preset; a preset is packed by nexus, not by mur build
+  hint: a preset is packed by nexus; publish or install the .mur.zip nexus writes
+```
+
+**Fires when** `mur build` is given a folder whose `murmur.yaml` declares `runtime: preset`.
+Nothing is written. Pack the folder with nexus, then `mur publish` or `mur install` the archive it
+writes — see [Presets](installing-artifacts.md#presets).
+
 ### W-BLD-001 — declaration names a reserved archive entry { #w-bld-001 }
 
 ```text
@@ -3710,6 +3723,7 @@ error[E-IDX-001]: release/tool-editor-0.7.0.mur.zip cannot be indexed: its file 
 | `its wasm payload cannot be read as a component: its root .wasm entry <file> is a core module, not a component` | Build the payload as a component (`--target wasm32-wasip2`), then `mur build` |
 | `its wasm payload cannot be read as a component: its root .wasm entry <file> does not parse as a component: …` | The file is not wasm, or is truncated; rebuild it |
 | `its wasm payload cannot be read as a component: its root .wasm entry <file> is over the <N>-byte decompression cap` | The component is larger than `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` allows |
+| `it is a preset that cannot be indexed: entry '<entry>' …` | The entry fails a rule of [`E-REG-021`](#e-reg-021); repack the preset |
 
 A payload whose packaging is wasm must carry a component `mur index` can read, because the index
 records the interfaces it names, and an empty list would fit every `mur`:
@@ -4138,6 +4152,27 @@ than the running `mur`: at `mur install` and `mur publish` before anything is st
 version chosen by `name@version`, and at launch for the capsule and every artifact it stages. The
 running version is compared on major, minor and patch only. A name installed with no version takes
 the newest version that needs no later `mur`.
+
+### E-REG-021 — a preset holds an unsafe entry { #e-reg-021 }
+
+```text
+error[E-REG-021]: preset local/preset-review@0.1.0 cannot be stored: entry '../escape.txt' has an unsafe path: contains a '..' component
+  hint: repack the preset so every entry is a plain file or folder under the archive root, named once, within the decompression ceiling (MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES)
+```
+
+**Fires when** `mur install` or `mur publish` meets a [preset](installing-artifacts.md#presets)
+whose archive holds an entry that could land outside the folder it is unpacked into. Every entry
+is checked before anything is stored, and nothing is. [`mur index`](cli.md#mur-index) refuses the
+same archive with [`E-IDX-001`](#e-idx-001).
+
+| Message ends | Fix |
+|---|---|
+| `entry '<entry>' is an absolute path` | Name the entry relative to the archive root |
+| `entry '<entry>' has an unsafe path: contains a '..' component` | Name the entry without `..` |
+| `entry '<entry>' is a symlink` | Pack the file itself in place of the link |
+| `entry '<entry>' names the same path as entry '<first>'` | Pack each path once: `./a.md` and `a.md` name one path |
+| `entry '<entry>' takes its entries past the <N>-byte decompression ceiling` | Shrink the preset, or raise `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` on the machine that installs it |
+| `the archive cannot be read entry by entry: …` | The archive names one entry twice, or is damaged; pack it again |
 
 ---
 

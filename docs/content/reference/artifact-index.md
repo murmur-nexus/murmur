@@ -62,7 +62,7 @@ An index with a WASM tool at two versions, the older one kept from an earlier re
 | `artifacts` | array | yes | One entry per artifact. Scope and name together are unique. A source's own index lists only the scope the source serves |
 | `artifacts[].scope` | string | yes | The scope the artifact installs under. Follows the name rule for one part of an [artifact name](../concepts/registry.md#artifact-names); never `local` |
 | `artifacts[].name` | string | yes | The bare name, the `name:` packed in the artifact's `murmur.yaml` |
-| `artifacts[].kind` | string | yes | The packed `runtime:` of the newest version: `tool`, `hook`, `driver`, `skill`, or another role |
+| `artifacts[].kind` | string | yes | The packed `runtime:` of the newest version: `tool`, `hook`, `driver`, `skill`, `capsule`, `roster`, `preset`, or another role |
 | `artifacts[].description` | string | yes | The first sentence of the newest version's packed `description:`. Empty when it has none |
 | `artifacts[].tags` | array of strings | yes | Search keywords. May be empty. Unique |
 | `artifacts[].version` | string | yes | The newest version. The [version fields](#version-fields) of that version sit beside it in the entry |
@@ -115,8 +115,8 @@ files are published.
 | `kind` | The packed `runtime:` of the newest version |
 | `description` | The first non-empty line of the newest version's packed `description:`, cut after the first `.`, `!` or `?` that ends the line or is followed by a space |
 | `tags` | The role tags of `kind`, then each `-`-separated word of the name except `murmur`, without repeats |
-| `exports`, `imports` | The `murmur:` names the version's component exports and imports, sorted. A WASM payload whose component cannot be read is refused rather than given `[]`; a static payload has none |
-| `requires` | The packed `requires:`, only the keys declared. A [roster](roster.md#published-roster) whose packed summary is not the one its files give is refused with `E-IDX-001` |
+| `exports`, `imports` | The `murmur:` names the version's component exports and imports, sorted. A WASM payload whose component cannot be read is refused rather than given `[]`; a static payload, a [preset](installing-artifacts.md#presets) among them, has none |
+| `requires` | The packed `requires:`, only the keys declared. A [roster](roster.md#published-roster) whose packed summary is not the one its files give is refused with `E-IDX-001`, and so is a [preset](installing-artifacts.md#presets) holding an unsafe entry |
 | `sha256` | The file's bytes |
 
 The role tags are:

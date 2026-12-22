@@ -72,15 +72,19 @@ impl FitSubject {
     }
 
     /// A stored version, from its sidecar. Contracts are the sidecar's `wit_contracts`, else
-    /// those read from `bytes` when given, else none: a payload with no readable component names
-    /// no `murmur:*` interface. `requires` is read from the `murmur.yaml` packed in `bytes`, and
+    /// those read from `bytes` when given and not a preset, else none: a payload with no readable
+    /// component names no `murmur:*` interface. `requires` is read from the `murmur.yaml` packed in `bytes`, and
     /// is empty without them.
     #[must_use]
     pub fn stored(meta: &ArtifactMeta, bytes: Option<&[u8]>) -> Self {
         let contracts = meta
             .wit_contracts
             .clone()
-            .or_else(|| bytes.and_then(wit_contracts_from_artifact_bytes))
+            .or_else(|| {
+                bytes
+                    .filter(|bytes| !is_preset_payload(bytes))
+                    .and_then(wit_contracts_from_artifact_bytes)
+            })
             .unwrap_or_default();
         let requires = bytes.map(requires_from_artifact_bytes).unwrap_or_default();
         Self {
@@ -88,6 +92,13 @@ impl FitSubject {
             requires,
         }
     }
+}
+
+/// Whether the `murmur.yaml` packed in `.mur.zip` bytes declares `runtime: preset`, whose other
+/// entries are never read as a component.
+fn is_preset_payload(bytes: &[u8]) -> bool {
+    load_manifest_from_artifact_bytes(bytes)
+        .is_ok_and(|manifest| manifest.runtime == crate::preset::PRESET_RUNTIME)
 }
 
 /// The `requires:` of the `murmur.yaml` packed in `.mur.zip` bytes; empty when the bytes hold no

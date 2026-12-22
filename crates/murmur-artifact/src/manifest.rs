@@ -175,14 +175,18 @@ impl Manifest {
     /// The registry's packaging type for this artifact.
     ///
     /// A declared `execution:` field is authoritative. Only when it is absent does the type get
-    /// derived from the role: `runtime: skill` and `runtime: roster` → `Static`; everything else
-    /// → `Wasm`.
+    /// derived from the role: `runtime: skill`, `runtime: roster` and `runtime: preset` →
+    /// `Static`; everything else → `Wasm`. A preset never declares `execution: wasm`
+    /// ([`Manifest::from_yaml_str`] refuses it).
     #[must_use]
     pub fn registry_runtime(&self) -> RuntimeType {
         if let Some(execution) = self.execution {
             return execution;
         }
-        if self.runtime == "skill" || self.runtime == "roster" {
+        if self.runtime == "skill"
+            || self.runtime == "roster"
+            || self.runtime == crate::preset::PRESET_RUNTIME
+        {
             RuntimeType::Static
         } else {
             RuntimeType::Wasm
@@ -223,6 +227,15 @@ impl Manifest {
         let runtime = required_string(root, "runtime")?;
         refuse_unknown_implementation(root)?;
         let execution = optional_runtime_type(root, "execution")?;
+        // A preset is one opaque archive whatever its entries are; nothing in it is compiled.
+        if runtime == crate::preset::PRESET_RUNTIME && execution == Some(RuntimeType::Wasm) {
+            return Err(ManifestError::InvalidValue {
+                field: "execution".to_string(),
+                message: "is wasm, but a preset packages as static: remove it or write \
+                          execution: static"
+                    .to_string(),
+            });
+        }
         let requires_files = optional_string_seq(root, "requires_files")?.unwrap_or_default();
         let description = optional_string(root, "description");
         let requires = Requires::from_manifest_root(root)?;
@@ -3238,6 +3251,25 @@ mod tests {
         let manifest =
             Manifest::from_yaml_str("name: my-skill\nversion: 0.1.0\nruntime: skill\n").unwrap();
         assert_eq!(manifest.registry_runtime(), RuntimeType::Static);
+    }
+
+    #[test]
+    fn a_preset_packages_as_static_and_refuses_execution_wasm() {
+        let parse = |execution: &str| {
+            Manifest::from_yaml_str(&format!(
+                "name: preset-review\nversion: 0.1.0\nruntime: preset\n{execution}"
+            ))
+        };
+        assert_eq!(parse("").unwrap().registry_runtime(), RuntimeType::Static);
+        assert_eq!(
+            parse("execution: static\n").unwrap().registry_runtime(),
+            RuntimeType::Static
+        );
+        let err = parse("execution: wasm\n").unwrap_err();
+        assert!(
+            matches!(&err, ManifestError::InvalidValue { field, .. } if field == "execution"),
+            "{err:?}"
+        );
     }
 
     #[test]

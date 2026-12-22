@@ -709,7 +709,9 @@ fn admit_installed(
         .map_err(|error| unresolvable(error.to_string()))?;
     // Artifact names are one space across types, so a member's name can be a roster's.
     if let Ok(packed) = murmur_artifact::Manifest::from_yaml_str(&manifest_yaml) {
-        if packed.runtime == murmur_artifact::ROSTER_RUNTIME {
+        if packed.runtime == murmur_artifact::ROSTER_RUNTIME
+            || packed.runtime == murmur_artifact::PRESET_RUNTIME
+        {
             return Err(unresolvable(format!(
                 "it is a {}, not a capsule; a roster member runs a capsule",
                 packed.runtime
