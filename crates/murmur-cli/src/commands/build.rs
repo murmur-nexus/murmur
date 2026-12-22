@@ -53,6 +53,12 @@ fn run_build_standard(source: &Path, output_arg: Option<&Path>) -> Result<(), Cl
     let manifest_path = resolve_manifest_path(source);
     let manifest = load_manifest(&manifest_path).map_err(CliError::from)?;
     refuse_skill_manifest(&manifest, &manifest_path).map_err(CliError::from)?;
+    if manifest.runtime == murmur_artifact::ROSTER_RUNTIME {
+        // The admission checks that read no store, with the codes admission gives them.
+        let roster = murmur_artifact::load_roster(&source.join(murmur_artifact::ROSTER_FILENAME))
+            .map_err(|error| CliError::from(murmur_artifact::BuildError::Roster(error)))?;
+        capsule_runtime::check_roster_names(&roster).map_err(CliError::from)?;
+    }
 
     for warning in scan_yaml_secrets(&manifest_path).map_err(CliError::from)? {
         let filename = Path::new(&warning.file)

@@ -57,6 +57,7 @@ pub(crate) fn run_publish(artifact_path_arg: Option<&Path>) -> Result<(), CliErr
         })?;
     let version = artifact_manifest.version.clone();
     let artifact_id = format!("{name}@{version}");
+    super::install::check_payload(name.as_str(), &version, &bytes)?;
     let meta = ArtifactMeta {
         name,
         runtime: artifact_manifest.registry_runtime(),

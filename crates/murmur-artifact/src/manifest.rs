@@ -24,6 +24,87 @@ pub struct Manifest {
     /// The packed `description:` text as written, block scalars included; `None` when the
     /// manifest has no string `description:`.
     pub description: Option<String>,
+    /// `requires:`, the lowest releases the artifact needs; empty when absent.
+    pub requires: Requires,
+}
+
+/// The top-level `requires:` key: the lowest release of each program the artifact needs, each an
+/// exact semantic version. `mur` holds an artifact to `mur` only; `nexus` is recorded and never
+/// compared by `mur`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requires {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mur: Option<semver::Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nexus: Option<semver::Version>,
+}
+
+impl Requires {
+    /// The keys `requires:` accepts, in the order they are written.
+    pub const KEYS: [&'static str; 2] = ["mur", "nexus"];
+
+    /// Whether no key is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.mur.is_none() && self.nexus.is_none()
+    }
+
+    /// The `requires` key of a parsed `murmur.yaml`, or empty when it is absent or the document
+    /// is not a mapping.
+    pub fn from_manifest_yaml_value(manifest: &Value) -> Result<Self, ManifestError> {
+        match manifest.as_mapping() {
+            Some(root) => Self::from_manifest_root(root),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// The `requires` key of the manifest `root`, or empty when it is absent.
+    fn from_manifest_root(root: &serde_norway::Mapping) -> Result<Self, ManifestError> {
+        let Some(value) = root.get(Value::String("requires".to_string())) else {
+            return Ok(Self::default());
+        };
+        let mapping = value
+            .as_mapping()
+            .ok_or_else(|| ManifestError::InvalidType {
+                field: "requires".to_string(),
+                expected: "mapping of mur and nexus versions".to_string(),
+                got: yaml_type_name(value),
+            })?;
+        let mut requires = Self::default();
+        for (key, version) in mapping {
+            let key_name = key.as_str().unwrap_or_default();
+            let slot = match key_name {
+                "mur" => &mut requires.mur,
+                "nexus" => &mut requires.nexus,
+                _ => {
+                    return Err(ManifestError::InvalidValue {
+                        field: "requires".to_string(),
+                        message: format!(
+                            "has the key '{}'; it accepts only {}",
+                            key_text(key),
+                            Self::KEYS.join(" and ")
+                        ),
+                    })
+                }
+            };
+            let field = format!("requires.{key_name}");
+            let text = version.as_str().ok_or_else(|| ManifestError::InvalidType {
+                field: field.clone(),
+                expected: "string holding an exact semantic version".to_string(),
+                got: yaml_type_name(version),
+            })?;
+            let parsed = semver::Version::parse(text).map_err(|_| ManifestError::InvalidValue {
+                field: field.clone(),
+                message: format!(
+                    "is '{text}', which is not an exact semantic version such as 0.18.0; it \
+                     names the lowest release needed"
+                ),
+            })?;
+            *slot = Some(parsed);
+        }
+        Ok(requires)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -94,13 +175,14 @@ impl Manifest {
     /// The registry's packaging type for this artifact.
     ///
     /// A declared `execution:` field is authoritative. Only when it is absent does the type get
-    /// derived from the role: `runtime: skill` → `Static`; everything else → `Wasm`.
+    /// derived from the role: `runtime: skill` and `runtime: roster` → `Static`; everything else
+    /// → `Wasm`.
     #[must_use]
     pub fn registry_runtime(&self) -> RuntimeType {
         if let Some(execution) = self.execution {
             return execution;
         }
-        if self.runtime == "skill" {
+        if self.runtime == "skill" || self.runtime == "roster" {
             RuntimeType::Static
         } else {
             RuntimeType::Wasm
@@ -143,6 +225,7 @@ impl Manifest {
         let execution = optional_runtime_type(root, "execution")?;
         let requires_files = optional_string_seq(root, "requires_files")?.unwrap_or_default();
         let description = optional_string(root, "description");
+        let requires = Requires::from_manifest_root(root)?;
 
         Ok(Self {
             name,
@@ -151,6 +234,7 @@ impl Manifest {
             execution,
             requires_files,
             description,
+            requires,
         })
     }
 }
@@ -3332,5 +3416,55 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("field 'requires_files'"), "error was: {msg}");
         assert!(msg.contains("sequence of strings"), "error was: {msg}");
+    }
+
+    #[test]
+    fn requires_parses_the_lowest_mur_and_nexus_or_is_refused() {
+        let parse = |requires: &str| {
+            Manifest::from_yaml_str(&format!(
+                "name: probe\nversion: 0.1.0\nruntime: roster\n{requires}"
+            ))
+        };
+        let version = |text: &str| Some(semver::Version::parse(text).unwrap());
+        let accepted: [(&str, Requires); 3] = [
+            (
+                "requires:\n  mur: 0.18.0\n  nexus: 1.2.3\n",
+                Requires {
+                    mur: version("0.18.0"),
+                    nexus: version("1.2.3"),
+                },
+            ),
+            (
+                "requires: {mur: '0.18.0'}\n",
+                Requires {
+                    mur: version("0.18.0"),
+                    nexus: None,
+                },
+            ),
+            ("", Requires::default()),
+        ];
+        for (yaml, expected) in accepted {
+            assert_eq!(parse(yaml).unwrap().requires, expected, "{yaml}");
+        }
+        let refused = [
+            "requires:\n  - mur: 0.18.0\n",
+            "requires: {mur: 0.18}\n",
+            "requires: {mur: latest}\n",
+            "requires: {mur: '>=0.18.0'}\n",
+            "requires: {node: 20.0.0}\n",
+        ];
+        for yaml in refused {
+            let error = parse(yaml).expect_err(yaml);
+            assert!(
+                matches!(
+                    &error,
+                    ManifestError::InvalidType { field, .. } | ManifestError::InvalidValue { field, .. }
+                        if field.starts_with("requires")
+                ),
+                "{yaml}: {error:?}"
+            );
+        }
+        let roster = parse("").unwrap();
+        assert_eq!(roster.registry_runtime(), RuntimeType::Static);
     }
 }

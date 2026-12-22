@@ -420,6 +420,9 @@ pub(crate) fn run_run(
             let manifest_yaml =
                 capsule_runtime::artifact::extract_manifest_yaml(name, version, &resolved.bytes)
                     .map_err(|error| fail(&session_id, &workdir, CliError::from(error), json))?;
+            refuse_roster_as_capsule(name, version, &manifest_yaml)
+                .and_then(|()| super::install::check_payload(name, version, &resolved.bytes))
+                .map_err(|error| fail(&session_id, &workdir, error, json))?;
             let manifest = murmur_artifact::RuntimeManifest::from_yaml_str(&manifest_yaml)
                 .map_err(|err| {
                     fail(
@@ -1788,6 +1791,28 @@ fn read_spawn_grant() -> Result<capsule_runtime::SpawnApproval, CliError> {
         ));
     }
     Ok(capsule_runtime::SpawnApproval::new(line.to_string()))
+}
+
+/// `E-ROS-001` when the packed `manifest_yaml` of `name@version` declares `runtime: roster`:
+/// artifact names are one space across types, and a roster runs with `--roster`.
+fn refuse_roster_as_capsule(
+    name: &str,
+    version: &str,
+    manifest_yaml: &str,
+) -> Result<(), CliError> {
+    match murmur_artifact::Manifest::from_yaml_str(manifest_yaml) {
+        Ok(packed) if packed.runtime == murmur_artifact::ROSTER_RUNTIME => {
+            Err(CliError::with_hint(
+                crate::error::E_ROS_001,
+                format!(
+                    "artifact '{name}@{version}' is a {}, not a capsule",
+                    packed.runtime
+                ),
+                format!("run it with `mur run --roster {name} --roster-version {version}`"),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Resolve an installed capsule from the project store, then the global one.

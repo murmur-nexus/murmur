@@ -485,15 +485,10 @@ pub fn admit_roster_file(
     Ok(admitted)
 }
 
-/// Admit `roster`: run every check in the module's order and return the first refusal, or bind
-/// each installed member to the artifact `registry` resolves for this host's platform and each
-/// `source` member to its folder under `roster_dir`, the directory holding `roster.yaml`.
-pub fn admit_roster(
-    roster: &Roster,
-    roster_dir: &Path,
-    registry: &dyn Registry,
-    lock: Option<&MurmurLock>,
-) -> Result<AdmittedRoster, RosterRefusal> {
+/// The checks of admission that read no store: member names unique, exactly one entry member,
+/// and every reachability rule naming members and never calling the entry member. Returns the
+/// entry member's index. `mur build` of a roster folder runs them too.
+pub fn check_roster_names(roster: &Roster) -> Result<usize, RosterRefusal> {
     let mut seen = HashSet::new();
     for member in &roster.members {
         if !seen.insert(member.name.as_str()) {
@@ -523,16 +518,15 @@ pub fn admit_roster(
         }
     };
 
-    let index_of: HashMap<&str, usize> = roster
+    let names: HashSet<&str> = roster
         .members
         .iter()
-        .enumerate()
-        .map(|(index, member)| (member.name.as_str(), index))
+        .map(|member| member.name.as_str())
         .collect();
     if let RosterReachability::Rules(rules) = &roster.reachability {
         for rule in rules {
             for name in std::iter::once(&rule.from).chain(&rule.to) {
-                if !index_of.contains_key(name.as_str()) {
+                if !names.contains(name.as_str()) {
                     return Err(RosterRefusal::UnknownMemberInRule {
                         from: rule.from.clone(),
                         unknown: name.clone(),
@@ -548,6 +542,25 @@ pub fn admit_roster(
             });
         }
     }
+    Ok(entry)
+}
+
+/// Admit `roster`: run every check in the module's order and return the first refusal, or bind
+/// each installed member to the artifact `registry` resolves for this host's platform and each
+/// `source` member to its folder under `roster_dir`, the directory holding `roster.yaml`.
+pub fn admit_roster(
+    roster: &Roster,
+    roster_dir: &Path,
+    registry: &dyn Registry,
+    lock: Option<&MurmurLock>,
+) -> Result<AdmittedRoster, RosterRefusal> {
+    let entry = check_roster_names(roster)?;
+    let index_of: HashMap<&str, usize> = roster
+        .members
+        .iter()
+        .enumerate()
+        .map(|(index, member)| (member.name.as_str(), index))
+        .collect();
 
     let mut members = Vec::with_capacity(roster.members.len());
     for member in &roster.members {
@@ -694,6 +707,15 @@ fn admit_installed(
     }
     let manifest_yaml = extract_manifest_yaml(capsule_name, version, &resolved.bytes)
         .map_err(|error| unresolvable(error.to_string()))?;
+    // Artifact names are one space across types, so a member's name can be a roster's.
+    if let Ok(packed) = murmur_artifact::Manifest::from_yaml_str(&manifest_yaml) {
+        if packed.runtime == murmur_artifact::ROSTER_RUNTIME {
+            return Err(unresolvable(format!(
+                "it is a {}, not a capsule; a roster member runs a capsule",
+                packed.runtime
+            )));
+        }
+    }
     let manifest = RuntimeManifest::from_yaml_str(&manifest_yaml)
         .map_err(|error| unresolvable(format!("its packed murmur.yaml does not parse: {error}")))?;
 

@@ -71,6 +71,7 @@ const MAX_LISTED: usize = 50;
 
 /// The code a pull's fit refusal carries, the one `mur run` refuses a non-fitting artifact with.
 const E_WIT_LEVEL_001: &str = "E-WIT-LEVEL-001";
+const E_REG_020: &str = "E-REG-020";
 /// The code a pull refused for its scope's owner carries, the one `mur install` uses.
 const E_REG_010: &str = "E-REG-010";
 /// The codes a provider tool pull is refused under, as staging renders the same refusals.
@@ -1142,6 +1143,15 @@ fn fit_refusal(name: &ArtifactName, version: &str, fit: &VersionFit, hint: &str)
             };
             format!("{DOES_NOT_FIT} [{E_WIT_LEVEL_001}] {mismatch}; {hint}")
         }
+        VersionFit::NeedsLaterMur { required, running } => {
+            let refusal = RuntimeError::NeedsLaterMur {
+                name: name.to_string(),
+                version: version.to_string(),
+                required: required.to_string(),
+                running: running.to_string(),
+            };
+            format!("{DOES_NOT_FIT} [{E_REG_020}] {refusal}; {hint}")
+        }
         VersionFit::Fits => format!("{DOES_NOT_FIT} '{name}@{version}'"),
     }
 }
@@ -1711,6 +1721,7 @@ mod tests {
                             sha256: sha256_hex(&payload),
                             exports: Vec::new(),
                             imports: Vec::new(),
+                            requires: Default::default(),
                         }],
                     }],
                 },

@@ -1353,7 +1353,8 @@ fn report_interface_versions(project: &LocalRegistry, global: &LocalRegistry) ->
             let subject = FitSubject::component(contracts.clone());
             let mismatched = match version_fit(&subject, served) {
                 VersionFit::Unserved(mismatched) => mismatched,
-                VersionFit::Fits => Vec::new(),
+                // A component carries no `requires:`.
+                VersionFit::Fits | VersionFit::NeedsLaterMur { .. } => Vec::new(),
             };
             rows.push(InstalledRow {
                 reference,
@@ -1460,7 +1461,8 @@ fn resolved_unserved(resolved: &ResolvedArtifact) -> Vec<UnservedInterface> {
         .unwrap_or_default();
     match version_fit(&FitSubject::component(contracts), served_wit_level()) {
         VersionFit::Unserved(mismatched) => mismatched,
-        VersionFit::Fits => Vec::new(),
+        // A component carries no `requires:`.
+        VersionFit::Fits | VersionFit::NeedsLaterMur { .. } => Vec::new(),
     }
 }
 

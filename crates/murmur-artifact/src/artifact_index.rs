@@ -28,7 +28,7 @@ use thiserror::Error;
 use crate::{
     artifact::ArtifactError, artifact_name_format_error, is_reserved_version,
     load_manifest_from_artifact_bytes, read_component_contracts, sha256_hex, version_fit,
-    AuthRequirement, FitSubject, RuntimeType, VersionFit, WitLevel, LOCAL_SCOPE,
+    AuthRequirement, FitSubject, Requires, RuntimeType, VersionFit, WitLevel, LOCAL_SCOPE,
 };
 
 /// The `schema` [`ArtifactIndex::from_json`] reads and [`ArtifactIndex::to_json`] writes.
@@ -85,6 +85,8 @@ pub struct IndexedVersion {
     pub exports: Vec<String>,
     /// The `murmur:` interfaces the version's component imports, sorted and unique.
     pub imports: Vec<String>,
+    /// The packed manifest's `requires:`; written only when it declares a key.
+    pub requires: Requires,
 }
 
 /// Why a JSON document is not an index this reader accepts.
@@ -250,6 +252,8 @@ struct WireVersion<'a> {
     sha256: &'a str,
     exports: &'a [String],
     imports: &'a [String],
+    #[serde(skip_serializing_if = "Requires::is_empty")]
+    requires: &'a Requires,
 }
 
 impl<'a> WireArtifact<'a> {
@@ -278,6 +282,7 @@ impl<'a> WireVersion<'a> {
             sha256: &version.sha256,
             exports: &version.exports,
             imports: &version.imports,
+            requires: &version.requires,
         }
     }
 }
@@ -401,6 +406,7 @@ struct ScannedFile {
     exports: Vec<String>,
     imports: Vec<String>,
     description: Option<String>,
+    requires: Requires,
 }
 
 /// Index every `.mur.zip` regular file directly inside `dir` under `scope`, recording `release`
@@ -484,6 +490,7 @@ pub fn index_directory(
                     sha256: file.sha256,
                     exports: file.exports,
                     imports: file.imports,
+                    requires: file.requires,
                 })
                 .collect();
             IndexedArtifact {
@@ -542,6 +549,11 @@ fn scan_file(dir: &Path, file: String) -> Result<ScannedFile, IndexBuildError> {
         )));
     }
 
+    if manifest.runtime == crate::roster_summary::ROSTER_RUNTIME {
+        crate::roster_summary::verify_roster_archive(&bytes)
+            .map_err(|error| refuse(format!("{error}; rebuild it with `mur build`")))?;
+    }
+
     // Only a wasm payload carries a component; a static one declares no interface.
     let contracts = match manifest.registry_runtime() {
         RuntimeType::Wasm => read_component_contracts(&bytes).map_err(|error| {
@@ -560,6 +572,7 @@ fn scan_file(dir: &Path, file: String) -> Result<ScannedFile, IndexBuildError> {
         exports: murmur_interfaces(&contracts.exports),
         imports: murmur_interfaces(&contracts.imports),
         description: manifest.description,
+        requires: manifest.requires,
     })
 }
 
@@ -841,6 +854,15 @@ fn read_version(obj: &Map<String, Value>, at: &str) -> Result<IndexedVersion, Ar
         sha256,
         exports: interface_array(obj, at, "exports")?,
         imports: interface_array(obj, at, "imports")?,
+        requires: match obj.get("requires") {
+            None => Requires::default(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                invalid(
+                    child(at, "requires"),
+                    format!("is not a mapping of mur and nexus versions ({error})"),
+                )
+            })?,
+        },
     })
 }
 
@@ -922,6 +944,7 @@ mod tests {
             sha256: sha(fill),
             exports: vec![],
             imports: vec![],
+            requires: Requires::default(),
         }
     }
 
@@ -1239,11 +1262,35 @@ mod tests {
         fs::write(dir.path().join("tool-echo-0.9.0.mur.zip"), tool("0.9.0")).unwrap();
         let skill = payload("name: zz-skill\nversion: 1.0.0\nruntime: skill\n", None);
         fs::write(dir.path().join("zz-skill-1.0.0.mur.zip"), &skill).unwrap();
+        let needing = payload(
+            "name: needs-mur\nversion: 0.1.0\nruntime: skill\nrequires:\n  mur: 0.18.0\n",
+            None,
+        );
+        fs::write(dir.path().join("needs-mur-0.1.0.mur.zip"), &needing).unwrap();
         fs::write(dir.path().join("notes.txt"), "x").unwrap();
         fs::create_dir(dir.path().join("sub.mur.zip")).unwrap();
 
-        let built = index_directory(dir.path(), "ana", "v1.0.0").unwrap();
-        assert_eq!(built.artifacts.len(), 2);
+        let full = index_directory(dir.path(), "ana", "v1.0.0").unwrap();
+        assert_eq!(full.artifacts.len(), 3);
+        assert_eq!(ArtifactIndex::from_json(&full.to_json()).unwrap(), full);
+        let needs = &full.artifacts[0];
+        assert_eq!(
+            needs.versions[0].requires,
+            Requires {
+                mur: Some(Version::new(0, 18, 0)),
+                nexus: None
+            }
+        );
+        let json: Value = serde_json::from_str(&full.to_json()).unwrap();
+        assert_eq!(
+            json["artifacts"][0]["requires"],
+            serde_json::json!({"mur": "0.18.0"})
+        );
+        assert!(json["artifacts"][1].get("requires").is_none());
+        assert!(json["artifacts"][2].get("requires").is_none());
+        let built = ArtifactIndex {
+            artifacts: full.artifacts[1..].to_vec(),
+        };
         let echo = &built.artifacts[0];
         assert_eq!(
             (echo.scope.as_str(), echo.name.as_str()),

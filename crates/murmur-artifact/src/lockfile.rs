@@ -488,12 +488,16 @@ pub fn read_lockfile(path: &Path) -> Result<MurmurLock, LockfileError> {
             source,
         }
     })?;
+    parse_lockfile(&raw)
+}
 
+/// A `murmur.lock` from its text, held to the rules [`read_lockfile`] holds a file to.
+pub fn parse_lockfile(raw: &str) -> Result<MurmurLock, LockfileError> {
     let parse_error =
         |err: serde_norway::Error| LockfileError::Invalid(format!("YAML parse error: {err}"));
-    let version: LockVersionOnly = serde_norway::from_str(&raw).map_err(parse_error)?;
+    let version: LockVersionOnly = serde_norway::from_str(raw).map_err(parse_error)?;
     check_lock_version(version.lock_version)?;
-    let lock: MurmurLock = serde_norway::from_str(&raw).map_err(parse_error)?;
+    let lock: MurmurLock = serde_norway::from_str(raw).map_err(parse_error)?;
 
     lock.validate()?;
     Ok(lock)

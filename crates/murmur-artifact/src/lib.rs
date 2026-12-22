@@ -22,6 +22,8 @@ pub mod program_needs;
 pub mod registry;
 pub mod registry_warnings;
 pub mod roster;
+pub mod roster_package;
+pub mod roster_summary;
 pub mod roster_warnings;
 pub mod runtime_manifest;
 pub mod runtime_warnings;
@@ -71,10 +73,13 @@ pub use build_lints::{
 };
 pub use docs_url::{diagnostic_link, DOCS_REFERENCE_URL};
 pub use dotenv::{dotenv_variable_names, load_dotenv_non_override, DotenvError};
-pub use fit::{newest_fitting_level, version_fit, FitSubject, VersionFit};
+pub use fit::{
+    newest_fitting_level, requires_from_artifact_bytes, running_mur_release, version_fit,
+    version_fit_on, FitSubject, VersionFit,
+};
 pub use lockfile::{
-    read_lockfile, write_lockfile_atomic, LockOrigin, LockedArtifact, LockedDownload, LockedSha256,
-    LockfileError, MurmurLock, LOCK_VERSION,
+    parse_lockfile, read_lockfile, write_lockfile_atomic, LockOrigin, LockedArtifact,
+    LockedDownload, LockedSha256, LockfileError, MurmurLock, LOCK_VERSION,
 };
 pub use manifest::{
     authorize_param_key, authorize_param_value, declares_upstream_auth, describe_yaml_shape,
@@ -83,7 +88,7 @@ pub use manifest::{
     refuse_native_payload, refuse_native_tool, refuse_retired_auth_block,
     serves_only_listed_models, ArtifactAuth, AuthMethod, AuthRequirement, DeclaredSettings,
     DriverInferenceSettings, Manifest, ManifestError, ModelLimits, OAuthSignIn, ProviderTool,
-    ProviderToolKind, SuppliedBy, UpstreamAuth, AUTH_KEY, AUTH_NOTE_MAX_CHARS,
+    ProviderToolKind, Requires, SuppliedBy, UpstreamAuth, AUTH_KEY, AUTH_NOTE_MAX_CHARS,
     INFERENCE_SETTINGS_KEY, PROVIDER_TOOL_KEY, REGISTRY_BLOCK_HINT, REGISTRY_BLOCK_KEY,
     REGISTRY_BLOCK_MESSAGE, RESERVED_AUTHORIZE_PARAMS, RETIRED_AUTH_BLOCK,
     UPSTREAM_AUTH_KEY_PLACEHOLDER,
@@ -115,6 +120,11 @@ pub use roster::{
     load_roster, member_name_format_error, resolve_roster_path, MemberForm, ReachabilityRule,
     Roster, RosterError, RosterInference, RosterMember, RosterReachability, MAX_MEMBER_NAME_LEN,
     REACHABILITY_ALL, ROSTER_FILENAME, ROSTER_VERSION,
+};
+pub use roster_summary::{
+    normalize_member_source, read_package_files, roster_object, roster_summary,
+    verify_roster_archive, verify_roster_files, PackageFiles, RosterSummaryError, MEMBER_LOCK_FILE,
+    ROSTER_RUNTIME, ROSTER_SUMMARY_FILE, ROSTER_SUMMARY_SCHEMA,
 };
 pub use roster_warnings::{roster_warning_link, W_ROS_001};
 pub use runtime_manifest::{

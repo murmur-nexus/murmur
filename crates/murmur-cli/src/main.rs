@@ -396,6 +396,11 @@ enum Commands {
         )]
         roster: Option<PathBuf>,
 
+        /// With --roster, run the installed roster --roster names as <scope>/<name> at this
+        /// version, from the project store, then the global store, in place of a roster folder.
+        #[arg(long, value_name = "VERSION", requires = "roster")]
+        roster_version: Option<String>,
+
         /// Read one line from standard input as this launch's spawn approval.
         /// Set by a parent capsule's runtime when it launches a delegated child; the approval is
         /// presented once when the session registers with mur-roost. Standard input is used
@@ -1045,6 +1050,7 @@ fn main() {
         Commands::Cgroup { command } => run_cgroup(command),
         Commands::Run {
             roster: Some(roster),
+            roster_version,
             task,
             json,
             verbose,
@@ -1058,6 +1064,7 @@ fn main() {
             ..
         } => match run_roster(RosterLaunch {
             roster: &roster,
+            roster_version: roster_version.as_deref(),
             workdir: workdir.as_deref(),
             context: context.as_deref(),
             task: task.as_deref(),
@@ -1113,6 +1120,8 @@ fn main() {
             unconfined,
             contained_launch,
             explain_scope,
+            // Refused by clap without --roster, which the arm above takes.
+            roster_version: _,
         } => run_run(
             &manifest,
             capsule.as_deref(),

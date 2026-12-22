@@ -109,6 +109,177 @@ current directory.
 
 Run `mur install` in the folder to write its `murmur.lock`.
 
+## Published rosters { #published-roster }
+
+A roster folder becomes an artifact when a `murmur.yaml` declaring `runtime: roster` sits beside
+its `roster.yaml`. `mur build` packs it into one `.mur.zip` that `mur publish`, `mur index` and
+`mur install` take like any other artifact, and `mur run --roster <scope>/<name> --roster-version
+<version>` runs it by name.
+
+```text
+roster-review/
+├── murmur.yaml          # runtime: roster
+├── roster.yaml
+└── capsules/
+    └── lead/
+        ├── murmur.yaml  # the private member's capsule
+        └── murmur.lock  # written by `mur install` in this folder
+```
+
+| Field of the roster's `murmur.yaml` | Required | Value |
+|---|---|---|
+| `name` | yes | The roster's bare name. By convention it starts with `roster-` |
+| `version` | yes | Its exact version |
+| `runtime` | yes | `roster` |
+| `description` | no | What the roster does; [`mur index`](cli.md#mur-index) records its first sentence |
+| `requires` | no | The lowest `mur` and Nexus releases it needs; see [`requires:` block](manifest.md#artifact-requires) |
+| `requires_files` | no | Files of the roster folder packed beside `roster.yaml` |
+
+`roster.yaml` is unchanged. A member named by `capsule:` and `version:` is a **published member**:
+the archive names it and does not hold it. A member named by `source:` is a **private member**:
+its folder travels in the archive, so it must hold:
+
+| Rule | Refused by `mur build` with |
+|---|---|
+| `source:` names a folder strictly inside the roster folder, as written and after links are followed | [`E-BLD-012`](diagnostics.md#e-bld-012) |
+| The folder holds a `murmur.yaml` that `mur build` of that folder alone would pack | `E-BLD-012` |
+| The folder holds a `murmur.lock` pinning every artifact its `murmur.yaml` declares, at the version declared. Run `mur install` in the folder to write it | `E-BLD-012` |
+| No artifact of the member names its own `source:` | `E-BLD-012` |
+
+`mur build` also runs the checks of [admission](#admission) that read no store: unique member
+names, one entry member and reachability names. A malformed `roster.yaml` is
+[`E-ROS-001`](diagnostics.md#e-ros-001).
+
+### The archive { #roster-archive }
+
+| Entry | What it is |
+|---|---|
+| `murmur.yaml` | The roster's manifest, byte for byte |
+| `roster.yaml` | Byte for byte |
+| Each of the roster's `requires_files` | Byte for byte |
+| `<source>/…` | Each private member's folder, under its `source:` path with `.` and `..` resolved: what `mur build` of that folder packs, plus its `murmur.lock`. Two members naming one folder pack it once |
+| `murmur-summary.json` | Generated; see [The summary](#roster-summary) |
+| `murmur-build.json` | The newest WIT level this `mur` serves: a roster packs no component |
+
+Building an unchanged folder twice gives the same bytes.
+
+### The summary { #roster-summary }
+
+`murmur-summary.json` says what the roster runs and what it pins, read from the archive's own
+files and nothing else: no environment variable, store or clock. `mur install`, `mur publish`,
+`mur index` and `mur run --roster … --roster-version …` each compute it again from the archive and
+refuse an archive whose packed summary differs or is missing, with
+[`E-REG-019`](diagnostics.md#e-reg-019) (`mur index`: [`E-IDX-001`](diagnostics.md#e-idx-001)),
+before anything is stored, indexed or launched.
+
+It is `serde_json` pretty JSON with sorted keys and a trailing newline:
+
+| Field | Value |
+|---|---|
+| `schema` | `1` |
+| `type` | `roster` |
+| `name`, `version` | From the roster's `murmur.yaml` |
+| `requires` | The roster's `requires:`, only the keys declared; `{}` when none |
+| `roster.members[]` | One object per member, in `roster.yaml` order |
+| `roster.reachability` | `"none"`, `"all"`, or the rules as `[{"from": …, "to": […]}]` in file order |
+
+| Member field | Present on | Value |
+|---|---|---|
+| `name`, `entry`, `reads_lead` | Every member | As `roster.yaml` gives them; `false` when absent |
+| `overrides` | Every member | The member's `model`, `effort` and `thinking`, only those set |
+| `published` | A published member | `{"name": "<scope>/<name>", "version": …}` |
+| `source` | A private member | Its folder in the archive |
+| `capsule` | A private member | Its `murmur.yaml` `name` and `version` |
+| `requires` | A private member | Its `murmur.yaml` `requires:`, only the keys declared |
+| `pins` | A private member | Each artifact its `murmur.yaml` declares, in order: `name`, `version` and the `sha256` its `murmur.lock` records |
+| `permissions` | A private member | Its `murmur.yaml` `capabilities:` mapping as written; `{}` when absent |
+
+```json
+{
+  "name": "roster-review",
+  "requires": {
+    "mur": "0.18.0"
+  },
+  "roster": {
+    "members": [
+      {
+        "capsule": {
+          "name": "lead-capsule",
+          "version": "0.1.0"
+        },
+        "entry": true,
+        "name": "lead",
+        "overrides": {},
+        "permissions": {
+          "network": {
+            "allow": [
+              "localhost"
+            ]
+          }
+        },
+        "pins": [
+          {
+            "name": "ana/driver-anthropic",
+            "sha256": "<64 hex digits>",
+            "version": "0.1.0"
+          }
+        ],
+        "reads_lead": false,
+        "requires": {},
+        "source": "capsules/lead"
+      },
+      {
+        "entry": false,
+        "name": "helper",
+        "overrides": {},
+        "published": {
+          "name": "ana/helper-capsule",
+          "version": "0.1.0"
+        },
+        "reads_lead": false
+      }
+    ],
+    "reachability": "none"
+  },
+  "schema": 1,
+  "type": "roster",
+  "version": "0.1.0"
+}
+```
+
+### Installing a roster { #roster-install }
+
+`mur install <scope>/roster-<name>@<version>` stores the roster, then:
+
+| What | Where it goes | Held to |
+|---|---|---|
+| The roster | The target store: the global store with `-g`, else the project store. Only the roster is written to the project's `murmur.lock` | The fit, its summary |
+| Each published member | The target store, `pinned_by` the roster, with every artifact it pins in turn | The fit, the scope allow-list |
+| Each pin of each private member | The global store, whatever the target, `pinned_by` the roster: private members resolve from it | The `sha256` its member's `murmur.lock` records, else [`E-REG-002`](diagnostics.md#e-reg-002) for that pin while the rest stay stored; the scope allow-list |
+
+Every pin's scope is checked against `registry.scopes.allow` before anything is stored
+([`E-REG-018`](diagnostics.md#e-reg-018)). A pin shared by several members is installed once.
+
+### Running a roster by name { #roster-run-by-name }
+
+```bash
+mur run --roster ana/roster-review --roster-version 0.1.0 --task "Review the change"
+```
+
+The roster resolves from the current directory's project store, then the global store, as
+`mur run --capsule` resolves a capsule. Its stored hash, its `runtime`, its `requires.mur` and its
+summary are checked; the archive is unpacked, without `murmur-summary.json` and
+`murmur-build.json`, into `<murmur home>/formations/<frm_id>/_roster/`, then admitted and launched
+as a roster folder is. A private member runs as
+`mur run --manifest <_roster>/<source>/murmur.yaml`, so it resolves its pins from the global store.
+The current directory is the project: installed members' store root, and the entry member's
+`--workdir` unless one is given. A launch refused before its first member starts leaves no
+formation directory.
+
+Artifact names are one space across types: `--roster` refuses an artifact that is not a roster
+with [`E-ROS-001`](diagnostics.md#e-ros-001), and `mur run --capsule` and a `capsule:` member refuse
+a roster with `E-ROS-001` and [`E-ROS-007`](diagnostics.md#e-ros-007).
+
 ## A member's model, effort and thinking { #member-inference }
 
 A member's `model`, `effort` and `thinking` run one capsule on a model and settings of the roster's

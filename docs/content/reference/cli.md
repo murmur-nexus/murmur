@@ -622,6 +622,7 @@ Build a `.mur.zip` artifact from a source folder.
 |---|---|
 | A root file whose name lowercases to `skill.md` | [Skill packaging](#skill-packaging-skill) |
 | `<source>/murmur.yaml` and no such file | [Standard build](#standard-build) |
+| `<source>/murmur.yaml` declaring `runtime: roster` | A [published roster](roster.md#roster-archive): the roster, its packed members and a generated summary. A member folder that cannot be packed fails with [`E-BLD-012`](diagnostics.md#e-bld-012) |
 | Neither | Fails with `E-IO-001` `murmur.yaml not found at …` |
 
 ### Standard build
@@ -746,6 +747,7 @@ mur publish [artifact_path]
 - `--registry` is refused with exit status 2 and a hint naming the global store
 - A payload whose `murmur.yaml` declares `implementation: native` or `execution: native` is refused with [`E-REG-012`](diagnostics.md#e-reg-012), and nothing is stored
 - A payload whose `murmur.yaml` declares `runtime: skill` and that holds no root `SKILL.md` is refused with [`E-REG-017`](diagnostics.md#e-reg-017), and nothing is stored
+- A payload whose [`requires.mur`](manifest.md#artifact-requires) is a later release than this `mur` is refused with [`E-REG-020`](diagnostics.md#e-reg-020), and a roster whose [summary](roster.md#roster-summary) does not match its files with [`E-REG-019`](diagnostics.md#e-reg-019). Nothing is stored
 
 Example:
 
@@ -2856,6 +2858,16 @@ follows it and `CancelTask` reaches it. No peer ever calls the entry member.
 | `--containment` | Every member |
 | `--unconfined` | Every member, when the roster's own stance is unconfined: given `--unconfined`, or `containment: unconfined` in `~/.murmur/config.yaml` with no `--containment`. As root, the roster refuses with `E-RUN-063` before any member starts. Each member resolves it against its own manifest, so a member declaring a floor refuses with `E-RUN-059` and the launch fails. A contained roster's members run contained whatever the global config says |
 | `--deadline` | Every member, as the formation's one deadline, counted from the launcher's start. See [The deadline](#mur-run-deadline) |
+
+`--roster` takes either a project root holding `roster.yaml`, or, with `--roster-version`, the full name of a [published roster](roster.md#roster-run-by-name) installed in the current directory's project store or the global store:
+
+```bash
+mur run --roster ana/roster-review --roster-version 0.1.0 --task "Review the change"
+```
+
+| Flag | Description |
+|---|---|
+| `--roster-version <version>` | The exact version of the installed roster `--roster` names. Without `--roster` it exits with status 2. A bare name is refused with [`E-REG-007`](diagnostics.md#e-reg-007), a roster not installed with `E-RUN-008`, an artifact that is not a roster with [`E-ROS-001`](diagnostics.md#e-ros-001) |
 
 `--roster` cannot be combined with `--manifest`, `--capsule`, `--capsule-version`,
 `--spawn-grant-stdin`, `--system-prompt`, `--resume`, `--resume-mode`, `--forget-session`,

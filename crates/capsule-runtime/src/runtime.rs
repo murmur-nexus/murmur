@@ -3467,6 +3467,7 @@ pub fn stage_session(
 
         let manifest_yaml =
             extract_manifest_yaml(&artifact.name, &resolved_version, &resolved_bytes)?;
+        crate::process_driver::check_required_mur(&full_name, &resolved_version, &manifest_yaml)?;
         // The one artifact a `murmur:bus` import is accepted from.
         let code_mode_repl = request.code_mode.as_ref().map(|c| c.repl.as_str());
 
