@@ -101,6 +101,8 @@ mod e2e_formation_lead_folder;
 mod e2e_install_pins;
 #[path = "../e2e_lead_folder_read.rs"]
 mod e2e_lead_folder_read;
+#[path = "../e2e_preset_artifact.rs"]
+mod e2e_preset_artifact;
 #[path = "../e2e_roster_artifact.rs"]
 mod e2e_roster_artifact;
 #[path = "../e2e_roster_member_inference.rs"]

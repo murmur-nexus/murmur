@@ -22,6 +22,7 @@ use crate::{
     build::artifact_name_format_error,
     build_info::{build_info_from_artifact_bytes, BUILD_INFO_FILE},
     manifest::refuse_native_payload,
+    preset::{check_preset_entries, PRESET_RUNTIME},
     wit_contract::{wit_contracts_from_artifact_bytes, WitContracts},
 };
 
@@ -269,6 +270,7 @@ impl LocalRegistry {
         // The bare part a payload is filed under is its tool name in every session that stages
         // it, so it must be the name the artifact declares. A payload with no readable manifest
         // declares nothing to compare, and no models: table to check.
+        let mut is_preset = false;
         if let Ok(packed) = load_manifest_from_artifact_bytes(bytes) {
             if packed.name != meta.name.name() {
                 return Err(RegistryError::PackedNameMismatch {
@@ -276,6 +278,14 @@ impl LocalRegistry {
                     version: meta.version.clone(),
                     packed: packed.name,
                 });
+            }
+            if packed.runtime == PRESET_RUNTIME {
+                check_preset_entries(bytes).map_err(|reason| RegistryError::UnsafePresetEntry {
+                    name: meta.name.to_string(),
+                    version: meta.version.clone(),
+                    reason,
+                })?;
+                is_preset = true;
             }
             // The launch refuses a skill archive without a root SKILL.md, so none is stored.
             if packed.runtime == "skill" {
@@ -297,14 +307,19 @@ impl LocalRegistry {
                 })?;
             }
         }
-        // Read before anything is written, so a malformed label leaves the store untouched.
-        let built_at_level = build_info_from_artifact_bytes(bytes)
-            .map_err(|error| RegistryError::InvalidBuildInfo {
-                name: meta.name.to_string(),
-                version: meta.version.clone(),
-                reason: error.to_string(),
-            })?
-            .map(|info| info.built_at_level);
+        // Read before anything is written, so a malformed label leaves the store untouched. A
+        // preset's entries besides its murmur.yaml are nexus's, so none is read as a label.
+        let built_at_level = if is_preset {
+            None
+        } else {
+            build_info_from_artifact_bytes(bytes)
+                .map_err(|error| RegistryError::InvalidBuildInfo {
+                    name: meta.name.to_string(),
+                    version: meta.version.clone(),
+                    reason: error.to_string(),
+                })?
+                .map(|info| info.built_at_level)
+        };
         let dir = self.artifact_dir(&meta.name, &meta.version);
         fs::create_dir_all(&dir).map_err(|source| RegistryError::Io {
             path: dir.display().to_string(),
@@ -326,7 +341,11 @@ impl LocalRegistry {
         // taken from the caller: a hand-authored value cannot survive a store and so cannot
         // drift from the artifact it describes.
         let mut meta = meta.clone();
-        meta.wit_contracts = wit_contracts_from_artifact_bytes(bytes);
+        meta.wit_contracts = if is_preset {
+            None
+        } else {
+            wit_contracts_from_artifact_bytes(bytes)
+        };
         meta.built_at_level = built_at_level;
 
         let seed = unique_seed();
@@ -696,6 +715,14 @@ pub enum RegistryError {
         name: String,
         version: String,
         reason: crate::SkillPayloadError,
+    },
+    /// The payload's packed `murmur.yaml` declares `runtime: preset` and an entry of the archive
+    /// fails [`crate::check_preset_entries`].
+    #[error("preset {name}@{version} cannot be stored: {reason}")]
+    UnsafePresetEntry {
+        name: String,
+        version: String,
+        reason: crate::PresetEntryError,
     },
     /// The payload's packed `murmur.yaml` declares a different name than the bare part of the
     /// full name it was to be filed under.

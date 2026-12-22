@@ -17,6 +17,7 @@ pub mod lockfile;
 pub mod manifest;
 pub mod manifest_path;
 pub mod payload_shape;
+pub mod preset;
 pub mod program_download;
 pub mod program_needs;
 pub mod registry;
@@ -99,6 +100,7 @@ pub use payload_shape::{
     select_root_wasm_from_entries, select_root_wasm_in_archive, PayloadShapeError,
     SkillPayloadError, CAPSULE_WASM_ENTRY, SKILL_MD_ENTRY, WASM_EXTENSION,
 };
+pub use preset::{check_preset_entries, PresetEntryError, PRESET_RUNTIME};
 pub use program_download::{
     host_download_platform, is_sha256_hex, parse_program_downloads, PinnedDownload,
     ProgramDownloads, DOWNLOAD_KEY, PINNED_DOWNLOAD_PLATFORMS,

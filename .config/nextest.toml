@@ -134,7 +134,7 @@ default-filter = """
   | (binary_id(mur-roost::roost) & test(/^(delegation_bounds|machine_ceiling|permission|registration|restart_census|spawn_binding|spawn_envelope)::/))
   | (binary_id(murmur-cli::bin/mur)
       & not test(/^(commands::doctor|commands::ps|error)::/))
-  | (binary_id(murmur-cli::cli_a_l) & test(/^(beta_cmd|build|closed_output|dev_version_script|dev_version_script_without_git|eval_cmd|formation_trace_tasks|github_rate_limit|index_cmd|install_grant|install_lock|install_locked_payload|install_script|list_cmd)::/))
+  | (binary_id(murmur-cli::cli_a_l) & test(/^(beta_cmd|build|closed_output|dev_version_script|dev_version_script_without_git|e2e_preset_artifact|eval_cmd|formation_trace_tasks|github_rate_limit|index_cmd|install_grant|install_lock|install_locked_payload|install_script|list_cmd)::/))
   | (binary_id(murmur-cli::cli_m_z) & test(/^(publish_install|read_only_scope|session_address_any_folder|topology_cmd|trace_cmd|version_cmd|version_cmd_without_git|wit_contracts)::/))
   | binary_id(murmur-cli::host_probe_staging)
 ) & not (

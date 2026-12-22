@@ -57,6 +57,9 @@ pub enum BuildError {
     /// in its `SKILL.md` front block, so a skill is never built from a manifest.
     #[error("{path} declares runtime: skill; a skill is built from a folder holding SKILL.md, not from murmur.yaml")]
     SkillManifest { path: String },
+    /// A preset is packed by nexus, which knows its folders; `mur` stores and installs it.
+    #[error("{path} declares runtime: preset; a preset is packed by nexus, not by mur build")]
+    PresetManifest { path: String },
     #[error("failed to create output file at {path}: {source}")]
     CreateOutput {
         path: String,
@@ -197,21 +200,23 @@ pub struct BuiltArtifact {
     pub built_at_level: Option<u64>,
 }
 
-/// Refuse a manifest declaring `runtime: skill`: a skill is built from a folder holding
-/// `SKILL.md`, never by the manifest path of `mur build`.
+/// Refuse a manifest the manifest path of `mur build` does not pack: `runtime: skill`, built from
+/// a folder holding `SKILL.md`, and `runtime: preset`, packed by nexus.
 pub fn refuse_skill_manifest(manifest: &Manifest, manifest_path: &Path) -> Result<(), BuildError> {
+    let path = manifest_path.display().to_string();
     if manifest.runtime == "skill" {
-        return Err(BuildError::SkillManifest {
-            path: manifest_path.display().to_string(),
-        });
+        return Err(BuildError::SkillManifest { path });
+    }
+    if manifest.runtime == crate::preset::PRESET_RUNTIME {
+        return Err(BuildError::PresetManifest { path });
     }
     Ok(())
 }
 
 /// Pack `source_dir`'s manifest and `requires_files:` into `output_path`, then append
 /// [`BUILD_INFO_FILE`] naming the newest of `levels` the payload's `murmur:*` interfaces fit.
-/// Refuses a manifest declaring `runtime: skill` ([`refuse_skill_manifest`]). A manifest declaring
-/// `runtime: roster` is packed as a roster ([`crate::roster_package`]).
+/// Refuses a manifest declaring `runtime: skill` or `runtime: preset` ([`refuse_skill_manifest`]).
+/// A manifest declaring `runtime: roster` is packed as a roster ([`crate::roster_package`]).
 ///
 /// A payload with no component (a core module, a static payload) names no `murmur:*`
 /// interface and so fits every level. Every authored entry is packed byte for byte.
@@ -692,7 +697,7 @@ mod tests {
             "name: probe\nversion: 0.1.0\nruntime: tool\nrequires_files:\n  - tool.wasm\n";
         type Setup = fn(&Path);
         type Expected = fn(&BuildError) -> bool;
-        let refusals: [(&str, Setup, Expected); 5] = [
+        let refusals: [(&str, Setup, Expected); 6] = [
             (
                 "no murmur.yaml",
                 |_| {},
@@ -708,6 +713,17 @@ mod tests {
                     .unwrap()
                 },
                 |err| matches!(err, BuildError::SkillManifest { .. }),
+            ),
+            (
+                "runtime: preset",
+                |dir| {
+                    fs::write(
+                        dir.join(MANIFEST_FILENAME),
+                        "name: probe\nversion: 0.1.0\nruntime: preset\n",
+                    )
+                    .unwrap()
+                },
+                |err| matches!(err, BuildError::PresetManifest { .. }),
             ),
             (
                 "missing requires_files entry",

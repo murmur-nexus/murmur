@@ -1793,26 +1793,32 @@ fn read_spawn_grant() -> Result<capsule_runtime::SpawnApproval, CliError> {
     Ok(capsule_runtime::SpawnApproval::new(line.to_string()))
 }
 
-/// `E-ROS-001` when the packed `manifest_yaml` of `name@version` declares `runtime: roster`:
-/// artifact names are one space across types, and a roster runs with `--roster`.
+/// `E-ROS-001` when the packed `manifest_yaml` of `name@version` declares `runtime: roster` or
+/// `runtime: preset`: artifact names are one space across types, a roster runs with `--roster`,
+/// and nothing in a preset runs.
 fn refuse_roster_as_capsule(
     name: &str,
     version: &str,
     manifest_yaml: &str,
 ) -> Result<(), CliError> {
-    match murmur_artifact::Manifest::from_yaml_str(manifest_yaml) {
-        Ok(packed) if packed.runtime == murmur_artifact::ROSTER_RUNTIME => {
-            Err(CliError::with_hint(
-                crate::error::E_ROS_001,
-                format!(
-                    "artifact '{name}@{version}' is a {}, not a capsule",
-                    packed.runtime
-                ),
-                format!("run it with `mur run --roster {name} --roster-version {version}`"),
-            ))
+    let Ok(packed) = murmur_artifact::Manifest::from_yaml_str(manifest_yaml) else {
+        return Ok(());
+    };
+    let hint = match packed.runtime.as_str() {
+        murmur_artifact::ROSTER_RUNTIME => {
+            format!("run it with `mur run --roster {name} --roster-version {version}`")
         }
-        _ => Ok(()),
-    }
+        murmur_artifact::PRESET_RUNTIME => crate::error::PRESET_RUN_HINT.to_string(),
+        _ => return Ok(()),
+    };
+    Err(CliError::with_hint(
+        crate::error::E_ROS_001,
+        format!(
+            "artifact '{name}@{version}' is a {}, not a capsule",
+            packed.runtime
+        ),
+        hint,
+    ))
 }
 
 /// Resolve an installed capsule from the project store, then the global one.

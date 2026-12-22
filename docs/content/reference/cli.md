@@ -623,6 +623,7 @@ Build a `.mur.zip` artifact from a source folder.
 | A root file whose name lowercases to `skill.md` | [Skill packaging](#skill-packaging-skill) |
 | `<source>/murmur.yaml` and no such file | [Standard build](#standard-build) |
 | `<source>/murmur.yaml` declaring `runtime: roster` | A [published roster](roster.md#roster-archive): the roster, its packed members and a generated summary. A member folder that cannot be packed fails with [`E-BLD-012`](diagnostics.md#e-bld-012) |
+| `<source>/murmur.yaml` declaring `runtime: preset` | Fails with [`E-BLD-013`](diagnostics.md#e-bld-013): nexus packs a [preset](installing-artifacts.md#presets). Nothing is written |
 | Neither | Fails with `E-IO-001` `murmur.yaml not found at …` |
 
 ### Standard build
@@ -747,6 +748,7 @@ mur publish [artifact_path]
 - `--registry` is refused with exit status 2 and a hint naming the global store
 - A payload whose `murmur.yaml` declares `implementation: native` or `execution: native` is refused with [`E-REG-012`](diagnostics.md#e-reg-012), and nothing is stored
 - A payload whose `murmur.yaml` declares `runtime: skill` and that holds no root `SKILL.md` is refused with [`E-REG-017`](diagnostics.md#e-reg-017), and nothing is stored
+- A [preset](installing-artifacts.md#presets) is stored as is. One holding an entry named from `/` or with a `..` component, a symlink, two entries naming one path, or more than the decompression ceiling, is refused with [`E-REG-021`](diagnostics.md#e-reg-021), and nothing is stored
 - A payload whose [`requires.mur`](manifest.md#artifact-requires) is a later release than this `mur` is refused with [`E-REG-020`](diagnostics.md#e-reg-020), and a roster whose [summary](roster.md#roster-summary) does not match its files with [`E-REG-019`](diagnostics.md#e-reg-019). Nothing is stored
 
 Example:
@@ -807,6 +809,8 @@ mur install --json [<ref>...]
 | `mur install -g <ref>` | Fetches into the global store (`~/.murmur/artifacts/`) |
 | `mur install --json` | Prints one JSON object on standard output, and every other line on standard error; see [JSON output](#mur-install-json). Combines with every form above |
 | `mur install --no-precompile` | Installs without compiling and without keeping host facts; a project install then writes nothing under `~/.murmur` except the [global-store copy](installing-artifacts.md#local-artifact-cache) of each payload it downloads. Without the flag, `mur install` compiles each WASM tool, driver and hook it installs into [`~/.murmur/compiled/`](config.md#murmur-home-permissions), for this machine and this `mur` build, so the first `mur run` loads it instead of compiling it. With no arguments that includes each manifest artifact already in the store, and one whose compiled form is already there is not compiled again. A compile that fails does not fail the install or change its output; that artifact compiles on its first launch. In a project it also keeps the [host facts](containment.md#host-facts) of the manifest's `capabilities.shell.allow` binaries, Behavior step 7 below |
+
+Every form takes a [preset](installing-artifacts.md#presets): the archive is stored as is, nothing it holds or names is installed, and an archive with an unsafe entry is refused with [`E-REG-021`](diagnostics.md#e-reg-021) before anything is stored.
 
 `mur install` (no args) is the standard pre-run step. It reads `murmur.yaml`, resolves every artifact listed in it, and if an artifact is in neither the project store nor the global store it fetches it from the [source of its scope](installing-artifacts.md#sources-and-scopes), by the [download location](workdir.md#lock-download) its `murmur.lock` entry records when there is one. A pinned version that does not [fit this `mur`](installing-artifacts.md#version-selection) is refused. An install refused for any reason before its first write leaves the project as it was, with no `.murmur/artifacts/` created. See [Resolution order](config.md#resolution-order). `--registry` is refused with exit status 2 and a hint naming that order.
 
@@ -6657,7 +6661,10 @@ mur index <DIR> --repo <OWNER/REPO> --release <TAG> [--merge <INDEX>] [-o <FILE>
 Each `.mur.zip` must hold a packed `murmur.yaml` whose `name:` and `version:` match its file name,
 `<name>-<version>.mur.zip`. A WASM payload must
 carry a component `mur index` can read — its `capsule.wasm` or one root `*.wasm` — or it is refused
-with [`E-IDX-001`](diagnostics.md#e-idx-001) naming why. How each field is derived is under
+with [`E-IDX-001`](diagnostics.md#e-idx-001) naming why. A [preset](installing-artifacts.md#presets) carries
+none and is indexed as `kind: "preset"`; one holding an entry named from `/` or with a `..`
+component, a symlink, two entries naming one path, or more than the decompression ceiling, is
+refused with `E-IDX-001` naming the entry, and no index is written. How each field is derived is under
 [How `mur index` derives each field](artifact-index.md#derivation).
 
 With `--merge`, a version both indexes hold is written from `<DIR>`. When its digest differs from

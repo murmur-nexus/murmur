@@ -263,10 +263,15 @@ fn admit_installed_roster(
             )
         })?;
     if runtime != ROSTER_RUNTIME {
+        let hint = if runtime == murmur_artifact::PRESET_RUNTIME {
+            crate::error::PRESET_RUN_HINT.to_string()
+        } else {
+            format!("run it with `mur run --capsule {name} --capsule-version {version}`")
+        };
         return Err(CliError::with_hint(
             E_ROS_001,
             format!("artifact '{name}@{version}' is a {runtime}, not a roster"),
-            format!("run it with `mur run --capsule {name} --capsule-version {version}`"),
+            hint,
         ));
     }
     super::install::check_payload(name.as_str(), version, &resolved.bytes)?;

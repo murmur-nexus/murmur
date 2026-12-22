@@ -549,6 +549,11 @@ fn scan_file(dir: &Path, file: String) -> Result<ScannedFile, IndexBuildError> {
         )));
     }
 
+    if manifest.runtime == crate::preset::PRESET_RUNTIME {
+        crate::preset::check_preset_entries(&bytes)
+            .map_err(|error| refuse(format!("it is a preset that cannot be indexed: {error}")))?;
+    }
+
     if manifest.runtime == crate::roster_summary::ROSTER_RUNTIME {
         crate::roster_summary::verify_roster_archive(&bytes)
             .map_err(|error| refuse(format!("{error}; rebuild it with `mur build`")))?;

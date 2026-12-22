@@ -33,6 +33,7 @@ pub const E_REG_016: &str = "E-REG-016"; // an attestation published for, or sto
 pub const E_REG_017: &str = "E-REG-017"; // a skill payload holds no root SKILL.md (an old lowercase skill.md layout), so the store and the launch refuse it
 pub const E_REG_019: &str = "E-REG-019"; // a roster archive's packed murmur-summary.json is missing or does not match the summary its files give
 pub const E_REG_020: &str = "E-REG-020"; // an artifact's requires.mur names a later mur release than the running one
+pub const E_REG_021: &str = "E-REG-021"; // a preset archive holds an entry named from /, with a .. component, a symlink, two entries naming one path, or more than the decompression ceiling, so the store refuses it
 pub const E_REG_018: &str = "E-REG-018"; // a scope is not in registry.scopes.allow (system, global or project config), so nothing is fetched from its source
 
 // WIT levels
@@ -198,6 +199,19 @@ const SKILL_MANIFEST_HINT: &str =
     "put the skill in a folder holding SKILL.md, whose front block gives name, description and \
      metadata.version, delete murmur.yaml, and run mur build <folder>";
 
+/// The hint on `E-BLD-013`.
+const PRESET_MANIFEST_HINT: &str =
+    "a preset is packed by nexus; publish or install the .mur.zip nexus writes";
+
+/// The hint on the `E-ROS-001` that `mur run --capsule` and `mur run --roster` give a preset.
+pub(crate) const PRESET_RUN_HINT: &str =
+    "a preset holds what nexus sets up; mur stores it and runs nothing in it";
+
+/// The hint on `E-REG-021`.
+const UNSAFE_PRESET_ENTRY_HINT: &str =
+    "repack the preset so every entry is a plain file or folder under the archive root, named \
+     once, within the decompression ceiling (MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES)";
+
 /// The hint on `E-REG-012` and `E-RUN-061`.
 const NATIVE_TOOL_INSTALL_HINT: &str =
     "install a release of the artifact built as WASM \u{2014} mur build refuses the same \
@@ -279,6 +293,7 @@ pub const E_BLD_009: &str = "E-BLD-009"; // skill folder does not follow the Age
 pub const E_BLD_010: &str = "E-BLD-010"; // artifact manifest's auth: block is malformed
 pub const E_BLD_012: &str = "E-BLD-012"; // a roster folder's private member cannot be packed: outside the folder, no murmur.yaml or murmur.lock, an unpinned artifact or one with its own source:
 pub const E_BLD_011: &str = "E-BLD-011"; // artifact manifest's auth: needs an api_key or oauth2 key and has no upstream_auth: block
+pub const E_BLD_013: &str = "E-BLD-013"; // a folder's murmur.yaml declares runtime: preset, which nexus packs and mur build does not
 
 // Host I/O
 pub const E_IO_001: &str = "E-IO-001"; // file or directory not found
@@ -1532,6 +1547,9 @@ impl From<RegistryError> for CliError {
             error @ RegistryError::SkillLayout { .. } => {
                 CliError::with_hint(E_REG_017, error.to_string(), SKILL_LAYOUT_HINT)
             }
+            error @ RegistryError::UnsafePresetEntry { .. } => {
+                CliError::with_hint(E_REG_021, error.to_string(), UNSAFE_PRESET_ENTRY_HINT)
+            }
             RegistryError::IntegrityMismatch { name, version, .. } => CliError::with_hint(
                 E_REG_002,
                 format!("artifact integrity check failed for {name}@{version}"),
@@ -1613,6 +1631,9 @@ impl From<BuildError> for CliError {
             ),
             error @ BuildError::SkillManifest { .. } => {
                 CliError::with_hint(E_BLD_009, error.to_string(), SKILL_MANIFEST_HINT)
+            }
+            error @ BuildError::PresetManifest { .. } => {
+                CliError::with_hint(E_BLD_013, error.to_string(), PRESET_MANIFEST_HINT)
             }
             BuildError::MissingRequiredFile { file, path } => CliError::new(
                 E_IO_003,

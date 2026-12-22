@@ -244,7 +244,7 @@ Under either root, an artifact occupies `<scope>/<name>/<version>/`, and the fil
 
 | File | Holds |
 |---|---|
-| `<name>-<version>.mur.zip` | The artifact — a WASM component or a static skill |
+| `<name>-<version>.mur.zip` | The artifact — a WASM component, a static skill or roster, or a [preset](#presets) |
 | `<name>-<version>.sha256` | Its SHA-256 |
 | `<name>-<version>.meta.json` | Its full name, version, runtime, description, tags, WIT contracts and, for a payload a source served, the [owner id](#owner-identity) |
 | `<name>-<version>.sigstore.json` | The [attestation](#attestation) the payload was installed with. Present only when it verified |
@@ -253,7 +253,7 @@ An artifact is filed under the bare name its own `murmur.yaml` declares: a paylo
 
 A store directory in the flat `<name>/<version>/` layout, with no scope directory, is not read by any command. [`mur doctor`](cli.md#mur-doctor) names each one in its `Artifact stores` block as safe to delete.
 
-The `runtime` and `artifact_runtime` keys of the metadata file record what the packed `murmur.yaml` declares: the packaging type (`wasm` or `static`) and the role (`tool`, `skill`, `driver` or `hook`). Every command that resolves an artifact takes both from the artifact bytes, so a metadata file recording something else does not change what is resolved, run or deployed. `mur list` reads the metadata file rather than the artifact, so an artifact whose file records the wrong role is listed with a blank `RUNTIME` column until it is reinstalled.
+The `runtime` and `artifact_runtime` keys of the metadata file record what the packed `murmur.yaml` declares: the packaging type (`wasm` or `static`) and the role (`tool`, `skill`, `driver`, `hook`, `capsule`, `roster` or `preset`). Every command that resolves an artifact takes both from the artifact bytes, so a metadata file recording something else does not change what is resolved, run or deployed. `mur list` reads the metadata file rather than the artifact, so an artifact whose file records the wrong role is listed with a blank `RUNTIME` column until it is reinstalled.
 
 The `wit_contracts` key of the metadata file records the versioned WIT interface names the packed component declares, under `exports` and `imports`. The store derives both lists from the artifact bytes on every write, so they always describe the artifact they sit beside. The key is absent for an artifact carrying no readable component — a skill, or a payload that is not a WebAssembly component. `mur list --contract <PREFIX>` reads it; see [`mur list`](cli.md#mur-list).
 
@@ -288,6 +288,50 @@ Installing a capsule package, a payload whose packed `murmur.yaml` declares `run
 | Project dependencies | A capsule that a project's `murmur.yaml` lists under `artifacts:` is installed without its pins, unless `roster.yaml` also names it as a member. `mur install <scope>/<name>@<version>` installs them |
 | Global copy | A project install keeps a pin it downloaded in the global store, as [above](#local-artifact-cache) |
 | Failure | A pin or member that fails does not stop the others or remove the capsule; `mur install` exits 1. `mur install --json` names the capsule in [`pinned_by`](cli.md#mur-install-json) |
+
+## Presets { #presets }
+
+A preset is a `.mur.zip` whose packed `murmur.yaml` declares `runtime: preset`. It holds the folders and files nexus sets a board up from, such as rosters, capsule folders and instructions. nexus packs a preset, unpacks it and sets it up; `mur` stores, indexes and installs it as one archive. By convention its bare name starts with `preset-`.
+
+| Field of its `murmur.yaml` | Required | Notes |
+|---|---:|---|
+| `name` | yes | The bare name, as for every artifact |
+| `version` | yes | An exact semantic version |
+| `runtime` | yes | `preset` |
+| `description` | no | Listed by `mur list` and `mur index` |
+| `requires` | no | `mur` and `nexus`, each an exact version. A `requires.mur` later than the running `mur` is refused with [`E-REG-020`](diagnostics.md#e-reg-020); `requires.nexus` is written into the index for nexus to read |
+| `execution` | no | `static`, the only packaging a preset takes. `execution: wasm` is refused with [`E-MAN-003`](diagnostics.md#e-man-003) |
+
+`mur` reads the root `murmur.yaml` of a preset and no other entry:
+
+| Command | What it does with a preset |
+|---|---|
+| [`mur publish`](cli.md#mur-publish) | Stores the archive as is, filed as `local/<name>` |
+| [`mur install`](cli.md#mur-install), every [reference form](#reference-forms) | Stores the archive as is and nothing else. A capsule or roster inside it is not read, and nothing it holds or names is fetched |
+| [`mur index`](cli.md#mur-index) | Lists it with `kind: "preset"`, no `exports` or `imports`, and the version's `requires` |
+| [`mur build`](cli.md#mur-build) | Refuses a folder whose `murmur.yaml` declares `runtime: preset` with [`E-BLD-013`](diagnostics.md#e-bld-013) |
+| `mur run --capsule`, `mur run --roster` | Refuse it with [`E-ROS-001`](diagnostics.md#e-ros-001), naming its runtime, before anything is staged |
+| `mur precompile` | Compiles nothing of it |
+
+Before a preset is stored or indexed, every entry of the archive is checked. One of these refuses the whole archive, and nothing is written: [`E-REG-021`](diagnostics.md#e-reg-021) from `mur install` and `mur publish`, [`E-IDX-001`](diagnostics.md#e-idx-001) from `mur index`.
+
+| Entry | Example |
+|---|---|
+| A name starting with `/` | `/etc/escape.txt` |
+| A name with a `..` component | `../escape.txt` |
+| A symlink | `capsules/lead/link` → `/etc/passwd` |
+| Two entries naming one path | `instructions/plan.md` and `./instructions/plan.md` |
+| Entries whose unpacked size totals more than the artifact decompression ceiling | 500 MiB, or the byte count in `MURMUR_MAX_ARTIFACT_DECOMPRESSED_BYTES` |
+
+Folder entries are allowed.
+
+An installed preset is found by its name and version, at the [store path](#local-artifact-cache) every artifact takes:
+
+```text
+<store root>/<scope>/<name>/<version>/<name>-<version>.mur.zip
+```
+
+`ana/preset-runtime-rust-sdlc@0.3.0`, installed with `mur install -g`, is the file `~/.murmur/artifacts/ana/preset-runtime-rust-sdlc/0.3.0/preset-runtime-rust-sdlc-0.3.0.mur.zip`, with its SHA-256 in hex in `preset-runtime-rust-sdlc-0.3.0.sha256` beside it. [`mur list --json`](cli.md#mur-list) lists it with `"runtime": "preset"` and `"store"` naming the store that holds it, `project` or `global`.
 
 ## Resolution order { #resolution-order }
 
