@@ -1,0 +1,11 @@
+# Ship.rescue: one member, the lead. The capsule's manifest holds its defaults (inference.model, effort,
+# thinking); the settings here are what this stage runs with, and where a project tunes it.
+# A mechanical step: the smallest model, at the normal (medium) effort.
+roster_version: 1
+members:
+  - name: shipper
+    source: ../../capsules/set1-process/shipper
+    entry: true
+    model: claude-haiku-5-5
+    effort: medium
+    thinking: enabled

@@ -472,6 +472,69 @@ rs_ci_failed() {
   return 1
 }
 
+# Proves the card's `ci` criteria on commit <sha> of pull request <pr>: each names a job, which must have succeeded and whose
+# log must show the criterion's line. Returns 0 when they hold (or there are none), 1 to wait, 2 when a person is needed and
+# 3 when GitHub could not be asked; 2 and 3 with the reason on stderr. A failed job goes to rs_ci_failed, unless the pull
+# request is already `merged`: then nothing can send it back. Needs D, P, card_id; run in the clone.
+rs_ci_proof() { # rs_ci_proof <pr> <sha> [merged]
+  local n="$1" sha="$2" merged="${3:-}" st="${D:?}/seals/$card_id.ci" rows out runs jobs open id check text job jid c
+  local waiting="" proved="" said="" none log
+  rows="$(rs_ci_rows "$RS_CONTRACT")"
+  [ -n "$rows" ] || return 0
+  [ "$(cat "$st.proven" 2>/dev/null)" != "$sha" ] || return 0
+  [ -n "$sha" ] || { echo "the head commit of pull request #$n is not known, so CI cannot prove $(rs_ci_list 1)" >&2; return 2; }
+  out="$(rs_gh_ask --arg s "$sha" '[{op: "run_list", head_sha: $s}]')" || return 3
+  runs="$(rs_gh_data "$out" 0)"
+  if [ "$(jq '.runs | length' <<< "$runs")" = 0 ]; then
+    none="$(awk -v s="$sha" '$1 == s { print $2 }' "$st.none" 2>/dev/null)"; none=$(( ${none:-0} + 1 ))
+    echo "$sha $none" > "$st.none"
+    [ "$none" -lt 5 ] || { echo "no CI run for commit ${sha:0:7} of pull request #$n after ten minutes: $(rs_ci_rows "$RS_CONTRACT" | awk -F'\t' '{ printf "%s%s (check `%s`)", (n++ ? ", " : ""), $1, $2 }') is unproven" >&2; return 2; }
+    rs_ci_waiting "$n" "$sha" "$(rs_ci_list 2)" "$(rs_ci_list 1)"; return 1
+  fi
+  rm -f "$st.none"
+  out="$(rs_gh_ask --argjson r "$(jq -c '[.runs[].id]' <<< "$runs")" '[$r[] | {op: "run_jobs", run_id: .}]')" || return 3
+  # Every job, with the run it is in; the newest run first.
+  jobs="$(jq -c --argjson runs "$runs" '[.calls | to_entries[] | $runs.runs[.key] as $r | (.value.data | fromjson).jobs[]
+    | . + {run: $r.id, run_done: ($r.status == "completed")}] | sort_by(-.run)' <<< "$out")" || { echo "run_jobs: GitHub's answer could not be read" >&2; return 3; }
+  open="$(jq -r 'any(.runs[]; .status != "completed")' <<< "$runs")"
+  while IFS=$'\t' read -r -u 9 id check text; do
+    job="$(jq -c --arg c "$check" 'map(select(.name == $c))[0] // empty' <<< "$jobs")"
+    if [ -z "$job" ]; then
+      [ "$open" = true ] && { waiting+="$id"$'\t'"$check"$'\n'; continue; }
+      echo "check \`$check\` did not run on pull request #$n: $id is unproven. The jobs that ran: $(jq -r '[.[].name] | unique | .[:10] | join(", ")' <<< "$jobs")" >&2
+      return 2
+    fi
+    c="$(jq -r 'if .status != "completed" then "" else .conclusion // "" end' <<< "$job")"
+    case "$c" in
+      "") waiting+="$id"$'\t'"$check"$'\n' ;;
+      success)
+        jid="$(jq -r .id <<< "$job")"
+        log="$(rs_job_log "$jid")" || return 3
+        grep -qF -- "$text" <<< "$log" || { echo "check \`$check\` passed but its log does not show \`$text\`: $id did not run what it claims" >&2; return 2; }
+        proved+="${proved:+, }$id"; said+="${said:+; }check \`$check\` succeeded on ${sha:0:7} and its log shows \`$text\`" ;;
+      failure|timed_out|cancelled)
+        if [ -n "$merged" ]; then echo "check \`$check\` ended $c on pull request #$n, which is merged: $id failed" >&2; return 2; fi
+        # rs_ci_failed reads the failed run, which is done only when all its jobs are.
+        [ "$(jq -r .run_done <<< "$job")" = true ] || { waiting+="$id"$'\t'"$check"$'\n'; continue; }
+        rs_ci_failed "$n"; return $? ;;
+      *) echo "check \`$check\` was $c: $id did not run" >&2; return 2 ;;
+    esac
+  done 9<<< "$rows"
+  if [ -n "$waiting" ]; then
+    rs_ci_waiting "$n" "$sha" "$(printf '%s' "$waiting" | awk -F'\t' '!s[$2]++ { printf "%s`%s`", (n++ ? ", " : ""), $2 }')" "$(printf '%s' "$waiting" | cut -f1 | paste -sd, | sed 's/,/, /g')"
+    return 1
+  fi
+  echo "$sha" > "$st.proven"; rm -f "$st.none"
+  rs_note "Ship: CI proved $proved: $said."
+  return 0
+}
+# The first wait for a commit says so once; the check comes back every two minutes.
+rs_ci_waiting() { # rs_ci_waiting <pr> <sha> <checks> <ids>
+  [ "$(cat "$D/seals/$card_id.ci.waits" 2>/dev/null)" != "$2" ] || return 0
+  echo "$2" > "$D/seals/$card_id.ci.waits"
+  rs_note "Ship: pull request #$1 waits for CI check(s) $3 on ${2:0:7}, which prove $4; the card does not merge or finish without them."
+}
+
 # Why GitHub still blocks a pull request whose checks are done.
 rs_blocked_reason() {
   rs_pr_need "$1" || return 1
@@ -484,7 +547,12 @@ rs_blocked_reason() {
 # Merges pull request <pr>, or queues it. Prints why when it does not and returns 1.
 rs_merge_pr() { rs_gh_in rs_merge_in "$1"; }
 rs_merge_in() { # rs_merge_in <work folder> <pr>
-  local d="$1" n="$2" out head said
+  local d="$1" n="$2" out head said ids
+  # A `ci` criterion holds only once rs_ci_proof has seen its check pass on this very commit.
+  ids="$(rs_ci_list 1)"
+  if [ -n "$ids" ] && [ "$(cat "${D:-$(rs_data)}/seals/$card_id.ci.proven" 2>/dev/null)" != "$(git rev-parse HEAD)" ]; then
+    echo "CI has not proven $ids yet"; return 1
+  fi
   # Merge only on top of the trunk this commit was verified against.
   rs_fetch_trunk 2>"$d/why" || { echo "trunk moved or could not be read: cannot fetch $STACK_TRUNK: $(rs_why "$d/why")"; return 1; }
   if [ "$(git merge-base HEAD "origin/$STACK_TRUNK")" != "$(git rev-parse "origin/$STACK_TRUNK")" ]; then
@@ -543,7 +611,7 @@ rs_coverage_raise() { # rs_coverage_raise <pct> [capsule]   keep the higher of t
   awk -v p="$1" -v f="$(cat "$f" 2>/dev/null || echo 0)" 'BEGIN{exit !(p+0>f+0)}' && echo "$1" > "$f"
 }
 
-# The contract is a table: | id | kind | claim | proof | threshold |, kind one of new, keep, host, perf.
+# The contract is a table: | id | kind | claim | proof | threshold |, kind one of new, keep, host, ci, perf.
 rs_rows() {
   # Read from both ends, so a pipe inside the claim does not shift columns. An id has a digit after the C, so a
   # header such as `Criterion` or `Contract` is not a row.
@@ -609,6 +677,58 @@ rs_guard_tests() { # rs_guard_tests <contract>
       if n="$(rs_count_tests "$cmd")"; then [ "$n" != 0 ] || echo "none $cmd"
       else echo "unknown $cmd"; fi
     done
+}
+
+# The `ci` rows of a contract, one line each: "<id>\t<check>\t<text>", from a `how to observe` cell
+# ci: check `<check>` shows `<text>` [more words]. A cell without that shape gives an empty check and text. Reads the
+# table lines itself, because rs_rows drops the backticks.
+rs_ci_rows() { # rs_ci_rows <contract>
+  local id kind how re='^[[:space:]]*ci:[[:space:]]*check[[:space:]]+`([^`]+)`[[:space:]]+shows[[:space:]]+`([^`]+)`'
+  [ -f "$1" ] || return 0
+  grep -E '^\|[[:space:]]*C[0-9][A-Za-z0-9_-]*[[:space:]]*\|' "$1" |
+    awk -F'|' 'function trim(s){gsub(/^[ \t]+|[ \t]+$/,"",s); return s} { k=trim($3); gsub(/`/,"",k); print trim($2) "\t" k "\t" trim($(NF-2)) }' |
+    while IFS=$'\t' read -r id kind how; do
+      [ "$kind" = ci ] || continue
+      if [[ $how =~ $re ]]; then printf '%s\t%s\t%s\n' "$id" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+      else printf '%s\t\t\n' "$id"; fi
+    done
+}
+# The ids (field 1) or the backticked check names (field 2) of the card's `ci` rows, as "C1, C2" or "`a`, `b`".
+rs_ci_list() { # rs_ci_list <1 or 2>
+  rs_ci_rows "$RS_CONTRACT" | cut -f"$1" | awk -v q="$([ "$1" = 2 ] && printf '`')" 'NF && !seen[$0]++ { printf "%s%s%s%s", (n++ ? ", " : ""), q, $0, q }'
+}
+
+# One sentence for each `ci` row Route must refuse: one without the shape, any when .github/workflows/ holds no workflow,
+# and one whose check no workflow file names. Run in the clone.
+rs_ci_refusals() { # rs_ci_refusals <contract>
+  local id check text wf=0 then="Name a check that runs it on pull requests, or make the criterion host."
+  [ ! -d .github/workflows ] || wf="$(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) | wc -l)"
+  rs_ci_rows "$1" | while IFS=$'\t' read -r id check text; do
+    if [ -z "$check" ] || [ -z "$text" ]; then
+      echo "$id is a ci criterion, but its how to observe is not ci: check \`<name>\` shows \`<text>\`, so nothing can hold CI to it. $then"
+    elif [ "$wf" = 0 ]; then
+      echo "$id names CI check \`$check\`, but .github/workflows/ holds no workflow, so no CI check runs it. $then"
+    elif ! grep -rqF -- "${check%% (*}" .github/workflows; then
+      echo "$id names CI check \`$check\`, which no file under .github/workflows/ names. $then"
+    fi
+  done
+}
+
+rs_cell() { printf '%s' "$1" | sed 's/|/\\|/g'; }   # rs_cell <text>   a table cell: a pipe written \|
+# The part of the pull request body that lists the criteria no capsule ran: `ci` rows, which a CI check proves, and `host`
+# rows, which a person ran.
+rs_unran_criteria() { # rs_unran_criteria <contract>
+  local id kind crit check text rows=""
+  while IFS='|' read -r id kind _ _ crit; do
+    case "$kind" in
+      ci) IFS=$'\t' read -r _ check text < <(rs_ci_rows "$1" | awk -F'\t' -v i="$id" '$1 == i' | head -n 1)
+          rows+="| $id | ci | $(rs_cell "$crit") | CI check \`$(rs_cell "$check")\`, whose log must show \`$(rs_cell "$text")\`; the merge waits for it |"$'\n' ;;
+      host) rows+="| $id | host | $(rs_cell "$crit") | a person at Host; Verify judged the output they recorded |"$'\n' ;;
+    esac
+  done < <(rs_rows "$1")
+  printf '### Not run by the capsules\n\n'
+  if [ -z "$rows" ]; then echo "The capsules ran every criterion."
+  else printf '| id | kind | criterion | proved by |\n|---|---|---|---|\n%s' "$rows"; fi
 }
 
 # The pull request's verification part: the criteria table, then commands and output folded away.

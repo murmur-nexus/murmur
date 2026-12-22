@@ -32,6 +32,8 @@ A finding is a rejection with the file and line, what is wrong, and why it matte
 
 A criterion of kind `host` needs a person. Write `.transit/handover.md`: the exact command for each and what output means it passed. Close it with: "Write the commands and what they printed to `.transit/host-result.md` in this folder, first line `Commit: <the sha you are reviewing>` (put the real sha), then move the card to Guard. Verify judges that output." Then end the verdict with `Track: Host`.
 
+A criterion of kind `ci` is not handed over: a check of the pull request's CI proves it, and Ship waits for that check before the merge. Review its test as any other.
+
 ## 5. Verdict
 
 `.transit/verdict.md`, at most 40 lines, with the headings written exactly `## Findings` (one per line, or `none`; above or below it, the review points you went through) and `## Verdict`. End with exactly one line, alone, as the file's last line, because Nexus reads it to route the card:

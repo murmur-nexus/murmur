@@ -23,18 +23,20 @@ One file, always `.transit/contract.md`: a title, then a table with exactly thes
 `| id | kind | criterion | how to observe | pass when |`
 
 - `id`: C1, C2, …
-- `kind`: `new` (not true on trunk today), `keep` (true today and must stay true, and you saw it pass on trunk; use at least one when you touch existing behaviour), `host` (no capsule can observe it; a person runs it. See "What no capsule can observe").
+- `kind`: `new` (not true on trunk today), `keep` (true today and must stay true, and you saw it pass on trunk; use at least one when you touch existing behaviour), `ci` (a behaviour that needs a program no capsule has, such as `node` or `npm`, proved by a named check of the pull request's CI: Ship waits for that check, and the card does not finish without it), `host` (no capsule can observe it and no CI check runs it; a person runs it. See "What no capsule can observe").
 - `criterion`: something a person could see the real program or project do. Not how the code is built.
 - `how to observe`: starts with its type, then what to run or look at, concretely enough that someone who knows nothing about the change can do it:
   - `scenario:` run the real program end to end in a described setup
   - `metric:` measure a number
   - `visual:` compare what is shown, when the project has a visible output
   - `test:` run a named test. A unit test is allowed **only as a guard of existing behaviour**, written `test (guard):`
+  - `` ci: check `<name>` shows `<text>` ``, for kind `ci` only: `<name>` is the job's name as GitHub shows it on the pull request (with a matrix, `<name> (<values>)`), and `<text>` is a line that job's log prints only when this test ran and passed, such as the test's name in the runner's pass line. Route sends the card back when no file under `.github/workflows/` names the check.
 - `pass when`: the exact output, exit code, state of a file or threshold. "Works" is not a pass condition.
 - Never put the pipe character `|` inside a cell; write `or`.
 
 Rules:
 
+- A criterion about what something does (a test that fails, a program that prints) is observed by running it. Never by searching or reading its source because a program is missing: that shows what is written, not what runs. In this order: run it with what Verify has (see "What Verify can run"); else make it `ci`, when a workflow under `.github/workflows/` runs it on pull requests (read the workflow to name the job); else make it `host`.
 - Run each `test (guard):` command on trunk and see that it runs at least one test. A module inside a larger test binary is `binary_id(<pkg>::<bin>) & test(<module>)`, not a binary of its own. Route sends the card back when a guard command runs no test.
 - One criterion, one result. Never one that accepts either of two outcomes ("it passes, or says why not").
 - The strongest sentence of the request gets its own criterion. If the request says something *stays* true, observe it after the thing that could break it happens.
@@ -57,10 +59,10 @@ The agent that tests your criteria is the Verify stage. It runs every `new` and 
 
 It has no `git`, `diff`, `node`, `npm`, `gh`, `curl` or `mur`. You have `git` and `diff`, so a command that works for you can still fail there. A test that starts one of these programs itself fails there too. The other way round, Verify has `stat`, `timeout` and `python3` and you do not, so no `keep` criterion may use them: you cannot try it on trunk.
 
-- Write each criterion so that those programs and files are enough. If they are not, look for another way to see the same outcome. If there is none and CI runs the check, leave it to CI and say so in `plan.md`. Do not make it `host` for that reason: `host` is for the list in the next section.
+- Write each criterion so that those programs and files are enough. If they are not, look for another way to run the same behaviour with them. If there is none, make it `ci` when a workflow under `.github/workflows/` runs it on pull requests, naming the job and a line its log prints only when the test ran. If no workflow runs it, make it `host`. Never replace it with a search of the source: a `grep` over a test file shows the test is written, not that it fails when it should.
 - Run the command of every `keep` criterion on trunk before you write it, in a plain copy without history, and see it pass: `d="$(mktemp -d)" && git archive "$(git merge-base HEAD origin/main)" | tar -x -C "$d"`, with `.cargo/config.toml` copied in if the project has one. If it fails there, narrow it to what passes or leave it out. Do not copy `HEAD` instead: after a return it holds the change, and a criterion the change broke would look as if it failed on trunk.
 - A check that searches text must survive a line wrap: search for a short phrase, or join the lines first with `tr '\n' ' '`.
-- The whole test suite: this board's `full_suite` is `ci`. With `ci`, write no criterion that runs the whole suite, under any kind: CI owns it and the card waits for CI before it merges. With `local`, the board's scripts already run it, so name the tests that matter to this card instead.
+- The whole test suite: this board's `full_suite` is `ci`. With `ci`, write no criterion that runs the whole suite, under any kind: CI owns it and the card waits for CI before it merges. A `ci` criterion is not one: it names one check and the line one test prints in it, and holds with either value. With `local`, the board's scripts already run it, so name the tests that matter to this card instead.
 
 ## What no capsule can observe
 
@@ -70,7 +72,8 @@ The agent that tests your criteria runs in a contained capsule, like you. A crit
 - a live capsule session (`mur run` or anything else that starts a capsule);
 - another process's `/proc` entry;
 - a token or a network the capsule has not;
-- another machine or another platform.
+- another machine or another platform;
+- a program no capsule has, such as `node` or `npm`, when no CI check runs it on pull requests (when one does, the criterion is `ci`).
 
 This holds even when the thing observed is new: `host` says who can see it, not whether it exists yet. Write in `how to observe` who runs it and on which platforms: `scenario (run by the board's operator on linux x86_64): ...`. Everything a capsule can run stays `new` or `keep`: a program run with arguments and files is a plain `scenario`, however long it is.
 

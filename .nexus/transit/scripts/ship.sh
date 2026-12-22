@@ -31,7 +31,20 @@ ship_check() (
     toolfail "cannot read this card's pull requests: $(rs_why "$err")"
   prs="$(rs_gh_data "$out" 0 | rs_pr_mine)"; remote_tip="$(rs_gh_data "$out" 1 | jq -r '.head_sha // ""')"
   merged="$(rs_merged_pr "$prs" 2>"$err")"; mrc=$?   # this card's own merged pull request wins over a later duplicate
-  [ "$mrc" = 0 ] && { rm -f "$count" "$count.sha"; echo "merged: pull request #${merged%% *}"; exit 0; }
+  if [ "$mrc" = 0 ]; then
+    # A person may merge before CI proved the `ci` criteria: the card stays here until it has, on the merged head.
+    if [ -n "$(rs_ci_list 1)" ]; then
+      mn="${merged%% *}"
+      rs_ci_proof "$mn" "$(jq -r --argjson n "$mn" '[.[] | select(.number == $n)][0].head_sha // empty' <<< "$prs")" merged 2>"$err"
+      case $? in
+        0) ;;
+        1) exit 1 ;;
+        2) echo "pull request #$mn was merged before CI proved what it claims: $(cat "$err")" >&2; exit 2 ;;
+        *) toolfail "cannot read the CI of the merged pull request #$mn: $(rs_why "$err")" ;;
+      esac
+    fi
+    rm -f "$count" "$count.sha"; echo "merged: pull request #${merged%% *}"; exit 0
+  fi
   [ "$mrc" = 2 ] && toolfail "cannot read the commits of this card's merged pull request: $(rs_why "$err")"
   num="$(jq -r '[.[] | select(.state == "open")][0].number // empty' <<< "$prs")"
   if [ -z "$num" ]; then
@@ -80,6 +93,14 @@ ship_check() (
     rs_note "Ship: rebased PR #$num onto $STACK_TRUNK $(git rev-parse --short origin/$STACK_TRUNK) and re-checked (gate and regression comparison passed), pushed. $([ "$RSDLC_MERGE" = auto ] && echo 'The check merges it when CI has passed.' || echo 'Waiting for the owner to merge it.')"
   fi
   rm -f "$count" "$count.sha"
+  # The `ci` criteria, whatever full_suite is: their checks must pass on this commit and show their lines.
+  rs_ci_proof "$num" "$(git rev-parse HEAD)" 2>"$err"
+  case $? in
+    0) ;;
+    1) exit 1 ;;
+    2) cat "$err" >&2; exit 2 ;;
+    *) toolfail "cannot read the CI of pull request #$num: $(rs_why "$err")" ;;
+  esac
   if stack_scoped; then
     rs_ci_load "$num" 2>"$err" || toolfail "cannot read the checks of pull request #$num: $(rs_why "$err")"
     case "$RS_CI" in
@@ -99,6 +120,7 @@ ship_check() (
     why="$(head -n 1 "$err")"
     case "$why" in
       "trunk moved"*) ;;   # not a refusal: the next check re-proves on the new trunk first
+      "CI has not proven"*) ;;   # not a refusal: rs_ci_proof proves the new head on the next check
       *) rs_ci_load "$num" 2>"$err" || why="$why; its checks could not be read: $(rs_why "$err")"
          if [ "$RS_CI" = pending ]; then   # a required check is still running: not a refusal, and nobody needs to act
            [ -f "$count.pending" ] || { : > "$count.pending"; rs_note "Ship: pull request #$num waits for its required checks to finish; the check tries the merge again every two minutes."; }
@@ -159,10 +181,15 @@ if [ -f .transit/pr-body.md ]; then
   sed -i '/^<!-- verification -->$/,/^<!-- \/verification -->$/d' .transit/pr-body.md
   if [ -n "$report" ] && [ -f "$report" ]; then
     mkdir -p "$D/evidence/$number"; cp "$report" "$D/evidence/$number/verification.md"
-    { echo '<!-- verification -->'; rs_verification "$report"; echo '<!-- /verification -->'; cat .transit/pr-body.md; } > .transit/pr-body.new
-    mv .transit/pr-body.new .transit/pr-body.md
   else
-    rs_note "Ship: no verification report was found to put in the pull request."
+    report=""; rs_note "Ship: no verification report was found to put in the pull request."
+  fi
+  if [ -n "$report" ] || [ -f "$RS_CONTRACT" ]; then
+    { echo '<!-- verification -->'
+      [ -z "$report" ] || rs_verification "$report"
+      [ ! -f "$RS_CONTRACT" ] || { rs_unran_criteria "$RS_CONTRACT"; echo; }
+      echo '<!-- /verification -->'; cat .transit/pr-body.md; } > .transit/pr-body.new
+    mv .transit/pr-body.new .transit/pr-body.md
   fi
   rs_unlink_numbers .transit/pr-body.md
 fi
@@ -198,14 +225,20 @@ case $? in
   *) rs_note "Ship: the host could not open the pull request ($(rs_why "$err")); the rescue capsule will."; exit 0 ;;
 esac
 [ -n "$url" ] && rs_deliver change "$url"
+ci_ids="$(rs_ci_list 1)"; ci_names="$(rs_ci_list 2)"
+# The note below names the checks, so the check's first wait need not.
+[ -z "$ci_ids" ] || git rev-parse HEAD > "$D/seals/$card_id.ci.waits"
 if [ "$RSDLC_MERGE" = auto ]; then
   rs_merge_pr "$pr" > "$err" 2>&1; mrc=$?; why="$(head -n 1 "$err")"
   if [ "$mrc" = 0 ]; then rs_note "Ship: asked GitHub to merge pull request #$pr (squash) from the host${why:+: $why}."; exit 0; fi
+  case "$why" in
+    "CI has not proven"*) rs_note "Ship: pull request #$pr waits for CI check(s) $ci_names, which prove $ci_ids; the check merges it when they have."; exit 0 ;;
+  esac
   rs_ci_load "$pr" 2>"$err" || why="$why; its checks could not be read: $(rs_why "$err")"
   if [ -n "$RS_CI" ] && [ "$RS_CI" != success ] && stack_scoped; then rs_note "Ship: pull request #$pr waits for CI, which runs the full suite; the check merges it when every check has passed."
   elif [ "$RS_CI" = pending ]; then rs_note "Ship: pull request #$pr waits for its required checks to finish; the check tries the merge again every two minutes."
   else rs_note "Ship: pull request #$pr is open and could not be merged now ($why). The check keeps trying and keeps it on trunk; a required review or a conflict needs a person."; fi
 else
-  rs_note "WAITING FOR THE OWNER: merge pull request #$pr ($url). RSDLC_MERGE=owner. The check keeps it on trunk while it waits."
+  rs_note "WAITING FOR THE OWNER: merge pull request #$pr ($url). RSDLC_MERGE=owner. The check keeps it on trunk while it waits.${ci_ids:+ Merge it only after CI check(s) $ci_names passed: they prove $ci_ids.}"
 fi
 exit 0
