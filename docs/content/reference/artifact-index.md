@@ -83,6 +83,7 @@ Each version, the newest inline in its artifact's entry and each older one in
 | `sha256` | string | yes | SHA-256 of the payload's bytes as 64 lowercase hexadecimal characters, the same digest `murmur.lock` pins |
 | `exports` | array of strings | yes | Every `murmur:` interface the version's component exports. Unique; `[]` for a payload with no component, such as a skill |
 | `imports` | array of strings | yes | Every `murmur:` interface the version's component imports. Unique; `[]` for a payload with no component |
+| `requires` | object | no | The lowest releases the version needs, from its packed [`requires:`](manifest.md#artifact-requires): `mur`, `nexus`, or both, each an exact semantic version. Absent when the manifest declares none |
 
 ## MAP's index { #map }
 
@@ -115,6 +116,7 @@ files are published.
 | `description` | The first non-empty line of the newest version's packed `description:`, cut after the first `.`, `!` or `?` that ends the line or is followed by a space |
 | `tags` | The role tags of `kind`, then each `-`-separated word of the name except `murmur`, without repeats |
 | `exports`, `imports` | The `murmur:` names the version's component exports and imports, sorted. A WASM payload whose component cannot be read is refused rather than given `[]`; a static payload has none |
+| `requires` | The packed `requires:`, only the keys declared. A [roster](roster.md#published-roster) whose packed summary is not the one its files give is refused with `E-IDX-001` |
 | `sha256` | The file's bytes |
 
 The role tags are:
@@ -136,8 +138,8 @@ files twice gives byte-identical files.
 ## Which version fits { #fit }
 
 `mur install` and `mur search` pick the newest version that fits the `mur` running them. A version
-fits when every name in its `exports` and `imports` is an interface this `mur` serves at exactly
-that version. The versions a `mur` serves are listed under [WIT interfaces](wit-interfaces.md).
+fits when its `requires.mur`, if any, is not a later release than this `mur`, and every name in
+its `exports` and `imports` is an interface this `mur` serves at exactly that version. The versions a `mur` serves are listed under [WIT interfaces](wit-interfaces.md).
 
 When the newest version does not fit, `mur search` adds a line under its table naming that version
 and the reason.

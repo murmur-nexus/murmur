@@ -616,6 +616,13 @@ pub(crate) enum ResolveError {
         mismatched: Vec<UnservedInterface>,
         fitting: Option<String>,
     },
+    /// An explicitly named version declares `requires.mur` later than this mur.
+    NeedsLaterMur {
+        name: ArtifactName,
+        version: String,
+        required: semver::Version,
+        running: semver::Version,
+    },
     /// No version of an unversioned reference fits this mur; `newest` is the newest listed.
     NoneFits {
         source: String,
@@ -838,14 +845,25 @@ fn resolve_with_root<'r>(
     };
 
     if version.is_some() && explicit == ExplicitVersion::FitChecked {
-        if let VersionFit::Unserved(mismatched) = index_fit(chosen) {
-            return Err(Box::new(ResolveError::DoesNotFit {
-                source: label,
-                name: name.clone(),
-                version: chosen.version.clone(),
-                mismatched,
-                fitting: newest_fitting(artifact).map(|fits| fits.version.clone()),
-            }));
+        match index_fit(chosen) {
+            VersionFit::Unserved(mismatched) => {
+                return Err(Box::new(ResolveError::DoesNotFit {
+                    source: label,
+                    name: name.clone(),
+                    version: chosen.version.clone(),
+                    mismatched,
+                    fitting: newest_fitting(artifact).map(|fits| fits.version.clone()),
+                }));
+            }
+            VersionFit::NeedsLaterMur { required, running } => {
+                return Err(Box::new(ResolveError::NeedsLaterMur {
+                    name: name.clone(),
+                    version: chosen.version.clone(),
+                    required,
+                    running,
+                }));
+            }
+            VersionFit::Fits => {}
         }
     }
 
@@ -1157,6 +1175,9 @@ pub(crate) fn fit_note(full_name: &str, version: &str, fit: &VersionFit) -> Opti
                 crate::stores::served_phrase(first)
             ))
         }
+        VersionFit::NeedsLaterMur { required, running } => Some(format!(
+            "{full_name}: {version} requires mur {required}, and this mur is {running}"
+        )),
     }
 }
 
@@ -1256,6 +1277,12 @@ impl From<ResolveError> for CliError {
                     ),
                 )
             }
+            ResolveError::NeedsLaterMur {
+                name,
+                version,
+                required,
+                running,
+            } => crate::error::needs_later_mur(name.as_str(), &version, &required, &running),
             ResolveError::DoesNotFit {
                 source,
                 name,
@@ -1538,6 +1565,7 @@ pub(crate) mod memory {
                         sha256,
                         exports: Vec::new(),
                         imports: imports.iter().map(|i| i.to_string()).collect(),
+                        requires: Default::default(),
                     },
                 ),
             }

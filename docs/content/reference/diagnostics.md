@@ -27,6 +27,7 @@ section that explains it.
 | `E-BLD-009` | A skill folder does not follow the Agent Skills standard: its `SKILL.md` front block breaks a rule, its file is not named `SKILL.md` exactly, or a `murmur.yaml` sits beside it; or a `murmur.yaml` declaring `runtime: skill` was built | [E-BLD-009](#e-bld-009) |
 | `E-BLD-010` | An artifact's `auth:` block is malformed | [E-BLD-010](#e-bld-010) |
 | `E-BLD-011` | An artifact's `auth:` block names an `api_key` or `oauth2` method and the manifest has no `upstream_auth:` block | [E-BLD-011](#e-bld-011) |
+| `E-BLD-012` | A roster folder's private member cannot be packed: its folder is outside the roster folder or is the roster folder, it holds no `murmur.yaml` or `murmur.lock`, its lock does not pin what its manifest declares at that version, or an artifact names its own `source:` | [E-BLD-012](#e-bld-012) |
 | `E-CAP-001` | A `capabilities.network.allow` entry could not be parsed | [E-CAP-001](#e-cap-001) |
 | `E-CAP-002` | A `filesystem.scope` is not relative to the workdir, or escapes it via `..` | [E-CAP-002](#e-cap-002) |
 | `E-CAP-003` | Declared containment floor (`advisory`\|`scoped`\|`sealed`) is not achievable on this host, or a declared provider tool needs `sealed` and the effective floor is below it | [E-CAP-003](#e-cap-003) |
@@ -119,6 +120,8 @@ section that explains it.
 | `E-REG-016` | An attestation published beside a payload, or kept beside it in a store, does not verify against it; nothing was stored | [E-REG-016](#e-reg-016) |
 | `E-REG-017` | A skill artifact holds no root `SKILL.md`: it was built before skills followed the Agent Skills standard; nothing was stored or installed | [E-REG-017](#e-reg-017) |
 | `E-REG-018` | The scope is not in `registry.scopes.allow`; nothing was fetched | [E-REG-018](#e-reg-018) |
+| `E-REG-019` | A roster archive's packed `murmur-summary.json` is missing or is not the summary its files give; nothing was stored or indexed | [E-REG-019](#e-reg-019) |
+| `E-REG-020` | An artifact's `requires.mur` is a later release than the running `mur`; nothing was stored or launched | [E-REG-020](#e-reg-020) |
 | `E-ROS-001` | `roster.yaml` is missing, unreadable, or does not have the roster shape, names a member's capsule by a bare name, or gives a member both or neither of `capsule` and `source` | [E-ROS-001](#e-ros-001) |
 | `E-ROS-002` | A roster marks no member `entry: true`, or more than one | [E-ROS-002](#e-ros-002) |
 | `E-ROS-003` | Two roster members share one `name` | [E-ROS-003](#e-ros-003) |
@@ -3238,6 +3241,26 @@ Fix it in one of two ways:
 Both blocks together, for an API key and for an OAuth token, are in
 [How to declare how an artifact authenticates](../how-to/declare-artifact-auth.md).
 
+### E-BLD-012 — a roster member's folder cannot be packed { #e-bld-012 }
+
+```text
+error[E-BLD-012]: roster member 'lead' (source ../lead) cannot be packed: its folder is outside the roster folder
+  hint: keep each source: member folder inside the roster folder, with no artifacts of its own named by source:, and run `mur install` in the member's folder so its murmur.lock pins what its murmur.yaml declares
+```
+
+**Fires when** `mur build` packs a [roster folder](roster.md#published-roster) and one of its
+`source:` members cannot travel in the archive. Nothing is written.
+
+| Message ends | What to do |
+|---|---|
+| `its folder is outside the roster folder` | Move the member's folder inside the roster folder, and name it with a path that stays inside. A link leading out is refused too |
+| `it names the roster folder itself` | Give the member a folder of its own below the roster folder |
+| `its folder holds no murmur.yaml` | Put the capsule's `murmur.yaml` in the folder |
+| `its folder holds no murmur.lock pinning what its murmur.yaml declares` | Run `mur install` in the member's folder |
+| `its murmur.lock pins no '<artifact>'` or `pins '<artifact>' at <v>` | Run `mur install` in the member's folder again |
+| `its artifact '<name>' declares a source: folder` | Publish that artifact and pin it by version: no other machine has the folder |
+| `mur build of its folder refuses it: …` | Fix what `mur build` of that folder alone reports |
+
 ### W-BLD-001 — declaration names a reserved archive entry { #w-bld-001 }
 
 ```text
@@ -4089,6 +4112,32 @@ error[E-REG-018]: zed/tool-x@1.0.0 (pinned by ana/helper-capsule@0.1.0) cannot b
 
 A runtime pull refused for this reason fails as a tool error carrying the same message.
 [`mur config scopes`](cli.md#mur-config-scopes) prints the scopes allowed and what each file sets.
+
+### E-REG-019 — a roster's summary does not match its files { #e-reg-019 }
+
+```text
+error[E-REG-019]: roster 'local/roster-review@0.1.0': the packed murmur-summary.json does not match the summary of its files
+  hint: rebuild the roster with `mur build` from its folder and publish the new archive; an archive whose summary does not describe its files is never stored
+```
+
+**Fires when** `mur install`, `mur publish` or `mur run --roster <name> --roster-version <v>` is
+handed a roster archive whose [`murmur-summary.json`](roster.md#roster-summary) is missing or is
+not the summary its own files give. Each command computes the summary again from the archive's
+files before anything is stored or launched. [`mur index`](cli.md#mur-index) refuses the same
+archive with [`E-IDX-001`](#e-idx-001).
+
+### E-REG-020 — an artifact needs a later `mur` { #e-reg-020 }
+
+```text
+error[E-REG-020]: artifact 'local/tool-later@0.1.0' requires mur 999.0.0 or later, and this mur is 0.18.0
+  hint: upgrade mur to the release the artifact requires or a later one, or use a version of the artifact that requires this mur or an earlier one
+```
+
+**Fires when** an artifact's [`requires.mur`](manifest.md#artifact-requires) is a later release
+than the running `mur`: at `mur install` and `mur publish` before anything is stored, at a source's
+version chosen by `name@version`, and at launch for the capsule and every artifact it stages. The
+running version is compared on major, minor and patch only. A name installed with no version takes
+the newest version that needs no later `mur`.
 
 ---
 

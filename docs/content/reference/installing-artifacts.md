@@ -98,6 +98,8 @@ These install the bytes they are given without the check; a launch refuses a dri
 | `mur install github:<owner>/<repo>@<tag>` | Every asset of the release is installed as published, with no index read |
 | `mur publish` | The file is stored as built |
 | `mur deploy` | It resolves for the `mur` the target runs, pinned by `deploy.mur_version`, whose level this `mur` cannot know |
+
+A version also fits only when this `mur` is at least the release its [`requires.mur`](manifest.md#artifact-requires) names, comparing major, minor and patch only, so a `0.18.0-dev` build meets `requires.mur: 0.18.0`. `<scope>/<name>` skips a version that needs a later `mur`. Every other path refuses it with [`E-REG-020`](diagnostics.md#e-reg-020) before it is stored, the file, `github:` and `mur publish` paths included, and `mur run` refuses to stage one already stored. `requires.nexus` is never compared. A roster's [summary](roster.md#roster-summary) is checked on the same paths, refused with [`E-REG-019`](diagnostics.md#e-reg-019).
 | A runtime pull (`manage.pull()`, `pull-artifact`) | The capsule's own grant decides what it may install, and `capabilities.install.from` whether it may fetch from a source |
 
 ## Owner identity { #owner-identity }
@@ -259,18 +261,28 @@ The global root is derived from `$HOME` (or `$USERPROFILE` on Windows). No envir
 
 ## Capsules and rosters { #capsules-and-rosters }
 
+Artifact names are one space across artifact types: a capsule, a tool, a driver and a roster cannot share a `<scope>/<name>`. By convention a bare name starts with what the artifact is:
+
+| Prefix | Artifact |
+|---|---|
+| `tool-` | A tool |
+| `driver-` | An inference driver |
+| `roster-` | A published [roster](roster.md#published-roster) |
+| `preset-` | A preset |
+
 Installing a capsule package, a payload whose packed `murmur.yaml` declares `runtime: capsule`, also installs what it pins: every artifact its `artifacts:` lists with no `source:`, at the version listed. A roster installs its members and what each pins. Either one then runs with no second install.
 
 | What is installed | Also installed | Into |
 |---|---|---|
 | A capsule package, by any [reference form](#reference-forms) or as a roster member | Each pin | The store the capsule went to: the project store, or the global store with `-g` |
+| A published roster, a payload whose packed `murmur.yaml` declares `runtime: roster` | Each member named by `capsule:` with its pins, and each pin of each member packed in the roster. See [Installing a roster](roster.md#roster-install) | The store the roster went to for its members named by `capsule:`; the global store for the pins of its packed members |
 | `mur install` with no argument in a project root holding `roster.yaml` | Each member running an installed capsule, in roster order, then that capsule's pins. A `source:` member installs nothing | The roster folder's project store, the store [roster admission](roster.md#members) reads first |
 
 | Rule | Effect |
 |---|---|
 | Lookup | A pin, and a published member, is taken from the store being installed into when it is there, then from the global store, then from the source of its scope, with the fit, owner and attestation checks of `mur install <scope>/<name>@<version>`. A `local/` pin or member comes from a store or fails with [`E-REG-001`](diagnostics.md#e-reg-001) |
 | Scope | The scope of every pin outside `local` is checked against [`registry.scopes.allow`](config.md#allowed-scopes) before the capsule is stored, wherever its bytes would come from. One refused scope refuses the capsule with [`E-REG-018`](diagnostics.md#e-reg-018): nothing of it is stored and the refused scope is never asked |
-| `murmur.lock` | Never holds a pin, and a roster install writes no entry. A member whose version the roster folder's `murmur.lock` pins must match that entry's bytes, or fails with `E-REG-005` |
+| `murmur.lock` | Never holds a pin or member. `mur install` in a roster folder writes no entry, and a published roster writes only its own. A member whose version the roster folder's `murmur.lock` pins must match that entry's bytes, or fails with `E-REG-005` |
 | Once | A pin or member named by several capsules or members is installed once per command |
 | Depth | A pin's own packed manifest is not read, and `capabilities.spawn.allow` children are not installed |
 | Project dependencies | A capsule that a project's `murmur.yaml` lists under `artifacts:` is installed without its pins, unless `roster.yaml` also names it as a member. `mur install <scope>/<name>@<version>` installs them |

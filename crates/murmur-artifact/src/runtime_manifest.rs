@@ -2559,6 +2559,12 @@ struct RawRuntimeManifest {
     #[serde(default)]
     #[allow(dead_code)]
     requires_files: Option<serde_norway::Value>,
+    /// Read by `mur build`, `mur index`, `mur install` and launch as the lowest releases the
+    /// artifact needs ([`crate::Requires`]), from the packed manifest. Untyped here for the same
+    /// reason as `runtime:` above.
+    #[serde(default)]
+    #[allow(dead_code)]
+    requires: Option<serde_norway::Value>,
     #[serde(flatten)]
     unknown: UnknownKeys,
 }
@@ -3343,6 +3349,7 @@ impl RawBlock for RawRuntimeManifest {
         "implementation",
         "execution",
         "requires_files",
+        "requires",
     ];
     fn unknown_keys(&self) -> &UnknownKeys {
         &self.unknown

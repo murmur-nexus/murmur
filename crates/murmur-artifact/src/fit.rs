@@ -1,13 +1,15 @@
-//! Whether an artifact version fits this host: its `murmur:*` interfaces against the served WIT
-//! level.
+//! Whether an artifact version fits this host: the `mur` release it requires against this one,
+//! and its `murmur:*` interfaces against the served WIT level.
 //!
 //! [`version_fit`] is the one place that is decided. Install, source resolution, launch, a
 //! capsule's pull, `mur search` and `mur doctor` each gather a [`FitSubject`] from what they hold
 //! (an index entry, a store sidecar, a component's contracts) and call it.
 
+use semver::Version;
+
 use crate::{
-    wit_contracts_from_artifact_bytes, ArtifactMeta, IndexedVersion, UnservedInterface,
-    WitContracts, WitLevel,
+    load_manifest_from_artifact_bytes, wit_contracts_from_artifact_bytes, ArtifactMeta,
+    IndexedVersion, Requires, UnservedInterface, WitContracts, WitLevel,
 };
 
 /// Whether one version can run on a host serving a given WIT level.
@@ -17,6 +19,14 @@ pub enum VersionFit {
     /// Its interfaces whose version is not the one the level lists for their package, in
     /// recorded order. Never empty.
     Unserved(Vec<UnservedInterface>),
+    /// It declares `requires.mur`, a release later than the running `mur`. Decided before the
+    /// interfaces: a version needing a later `mur` usually names interfaces this one lacks too.
+    NeedsLaterMur {
+        /// `requires.mur` as declared.
+        required: Version,
+        /// The running `mur`'s release, without pre-release or build metadata.
+        running: Version,
+    },
 }
 
 /// What fit is decided from. Gathers inputs; decides nothing.
@@ -25,16 +35,31 @@ pub struct FitSubject {
     /// The `murmur:*` names the version's component exports and imports; empty for a payload
     /// with no component (a skill).
     pub contracts: WitContracts,
+    /// The version's `requires:`; empty when it declares none or it is not known.
+    pub requires: Requires,
 }
 
 impl FitSubject {
-    /// A component's contracts.
+    /// A component's contracts. A component carries no `requires:`.
     #[must_use]
     pub fn component(contracts: WitContracts) -> Self {
-        Self { contracts }
+        Self {
+            contracts,
+            requires: Requires::default(),
+        }
     }
 
-    /// An index version: its recorded `exports` and `imports`.
+    /// A manifest's `requires:` alone, for a caller that holds no contracts yet or checks them
+    /// elsewhere.
+    #[must_use]
+    pub fn declared(requires: Requires) -> Self {
+        Self {
+            contracts: WitContracts::default(),
+            requires,
+        }
+    }
+
+    /// An index version: its recorded `exports`, `imports` and `requires`.
     #[must_use]
     pub fn indexed(version: &IndexedVersion) -> Self {
         Self {
@@ -42,12 +67,14 @@ impl FitSubject {
                 exports: version.exports.clone(),
                 imports: version.imports.clone(),
             },
+            requires: version.requires.clone(),
         }
     }
 
     /// A stored version, from its sidecar. Contracts are the sidecar's `wit_contracts`, else
     /// those read from `bytes` when given, else none: a payload with no readable component names
-    /// no `murmur:*` interface.
+    /// no `murmur:*` interface. `requires` is read from the `murmur.yaml` packed in `bytes`, and
+    /// is empty without them.
     #[must_use]
     pub fn stored(meta: &ArtifactMeta, bytes: Option<&[u8]>) -> Self {
         let contracts = meta
@@ -55,16 +82,59 @@ impl FitSubject {
             .clone()
             .or_else(|| bytes.and_then(wit_contracts_from_artifact_bytes))
             .unwrap_or_default();
-        Self { contracts }
+        let requires = bytes.map(requires_from_artifact_bytes).unwrap_or_default();
+        Self {
+            contracts,
+            requires,
+        }
     }
 }
 
-/// The one fit decision: every `murmur:*` name, exports and imports alike, must be at exactly
-/// the version `level` lists for its package, else [`VersionFit::Unserved`]. A name with no
-/// `@version`, or of a package the level does not list, does not fit; names outside `murmur:`
-/// are not read.
+/// The `requires:` of the `murmur.yaml` packed in `.mur.zip` bytes; empty when the bytes hold no
+/// manifest that parses, which whatever reads the payload next reports.
+#[must_use]
+pub fn requires_from_artifact_bytes(bytes: &[u8]) -> Requires {
+    load_manifest_from_artifact_bytes(bytes)
+        .map(|manifest| manifest.requires)
+        .unwrap_or_default()
+}
+
+/// The running `mur`'s release: this build's version without pre-release or build metadata, so
+/// a `0.18.0-dev` build meets an artifact requiring `0.18.0`. Every crate of the workspace shares
+/// the version.
+#[must_use]
+pub fn running_mur_release() -> Version {
+    release_of(env!("CARGO_PKG_VERSION"))
+}
+
+fn release_of(version: &str) -> Version {
+    let version = Version::parse(version)
+        .unwrap_or_else(|error| unreachable!("the workspace version is semver: {error}"));
+    Version::new(version.major, version.minor, version.patch)
+}
+
+/// The one fit decision: a `requires.mur` later than the running `mur` is
+/// [`VersionFit::NeedsLaterMur`]; otherwise every `murmur:*` name, exports and imports alike,
+/// must be at exactly the version `level` lists for its package, else [`VersionFit::Unserved`]. A
+/// name with no `@version`, or of a package the level does not list, does not fit; names outside
+/// `murmur:` are not read. `requires.nexus` is never compared.
 #[must_use]
 pub fn version_fit(subject: &FitSubject, level: &WitLevel) -> VersionFit {
+    version_fit_on(subject, level, &running_mur_release())
+}
+
+/// [`version_fit`] on a host whose `mur` is `running`, compared on major, minor and patch only.
+#[must_use]
+pub fn version_fit_on(subject: &FitSubject, level: &WitLevel, running: &Version) -> VersionFit {
+    let running = Version::new(running.major, running.minor, running.patch);
+    if let Some(required) = &subject.requires.mur {
+        if *required > running {
+            return VersionFit::NeedsLaterMur {
+                required: required.clone(),
+                running,
+            };
+        }
+    }
     let unserved = subject.contracts.unserved_against(&level.served());
     if unserved.is_empty() {
         VersionFit::Fits
@@ -202,6 +272,7 @@ mod tests {
             sha256: "a".repeat(64),
             exports: vec!["murmur:tool/run@0.1.0".to_string()],
             imports: vec!["murmur:runtime/tokens@0.4.0".to_string()],
+            requires: Requires::default(),
         };
         let subject = FitSubject::indexed(&version);
         assert_eq!(subject.contracts.exports, version.exports);
@@ -271,5 +342,61 @@ mod tests {
             level_has_phrase(1, &mismatched[0]),
             "level 1 has no version of murmur:text"
         );
+    }
+
+    #[test]
+    fn an_artifact_needing_a_later_mur_does_not_fit_and_a_dev_build_meets_its_own_release() {
+        let levels = two_levels();
+        let needing = |mur: &str| {
+            FitSubject::declared(Requires {
+                mur: Some(Version::parse(mur).unwrap()),
+                nexus: Some(Version::parse("999.0.0").unwrap()),
+            })
+        };
+        let dev = Version::parse("0.18.0-dev").unwrap();
+        let cases = [
+            ("0.18.0", &dev, VersionFit::Fits),
+            ("0.17.9", &dev, VersionFit::Fits),
+            (
+                "0.18.1",
+                &dev,
+                VersionFit::NeedsLaterMur {
+                    required: Version::parse("0.18.1").unwrap(),
+                    running: Version::new(0, 18, 0),
+                },
+            ),
+            (
+                "999.0.0",
+                &dev,
+                VersionFit::NeedsLaterMur {
+                    required: Version::parse("999.0.0").unwrap(),
+                    running: Version::new(0, 18, 0),
+                },
+            ),
+        ];
+        for (mur, running, expected) in cases {
+            assert_eq!(
+                version_fit_on(&needing(mur), &levels[1], running),
+                expected,
+                "requires.mur {mur} on {running}"
+            );
+        }
+        // `nexus` alone is never compared.
+        let nexus_only = FitSubject::declared(Requires {
+            mur: None,
+            nexus: Some(Version::parse("999.0.0").unwrap()),
+        });
+        assert_eq!(
+            version_fit_on(&nexus_only, &levels[1], &dev),
+            VersionFit::Fits
+        );
+        // A later mur is decided before the interfaces.
+        let mut both = needing("999.0.0");
+        both.contracts = contracts(&["murmur:driver/process@0.3.0"], &[]);
+        assert!(matches!(
+            version_fit_on(&both, &levels[1], &dev),
+            VersionFit::NeedsLaterMur { .. }
+        ));
+        assert_eq!(running_mur_release().pre, semver::Prerelease::EMPTY);
     }
 }

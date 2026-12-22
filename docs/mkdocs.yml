@@ -165,6 +165,7 @@ nav:
       - Connect two capsules with A2A messaging: how-to/capsules-a2a-messaging.md
       - Dispatch work to a sub-capsule and keep talking: how-to/dispatch-work-and-keep-talking.md
       - Launch a formation of capsules with mur run --roster: how-to/launch-formation.md
+      - Publish a roster and run it by name: how-to/publish-roster.md
       - Pause your agent for human input: how-to/hitl-request-input.md
       - Mark what the person heard of a reply: how-to/mark-what-the-person-heard.md
       - Read your agent's trace and compare two runs: how-to/read-trace-and-diff.md

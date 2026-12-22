@@ -31,6 +31,8 @@ pub const E_REG_014: &str = "E-REG-014"; // a tool's pinned program download doe
 pub const E_REG_015: &str = "E-REG-015"; // a tool's pinned program download cannot be unpacked into the program store
 pub const E_REG_016: &str = "E-REG-016"; // an attestation published for, or stored with, a payload does not verify against it
 pub const E_REG_017: &str = "E-REG-017"; // a skill payload holds no root SKILL.md (an old lowercase skill.md layout), so the store and the launch refuse it
+pub const E_REG_019: &str = "E-REG-019"; // a roster archive's packed murmur-summary.json is missing or does not match the summary its files give
+pub const E_REG_020: &str = "E-REG-020"; // an artifact's requires.mur names a later mur release than the running one
 pub const E_REG_018: &str = "E-REG-018"; // a scope is not in registry.scopes.allow (system, global or project config), so nothing is fetched from its source
 
 // WIT levels
@@ -275,6 +277,7 @@ pub const E_BLD_007: &str = "E-BLD-007"; // artifact manifest declares implement
 pub const E_BLD_008: &str = "E-BLD-008"; // artifact manifest's programs: block names a need by host path, is malformed, or is on a driver, hook or skill
 pub const E_BLD_009: &str = "E-BLD-009"; // skill folder does not follow the Agent Skills standard
 pub const E_BLD_010: &str = "E-BLD-010"; // artifact manifest's auth: block is malformed
+pub const E_BLD_012: &str = "E-BLD-012"; // a roster folder's private member cannot be packed: outside the folder, no murmur.yaml or murmur.lock, an unpinned artifact or one with its own source:
 pub const E_BLD_011: &str = "E-BLD-011"; // artifact manifest's auth: needs an api_key or oauth2 key and has no upstream_auth: block
 
 // Host I/O
@@ -1195,6 +1198,9 @@ impl From<RuntimeError> for CliError {
                 error.to_string(),
                 crate::wit_level::search_hint(name, level),
             ),
+            error @ RuntimeError::NeedsLaterMur { .. } => {
+                CliError::with_hint(E_REG_020, error.to_string(), NEEDS_LATER_MUR_HINT)
+            }
             error @ RuntimeError::HttpDriverExportsProcessInterface { .. } => CliError::with_hint(
                 E_RUN_030,
                 error.to_string(),
@@ -1713,8 +1719,61 @@ impl From<BuildError> for CliError {
                  the method as kind: env_token — see \
                  https://docs.murmur.nexus/reference/manifest/#upstream-auth",
             ),
+            error @ BuildError::RosterMember { .. } => CliError::with_hint(
+                E_BLD_012,
+                error.to_string(),
+                murmur_artifact::roster_package::ROSTER_MEMBER_HINT,
+            ),
+            error @ BuildError::RosterSummary(_) => CliError::with_hint(
+                E_BLD_012,
+                error.to_string(),
+                murmur_artifact::roster_package::ROSTER_MEMBER_HINT,
+            ),
+            BuildError::Roster(error) => {
+                let hint = match &error {
+                    murmur_artifact::RosterError::Malformed { hint, .. } => hint.clone(),
+                    _ => None,
+                };
+                CliError::from(RosterRefusal::Malformed {
+                    message: error.to_string(),
+                    hint,
+                })
+            }
         }
     }
+}
+
+/// The hint of every `E-REG-020`.
+pub(crate) const NEEDS_LATER_MUR_HINT: &str = "upgrade mur to the release the artifact requires \
+     or a later one, or use a version of the artifact that requires this mur or an earlier one";
+
+/// `E-REG-020`: `name@version` declares `requires.mur` `required`, later than this mur, `running`.
+pub(crate) fn needs_later_mur(
+    name: &str,
+    version: &str,
+    required: &semver::Version,
+    running: &semver::Version,
+) -> CliError {
+    CliError::from(RuntimeError::NeedsLaterMur {
+        name: name.to_string(),
+        version: version.to_string(),
+        required: required.to_string(),
+        running: running.to_string(),
+    })
+}
+
+/// `E-REG-019`: the roster archive `name@version`'s packed summary does not match its files.
+pub(crate) fn roster_summary_refusal(
+    name: &str,
+    version: &str,
+    error: &murmur_artifact::RosterSummaryError,
+) -> CliError {
+    CliError::with_hint(
+        E_REG_019,
+        format!("roster '{name}@{version}': {error}"),
+        "rebuild the roster with `mur build` from its folder and publish the new archive; an \
+         archive whose summary does not describe its files is never stored",
+    )
 }
 
 /// A full artifact name from the command line, or `E-REG-007` naming why it is not one: for a

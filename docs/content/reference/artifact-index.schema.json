@@ -56,8 +56,23 @@
         "imports": {
           "description": "The `murmur:` interfaces the version's component imports. Empty for a payload with no component.",
           "$ref": "#/$defs/interfaces"
+        },
+        "requires": {
+          "description": "The packed manifest's requires: the lowest mur and nexus releases the version needs. Written only when the manifest declares a key.",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "mur": { "$ref": "#/$defs/release" },
+            "nexus": { "$ref": "#/$defs/release" }
+          }
         }
       }
+    },
+    "release": {
+      "description": "An exact semantic version.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
     },
     "artifact": {
       "description": "One artifact: its newest version's fields inline, every older version under previous_versions.",

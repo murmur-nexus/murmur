@@ -5,7 +5,7 @@
 //! it on an empty WASI context with no Murmur host import, so a driver that reaches for anything
 //! else fails to load rather than running with less than it expected.
 
-use murmur_artifact::{version_fit, FitSubject, VersionFit, WitContracts, WitLevel};
+use murmur_artifact::{version_fit, FitSubject, Requires, VersionFit, WitContracts, WitLevel};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -215,6 +215,29 @@ pub(crate) fn check_component_level(
     }
 }
 
+/// Refuses an artifact whose packed `murmur.yaml`, `manifest_yaml`, declares `requires.mur` later
+/// than this `mur`, with [`RuntimeError::NeedsLaterMur`]. A manifest whose `requires:` does not
+/// parse passes here: the manifest's own parse reports it.
+pub(crate) fn check_required_mur(
+    name: &str,
+    version: &str,
+    manifest_yaml: &str,
+) -> Result<(), RuntimeError> {
+    let requires = serde_norway::from_str::<serde_norway::Value>(manifest_yaml)
+        .ok()
+        .and_then(|manifest| Requires::from_manifest_yaml_value(&manifest).ok())
+        .unwrap_or_default();
+    match fit_refusal(
+        name,
+        version,
+        crate::served_wit_level(),
+        FitSubject::declared(requires),
+    ) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// [`RuntimeError::WitLevelMismatch`] for the refused names among `exports` and `imports` that do
 /// not fit `level`, or `None` when every one of them does.
 fn level_mismatch(
@@ -224,13 +247,33 @@ fn level_mismatch(
     exports: Vec<String>,
     imports: Vec<String>,
 ) -> Option<RuntimeError> {
-    let subject = FitSubject::component(WitContracts { exports, imports });
+    fit_refusal(
+        name,
+        version,
+        level,
+        FitSubject::component(WitContracts { exports, imports }),
+    )
+}
+
+/// The refusal [`version_fit`] gives `subject`, `name@version`, on `level`; `None` when it fits.
+fn fit_refusal(
+    name: &str,
+    version: &str,
+    level: &WitLevel,
+    subject: FitSubject,
+) -> Option<RuntimeError> {
     match version_fit(&subject, level) {
         VersionFit::Unserved(mismatched) => Some(RuntimeError::WitLevelMismatch {
             name: name.to_string(),
             version: version.to_string(),
             level: level.level,
             mismatched,
+        }),
+        VersionFit::NeedsLaterMur { required, running } => Some(RuntimeError::NeedsLaterMur {
+            name: name.to_string(),
+            version: version.to_string(),
+            required: required.to_string(),
+            running: running.to_string(),
         }),
         VersionFit::Fits => None,
     }

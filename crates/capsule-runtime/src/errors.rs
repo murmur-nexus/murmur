@@ -1012,6 +1012,17 @@ pub enum RuntimeError {
         mismatched: Vec<UnservedInterface>,
     },
 
+    /// An artifact a launch stages declares `requires.mur`, a release later than this `mur`.
+    #[error(
+        "artifact '{name}@{version}' requires mur {required} or later, and this mur is {running}"
+    )]
+    NeedsLaterMur {
+        name: String,
+        version: String,
+        required: String,
+        running: String,
+    },
+
     /// The artifact a `transport: http` manifest names under `inference.driver` exports a
     /// `murmur:driver/process@*` instance, so it drives a CLI rather than an HTTP API.
     #[error(

@@ -10,12 +10,13 @@ use console::style;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use murmur_artifact::{
     is_reserved_version, load_manifest_from_artifact_bytes, load_roster, load_runtime_manifest,
-    read_lockfile, resolve_manifest_path, resolve_roster_path, sha256_hex, verify_sha256,
-    version_fit, write_lockfile_atomic, ArtifactMeta, ArtifactName, ArtifactRef, ArtifactRefError,
-    FitSubject, LocalRegistry, LockOrigin, LockedDownload, LockedSha256, LockfileError, Manifest,
-    MemberForm, MurmurLock, Registry, RegistryError, ResolvedArtifact, Roster, RosterError,
-    VersionFit, LOCAL_SCOPE, LOCK_VERSION, MANIFEST_FILENAME, MURMUR_SCOPE, ROSTER_FILENAME,
-    W_REG_005, W_REG_006, W_REG_008,
+    read_lockfile, requires_from_artifact_bytes, resolve_manifest_path, resolve_roster_path,
+    sha256_hex, verify_roster_archive, verify_sha256, version_fit, write_lockfile_atomic,
+    ArtifactMeta, ArtifactName, ArtifactRef, ArtifactRefError, FitSubject, LocalRegistry,
+    LockOrigin, LockedDownload, LockedSha256, LockfileError, Manifest, MemberForm, MurmurLock,
+    Registry, RegistryError, ResolvedArtifact, Roster, RosterError, VersionFit, LOCAL_SCOPE,
+    LOCK_VERSION, MANIFEST_FILENAME, MURMUR_SCOPE, ROSTER_FILENAME, W_REG_005, W_REG_006,
+    W_REG_008,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -24,7 +25,8 @@ use crate::{
     attestation::{self, AttestationState, Expected, ExpectedRepo},
     error::{
         artifact_name_arg, artifact_name_error, local_store_miss, native_payload_refusal,
-        native_tool_install_error, CliError, E_IO_001, E_IO_003, E_REG_004, E_REG_005, E_REG_006,
+        native_tool_install_error, needs_later_mur, roster_summary_refusal, CliError, E_IO_001,
+        E_IO_003, E_REG_002, E_REG_004, E_REG_005, E_REG_006,
     },
     source::{
         check_owner, check_stored_owner, github::GitHubSource, github_scope, install_resolve_error,
@@ -467,6 +469,9 @@ struct Target<'a> {
     keep_global: bool,
     /// `<scope>/<name>@<version>` of the capsule whose pin this payload is.
     pinned_by: Option<&'a str>,
+    /// The sha256 the payload's bytes must have: a roster's private member pins it in its own
+    /// `murmur.lock`.
+    digest: Option<&'a str>,
 }
 
 impl<'a> Target<'a> {
@@ -477,6 +482,7 @@ impl<'a> Target<'a> {
             lock: LockRole::pin_in(lock_path),
             keep_global: lock_path.is_some(),
             pinned_by: None,
+            digest: None,
         }
     }
 
@@ -1422,6 +1428,7 @@ fn install_roster(
             lock: LockRole::Hold(&lock_path),
             keep_global: true,
             pinned_by: None,
+            digest: None,
         };
         match install_unlocked(&name, version, store, target, lock.as_ref(), true) {
             Ok((stored, pins)) => batch.add(stored, pins, store, Some(&lock_path)),
@@ -1515,19 +1522,55 @@ impl Batch {
                 return;
             }
         };
+        let mut global = None;
         for pin in pins {
             if self.has(&pin.name, &pin.version) {
                 continue;
             }
             self.attempted += 1;
+            let coordinate = format!("{}@{}", pin.name, pin.version);
+            // A roster's private member resolves its pins from the global store, whatever store
+            // the roster itself went to.
+            let pin_store = if pin.digest.is_some() {
+                match global.get_or_insert_with(LocalRegistry::from_default_home) {
+                    Ok(global) => &*global,
+                    Err(error) => {
+                        self.failures.push(Failure {
+                            subject: coordinate,
+                            pinned_by: Some(capsule.clone()),
+                            error: CliError::new(
+                                E_IO_003,
+                                format!("the global store ~/.murmur/artifacts: {error}"),
+                            ),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                store
+            };
             let target = Target {
                 lock: LockRole::Ignore,
-                keep_global: lock_path.is_some(),
+                keep_global: lock_path.is_some() && pin.digest.is_none(),
                 pinned_by: Some(&capsule),
+                digest: pin.digest.as_deref(),
             };
-            let coordinate = format!("{}@{}", pin.name, pin.version);
-            match install_unlocked(&pin.name, &pin.version, store, target, lock.as_ref(), false) {
-                Ok((stored, _)) => self.stored.push(stored),
+            let installed = install_unlocked(
+                &pin.name,
+                &pin.version,
+                pin_store,
+                target,
+                lock.as_ref(),
+                pin.follow,
+            );
+            match installed {
+                Ok((stored, followed)) => {
+                    if followed.is_some() {
+                        self.add(stored, followed, store, lock_path);
+                    } else {
+                        self.stored.push(stored);
+                    }
+                }
                 Err(error) => {
                     self.tried.insert(coordinate.clone());
                     let mut failure = error.naming(&coordinate);
@@ -1556,11 +1599,17 @@ impl Batch {
     }
 }
 
-/// One artifact a capsule package's packed `murmur.yaml` pins: an `artifacts:` entry with no
-/// `source:`, at the version it lists.
+/// One artifact a package pins: an `artifacts:` entry with no `source:` of a capsule's packed
+/// `murmur.yaml`, at the version it lists, or a member of a roster package or one of its private
+/// members' pins.
 struct Pin {
     name: ArtifactName,
     version: String,
+    /// The sha256 a roster's private member's `murmur.lock` records for it. Such a pin is held to
+    /// it and installed into the global store.
+    digest: Option<String>,
+    /// Its own pins are installed too: a roster's published member.
+    follow: bool,
 }
 
 /// A capsule package an install is storing, and its pins, every scope already allowed.
@@ -1593,14 +1642,139 @@ fn capsule_pins(name: &str, version: &str, bytes: &[u8]) -> Result<Option<Vec<Pi
                     .artifact_name()
                     .map_err(|error| CliError::new(E_IO_003, error.to_string()))?,
                 version: artifact.version.clone(),
+                digest: None,
+                follow: false,
             })
         })
         .collect::<Result<Vec<_>, CliError>>()
         .map(Some)
 }
 
-/// [`capsule_pins`] of `name@version`, with the scope of every pin outside `local` checked
-/// against `registry.scopes.allow`, wherever its bytes would come from. A refused scope refuses
+/// The pins of the roster package `name@version` whose bytes are `bytes`, read from its summary,
+/// which [`check_payload`] has held to its files, in roster order: each published member, whose
+/// own pins are followed, and each pin of each private member, held to its member lock's digest.
+/// `None` for a payload that is not a roster.
+fn roster_pins(name: &str, version: &str, bytes: &[u8]) -> Result<Option<Vec<Pin>>, CliError> {
+    let Ok(manifest) = load_manifest_from_artifact_bytes(bytes) else {
+        return Ok(None);
+    };
+    if manifest.runtime != murmur_artifact::ROSTER_RUNTIME {
+        return Ok(None);
+    }
+    let refused = |reason: String| {
+        roster_summary_refusal(
+            name,
+            version,
+            &murmur_artifact::RosterSummaryError::Archive(reason),
+        )
+    };
+    let files = murmur_artifact::read_package_files(bytes).map_err(|e| refused(e.to_string()))?;
+    let summary: serde_json::Value = files
+        .get(murmur_artifact::ROSTER_SUMMARY_FILE)
+        .and_then(|text| serde_json::from_slice(text).ok())
+        .ok_or_else(|| refused("its summary cannot be read".to_string()))?;
+    let text = |value: &serde_json::Value, key: &str| {
+        value[key]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| refused(format!("its summary has no string '{key}'")))
+    };
+    let mut pins = Vec::new();
+    let members = summary["roster"]["members"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for member in &members {
+        let (listed, digest, follow) = match member.get("published") {
+            Some(published) => (vec![published.clone()], false, true),
+            None => (
+                member["pins"].as_array().cloned().unwrap_or_default(),
+                true,
+                false,
+            ),
+        };
+        for pin in &listed {
+            pins.push(Pin {
+                name: artifact_name_arg(&text(pin, "name")?)?,
+                version: text(pin, "version")?,
+                digest: if digest {
+                    Some(text(pin, "sha256")?)
+                } else {
+                    None
+                },
+                follow,
+            });
+        }
+    }
+    Ok(Some(pins))
+}
+
+/// The refusal of `name@version` for `fit`, or `None` when it fits.
+fn fit_refusal(name: &str, version: &str, fit: VersionFit) -> Option<CliError> {
+    match fit {
+        VersionFit::Fits => None,
+        VersionFit::Unserved(mismatched) => Some(level_mismatch(name, version, mismatched)),
+        VersionFit::NeedsLaterMur { required, running } => {
+            Some(needs_later_mur(name, version, &required, &running))
+        }
+    }
+}
+
+/// What every store path holds a payload's bytes to before anything of it is stored: its
+/// `requires.mur` against this mur (`E-REG-020`), and, for a roster, its packed summary against
+/// its files (`E-REG-019`).
+pub(crate) fn check_payload(name: &str, version: &str, bytes: &[u8]) -> Result<(), CliError> {
+    let declared = FitSubject::declared(requires_from_artifact_bytes(bytes));
+    if let Some(refusal) = fit_refusal(name, version, version_fit(&declared, served_wit_level())) {
+        return Err(refusal);
+    }
+    let is_roster = load_manifest_from_artifact_bytes(bytes)
+        .is_ok_and(|manifest| manifest.runtime == murmur_artifact::ROSTER_RUNTIME);
+    if is_roster {
+        verify_roster_archive(bytes)
+            .map_err(|error| roster_summary_refusal(name, version, &error))?;
+    }
+    Ok(())
+}
+
+/// The bytes `bytes` of `name@version`, which an install is about to store or keep on the terms
+/// `target` gives, held to `target`'s digest and to [`check_payload`]; with `follow`, the pins of
+/// a capsule or roster ([`checked_pins`]).
+fn payload_pins(
+    name: &ArtifactName,
+    version: &str,
+    bytes: &[u8],
+    target: Target<'_>,
+    follow: bool,
+) -> Result<Option<CapsulePins>, RefError> {
+    if let Some(digest) = target.digest {
+        let actual = sha256_hex(bytes);
+        if actual != digest {
+            return Err(CliError::with_hint(
+                E_REG_002,
+                format!(
+                    "{name}@{version} hashes to {actual}, and the murmur.lock of a private member \
+                     of {} pins {digest}",
+                    target.pinned_by.unwrap_or("the roster")
+                ),
+                "the bytes the stores or the source hold for this version are not the ones the \
+                 roster was built against; ask its publisher to rebuild it, or install the pinned \
+                 bytes into the global store",
+            )
+            .into());
+        }
+    }
+    if follow {
+        checked_pins(name, version, bytes)
+    } else {
+        check_payload(name.as_str(), version, bytes)?;
+        Ok(None)
+    }
+}
+
+/// [`check_payload`], then [`capsule_pins`] or [`roster_pins`] of `name@version`, with the scope
+/// of every pin outside `local` checked against `registry.scopes.allow`, wherever its bytes
+/// would come from. A refused scope refuses
 /// the capsule with `E-REG-018` naming the pin and the capsule, before anything of it is stored
 /// and with no request to that scope.
 fn checked_pins(
@@ -1608,8 +1782,13 @@ fn checked_pins(
     version: &str,
     bytes: &[u8],
 ) -> Result<Option<CapsulePins>, RefError> {
-    let Some(pins) = capsule_pins(name.as_str(), version, bytes)? else {
-        return Ok(None);
+    check_payload(name.as_str(), version, bytes)?;
+    let pins = match capsule_pins(name.as_str(), version, bytes)? {
+        Some(pins) => pins,
+        None => match roster_pins(name.as_str(), version, bytes)? {
+            Some(pins) => pins,
+            None => return Ok(None),
+        },
     };
     let capsule = format!("{name}@{version}");
     if pins.iter().any(|pin| !pin.name.is_local()) {
@@ -1643,13 +1822,7 @@ fn install_unlocked(
     lock: Option<&MurmurLock>,
     follow: bool,
 ) -> Result<(Stored, Option<CapsulePins>), RefError> {
-    let pins_of = |bytes: &[u8]| -> Result<Option<CapsulePins>, RefError> {
-        if follow {
-            checked_pins(name, version, bytes)
-        } else {
-            Ok(None)
-        }
-    };
+    let pins_of = |bytes: &[u8]| payload_pins(name, version, bytes, target, follow);
     let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
     let in_global = global_store.root() == store.root();
     match store.resolve(name, version) {
@@ -1707,19 +1880,19 @@ fn copy_from_global_store(
         Err(RegistryError::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(store_error(error, name.as_str(), version).into()),
     };
-    if let VersionFit::Unserved(mismatched) = version_fit(
-        &FitSubject::stored(&resolved.meta, Some(&resolved.bytes)),
-        served_wit_level(),
+    if let Some(refusal) = fit_refusal(
+        name.as_str(),
+        version,
+        version_fit(
+            &FitSubject::stored(&resolved.meta, Some(&resolved.bytes)),
+            served_wit_level(),
+        ),
     ) {
-        return Err(level_mismatch(name.as_str(), version, mismatched).into());
+        return Err(refusal.into());
     }
     verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
         .map_err(CliError::from)?;
-    let pins = if follow {
-        checked_pins(name, version, &resolved.bytes)?
-    } else {
-        None
-    };
+    let pins = payload_pins(name, version, &resolved.bytes, target, follow)?;
     let stored =
         install_from_global_store(name, version, resolved, &global_store, store, target, lock)?;
     Ok(Some((stored, pins)))
@@ -1737,11 +1910,15 @@ fn keep_held(
     target: Target<'_>,
     lock: Option<&MurmurLock>,
 ) -> Result<Stored, CliError> {
-    if let VersionFit::Unserved(mismatched) = version_fit(
-        &FitSubject::stored(&held.meta, Some(&held.bytes)),
-        served_wit_level(),
+    if let Some(refusal) = fit_refusal(
+        name.as_str(),
+        version,
+        version_fit(
+            &FitSubject::stored(&held.meta, Some(&held.bytes)),
+            served_wit_level(),
+        ),
     ) {
-        return Err(level_mismatch(name.as_str(), version, mismatched));
+        return Err(refusal);
     }
     let owner_id = held.meta.owner_id;
     check_stored_owner(name, version, label, owner_id, lock)?;
@@ -2681,9 +2858,9 @@ fn check_fits(
         match held {
             Ok(Held::Project(held) | Held::Global(held)) => {
                 let subject = FitSubject::stored(&held.meta, Some(&held.bytes));
-                if let VersionFit::Unserved(mismatched) = version_fit(&subject, served_wit_level())
-                {
-                    return Err(level_mismatch(name.as_str(), &artifact.version, mismatched));
+                let fit = version_fit(&subject, served_wit_level());
+                if let Some(refusal) = fit_refusal(name.as_str(), &artifact.version, fit) {
+                    return Err(refusal);
                 }
             }
             Ok(Held::Source) => {
@@ -2704,16 +2881,25 @@ fn check_fits(
                 let Some(version) = select_version(listed, &artifact.version) else {
                     continue;
                 };
-                if let VersionFit::Unserved(mismatched) =
-                    version_fit(&FitSubject::indexed(version), served_wit_level())
-                {
-                    return Err(index_level_mismatch(
-                        name.as_str(),
-                        &artifact.version,
-                        mismatched,
-                        source.label(),
-                        newest_fitting(listed).map(|fits| fits.version.as_str()),
-                    ));
+                match version_fit(&FitSubject::indexed(version), served_wit_level()) {
+                    VersionFit::Unserved(mismatched) => {
+                        return Err(index_level_mismatch(
+                            name.as_str(),
+                            &artifact.version,
+                            mismatched,
+                            source.label(),
+                            newest_fitting(listed).map(|fits| fits.version.as_str()),
+                        ));
+                    }
+                    VersionFit::NeedsLaterMur { required, running } => {
+                        return Err(needs_later_mur(
+                            name.as_str(),
+                            &artifact.version,
+                            &required,
+                            &running,
+                        ));
+                    }
+                    VersionFit::Fits => {}
                 }
             }
             // Read from the payload once it is fetched: the index is not asked for.
@@ -2913,10 +3099,12 @@ fn fetch_locked(
     )
     .map_err(install_resolve_error)?;
     let meta = source_meta(name, version, &manifest, owner_id);
-    if let VersionFit::Unserved(mismatched) =
-        version_fit(&FitSubject::stored(&meta, Some(&bytes)), served_wit_level())
-    {
-        return Err(level_mismatch(name.as_str(), version, mismatched));
+    if let Some(refusal) = fit_refusal(
+        name.as_str(),
+        version,
+        version_fit(&FitSubject::stored(&meta, Some(&bytes)), served_wit_level()),
+    ) {
+        return Err(refusal);
     }
 
     let bundle = match download.attestation_asset_id {

@@ -19,10 +19,15 @@ use capsule_runtime::formation_launch::{
 };
 use capsule_runtime::lead_folder::LeadFolderRefusal;
 use capsule_runtime::session_status::SessionDeadline;
-use capsule_runtime::{admit_roster_file, AdmittedRoster, FormationId};
-use murmur_artifact::{LocalRegistry, TraceRetainConfig, ROSTER_FILENAME};
+use capsule_runtime::{admit_roster, admit_roster_file, AdmittedRoster, FormationId};
+use murmur_artifact::{
+    load_roster, verify_sha256, LocalRegistry, MurmurLock, Registry, TraceRetainConfig,
+    BUILD_INFO_FILE, ROSTER_FILENAME, ROSTER_RUNTIME, ROSTER_SUMMARY_FILE,
+};
 
-use crate::error::{CliError, E_IO_003, E_ROS_001, E_RUN_045, E_RUN_046, E_RUN_053};
+use crate::error::{
+    artifact_name_arg, CliError, E_IO_003, E_ROS_001, E_RUN_008, E_RUN_045, E_RUN_046, E_RUN_053,
+};
 use crate::stores::FallbackRegistry;
 
 use super::read_optional_lockfile;
@@ -30,8 +35,11 @@ use super::run::absolutise;
 
 /// What `mur run --roster` was given: the roster, and the flags it passes through.
 pub(crate) struct RosterLaunch<'a> {
-    /// A project directory or its `roster.yaml`.
+    /// A project directory or its `roster.yaml`; with `roster_version`, an installed roster's
+    /// `<scope>/<name>`.
     pub(crate) roster: &'a Path,
+    /// `--roster-version`: run the installed roster `roster` names at this version.
+    pub(crate) roster_version: Option<&'a str>,
     /// `--workdir`: the entry member's folder, as given.
     pub(crate) workdir: Option<&'a Path>,
     /// `--context`: the entry member's context id.
@@ -79,7 +87,23 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
     if let Some(context) = launch.context {
         capsule_runtime::validate_context_id(context).map_err(CliError::from)?;
     }
-    let project_dir = roster_project_dir(launch.roster)?;
+    // By name, the project directory is the current one, as for `mur run --capsule`.
+    let installed = launch
+        .roster_version
+        .map(|version| {
+            let name = launch.roster.to_str().unwrap_or_default();
+            artifact_name_arg(name).map(|name| (name, version))
+        })
+        .transpose()?;
+    let project_dir = match installed {
+        Some(_) => std::env::current_dir().map_err(|source| {
+            CliError::new(
+                E_IO_003,
+                format!("failed to determine current working directory: {source}"),
+            )
+        })?,
+        None => roster_project_dir(launch.roster)?,
+    };
 
     // The stores and the lock `mur run --capsule` resolves a member from, in the same order.
     let registry = FallbackRegistry {
@@ -87,8 +111,24 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
         secondary: LocalRegistry::from_default_home().map_err(CliError::from)?,
     };
     let lock = read_optional_lockfile(&project_dir)?;
-    let roster =
-        admit_roster_file(&project_dir, &registry, lock.as_ref()).map_err(CliError::from)?;
+    let formation_id = FormationId::mint();
+    // An installed roster is unpacked into the formation's own directory, removed again when the
+    // launch is refused before any member starts.
+    let mut unpacked = FormationDirGuard(None);
+    let roster = match &installed {
+        None => {
+            admit_roster_file(&project_dir, &registry, lock.as_ref()).map_err(CliError::from)?
+        }
+        Some((name, version)) => admit_installed_roster(
+            name,
+            version,
+            &formation_id,
+            &project_dir,
+            &registry,
+            lock.as_ref(),
+            &mut unpacked,
+        )?,
+    };
     // A warning only: calls may never overlap, so the formation launches regardless.
     for overflow in roster.caller_overflows() {
         capsule_runtime::runtime_err!(
@@ -112,7 +152,6 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
         .trace
         .as_ref()
         .and_then(|trace| trace.retain);
-    let formation_id = FormationId::mint();
     let prune = || {
         if let Some(policy) = &retain {
             prune_formation_directories(&formation_id, &project_dir, policy);
@@ -147,6 +186,8 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
         );
     }
 
+    // From here the directory is the formation's: retention removes it with its marker.
+    unpacked.0 = None;
     // Every return below runs the pass once, after every member of this launch is reaped: a
     // refused launch has stopped what it started, and `wait` stops every member before it returns.
     let mut formation = match formation_launch::launch_formation(&roster, options) {
@@ -171,6 +212,97 @@ pub(crate) fn run_roster(launch: RosterLaunch<'_>) -> Result<i32, CliError> {
     }
     prune();
     Ok(exit.exit_code())
+}
+
+/// The formation directory of a launch that has not started a member yet: removed when dropped
+/// while it still names one.
+struct FormationDirGuard(Option<PathBuf>);
+
+impl Drop for FormationDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The folder under a formation's directory an installed roster is unpacked into. Member names
+/// start with a letter, so it never collides with a peer's directory.
+const UNPACKED_ROSTER_DIR: &str = "_roster";
+
+/// The installed roster `name@version`, resolved from `registry`, checked, unpacked into
+/// `<murmur home>/formations/<frm_id>/_roster/` and admitted from there. `guard` is given the
+/// formation directory as soon as it exists.
+fn admit_installed_roster(
+    name: &murmur_artifact::ArtifactName,
+    version: &str,
+    formation_id: &FormationId,
+    project_dir: &Path,
+    registry: &FallbackRegistry,
+    lock: Option<&MurmurLock>,
+    guard: &mut FormationDirGuard,
+) -> Result<AdmittedRoster, CliError> {
+    let resolved = registry.resolve(name, version).map_err(|source| {
+        CliError::with_hint(
+            E_RUN_008,
+            format!("roster '{name}@{version}' is not installed: {source}"),
+            format!(
+                "install it first — `mur install {name}@{version}` — then run `mur list` to \
+                 confirm the coordinate"
+            ),
+        )
+    })?;
+    verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
+        .map_err(CliError::from)?;
+    let runtime = murmur_artifact::load_manifest_from_artifact_bytes(&resolved.bytes)
+        .map(|manifest| manifest.runtime)
+        .map_err(|error| {
+            CliError::new(
+                E_ROS_001,
+                format!("artifact '{name}@{version}' has no readable murmur.yaml: {error}"),
+            )
+        })?;
+    if runtime != ROSTER_RUNTIME {
+        return Err(CliError::with_hint(
+            E_ROS_001,
+            format!("artifact '{name}@{version}' is a {runtime}, not a roster"),
+            format!("run it with `mur run --capsule {name} --capsule-version {version}`"),
+        ));
+    }
+    super::install::check_payload(name.as_str(), version, &resolved.bytes)?;
+    let files = murmur_artifact::read_package_files(&resolved.bytes)
+        .map_err(|error| crate::error::roster_summary_refusal(name.as_str(), version, &error))?;
+
+    let formation_dir = formation_launch::prepare_formation_dir(formation_id, project_dir)
+        .map_err(|reason| {
+            CliError::new(
+                E_IO_003,
+                format!("failed to make the formation directory: {reason}"),
+            )
+        })?;
+    guard.0 = Some(formation_dir.clone());
+    let roster_dir = formation_dir.join(UNPACKED_ROSTER_DIR);
+    for (entry, bytes) in &files {
+        if entry == ROSTER_SUMMARY_FILE || entry == BUILD_INFO_FILE {
+            continue;
+        }
+        let path = murmur_artifact::resolve_within(&roster_dir, entry).map_err(|error| {
+            CliError::new(E_IO_003, format!("roster '{name}@{version}': {error}"))
+        })?;
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, bytes));
+        written.map_err(|error| {
+            CliError::new(
+                E_IO_003,
+                format!("failed to unpack {}: {error}", path.display()),
+            )
+        })?;
+    }
+    let roster = load_roster(&roster_dir.join(ROSTER_FILENAME))
+        .map_err(|error| CliError::from(murmur_artifact::BuildError::Roster(error)))?;
+    admit_roster(&roster, &roster_dir, registry, lock).map_err(CliError::from)
 }
 
 /// Remove the ended formation directories of `project_dir` that `policy` expires, naming each on

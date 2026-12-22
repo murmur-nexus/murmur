@@ -1139,6 +1139,19 @@ pub(crate) fn canonical_project_dir(project_dir: &Path) -> PathBuf {
     std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
 }
 
+/// `<murmur home>/formations/<frm_id>/`, made owner-only with this launcher's
+/// [`FormationMarker`] in it, for a launcher that puts something there before
+/// [`launch_formation`]: retention then owns whatever it puts there. The launch writes the same
+/// marker again.
+pub fn prepare_formation_dir(
+    formation_id: &FormationId,
+    project_dir: &Path,
+) -> Result<PathBuf, String> {
+    let options = FormationLaunchOptions::new(formation_id.clone(), project_dir.to_path_buf());
+    write_formation_marker(&options)?;
+    Ok(launch_formations_dir(&options)?.join(formation_id.as_str()))
+}
+
 /// Write this launch's [`FormationMarker`] into `<formations dir>/<frm_id>/`, holding both
 /// directories owner-only first. The marker itself is written at `0600`.
 fn write_formation_marker(options: &FormationLaunchOptions) -> Result<(), String> {

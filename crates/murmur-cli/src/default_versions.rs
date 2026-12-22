@@ -220,6 +220,7 @@ mod tests {
             sha256: "0".repeat(64),
             exports: Vec::new(),
             imports: imports.iter().map(|i| i.to_string()).collect(),
+            requires: Default::default(),
         }
     }
 

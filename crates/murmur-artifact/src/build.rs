@@ -149,6 +149,20 @@ pub enum BuildError {
     /// method could never be satisfied through it.
     #[error(transparent)]
     AuthWithoutUpstreamAuth(ManifestError),
+    /// A roster's private member folder cannot be packed. Names the member, the `source:` it was
+    /// named by, and why.
+    #[error("roster member '{member}' (source {source_path}) cannot be packed: {fault}")]
+    RosterMember {
+        member: String,
+        source_path: String,
+        fault: crate::roster_package::RosterMemberFault,
+    },
+    /// A roster folder's `roster.yaml` is missing or fails a shape rule.
+    #[error(transparent)]
+    Roster(crate::roster::RosterError),
+    /// The summary of a planned roster package cannot be generated.
+    #[error("the roster summary cannot be generated: {0}")]
+    RosterSummary(crate::roster_summary::RosterSummaryError),
 }
 
 /// One file the packer will write into the archive.
@@ -196,7 +210,8 @@ pub fn refuse_skill_manifest(manifest: &Manifest, manifest_path: &Path) -> Resul
 
 /// Pack `source_dir`'s manifest and `requires_files:` into `output_path`, then append
 /// [`BUILD_INFO_FILE`] naming the newest of `levels` the payload's `murmur:*` interfaces fit.
-/// Refuses a manifest declaring `runtime: skill` ([`refuse_skill_manifest`]).
+/// Refuses a manifest declaring `runtime: skill` ([`refuse_skill_manifest`]). A manifest declaring
+/// `runtime: roster` is packed as a roster ([`crate::roster_package`]).
 ///
 /// A payload with no component (a core module, a static payload) names no `murmur:*`
 /// interface and so fits every level. Every authored entry is packed byte for byte.
@@ -206,6 +221,11 @@ pub fn build_artifact(
     output_path: &Path,
     levels: &[WitLevel],
 ) -> Result<BuiltArtifact, BuildError> {
+    if load_manifest(&resolve_manifest_path(source_dir))?.runtime
+        == crate::roster_summary::ROSTER_RUNTIME
+    {
+        return crate::roster_package::build_roster_artifact(source_dir, output_path, levels);
+    }
     let (manifest, plan) = check_artifact_folder(source_dir, Some(output_path))?;
 
     if !output_path.to_string_lossy().ends_with(".mur.zip") {
@@ -281,7 +301,7 @@ pub fn pack_artifact_folder(source_dir: &Path) -> Result<Vec<u8>, BuildError> {
 
 /// Every check [`build_artifact`] and [`pack_artifact_folder`] run before writing a byte, and
 /// the entry plan they write. `output_path`, when given, is left out of the plan.
-fn check_artifact_folder(
+pub(crate) fn check_artifact_folder(
     source_dir: &Path,
     output_path: Option<&Path>,
 ) -> Result<(Manifest, PackedPlan), BuildError> {
@@ -312,7 +332,10 @@ fn check_artifact_folder(
 /// The shape check the runtime applies at launch, applied to the entry set about to be
 /// written: a wasm payload whose root component cannot be selected is refused before packing,
 /// with the runtime's own message. `None` for a payload that is not wasm.
-fn select_root_wasm(manifest: &Manifest, plan: &PackedPlan) -> Result<Option<String>, BuildError> {
+pub(crate) fn select_root_wasm(
+    manifest: &Manifest,
+    plan: &PackedPlan,
+) -> Result<Option<String>, BuildError> {
     if manifest.registry_runtime() != RuntimeType::Wasm {
         return Ok(None);
     }
@@ -323,7 +346,7 @@ fn select_root_wasm(manifest: &Manifest, plan: &PackedPlan) -> Result<Option<Str
 
 /// Options for every packed entry. The timestamp is fixed so the archive bytes depend only on
 /// the packed files.
-fn packed_entry_options() -> SimpleFileOptions {
+pub(crate) fn packed_entry_options() -> SimpleFileOptions {
     FileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default())
