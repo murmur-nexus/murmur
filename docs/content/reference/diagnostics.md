@@ -128,6 +128,7 @@ section that explains it.
 | `E-ROS-007` | A roster member is not installed at its version, its packed `murmur.yaml` cannot be read, or its `source` folder cannot be run | [E-ROS-007](#e-ros-007) |
 | `E-ROS-008` | A `reachability` rule lists the entry member in `to` | [E-ROS-008](#e-ros-008) |
 | `E-ROS-009` | A roster member's `model`, `effort` or `thinking` runs a value its driver does not take | [E-ROS-009](#e-ros-009) |
+| `E-ROS-010` | A member with `reads_lead: true` cannot be lent the entry member's work folder read-only; nothing starts | [E-ROS-010](#e-ros-010) |
 | `E-RUN-001` | Capsule crashed, compile failure, missing component export, execution deadline exceeded (`capabilities.limits.deadline_seconds`), or resource limit exceeded (`capabilities.limits.memory_bytes`/`table_elements`) | [Execution limits](resource-limits.md#execution-limits) |
 | `E-RUN-002` | Missing WASI import (linker error) | — |
 | `E-RUN-003` | A `lock_version` other than `3`, a lock entry not named `<scope>/<name>`, missing lock entry, a lock entry that pins per-platform hashes (`sha256.platforms`), or a malformed `origin` / `session` pair. For a missing entry, the hint lists any installed artifact with a close name | [Lockfile](workdir.md#lockfile-murmurlock) |
@@ -4367,6 +4368,30 @@ Set the key to a value the driver declares for the model, or remove it from the 
 manifest's value. [`mur doctor`](cli.md#doctor-roster) prints, under each member that sets a key,
 the model, effort and thinking it runs and where each came from. A member that sets no key never
 raises this code.
+
+### E-ROS-010 — the lead folder cannot be lent read-only { #e-ros-010 }
+
+```text
+error[E-ROS-010]: the lead work folder /tmp/proj cannot be lent to member 'reviewer' read-only: lies under /tmp, which the runtime replaces with its own copy in a composed root (and a private /tmp replaces /tmp), so the entry would not reach the host's folder on every tier
+```
+
+A member with [`reads_lead: true`](roster.md#reads-lead) reads the entry member's work folder, and
+nothing may write there. The message names the folder, the first such member and the reason.
+
+| Reason | Fix |
+|---|---|
+| The roster runs unconfined | Launch without `--unconfined`, or drop `containment: unconfined` from the config |
+| The folder is `/`, a system path, under `/tmp`, under `~/.murmur/formations/`, or contains the record-seal keys | Pass `--workdir` naming a project folder outside them |
+| A `host_paths:` entry with `access: read-write` is, lies under or contains the folder | Make that entry `access: read`, or name a folder that does not overlap it |
+| The member's tier enforces no filesystem rule (`seccomp-only`, `none`, macOS) | Run on a host that reaches `scoped` or `sealed` |
+
+| From | When |
+|---|---|
+| `mur run --roster` | Before any member starts; the last reason comes from the member as it starts, inside [`E-RUN-045`](#e-run-045) |
+| `mur doctor` | For the project directory, the default lead folder |
+| A member's `mur run` | At staging, and under `--explain-scope` on the tier it reports |
+
+Or remove `reads_lead` from the member in `roster.yaml`.
 
 ---
 

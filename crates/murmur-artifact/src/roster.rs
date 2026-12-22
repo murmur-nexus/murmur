@@ -35,7 +35,15 @@ pub const MAX_MEMBER_NAME_LEN: usize = 32;
 
 const TOP_LEVEL_KEYS: &[&str] = &["roster_version", "members", "reachability"];
 const MEMBER_KEYS: &[&str] = &[
-    "name", "capsule", "version", "source", "entry", "model", "effort", "thinking",
+    "name",
+    "capsule",
+    "version",
+    "source",
+    "entry",
+    "model",
+    "effort",
+    "thinking",
+    "reads_lead",
 ];
 const RULE_KEYS: &[&str] = &["from", "to"];
 
@@ -72,6 +80,9 @@ pub struct RosterMember {
     pub entry: bool,
     /// The member's `model`, `effort` and `thinking`; empty when it sets none.
     pub inference: RosterInference,
+    /// `reads_lead: true`: the member may read the entry member's work folder, and nothing can
+    /// write there. `false` when the key is absent. Never `true` on the entry member.
+    pub reads_lead: bool,
 }
 
 /// A member's `model`, `effort` and `thinking`: each one set takes the place of the member's
@@ -430,12 +441,34 @@ fn parse_member(index: usize, entry: &Value) -> Result<RosterMember, RosterError
     };
 
     let inference = parse_inference(&path, label, fields)?;
+    let reads_lead = match present(fields.get("reads_lead")) {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(fault(
+                &format!("{path}.reads_lead"),
+                label,
+                &format!(
+                    "must be true or false, found {}",
+                    describe_yaml_shape(other)
+                ),
+            ))
+        }
+    };
+    if entry && reads_lead {
+        return Err(fault(
+            &format!("{path}.reads_lead"),
+            label,
+            "is for peers; the entry member works in the lead folder itself",
+        ));
+    }
 
     Ok(RosterMember {
         name,
         form,
         entry,
         inference,
+        reads_lead,
     })
 }
 
@@ -804,6 +837,7 @@ reachability:
             },
             entry,
             inference: RosterInference::default(),
+            reads_lead: false,
         }
     }
 
@@ -872,6 +906,28 @@ reachability:
         );
         assert_eq!(inference.keys(), ["effort", "thinking"]);
         assert!(roster.members[0].inference.is_empty());
+        // `reads_lead` reads like `entry`: as written, and false when absent.
+        let roster = Roster::from_yaml_str(
+            "roster_version: 1\nmembers:\n  - {name: lead, capsule: local/lead, version: 1.0.0, entry: true}\n  \
+             - {name: reader, capsule: local/r, version: 1.0.0, reads_lead: true}\n  \
+             - {name: quiet, capsule: local/q, version: 1.0.0, reads_lead: false}\n  \
+             - {name: plain, capsule: local/p, version: 1.0.0}\n",
+        )
+        .unwrap();
+        let flags: Vec<_> = roster
+            .members
+            .iter()
+            .map(|member| (member.name.as_str(), member.reads_lead))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("lead", false),
+                ("reader", true),
+                ("quiet", false),
+                ("plain", false)
+            ]
+        );
     }
 
     /// A `source` member keeps its path and its model, effort and thinking as written, and the
@@ -898,6 +954,7 @@ reachability:
                         effort: Some("low".to_string()),
                         thinking: None,
                     },
+                    reads_lead: false,
                 },
                 member("coder", "local/coder", "1.10", false),
             ]
@@ -978,7 +1035,12 @@ reachability:
             ),
             (
                 s1_with_coder_line("sha: abc"),
-                &["members[1].sha", "member 'coder'", "unknown key"],
+                &[
+                    "members[1].sha",
+                    "member 'coder'",
+                    "unknown key",
+                    "`reads_lead`",
+                ],
             ),
             (
                 S1.replace(
@@ -1032,6 +1094,14 @@ reachability:
             (
                 S1.replace("entry: true", "entry: yes-please"),
                 &["members[0].entry", "true or false"],
+            ),
+            (
+                s1_with_coder_line("reads_lead: sometimes"),
+                &["members[1].reads_lead", "member 'coder'", "true or false"],
+            ),
+            (
+                S1.replace("entry: true", "entry: true\n    reads_lead: true"),
+                &["members[0].reads_lead", "member 'planner'", "entry member"],
             ),
             ("- a\n".to_string(), &["roster.yaml", "must be a mapping"]),
             (

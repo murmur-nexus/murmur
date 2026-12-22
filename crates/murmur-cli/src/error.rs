@@ -46,6 +46,7 @@ pub const E_ROS_006: &str = "E-ROS-006"; // a roster declares peer traffic and a
 pub const E_ROS_007: &str = "E-ROS-007"; // a roster member is not installed at its version, its manifest is unreadable, or its source folder cannot be run
 pub const E_ROS_008: &str = "E-ROS-008"; // a reachability rule calls the entry member
 pub const E_ROS_009: &str = "E-ROS-009"; // a member's model, effort or thinking is one its driver does not take
+pub const E_ROS_010: &str = "E-ROS-010"; // a roster member with reads_lead cannot be lent the lead work folder read-only
 
 // Scaffolds
 pub const E_NEW_002: &str = "E-NEW-002"; // mur new --roster was given a name that is, or derives, an invalid artifact name
@@ -434,6 +435,22 @@ pub(crate) fn host_path_refusal_to_cli(
             "fix or remove this entry under host_paths: in ~/.murmur/config.yaml; mur run refuses \
              a host folder it cannot honour rather than launch without it — see {}",
             murmur_artifact::diagnostic_link("E-CFG-004")
+        ),
+    )
+}
+
+/// `E-ROS-010` for a lead work folder a `reads_lead` member cannot be lent read-only.
+pub(crate) fn lead_folder_refusal_to_cli(
+    refusal: &capsule_runtime::lead_folder::LeadFolderRefusal,
+) -> CliError {
+    CliError::with_hint(
+        E_ROS_010,
+        refusal.to_string(),
+        format!(
+            "run the formation at `scoped` or `sealed`, from a lead folder outside /, /tmp and \
+             the system paths, with no read-write host_paths entry over it; or remove \
+             `reads_lead` from the member in roster.yaml — see {}",
+            murmur_artifact::diagnostic_link("E-ROS-010")
         ),
     )
 }
@@ -849,6 +866,10 @@ impl From<RuntimeError> for CliError {
                 ),
             ),
             RuntimeError::HostPathRefused(refusal) => host_path_refusal_to_cli(&refusal),
+            RuntimeError::LeadFolderRefused { refusal, tier } => CliError {
+                message: format!("{refusal} (the applied tier is {tier})"),
+                ..lead_folder_refusal_to_cli(&refusal)
+            },
             error @ RuntimeError::RuntimeProvidedToolNotReserved { .. } => CliError::with_hint(
                 E_CAP_013,
                 error.to_string(),

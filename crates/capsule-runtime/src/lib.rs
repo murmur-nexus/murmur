@@ -99,6 +99,7 @@ pub mod lanes;
 pub mod launch_timeline;
 #[cfg(unix)]
 pub mod launcher_watch;
+pub mod lead_folder;
 pub mod lifeline;
 pub mod limits;
 pub mod mac_token;

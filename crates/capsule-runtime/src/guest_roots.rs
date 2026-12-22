@@ -10,6 +10,7 @@
 //! | Unconfined ([`ContainmentClass::Unconfined`]) | The host's `/`, read-write, at `murmur-host` |
 //! | Contained, with `host_paths` | Each entry at `murmur-host` + its canonical path, with its access |
 //! | Contained, no `host_paths` | None |
+//! | Contained, lent the formation lead's work folder | That folder at `murmur-host` + its canonical path, read-only |
 //!
 //! Every root sits under the one reserved guest folder [`HOST_ROOT_GUEST_PATH`] rather than at its
 //! own absolute path. wasi-libc strips a leading `/` from both preopen names and paths and resolves
@@ -45,6 +46,8 @@ pub enum GuestRootSource {
     Unconfined,
     /// A `host_paths` entry of `~/.murmur/config.yaml`.
     HostPaths,
+    /// The formation lead's work folder, lent to a roster member with `reads_lead: true`.
+    LeadFolder,
 }
 
 /// One host directory preopened into a WASM tool beyond its usual folders.
@@ -65,7 +68,16 @@ pub struct GuestRoot {
 /// preopen order, for a session run under `policy`.
 #[must_use]
 pub fn extra_guest_roots(policy: &CapabilityPolicy) -> Vec<GuestRoot> {
-    extra_guest_roots_for(policy.containment_floor, &policy.host_paths)
+    let mut roots = extra_guest_roots_for(policy.containment_floor, &policy.host_paths);
+    if policy.containment_floor != ContainmentClass::Unconfined {
+        roots.extend(policy.lead_folder.iter().map(|lead| GuestRoot {
+            guest_path: guest_path_for(&lead.path),
+            host_path: lead.path.clone(),
+            access: HostPathAccess::Read,
+            source: GuestRootSource::LeadFolder,
+        }));
+    }
+    roots
 }
 
 /// [`extra_guest_roots`] from its two inputs, for a report that holds them without a policy.

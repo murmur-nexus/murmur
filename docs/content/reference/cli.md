@@ -2871,7 +2871,7 @@ Standard output under `--json` carries exactly two lines:
    output.
 
 ```json
-{"deadline":null,"entry":"lead","formation_id":"frm_01a106501a1d78328710ed56d19a10a6","peers":[{"name":"worker","pid":1979177,"session_id":"ses_01a1065027fe7a5295b53597e7671a53","url":"http://localhost:36061","workdir":"/home/me/.murmur/formations/frm_01a106501a1d78328710ed56d19a10a6/worker"}]}
+{"deadline":null,"entry":"lead","formation_id":"frm_01a106501a1d78328710ed56d19a10a6","peers":[{"name":"worker","pid":1979177,"session_id":"ses_01a1065027fe7a5295b53597e7671a53","url":"http://localhost:36061","workdir":"/home/me/.murmur/formations/frm_01a106501a1d78328710ed56d19a10a6/worker","lead_folder":null}]}
 ```
 
 | Formation line key | Value |
@@ -2879,7 +2879,7 @@ Standard output under `--json` carries exactly two lines:
 | `deadline` | `{"at", "secs"}` under `--deadline`: `at`, the RFC 3339 UTC moment every member ends, and `secs`, the `--deadline` value. `null` without one |
 | `entry` | The entry member's roster name |
 | `formation_id` | The id every member was launched with, `frm_` followed by 32 lowercase hex digits |
-| `peers` | One object per non-entry member, in roster order: `name`, `pid`, `session_id`, `url` as `http://host:port`, and `workdir`, the peer's own [directory](roster.md#member-directories) `~/.murmur/formations/<frm_id>/<member>` |
+| `peers` | One object per non-entry member, in roster order: `name`, `pid`, `session_id`, `url` as `http://host:port`, `workdir`, the peer's own [directory](roster.md#member-directories) `~/.murmur/formations/<frm_id>/<member>`, and `lead_folder`, the entry member's work folder, resolved, for a member with [`reads_lead: true`](roster.md#reads-lead), `null` for any other |
 
 Before anything starts, the launcher writes one [`W-ROS-001`](diagnostics.md#w-ros-001) line to
 stderr, behind `[mur run] `, for each member more members may call than its `lifecycle` holds at
@@ -2888,7 +2888,9 @@ once, with or without `--json`. The formation launches all the same.
 Neither the formation line nor any member's output carries a door token. Without `--json`, the launcher writes the same
 information to stderr as a `formation:` block, and the entry member writes its usual startup lines
 to stdout. Under `--deadline` the block's second line is
-`deadline <at>  (<secs>s after mur run started)`.
+`deadline <at>  (<secs>s after mur run started)`. A peer with
+[`reads_lead: true`](roster.md#reads-lead) has `reads lead folder (read-only)` at the end of its
+line.
 
 Every line a peer writes to stderr, and every stdout line after its readiness line, goes to the
 launcher's stderr behind a `[<member>] ` prefix:

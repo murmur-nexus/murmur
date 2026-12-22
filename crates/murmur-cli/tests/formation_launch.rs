@@ -476,7 +476,7 @@ fn assert_formation_line(formation: &Value, entry: &str, peers: &[&str]) {
         let keys: Vec<&String> = peer.as_object().unwrap().keys().collect();
         assert_eq!(
             keys,
-            ["name", "pid", "session_id", "url", "workdir"],
+            ["lead_folder", "name", "pid", "session_id", "url", "workdir"],
             "{peer}"
         );
         assert!(peer["session_id"].as_str().unwrap().starts_with("ses_"));

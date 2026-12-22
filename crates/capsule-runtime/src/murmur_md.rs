@@ -35,6 +35,16 @@ pub(crate) fn formation_member_line(member: &str) -> String {
     )
 }
 
+/// The line naming the formation lead's work folder a roster member is lent read-only: in the
+/// capsule block under `Work folder:`, and in MURMUR.md as `- Lead work folder: …`.
+pub(crate) fn lead_folder_line(lead: &std::path::Path) -> String {
+    format!(
+        "Lead work folder: {} (read-only). The formation lead's work folder: read its files by \
+         this absolute path; nothing can be written there.",
+        lead.display()
+    )
+}
+
 /// Sanitizes a description string before it is rendered into MURMUR.md.
 ///
 /// A malicious artifact publisher controls `description` — this collapses embedded
@@ -305,6 +315,11 @@ fn generate_murmur_md(runtime_root: &WorkdirRoot, inputs: &MurmurMdInputs) -> St
         .as_ref()
         .map(parent_workdir_line)
         .unwrap_or_default();
+    let lead_folder_line = facts
+        .lead_folder
+        .as_deref()
+        .map(|lead| format!("- {}\n", lead_folder_line(lead)))
+        .unwrap_or_default();
     let runtime_dir_entry = runtime_dir_entry(
         &runtime_root.path().display().to_string(),
         facts.shell_interpreter,
@@ -362,6 +377,7 @@ fn generate_murmur_md(runtime_root: &WorkdirRoot, inputs: &MurmurMdInputs) -> St
          \n\
          - Model: {model}\n\
          - Work folder: {workdir}  (`./`)\n\
+         {lead_folder_line}\
          {parent_workdir_line}\
          {runtime_dir_entry}\
          - Writable: the work folder{except}\n\

@@ -334,6 +334,45 @@ fn s1_doctor_prints_the_admitted_roster_and_passes() {
         "{}",
         doctor.stdout
     );
+
+    // A member with `reads_lead: true` is marked, and the project directory it is lent by
+    // default is named and checked: outside `/tmp`, the roster still passes.
+    let lent = common::scratch_off_tmp();
+    s1_project(lent.path());
+    write_roster(
+        lent.path(),
+        &S1_ROSTER.replace(
+            "    version: 0.9.0\n",
+            "    version: 0.9.0\n    reads_lead: true\n",
+        ),
+    );
+    let doctor = mur_doctor(&home, lent.path());
+    assert_admitted(&doctor);
+    let line = |member: &str| {
+        doctor
+            .stdout
+            .lines()
+            .find(|line| line.starts_with(&format!("  {member} ")))
+            .unwrap_or_else(|| panic!("no {member} line in {}", doctor.stdout))
+    };
+    assert!(
+        line("reviewer").ends_with("authenticated door   reads lead folder (read-only)"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        line("coder").ends_with("authenticated door"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        doctor
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("  lead folder: ")),
+        "{}",
+        doctor.stdout
+    );
 }
 
 #[test]

@@ -127,6 +127,10 @@ pub const ROSTER_EFFORT_FLAG: &str = "--roster-effort";
 /// The hidden `mur run` flag carrying a member's `thinking` from `roster.yaml`.
 pub const ROSTER_THINKING_FLAG: &str = "--roster-thinking";
 
+/// The hidden `mur run` flag lending a peer the entry member's work folder, read-only. Passed only
+/// to a member with `reads_lead: true`.
+pub const LEAD_FOLDER_FLAG: &str = "--lead-folder";
+
 /// The directory under the murmur home that holds every formation's peer directories.
 pub const FORMATIONS_DIR: &str = "formations";
 
@@ -149,6 +153,9 @@ pub struct FormationLaunchOptions {
     /// `--context`, passed to the entry member only: its task runs in the conversation this id
     /// names. Peers start a fresh context per task.
     pub context: Option<String>,
+    /// The lead folder the launcher resolved, canonical, handed through [`LEAD_FOLDER_FLAG`] to
+    /// every member with `reads_lead: true`. `None` hands them [`Self::lead_folder`] as given.
+    pub lent_lead_folder: Option<PathBuf>,
     /// `--task`, passed to the entry member only.
     pub task: Option<String>,
     /// `--json`, passed to the entry member only; peers always run with it.
@@ -187,6 +194,7 @@ impl FormationLaunchOptions {
             project_dir,
             entry_workdir: None,
             context: None,
+            lent_lead_folder: None,
             task: None,
             json: false,
             verbose: false,
@@ -198,6 +206,11 @@ impl FormationLaunchOptions {
             deadline: None,
             formations_dir: None,
         }
+    }
+
+    /// The entry member's work folder: `entry_workdir`, or `project_dir` when none was given.
+    pub fn lead_folder(&self) -> &Path {
+        self.entry_workdir.as_deref().unwrap_or(&self.project_dir)
     }
 }
 
@@ -212,6 +225,8 @@ pub(crate) struct PlannedMember {
     pub(crate) origin: MemberOrigin,
     /// The member's `model`, `effort` and `thinking` from `roster.yaml`, handed to its `mur run`.
     pub(crate) inference: murmur_artifact::RosterInference,
+    /// `reads_lead: true`: started with [`LEAD_FOLDER_FLAG`].
+    pub(crate) reads_lead: bool,
 }
 
 impl PlannedMember {
@@ -239,6 +254,7 @@ impl FormationPlan {
             version: member.version.clone(),
             origin: member.origin.clone(),
             inference: member.inference.clone(),
+            reads_lead: member.reads_lead,
         };
         let entry = roster.entry();
         Self {
@@ -303,6 +319,8 @@ pub struct ReadyPeer {
     /// The peer's accessible directory, `<murmur home>/formations/<frm_id>/<member>`: its
     /// `--workdir`, where its `task.md` is written and its sessions nest.
     pub workdir: PathBuf,
+    /// The lead folder this peer was lent read-only, for a member with `reads_lead: true`.
+    pub lead_folder: Option<PathBuf>,
     /// The operator token from the peer's readiness line, present when the peer declares
     /// `network.authentication`. Held for the readiness probe and never printed.
     door_token: Option<DoorToken>,
@@ -969,8 +987,25 @@ pub(crate) fn peer_args(
         "--bind".to_string(),
         PEER_BIND_ADDR.to_string(),
     ]);
+    if let Some(lead_folder) = lent_lead_folder(member, options) {
+        args.push(LEAD_FOLDER_FLAG.to_string());
+        args.push(lead_folder.display().to_string());
+    }
     pass_through(&mut args, options);
     args
+}
+
+/// The folder `member` is lent through [`LEAD_FOLDER_FLAG`], or `None` when it does not read it.
+fn lent_lead_folder<'a>(
+    member: &PlannedMember,
+    options: &'a FormationLaunchOptions,
+) -> Option<&'a Path> {
+    member.reads_lead.then(|| {
+        options
+            .lent_lead_folder
+            .as_deref()
+            .unwrap_or_else(|| options.lead_folder())
+    })
 }
 
 /// The entry member's arguments after the binary. It runs in `entry_workdir`, an installed member
@@ -1025,7 +1060,7 @@ pub(crate) fn entry_args(member: &PlannedMember, options: &FormationLaunchOption
 }
 
 /// `<murmur home>/formations`, resolved without creating anything.
-fn formations_dir() -> Result<PathBuf, String> {
+pub fn formations_dir() -> Result<PathBuf, String> {
     Ok(crate::state_store::murmur_home_dir()?.join(FORMATIONS_DIR))
 }
 
@@ -1468,6 +1503,7 @@ fn start_peer(
                         session_id: report.session_id,
                         url: report.url,
                         workdir,
+                        lead_folder: lent_lead_folder(member, options).map(Path::to_path_buf),
                         door_token: report.door_token,
                     }),
                 );
@@ -2031,6 +2067,7 @@ mod tests {
                 sha256: "ab".repeat(32),
             },
             inference: murmur_artifact::RosterInference::default(),
+            reads_lead: false,
         }
     }
 
@@ -2300,6 +2337,38 @@ mod tests {
                 "low",
             ]
         );
+        // A `reads_lead` peer is lent the lead folder right after its `--bind` pair; every other
+        // member's argv is unchanged.
+        options.entry_workdir = None;
+        options.context = None;
+        let plain = peer_args(&coder, &options, &workdir);
+        let reader = PlannedMember {
+            reads_lead: true,
+            ..member("coder")
+        };
+        let lent = peer_args(&reader, &options, &workdir);
+        assert_eq!(&lent[..15], &plain[..15]);
+        assert_eq!(
+            &lent[13..17],
+            ["--bind", "127.0.0.1", LEAD_FOLDER_FLAG, "/tmp/project"]
+        );
+        assert_eq!(lent[17..], plain[15..]);
+        options.entry_workdir = Some(PathBuf::from("/tmp/w"));
+        options.lent_lead_folder = Some(PathBuf::from("/srv/w"));
+        assert_eq!(
+            &peer_args(&reader, &options, &workdir)[15..17],
+            [LEAD_FOLDER_FLAG, "/srv/w"]
+        );
+        assert_eq!(peer_args(&coder, &options, &workdir), plain);
+        let source_reader = PlannedMember {
+            reads_lead: true,
+            ..source("coder")
+        };
+        let source_lent = peer_args(&source_reader, &options, &workdir);
+        assert_eq!(&source_lent[9..11], [LEAD_FOLDER_FLAG, "/srv/w"]);
+        assert!(!entry_args(&member("planner"), &options)
+            .iter()
+            .any(|arg| arg == LEAD_FOLDER_FLAG));
     }
 
     /// A contained roster passes every member the contained-launch flag; an unconfined one passes
@@ -3005,6 +3074,7 @@ mod tests {
             session_id: "ses_x".to_string(),
             url: "http://127.0.0.1:1".to_string(),
             workdir: PathBuf::from("/home/u/.murmur/formations/frm_x/coder"),
+            lead_folder: None,
             door_token: Some(DoorToken::new("mdt1.secretpayload.mac".to_string())),
         };
         let debug = format!("{peer:?}");

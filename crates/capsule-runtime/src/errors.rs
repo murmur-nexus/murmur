@@ -437,6 +437,16 @@ pub enum RuntimeError {
     #[error("{0}")]
     HostPathRefused(crate::host_paths::HostPathRefusal),
 
+    /// A roster member lent the formation lead's work folder runs on a tier that enforces no
+    /// filesystem rule, so nothing would keep the folder read-only. Refused at staging, before
+    /// anything runs.
+    #[error("{refusal} (the applied tier is {tier})")]
+    LeadFolderRefused {
+        refusal: crate::lead_folder::LeadFolderRefusal,
+        /// The applied tier's wire name.
+        tier: String,
+    },
+
     /// A synthetic tool manifest was written under a name absent from
     /// [`crate::runtime::RESERVED_TOOL_NAMES`].
     ///

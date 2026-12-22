@@ -1320,6 +1320,10 @@ pub struct ScopeReport {
     /// serialized, `[]` with none. A grant from the operator's global config, never the manifest,
     /// and it changes no class, floor or tier.
     pub host_paths: Vec<crate::host_paths::HostPathReport>,
+    /// The formation lead's work folder this roster member is lent read-only, with what the
+    /// applied tier does with it (see [`crate::lead_folder`]), or `null` for every session but a
+    /// member with `reads_lead: true`. Always serialized. Never among [`Self::host_paths`].
+    pub lead_folder: Option<crate::lead_folder::LeadFolderReport>,
     /// The read-only file surface `exports.files` declares, or `null` when the capsule declares
     /// none. Always serialized (never skipped), so a consumer can tell "this runtime predates
     /// exports" from "this capsule declined to export anything" by the field's presence rather
@@ -1764,6 +1768,9 @@ impl ScopeReport {
                 .map(crate::host_paths::HostPathReport::render)
                 .collect::<Vec<_>>(),
         );
+        if let Some(lead) = &self.lead_folder {
+            out.push_str(&render_lead_folder(lead));
+        }
         push_list(&mut out, "staged runtime", &self.staged_runtime_grants);
         push_list(
             &mut out,
@@ -2064,6 +2071,18 @@ pub fn render_images(images: &ImagesReport) -> String {
 /// The `Parent work folder` block of `mur run --explain-scope`, for a delegated child whose work
 /// folder started as a copy of its parent's. Starts with a blank line and ends with a newline.
 #[must_use]
+/// The `lead work folder:` block of the text report, under `host paths:`.
+fn render_lead_folder(lead: &crate::lead_folder::LeadFolderReport) -> String {
+    let mut out = String::from("  lead work folder:\n");
+    out.push_str(&format!("    path:      {}\n", lead.path));
+    out.push_str(&format!("    access:    {}\n", lead.access));
+    out.push_str(&format!("    mechanism: {}\n", lead.mechanism.wire_name()));
+    if let Some(location) = &lead.credential_location {
+        out.push_str(&format!("    reaches credential location {location}\n"));
+    }
+    out
+}
+
 pub fn render_parent_workdir(parent: &crate::workdir_snapshot::ParentWorkdirReport) -> String {
     let snapshot = &parent.snapshot;
     let mut out = String::from("\nParent work folder\n");
@@ -2502,6 +2521,14 @@ pub(crate) fn scope_report_for_tier(
             &policy.host_paths,
             crate::host_paths::HostPathMechanism::for_enforcement_tier(decision.enforcement_tier()),
         ),
+        lead_folder: policy.lead_folder.as_ref().map(|lead| {
+            crate::lead_folder::LeadFolderReport::new(
+                lead,
+                crate::host_paths::HostPathMechanism::for_enforcement_tier(
+                    decision.enforcement_tier(),
+                ),
+            )
+        }),
         staged_runtime_grants: policy
             .shell_staged_runtime
             .iter()
@@ -5402,6 +5429,7 @@ mod tests {
             ("shell_declared_needs", "declared_needs"),
             ("shell_pinned_programs", "pinned_programs"),
             ("host_paths", "host_paths"),
+            ("lead_folder", "lead_folder"),
             ("harness_paths", "harness"),
             ("shell_staged_runtime", "staged_runtime_grants"),
             ("env_allow", "env_allow"),

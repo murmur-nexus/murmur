@@ -1170,6 +1170,11 @@ An entry nested inside another keeps its own access. A runtime folder beneath an
 own access too: under a `read` entry the work folder stays writable, and the records directory
 stays read-only.
 
+A roster member with [`reads_lead: true`](roster.md#reads-lead) is lent one more folder the same
+way: the formation lead's work folder, at `read`, checked against the refusals below. It is
+reported as `lead_folder`, never among `host_paths`, and a tier that scopes no filesystem refuses
+it with [`E-ROS-010`](diagnostics.md#e-ros-010) instead of lending it.
+
 ### What `mur run` refuses { #host-path-refusals }
 
 Every refusal is [`E-CFG-004`](diagnostics.md#e-cfg-004), names the entry's index, its path as
