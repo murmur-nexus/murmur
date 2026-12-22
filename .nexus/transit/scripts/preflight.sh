@@ -157,7 +157,7 @@ check_programs() { # check_programs <program>...
     group_by([.program, .why])[] | .[0] as $f
     | if $f.program == null then "mur doctor could not check the programs of the \(capsules): \($f.why)"
       else "\($f.program) does not run in the \(capsules): \($f.why)"
-        + (if $f.cause == "not-in-shell-allow" then "; the manifests on this machine are older than the settings: run nexus transit preset install runtime-rust-sdlc again"
+        + (if $f.cause == "not-in-shell-allow" then "; the manifests on this machine are older than the settings: run nexus transit preset install preset-runtime-rust-sdlc again"
            elif $f.cause == "not-installed" then "; install it on this machine"
            elif ($extra | contains(" " + $f.program + " ")) then "; extra_programs only allows a program by name, and this one needs more (README.md, \"Extra programs\"): take it out of extra_programs"
            else "" end) end' <<< "$rows")

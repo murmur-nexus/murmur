@@ -1,0 +1,11 @@
+# Review.careful: one member, the lead. The capsule's manifest holds its defaults (inference.model, effort,
+# thinking); the settings here are what this stage runs with, and where a project tunes it.
+# The careful review shares the reviewer capsule with Review.standard; only its model differs.
+roster_version: 1
+members:
+  - name: reviewer
+    source: ../../capsules/set1-process/reviewer
+    entry: true
+    model: claude-opus-5-5
+    effort: medium
+    thinking: enabled

@@ -124,6 +124,9 @@ unknown="$(printf '%s\n' "$guards" | sed -n 's/^unknown //p' | tr '\n' ';')"
 [ -z "$unknown" ] || rs_note "Route: could not list what these guard commands run, so they are unchecked: $unknown"
 dead="$(printf '%s\n' "$guards" | sed -n 's/^none //p' | tr '\n' ';')"
 [ -z "$dead" ] || refuse "These test (guard) commands run no test on $STACK_TRUNK: $dead Name tests that exist; cargo nextest list shows which binary holds a module."
+# A `ci` criterion passes only on a check Ship can find: one that a workflow of this branch names.
+ref="$(rs_ci_refusals "$RS_CONTRACT")"
+[ -z "$ref" ] || refuse "$ref"
 
 seeded="$(stack_seed_build_cache)"; [ -n "$seeded" ] && rs_note "Route: capsule build cache: $seeded"
 

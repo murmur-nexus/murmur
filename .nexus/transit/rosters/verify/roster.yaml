@@ -1,0 +1,10 @@
+# Verify: one member, the lead. The capsule's manifest holds its defaults (inference.model, effort,
+# thinking); the settings here are what this stage runs with, and where a project tunes it.
+roster_version: 1
+members:
+  - name: verifier
+    source: ../../capsules/set1-process/verifier
+    entry: true
+    model: claude-sonnet-5-5
+    effort: medium
+    thinking: enabled
