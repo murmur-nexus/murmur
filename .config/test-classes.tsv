@@ -6029,6 +6029,7 @@ murmur-cli::cli_a_l	github_rate_limit::a_rate_limited_release_lookup_is_unanswer
 murmur-cli::cli_a_l	github_rate_limit::a_saml_refusal_is_unanswered_without_rate_limit_advice	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	github_rate_limit::a_source_failing_with_a_server_error_is_unanswered	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	github_rate_limit::an_unauthenticated_rate_limit_is_unanswered_and_names_the_token_fix	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	help_cmd::every_command_in_mur_help_has_a_description	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	host_call_panic::a_panic_outside_a_host_call_still_aborts_the_process	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	host_call_panic::a_panicking_host_call_of_a_script_capsules_root_fails_the_run	isolation	e2e	beta-all	false
 murmur-cli::cli_a_l	host_call_panic::a_panicking_host_call_under_a_bridged_call_fails_the_task	isolation	e2e	beta-all	false
