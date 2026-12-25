@@ -25,6 +25,7 @@ pub(crate) mod mur_on_path;
 pub(crate) mod new;
 pub(crate) mod new_roster;
 pub(crate) mod pinned_programs;
+pub(crate) mod pins;
 pub(crate) mod precompile;
 pub(crate) mod ps;
 pub(crate) mod publish;

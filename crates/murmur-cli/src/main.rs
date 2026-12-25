@@ -57,6 +57,7 @@ use commands::{
     install::run_install,
     list::run_list,
     new_roster::run_new_roster,
+    pins::run_pins,
     precompile::run_precompile,
     ps::run_ps,
     publish::run_publish,
@@ -223,6 +224,12 @@ enum Commands {
         /// programs then every capabilities.shell.allow entry
         #[arg(long, value_name = "NAMES", value_delimiter = ',', num_args = 0..=1)]
         programs: Option<Vec<String>>,
+    },
+    /// Show what the project's murmur.lock pins against murmur.yaml, and whether each pin fits
+    Pins {
+        /// Print the rows as one JSON object
+        #[arg(long)]
+        json: bool,
     },
     /// Build a .mur.zip artifact from a source directory
     Build {
@@ -1032,6 +1039,10 @@ fn main() {
             json,
             programs,
         } => run_doctor(&bind, json, programs.as_deref()),
+        Commands::Pins { json } => match run_pins(json) {
+            0 => Ok(()),
+            code => std::process::exit(code),
+        },
         Commands::Build { source, output } => run_build(&source, output.as_deref()),
         Commands::Publish { artifact_path } => run_publish(artifact_path.as_deref()),
         Commands::Install {
