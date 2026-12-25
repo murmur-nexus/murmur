@@ -330,6 +330,10 @@ same object.
 | `cgroup_cpu_percent` | Percent of one core, averaged over the whole session and rounded up. Two cores busy throughout read `200`; a short burst in a long session reads low | `cgroup_cpu_percent`, or `null` when undeclared |
 | `cgroup_pids_max` | Tasks alive at once. Every thread counts | `cgroup_pids_max`, declared or default |
 
+A `workdir_max_bytes` `peak` can be above its `limit` in a session that `E-RUN-013` did not end. A
+script capsule's run and a canceled task are not checked against the ceiling when they stop, though
+what they left on disk can still be measured.
+
 In an [unconfined](containment.md#unconfined) session a limit the manifest does not declare is
 `null`. A `peak` of `0` is a measured zero, such as a session that ran no command.
 
