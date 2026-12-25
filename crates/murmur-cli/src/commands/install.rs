@@ -201,7 +201,22 @@ fn upsert_lock_entry(
         lock_version: LOCK_VERSION,
         artifacts: Vec::new(),
     });
+    let adoption = pin_in_lock(&mut lock, name, version, sha256, owner_id, signer, download);
+    write_lockfile_atomic(lock_path, &lock).map_err(super::lockfile_error_to_cli)?;
+    Ok(adoption)
+}
 
+/// The in-memory half of [`upsert_lock_entry`]: `lock` pinned as that function describes, nothing
+/// written.
+fn pin_in_lock(
+    lock: &mut MurmurLock,
+    name: &str,
+    version: &str,
+    sha256: LockedSha256,
+    owner_id: Option<u64>,
+    signer: Option<&str>,
+    download: Option<LockedDownload>,
+) -> Option<String> {
     let previous = lock.upsert(name, version, sha256, LockOrigin::Operator);
     if let Some(owner_id) = owner_id {
         lock.set_owner_id(name, owner_id);
@@ -210,15 +225,13 @@ fn upsert_lock_entry(
     if download.is_some() {
         lock.set_download(name, download);
     }
-
-    write_lockfile_atomic(lock_path, &lock).map_err(super::lockfile_error_to_cli)?;
-    Ok(match previous {
+    match previous {
         Some(LockOrigin::Runtime { session }) => Some(format!(
             "Adopted {name}@{version} as operator-declared (it was pulled at runtime by session \
              {session})"
         )),
         Some(LockOrigin::Operator) | None => None,
-    })
+    }
 }
 
 /// Print each line announcing a `murmur.lock` change — an `Updated` line or an adoption line
@@ -2984,6 +2997,56 @@ fn fetch_and_store(
         Held::Locked(locked) => fetch_locked(name, version, locked, sources, lock, store, check),
         Held::Source => fetch_from_source(name, version, sources, lock, store, check),
     }
+}
+
+/// `mur pins set`: `artifact`, which `murmur.yaml` declares and whose `version` is the one asked
+/// for, found in the project store, the global store or its scope's source, held to the fit, the
+/// owner id and its sha256 as `mur install` holds it, and stored in `store` when it was not there.
+/// Returns `lock` with the artifact's entry pinned to it, and the lines to print once it is
+/// written. Nothing of `murmur.yaml` or `murmur.lock` is written.
+pub(crate) fn pin_exact(
+    artifact: &murmur_artifact::RuntimeArtifact,
+    store: &LocalRegistry,
+    lock: Option<&MurmurLock>,
+) -> Result<(MurmurLock, Vec<String>), CliError> {
+    let name = artifact_name_arg(&artifact.name)?;
+    let version = artifact.version.as_str();
+    let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
+    let sources = Sources::load()?;
+    let held = vec![held_payload(&name, version, store, &global_store)
+        .and_then(|held| locked_payload(Ok(held), &name, version, lock, &sources))];
+    let names = [name.clone()];
+    let artifacts = [artifact];
+    check_owners(&names, &artifacts, &held, &sources, lock)?;
+    check_fits(&names, &artifacts, &held, &sources)?;
+    let held = held.into_iter().next().expect("one artifact, one answer")?;
+    let outcome = fetch_and_store(
+        &name,
+        version,
+        Ok(held),
+        &sources,
+        lock,
+        store,
+        &global_store,
+        LockCheck::PinOnly,
+    )?;
+    let mut lines = outcome.warnings;
+    let mut pinned = lock.cloned().unwrap_or_else(|| MurmurLock {
+        lock_version: LOCK_VERSION,
+        artifacts: Vec::new(),
+    });
+    if let Some(upsert) = outcome.lock_upsert {
+        lines.extend(pin_in_lock(
+            &mut pinned,
+            &upsert.name,
+            &upsert.version,
+            upsert.sha256,
+            upsert.owner_id,
+            upsert.signer.as_deref(),
+            upsert.download,
+        ));
+    }
+    Ok((pinned, lines))
 }
 
 /// Look `name@version` up in its scope's source, fetch it, and write it to `store` and the global

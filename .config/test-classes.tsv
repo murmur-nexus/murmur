@@ -5962,6 +5962,13 @@ murmur-cli::cli_a_l	e2e_pins::a_run_changes_nothing_in_the_project_folder	capsul
 murmur-cli::cli_a_l	e2e_pins::an_unpinned_artifact_and_a_pin_of_another_version_are_named_and_exit_1	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_pins::help_lists_pins_with_a_description	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_pins::json_has_the_same_rows_statuses_and_reasons_and_exits_1	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_set::a_failing_second_write_puts_the_first_file_back	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_set::a_version_from_the_source_is_fetched_and_pinned_with_the_yaml_layout_kept	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_set::a_version_needing_a_later_mur_is_refused_naming_both_releases	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_set::a_version_the_source_does_not_list_and_a_source_that_does_not_answer_are_refused	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_set::a_version_whose_bytes_differ_from_the_index_sha256_is_refused_and_both_files_stay	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_set::an_undeclared_artifact_and_a_version_that_is_not_exact_are_refused	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_set::setting_the_version_already_set_says_nothing_changed	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_preset_artifact::a_preset_holding_an_unsafe_entry_is_refused_and_nothing_is_stored	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_preset_artifact::a_preset_is_published_indexed_installed_on_a_clean_store_and_found_by_name_and_version	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_resources_used::ns_a_session_past_its_work_folder_ceiling_records_the_crossing_value	isolation	e2e	beta-all	false

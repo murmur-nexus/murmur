@@ -57,7 +57,7 @@ use commands::{
     install::run_install,
     list::run_list,
     new_roster::run_new_roster,
-    pins::run_pins,
+    pins::{run_pins, run_pins_set},
     precompile::run_precompile,
     ps::run_ps,
     publish::run_publish,
@@ -105,6 +105,16 @@ impl From<ResumeModeArg> for ResumeMode {
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum PinsCommand {
+    /// Pick an exact version of one declared artifact, in murmur.yaml and murmur.lock
+    Set {
+        /// The artifact and its exact version: <scope>/<name>@<version>
+        #[arg(value_name = "SCOPE/NAME@VERSION")]
+        artifact: String,
+    },
 }
 
 // Parsed once per process and matched once: `Run`'s flag set making the enum large costs nothing.
@@ -230,6 +240,8 @@ enum Commands {
         /// Print the rows as one JSON object
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        command: Option<PinsCommand>,
     },
     /// Build a .mur.zip artifact from a source directory
     Build {
@@ -1039,9 +1051,15 @@ fn main() {
             json,
             programs,
         } => run_doctor(&bind, json, programs.as_deref()),
-        Commands::Pins { json } => match run_pins(json) {
-            0 => Ok(()),
-            code => std::process::exit(code),
+        Commands::Pins { json, command } => match command {
+            Some(PinsCommand::Set { artifact }) => match run_pins_set(&artifact) {
+                0 => Ok(()),
+                code => std::process::exit(code),
+            },
+            None => match run_pins(json) {
+                0 => Ok(()),
+                code => std::process::exit(code),
+            },
         },
         Commands::Build { source, output } => run_build(&source, output.as_deref()),
         Commands::Publish { artifact_path } => run_publish(artifact_path.as_deref()),

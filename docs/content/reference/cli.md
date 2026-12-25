@@ -17,6 +17,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur cgroup sweep` | Remove the cgroups killed launches left under the delegated parent |
 | `mur list` | List installed artifacts in the project or global store |
 | `mur pins` | Show what `murmur.lock` pins for each artifact `murmur.yaml` declares, and whether each pin fits this `mur`; changes nothing |
+| `mur pins set` | Pick an exact version of one declared artifact, in `murmur.yaml` and `murmur.lock` |
 | `mur doctor` | Check every artifact declared in `murmur.yaml` against the project and global stores |
 | `mur version` | Print this `mur`'s version, the WIT level it serves and that level's package versions |
 | `mur run` | Run a capsule with lockfile-aware artifact resolution |
@@ -1316,6 +1317,29 @@ Every row carries all eight keys, in this order:
 | `unserved` | array | For `does not fit` on interfaces: one object per interface, with `interface`, `direction` (`exports` or `imports`), `package`, `version_found` (string or `null`) and `version_served` (string, or `null` when this `mur` serves no version of the package). Empty otherwise |
 | `required_mur` | string or `null` | For `does not fit` on `requires.mur`: the release the artifact requires. `null` otherwise |
 | `running_mur` | string or `null` | For the same row: the release of the running `mur`. `null` otherwise |
+
+### `mur pins set` { #mur-pins-set }
+
+Pick an exact version of one artifact `murmur.yaml` already declares.
+
+```bash
+mur pins set <scope>/<name>@<version>
+mur pins set local/counter@0.2.0
+```
+
+The version is required and exact, like `0.2.0`: no range, no `latest`. It does these in order and stops at the first that fails:
+
+1. Finds that version in the project store, then the global store, then the index of the artifact's scope source, as [`mur install`](#mur-install) does.
+2. Decides whether it fits this `mur` by the rule `mur pins` and `mur install` use; `requires.nexus` is ignored. When it does not fit, the refusal names the interface this `mur` does not serve, or the `mur` release the artifact requires and the one running.
+3. Fetches it into the project store when it is not there, and checks its bytes against the index's sha256.
+4. Writes the version into `murmur.yaml` and the resolved version, sha256 and origin into `murmur.lock`.
+
+Only the one `version:` value of `murmur.yaml` changes; its comments, key order and layout stay. The two files change together or not at all: each is written through a temporary file and a rename, and when the second write fails the first file is put back. After a `set`, `mur pins` reports the artifact as `ok`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | The version is set. When `murmur.yaml` and `murmur.lock` already held it, the line says `nothing changed` |
+| `2` | Any refusal or failure: the artifact is not declared, the version is not exact, no store or source holds it, it does not fit, its bytes do not match the index, or a file cannot be written. Both files are as they were |
 
 ## `mur list`
 
