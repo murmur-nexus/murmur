@@ -1227,6 +1227,15 @@ impl CgroupScope {
         }
     }
 
+    /// The scope's own totals and high-water marks so far. Like [`Self::event_counters`], readable
+    /// only while the scope directory exists, which it does after [`Self::kill_all`].
+    pub(crate) fn peaks(&self) -> CgroupPeaks {
+        if self.path.as_os_str().is_empty() {
+            return CgroupPeaks::default();
+        }
+        CgroupPeaks::read(&self.path)
+    }
+
     /// The declared limit this scope's kernel counters say was reached since it was created, with
     /// the value its interface file holds: `("cgroup_memory_bytes", <memory.max>)` once
     /// `memory.events` counts an `oom_kill`, else `("cgroup_pids_max", <pids.max>)` once
@@ -1828,6 +1837,35 @@ fn format_pid(pid: i32, buf: &mut [u8; 24]) -> usize {
     }
     buf[written] = b'\n';
     written + 1
+}
+
+/// What a cgroup has used, each `None` when the kernel did not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CgroupPeaks {
+    /// `memory.peak`, in Linux 5.19 and later.
+    pub(crate) memory_bytes: Option<u64>,
+    /// `pids.peak`, in Linux 6.1 and later.
+    pub(crate) pids: Option<u64>,
+    /// `usage_usec` of `cpu.stat`: a total over the cgroup's life.
+    pub(crate) cpu_usec: Option<u64>,
+}
+
+impl CgroupPeaks {
+    /// The counters of the cgroup directory `dir`. A file that is missing or does not parse gives
+    /// `None`, where [`read_event_counter`] would give 0.
+    pub(crate) fn read(dir: &Path) -> Self {
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+        let single = |file: &str| read(file)?.trim().parse().ok();
+        Self {
+            memory_bytes: single("memory.peak"),
+            pids: single("pids.peak"),
+            cpu_usec: read("cpu.stat").and_then(|stat| {
+                stat.lines()
+                    .find_map(|line| line.strip_prefix("usage_usec "))
+                    .and_then(|value| value.trim().parse().ok())
+            }),
+        }
+    }
 }
 
 /// Read one `<key> <value>` counter out of a cgroup `*.events` file, or `0` if the file or key

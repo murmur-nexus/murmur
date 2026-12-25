@@ -1418,6 +1418,7 @@ mod tests {
             reported_by: crate::delegation::Reporter::Launcher,
             delivered: true,
             delivery_error: None,
+            resources_used: None,
         };
         let completion = DetachedCompletion {
             task_id: None,

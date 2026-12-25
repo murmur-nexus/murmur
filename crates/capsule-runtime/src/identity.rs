@@ -6704,6 +6704,7 @@ mod tests {
             reported_by: crate::delegation::Reporter::Child,
             delivered: false,
             delivery_error: None,
+            resources_used: None,
         };
         tokio::task::spawn_blocking(move || {
             let address = handle.report_to.clone().unwrap();
@@ -6866,6 +6867,7 @@ mod tests {
                 reported_by: crate::delegation::Reporter::Child,
                 delivered: false,
                 delivery_error: None,
+                resources_used: None,
             };
             crate::delegation::deliver_completion(&handle, &address, &outcome)
         })
