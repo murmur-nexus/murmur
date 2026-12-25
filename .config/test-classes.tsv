@@ -5962,6 +5962,14 @@ murmur-cli::cli_a_l	e2e_pins::a_run_changes_nothing_in_the_project_folder	capsul
 murmur-cli::cli_a_l	e2e_pins::an_unpinned_artifact_and_a_pin_of_another_version_are_named_and_exit_1	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_pins::help_lists_pins_with_a_description	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_pins::json_has_the_same_rows_statuses_and_reasons_and_exits_1	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::a_declared_version_that_fits_is_pinned_and_not_replaced_by_a_newer_one	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::a_failing_second_write_puts_the_first_file_back_and_exits_2	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::a_pin_with_no_fitting_version_is_reported_and_left_and_exits_1	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::a_second_apply_touches_nothing_when_every_pin_is_ok	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::a_source_that_does_not_answer_exits_2_naming_the_artifact_and_writes_nothing	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::a_version_from_the_source_is_fetched_and_pinned_with_the_yaml_layout_kept	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::a_version_whose_bytes_differ_from_the_index_sha256_exits_2_and_both_files_stay	capsule	e2e	beta-all	false
+murmur-cli::cli_a_l	e2e_pins_apply::apply_takes_no_json_flag_and_is_listed_in_pins_help	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_pins_set::a_failing_second_write_puts_the_first_file_back	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_pins_set::a_version_from_the_source_is_fetched_and_pinned_with_the_yaml_layout_kept	capsule	e2e	beta-all	false
 murmur-cli::cli_a_l	e2e_pins_set::a_version_needing_a_later_mur_is_refused_naming_both_releases	capsule	e2e	beta-all	false

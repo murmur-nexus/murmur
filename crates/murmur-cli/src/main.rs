@@ -57,7 +57,7 @@ use commands::{
     install::run_install,
     list::run_list,
     new_roster::run_new_roster,
-    pins::{run_pins, run_pins_set},
+    pins::{run_pins, run_pins_apply, run_pins_set},
     precompile::run_precompile,
     ps::run_ps,
     publish::run_publish,
@@ -115,6 +115,8 @@ enum PinsCommand {
         #[arg(value_name = "SCOPE/NAME@VERSION")]
         artifact: String,
     },
+    /// Move every pin that does not fit this mur to a version that does, in murmur.yaml and murmur.lock
+    Apply,
 }
 
 // Parsed once per process and matched once: `Run`'s flag set making the enum large costs nothing.
@@ -1053,6 +1055,10 @@ fn main() {
         } => run_doctor(&bind, json, programs.as_deref()),
         Commands::Pins { json, command } => match command {
             Some(PinsCommand::Set { artifact }) => match run_pins_set(&artifact) {
+                0 => Ok(()),
+                code => std::process::exit(code),
+            },
+            Some(PinsCommand::Apply) => match run_pins_apply() {
                 0 => Ok(()),
                 code => std::process::exit(code),
             },
