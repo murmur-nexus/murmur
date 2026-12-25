@@ -818,6 +818,10 @@ fn apply_pins() -> Result<i32, CliError> {
 
     let mut moves: Vec<(&murmur_artifact::RuntimeArtifact, Option<String>, Move)> = Vec::new();
     for artifact in &manifest.artifacts {
+        // An entry declared from a local source path pins no version; `mur install` skips it too.
+        if artifact.source.is_some() {
+            continue;
+        }
         let row = judge(&artifact.name, &artifact.version, lock.as_ref(), &store);
         if !matches!(
             row.status,
@@ -826,17 +830,13 @@ fn apply_pins() -> Result<i32, CliError> {
             continue;
         }
         let name = artifact_name_arg(&artifact.name)?;
-        let planned = if artifact.source.is_some() {
-            Move::Left("it is declared from a local source path, which pins no version".to_string())
-        } else {
-            plan_move(
-                &name,
-                &artifact.version,
-                row.status != Status::DoesNotFit,
-                [&store, &global_store],
-                &sources,
-            )?
-        };
+        let planned = plan_move(
+            &name,
+            &artifact.version,
+            row.status != Status::DoesNotFit,
+            [&store, &global_store],
+            &sources,
+        )?;
         moves.push((artifact, row.pinned_version, planned));
     }
 

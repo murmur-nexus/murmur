@@ -276,3 +276,32 @@ fn apply_takes_no_json_flag_and_is_listed_in_pins_help() {
         stdout(&help)
     );
 }
+
+#[test]
+fn an_entry_declared_from_a_local_source_path_is_skipped_and_the_other_pin_moves() {
+    let project = Project::new(&[
+        Published("0.2.0", None, false),
+        Published("0.3.0", Some("999.0.0"), false),
+    ]);
+    let skill = project.proj.path().join("sk");
+    fs::create_dir(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "---\nname: sk\n---\nA skill.\n").unwrap();
+    let declared =
+        format!("{MANIFEST}  - name: sk\n    version: 0.1.0\n    runtime: skill\n    source: sk\n");
+    fs::write(project.proj.path().join("murmur.yaml"), &declared).unwrap();
+
+    let output = project.apply();
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(
+        out.contains("ana/counter-tool not pinned -> 0.2.0"),
+        "{out}"
+    );
+    assert!(!out.contains("sk"), "{out}");
+    assert_eq!(
+        project.file("murmur.yaml").unwrap(),
+        declared.replace("version: 0.3.0   # chosen", "version: 0.2.0   # chosen")
+    );
+    let lock = project.file("murmur.lock").unwrap();
+    assert!(!lock.contains("name: sk"), "{lock}");
+}
