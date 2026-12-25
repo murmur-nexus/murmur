@@ -1,19 +1,28 @@
 //! `mur pins`: what the project's `murmur.lock` pins for each artifact `murmur.yaml` declares,
 //! and whether the pinned version fits this mur. Reads only: nothing is written and no
 //! registry is contacted.
+//!
+//! `mur pins set <scope>/<name>@<version>` is the one subcommand that writes: it picks an exact
+//! version of one declared artifact, in `murmur.yaml` and `murmur.lock`, all or nothing.
 
-use std::path::Path;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use capsule_runtime::served_wit_level;
 use murmur_artifact::{
-    load_runtime_manifest, read_lockfile, resolve_manifest_path, running_mur_release, version_fit,
-    ArtifactName, FitSubject, LocalRegistry, LockfileError, MurmurLock, Registry, RegistryError,
-    UnservedInterface, VersionFit, MANIFEST_FILENAME,
+    is_reserved_version, load_runtime_manifest, read_lockfile, resolve_manifest_path,
+    running_mur_release, version_fit, ArtifactName, FitSubject, LocalRegistry, LockfileError,
+    MurmurLock, Registry, RegistryError, RuntimeManifest, UnservedInterface, VersionFit,
+    MANIFEST_FILENAME,
 };
 use serde::Serialize;
 
-use super::install::find_project_root;
+use super::install::{find_project_root, pin_exact};
 use super::{lockfile_error_to_cli, manifest_error_naming_installed};
+use crate::error::{artifact_name_arg, CliError, E_IO_001, E_IO_003, E_REG_004};
 
 const LOCK_FILENAME: &str = "murmur.lock";
 
@@ -273,4 +282,331 @@ fn pins_report(json: bool) -> Result<i32, String> {
         }
     }
     Ok(code)
+}
+
+// ─── mur pins set ────────────────────────────────────────────────────────────
+
+/// The exit code of every `mur pins set` refusal or failure.
+const EXIT_REFUSED: i32 = 2;
+
+/// Suffix of the file a write goes to before it replaces its target.
+const TEMP_SUFFIX: &str = "pins-set.tmp";
+
+/// `<scope>/<name>@<version>` of a `mur pins set`, the version exact.
+fn parse_set_ref(text: &str) -> Result<(String, String), CliError> {
+    let Some((name, version)) = text.split_once('@') else {
+        return Err(CliError::with_hint(
+            E_IO_003,
+            format!("'{text}' names no version; mur pins set needs an exact one"),
+            "write it as <scope>/<name>@<version>, for example local/counter@0.2.0",
+        ));
+    };
+    let name = artifact_name_arg(name)?.to_string();
+    if is_reserved_version(version) {
+        return Err(CliError::with_hint(
+            E_REG_004,
+            format!("version '{version}' is reserved and names no single version of {name}"),
+            "mur pins set takes an exact version, not a tag",
+        ));
+    }
+    if semver::Version::parse(version).is_err() {
+        return Err(CliError::with_hint(
+            E_IO_003,
+            format!("'{version}' is not an exact version of {name}"),
+            "an exact version has three numbers, for example 0.2.0; a range or a partial version \
+             picks nothing",
+        ));
+    }
+    Ok((name, version.to_string()))
+}
+
+/// `text` of a `murmur.yaml` with the `version:` of the artifact entry named `name` set to
+/// `version`, every other byte as it was. Refused, naming why, for a layout it cannot edit in
+/// place.
+fn with_version_set(text: &str, name: &str, version: &str) -> Result<String, String> {
+    let cannot = |why: &str| format!("cannot edit {MANIFEST_FILENAME} in place: {why}");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let body = |line: &str| line.trim_end_matches(['\n', '\r']).to_string();
+    let indent_of = |line: &str| line.len() - line.trim_start_matches(' ').len();
+
+    let key_at = |line: &str, col: usize, key: &str| -> Option<usize> {
+        let rest = line.get(col..)?;
+        let after = rest.strip_prefix(key)?.strip_prefix(':')?;
+        after
+            .is_empty()
+            .then_some(())
+            .or_else(|| after.starts_with([' ', '\t', '\r', '\n']).then_some(()))?;
+        Some(col + key.len() + 1)
+    };
+    let scalar = |line: &str, from: usize| -> String {
+        let rest = line[from..].trim_start();
+        let first = rest.chars().next();
+        let token = match first {
+            Some(quote @ ('"' | '\'')) => {
+                rest[1..].find(quote).map_or(rest, |end| &rest[..end + 2])
+            }
+            _ => rest.split(" #").next().unwrap_or(rest).trim_end(),
+        };
+        token.trim_end().to_string()
+    };
+    let unquoted =
+        |token: &str| -> String { token.trim_matches(|c| c == '"' || c == '\'').to_string() };
+
+    let artifacts_at = lines
+        .iter()
+        .position(|line| line.starts_with("artifacts:"))
+        .ok_or_else(|| cannot("no top-level `artifacts:` list"))?;
+    if !body(lines[artifacts_at])["artifacts:".len()..]
+        .trim_start()
+        .is_empty()
+        && !body(lines[artifacts_at])["artifacts:".len()..]
+            .trim_start()
+            .starts_with('#')
+    {
+        return Err(cannot("`artifacts:` is not written as a block list"));
+    }
+    let mut end = lines.len();
+    for (i, line) in lines.iter().enumerate().skip(artifacts_at + 1) {
+        let b = body(line);
+        let blank = b.trim().is_empty() || b.trim_start().starts_with('#');
+        if !blank && indent_of(&b) == 0 && !b.starts_with('-') {
+            end = i;
+            break;
+        }
+    }
+    let dashes: Vec<usize> = (artifacts_at + 1..end)
+        .filter(|&i| {
+            let b = body(lines[i]);
+            let t = b.trim_start();
+            t == "-" || t.starts_with("- ")
+        })
+        .collect();
+    let item_indent = dashes.first().map(|&i| indent_of(lines[i]));
+    let items: Vec<usize> = dashes
+        .into_iter()
+        .filter(|&i| Some(indent_of(lines[i])) == item_indent)
+        .collect();
+
+    let mut found: Option<(usize, usize)> = None; // (line, byte offset of the value)
+    for (n, &start) in items.iter().enumerate() {
+        let stop = items.get(n + 1).copied().unwrap_or(end);
+        let dash_line = body(lines[start]);
+        let dash_indent = indent_of(&dash_line);
+        let after_dash = &dash_line[dash_indent + 1..];
+        let key_col = dash_indent + 1 + (after_dash.len() - after_dash.trim_start().len());
+        if dash_line[key_col..].starts_with('{') {
+            return Err(cannot("an artifact is written in flow style"));
+        }
+        let mut item_name = None;
+        let mut item_version = None;
+        for (i, raw) in lines.iter().enumerate().take(stop).skip(start) {
+            let line = body(raw);
+            if i != start && (line.trim().is_empty() || indent_of(&line) != key_col) {
+                continue;
+            }
+            if let Some(from) = key_at(&line, key_col, "name") {
+                item_name = Some(unquoted(&scalar(&line, from)));
+            }
+            if let Some(from) = key_at(&line, key_col, "version") {
+                item_version = Some((i, from));
+            }
+        }
+        if item_name.as_deref() == Some(name) {
+            if found.is_some() {
+                return Err(cannot(&format!("{name} is declared twice")));
+            }
+            found =
+                Some(item_version.ok_or_else(|| {
+                    cannot(&format!("the entry of {name} has no `version:` line"))
+                })?);
+        }
+    }
+    let (line_at, from) = found.ok_or_else(|| cannot(&format!("no entry named {name}")))?;
+    let line = body(lines[line_at]);
+    let token = scalar(&line, from);
+    if token.is_empty() || token.starts_with(['|', '>', '&', '*', '!']) {
+        return Err(cannot(&format!(
+            "the version of {name} is not a plain value on its line"
+        )));
+    }
+    let value_at = from + (line[from..].len() - line[from..].trim_start().len());
+    let replacement = match token.chars().next() {
+        Some(quote @ ('"' | '\'')) => format!("{quote}{version}{quote}"),
+        _ => version.to_string(),
+    };
+    let mut out = String::with_capacity(text.len() + version.len());
+    for (i, original) in lines.iter().enumerate() {
+        if i == line_at {
+            out.push_str(&original[..value_at]);
+            out.push_str(&replacement);
+            out.push_str(&original[value_at + token.len()..]);
+        } else {
+            out.push_str(original);
+        }
+    }
+    Ok(out)
+}
+
+/// `path`'s sibling that holds a write until it is renamed over `path`.
+fn temp_sibling(path: &Path) -> PathBuf {
+    let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
+    path.with_file_name(format!(".{file}.{TEMP_SUFFIX}"))
+}
+
+/// Replace `path` with `bytes`: written to a sibling, then renamed over it, with the mode `path`
+/// had.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = temp_sibling(path);
+    let written = (|| {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(meta) = fs::metadata(path) {
+            fs::set_permissions(&temp, meta.permissions())?;
+        }
+        fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
+fn write_error(path: &Path, error: &std::io::Error) -> CliError {
+    CliError::new(
+        E_IO_001,
+        format!("cannot write {}: {error}", path.display()),
+    )
+}
+
+/// Write `yaml` and `lock` when each differs from what the file holds, `murmur.yaml` first. When
+/// the second write fails the first file is put back as it was.
+fn write_both(
+    yaml: Option<(&Path, &str, &str)>,
+    lock: Option<(&Path, &str)>,
+) -> Result<(), CliError> {
+    if let Some((path, _, new)) = yaml {
+        replace_file(path, new.as_bytes()).map_err(|error| write_error(path, &error))?;
+    }
+    if let Some((lock_path, new)) = lock {
+        if let Err(error) = replace_file(lock_path, new.as_bytes()) {
+            let mut failure = write_error(lock_path, &error);
+            if let Some((path, old, _)) = yaml {
+                failure.message = match replace_file(path, old.as_bytes()) {
+                    Ok(()) => format!("{}; {} is as it was", failure.message, path.display()),
+                    Err(restore) => format!(
+                        "{}; and {} could not be put back: {restore}",
+                        failure.message,
+                        path.display()
+                    ),
+                };
+            }
+            return Err(failure);
+        }
+    }
+    Ok(())
+}
+
+fn set_pin(reference: &str) -> Result<(), CliError> {
+    let (name, version) = parse_set_ref(reference)?;
+    let root = find_project_root()?;
+    let manifest_path = resolve_manifest_path(&root);
+    let manifest = load_runtime_manifest(&manifest_path)
+        .map_err(|error| manifest_error_naming_installed(error, &root))?;
+    let Some(declared) = manifest.artifacts.iter().find(|a| a.name == name) else {
+        return Err(CliError::with_hint(
+            E_IO_003,
+            format!("{name} is not declared in {MANIFEST_FILENAME}"),
+            "declare it under artifacts: first; `mur pins set` changes only the version of one that is",
+        ));
+    };
+    if declared.source.is_some() {
+        return Err(CliError::new(
+            E_IO_003,
+            format!("{name} is declared from a local source path, which pins no version"),
+        ));
+    }
+    let lock_path = root.join(LOCK_FILENAME);
+    let lock = match read_lockfile(&lock_path) {
+        Ok(lock) => Some(lock),
+        Err(LockfileError::NotFound(_)) => None,
+        Err(error) => return Err(lockfile_error_to_cli(error)),
+    };
+
+    let mut wanted = declared.clone();
+    wanted.version = version.clone();
+    let store = LocalRegistry::new(root.join(".murmur").join("artifacts"));
+    let (pinned, notes) = pin_exact(&wanted, &store, lock.as_ref())?;
+    for line in notes {
+        capsule_runtime::report_println!("{line}");
+    }
+
+    let old_yaml = fs::read_to_string(&manifest_path).map_err(|error| {
+        CliError::new(
+            E_IO_001,
+            format!("cannot read {}: {error}", manifest_path.display()),
+        )
+    })?;
+    let new_yaml = with_version_set(&old_yaml, &name, &version)
+        .map_err(|message| CliError::new(E_IO_003, message))?;
+    let edited = RuntimeManifest::from_yaml_str(&new_yaml).map_err(|error| {
+        CliError::new(
+            E_IO_003,
+            format!("the edited {MANIFEST_FILENAME} would not load: {error}"),
+        )
+    })?;
+    let others_kept = edited.artifacts.len() == manifest.artifacts.len()
+        && edited
+            .artifacts
+            .iter()
+            .zip(&manifest.artifacts)
+            .all(|(new, old)| {
+                new.name == old.name
+                    && if new.name == name {
+                        new.version == version
+                    } else {
+                        new.version == old.version
+                    }
+            });
+    if !others_kept {
+        return Err(CliError::new(
+            E_IO_003,
+            format!("cannot edit {MANIFEST_FILENAME} in place: the edit changed more than {name}"),
+        ));
+    }
+
+    pinned.validate().map_err(lockfile_error_to_cli)?;
+    let new_lock = serde_norway::to_string(&pinned).map_err(|error| {
+        CliError::new(E_IO_003, format!("cannot write {LOCK_FILENAME}: {error}"))
+    })?;
+    let yaml_changes = new_yaml != old_yaml;
+    let lock_changes = lock.as_ref() != Some(&pinned);
+    if !yaml_changes && !lock_changes {
+        capsule_runtime::report_println!("{name} is already set to {version}: nothing changed");
+        return Ok(());
+    }
+    write_both(
+        yaml_changes.then_some((
+            manifest_path.as_path(),
+            old_yaml.as_str(),
+            new_yaml.as_str(),
+        )),
+        lock_changes.then_some((lock_path.as_path(), new_lock.as_str())),
+    )?;
+    capsule_runtime::report_println!(
+        "Set {name} to {version} in {MANIFEST_FILENAME} and {LOCK_FILENAME}"
+    );
+    Ok(())
+}
+
+/// `mur pins set <scope>/<name>@<version>`: the exit code, 0 when set, 2 for any refusal.
+pub(crate) fn run_pins_set(reference: &str) -> i32 {
+    match set_pin(reference) {
+        Ok(()) => EXIT_OK,
+        Err(error) => {
+            capsule_runtime::report_eprintln!("{error}");
+            EXIT_REFUSED
+        }
+    }
 }
