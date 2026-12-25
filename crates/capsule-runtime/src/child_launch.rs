@@ -954,10 +954,12 @@ fn watch_for_completion(
 
         // A child ended on purpose may have recorded its own `canceled` completion while it wound
         // down from `SIGTERM`. That record is not the outcome: the delegation was ended, and the
-        // launcher's record below is written over it.
-        let recorded = match ending {
-            Ending::Exited(_) => delegation::read_completion(&records_root),
-            Ending::Deliberate => None,
+        // launcher's record below is written over it, keeping only what the child measured about
+        // its own limits, which nothing can read once its cgroup is gone.
+        let own = delegation::read_completion(&records_root);
+        let (recorded, resources_used) = match ending {
+            Ending::Exited(_) => (own, None),
+            Ending::Deliberate => (None, own.and_then(|own| own.resources_used)),
         };
         if let Some(recorded) = recorded {
             if recorded.delivered {
@@ -990,6 +992,7 @@ fn watch_for_completion(
             reported_by: Reporter::Launcher,
             delivered: false,
             delivery_error: None,
+            resources_used,
         };
 
         match ending {
@@ -2230,6 +2233,13 @@ mod tests {
             reported_by: Reporter::Child,
             delivered: false,
             delivery_error: None,
+            resources_used: Some(crate::resources::ResourcesUsed {
+                workdir_max_bytes: Some(crate::resources::ResourceUse {
+                    peak: 4096,
+                    limit: Some(8192),
+                }),
+                ..Default::default()
+            }),
         };
         let staged = dir.path().join("own-record.json");
         std::fs::write(&staged, serde_json::to_vec(&own).unwrap()).unwrap();
@@ -2282,5 +2292,7 @@ mod tests {
         assert_eq!(recorded.reported_by, Reporter::Launcher);
         assert!(!recorded.delivered);
         assert_eq!(recorded.delivery_error, None);
+        assert!(recorded.resources_used.is_some());
+        assert_eq!(recorded.resources_used, own.resources_used);
     }
 }

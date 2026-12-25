@@ -44,6 +44,8 @@ pub(crate) struct TraceWriter {
     first_task_start_ms: Option<u64>,
     /// The `timestamp` of the last `task_end` line written: the line's `ended_ms`.
     last_task_end_ms: Option<u64>,
+    /// `session_end.resources_used`, set by [`Self::set_resources_used`]; `None` omits the key.
+    resources_used: Option<crate::resources::ResourcesUsed>,
     /// What the seal written after `session_end` covered, for the OTel session span.
     sealed_head: Option<crate::record_seal::SealedHead>,
     session_id: String,
@@ -1799,6 +1801,8 @@ struct SessionEndEvent {
     total_shell_calls: u32,
     duration_ms: u64,
     exit_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resources_used: Option<crate::resources::ResourcesUsed>,
 }
 
 /// `token_table_unwritten`: this process could not write the shared token table, and counted
@@ -3257,6 +3261,7 @@ impl TraceWriter {
             first_session_start_ms: None,
             first_task_start_ms: None,
             last_task_end_ms: None,
+            resources_used: None,
             sealed_head: None,
             session_id,
             capsule_name,
@@ -3431,6 +3436,17 @@ impl TraceWriter {
     /// `session_start` is written.
     pub(crate) fn set_timeline(&mut self, records_root: Option<std::path::PathBuf>) {
         self.timeline = records_root;
+    }
+
+    /// How long the session has run, on the clock `session_end.duration_ms` is read from.
+    pub(crate) fn session_elapsed(&self) -> std::time::Duration {
+        self.session_start_time.elapsed()
+    }
+
+    /// Records what the session reached against each of its limits for
+    /// `session_end.resources_used`. Called before `session_end` is written.
+    pub(crate) fn set_resources_used(&mut self, used: crate::resources::ResourcesUsed) {
+        self.resources_used = Some(used);
     }
 
     /// Records what `control:` declares for `session_start.control`.
@@ -5561,8 +5577,7 @@ impl TraceWriter {
             self.write_event(&event).await?;
         }
         let duration_ms = self
-            .session_start_time
-            .elapsed()
+            .session_elapsed()
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
@@ -5580,6 +5595,7 @@ impl TraceWriter {
             total_shell_calls: self.total_shell_calls,
             duration_ms,
             exit_status: exit_status.to_string(),
+            resources_used: self.resources_used,
         };
         self.write_event(&event).await?;
         // Under an interval policy `session_end` may still be pending; the ending waits for it.
@@ -5852,6 +5868,7 @@ impl TraceWriter {
             first_session_start_ms: self.first_session_start_ms,
             first_task_start_ms: None,
             last_task_end_ms: None,
+            resources_used: None,
             sealed_head: None,
             session_id: self.session_id.clone(),
             capsule_name: self.capsule_name.clone(),

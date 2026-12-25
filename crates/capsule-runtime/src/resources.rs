@@ -58,7 +58,9 @@ use std::{
     time::Duration,
 };
 
-use crate::cgroup::CgroupScopeStatus;
+use serde::{Deserialize, Serialize};
+
+use crate::cgroup::{CgroupPeaks, CgroupScopeStatus};
 
 /// Default `RLIMIT_NPROC` headroom for a spawn with no cgroup scope — how much past the uid's
 /// count at that spawn a subprocess tree may add, in whichever unit this platform's
@@ -953,6 +955,68 @@ pub(crate) fn uid_task_count_in(proc_root: &Path, uid: u32) -> Option<u64> {
     Some(count)
 }
 
+/// What a session reached against one limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceUse {
+    /// The largest value reached, in the unit of the limit's manifest field.
+    pub peak: u64,
+    /// What the session ran under, written as `null` when nothing bounded it.
+    pub limit: Option<u64>,
+}
+
+/// What a session reached against each limit something measured, under the
+/// `capabilities.resources` field names. A field nothing measured is `None` and is not written,
+/// so a zero always is a reading.
+///
+/// `cgroup_io_bytes_per_sec` has no field: `io.stat` counts total bytes and the kernel keeps no
+/// peak rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourcesUsed {
+    /// Bytes: the largest sum the session's [`WorkdirGuard`] took.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workdir_max_bytes: Option<ResourceUse>,
+    /// Bytes, page cache included: the session cgroup's `memory.peak`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_memory_bytes: Option<ResourceUse>,
+    /// Percent of one core, averaged over the session's wall time and rounded up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_percent: Option<ResourceUse>,
+    /// Tasks, threads included: the session cgroup's `pids.peak`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_pids_max: Option<ResourceUse>,
+}
+
+impl ResourcesUsed {
+    /// Pairs each measured peak with its limit in `limits`, where an unset field bounds nothing.
+    /// `wall` is the time the CPU total is averaged over.
+    pub(crate) fn new(
+        workdir: Option<ResourceUse>,
+        peaks: CgroupPeaks,
+        limits: &murmur_artifact::ResourceCapabilities,
+        wall: Duration,
+    ) -> Self {
+        let against =
+            |peak: Option<u64>, limit: Option<u64>| peak.map(|peak| ResourceUse { peak, limit });
+        Self {
+            workdir_max_bytes: workdir,
+            cgroup_memory_bytes: against(peaks.memory_bytes, limits.cgroup_memory_bytes),
+            cgroup_cpu_percent: against(
+                peaks
+                    .cpu_usec
+                    .map(|usage_usec| average_cpu_percent(usage_usec, wall)),
+                limits.cgroup_cpu_percent.map(u64::from),
+            ),
+            cgroup_pids_max: against(peaks.pids, limits.cgroup_pids_max),
+        }
+    }
+}
+
+/// `usage_usec` of CPU time over `wall`, in percent of one core, rounded up.
+fn average_cpu_percent(usage_usec: u64, wall: Duration) -> u64 {
+    let percent = (u128::from(usage_usec) * 100).div_ceil(wall.as_micros().max(1));
+    u64::try_from(percent).unwrap_or(u64::MAX)
+}
+
 /// A workdir-size ceiling that was crossed: what was allowed, and what was actually observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WorkdirBreach {
@@ -995,6 +1059,10 @@ pub(crate) struct WorkdirGuard {
     max_bytes: u64,
     measured: Measured,
     breach: Mutex<Option<WorkdirBreach>>,
+    /// The largest sum [`Self::measure`] returned; `None` before the first walk.
+    largest: Mutex<Option<u64>>,
+    /// Whether [`Self::settle`] has walked the directories.
+    settled: AtomicBool,
     stop: AtomicBool,
     /// The session's cgroup scope, once [`Self::attach_scope`] gave it one.
     scope: Mutex<Option<Arc<crate::cgroup::CgroupScope>>>,
@@ -1060,8 +1128,9 @@ impl WorkdirGuard {
         guard
     }
 
-    /// A guard with no polling thread: only [`Self::settle`] measures. What [`Self::spawn`] builds
-    /// before it starts the thread, and what a test uses to measure exactly when it chooses.
+    /// A guard with no polling thread: only [`Self::settle`] and [`Self::resource_use`] measure.
+    /// What [`Self::spawn`] builds before it starts the thread, and what a test uses to measure
+    /// exactly when it chooses.
     pub(crate) fn unpolled(
         workdir: &crate::workdir_fs::WorkdirRoot,
         temp_dir: Option<&crate::workdir_fs::WorkdirRoot>,
@@ -1078,6 +1147,8 @@ impl WorkdirGuard {
                 records_root: records_root.cloned(),
             },
             breach: Mutex::new(None),
+            largest: Mutex::new(None),
+            settled: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             scope: Mutex::new(None),
         })
@@ -1101,6 +1172,7 @@ impl WorkdirGuard {
             return true;
         }
         let observed = self.measure();
+        self.settled.store(true, Ordering::Relaxed);
         let breached = self.latch(observed);
         if breached {
             self.stop_writers();
@@ -1108,11 +1180,37 @@ impl WorkdirGuard {
         breached
     }
 
-    /// The size of the measured directories, summed.
-    fn measure(&self) -> u64 {
-        self.paths().iter().fold(0u64, |sum, dir| {
-            sum.saturating_add(directory_size_bytes(dir))
+    /// What the session reached against this guard's ceiling: the latched breach's
+    /// `observed_bytes`, the number E-RUN-013 names, else the largest sum any walk took.
+    ///
+    /// Walks once more when [`Self::settle`] never did, so a session that ended before the first
+    /// poll has a figure. That walk only measures: past the ceiling it latches, kills and logs
+    /// nothing, because the session's status is already decided.
+    pub(crate) fn resource_use(&self) -> Option<ResourceUse> {
+        let peak = match self.breach() {
+            Some(breach) => Some(breach.observed_bytes),
+            None => {
+                if !self.settled.load(Ordering::Relaxed) {
+                    self.measure();
+                }
+                self.largest.lock().ok().and_then(|largest| *largest)
+            }
+        };
+        peak.map(|peak| ResourceUse {
+            peak,
+            limit: Some(self.max_bytes),
         })
+    }
+
+    /// The size of the measured directories, summed, and kept when it is the largest so far.
+    fn measure(&self) -> u64 {
+        let sum = self.paths().iter().fold(0u64, |sum, dir| {
+            sum.saturating_add(directory_size_bytes(dir))
+        });
+        if let Ok(mut largest) = self.largest.lock() {
+            *largest = (*largest).max(Some(sum));
+        }
+        sum
     }
 
     fn paths(&self) -> Vec<&Path> {
@@ -1672,6 +1770,114 @@ mod tests {
             assert!(log.contains(&dir.path().display().to_string()), "{log}");
         }
         assert!(log.contains("measured: "), "{log}");
+    }
+
+    /// The figure recorded is the largest sum a walk took, not the last one, and the walk made for
+    /// a guard that never settled decides nothing: past the ceiling it reports the sum and leaves
+    /// the session unbreached.
+    #[test]
+    fn the_recorded_peak_is_the_largest_sum_and_the_closing_walk_latches_nothing() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let workdir = crate::workdir_fs::WorkdirRoot::open(temp.path()).unwrap();
+        let big = temp.path().join("big");
+        std::fs::write(&big, vec![0u8; 2 * MIB as usize]).unwrap();
+
+        let unsettled = WorkdirGuard::unpolled(&workdir, None, None, None, MIB);
+        assert_eq!(
+            unsettled.resource_use(),
+            Some(ResourceUse {
+                peak: 2 * MIB,
+                limit: Some(MIB)
+            })
+        );
+        assert_eq!(unsettled.breach(), None);
+
+        let settled = WorkdirGuard::unpolled(&workdir, None, None, None, 4 * MIB);
+        assert!(!settled.settle());
+        std::fs::remove_file(&big).unwrap();
+        assert!(!settled.settle());
+        assert_eq!(
+            settled.resource_use(),
+            Some(ResourceUse {
+                peak: 2 * MIB,
+                limit: Some(4 * MIB)
+            })
+        );
+    }
+
+    /// A counter file that is missing or does not parse leaves its key out, a `0` in one is a
+    /// peak of 0, the CPU figure rounds up and passes 100, and an unset limit is `null`.
+    #[test]
+    fn an_unmeasured_resource_is_left_out_and_an_unset_limit_is_null() {
+        use serde_json::json;
+
+        let cpu = |usec: &str| format!("usage_usec {usec}\nuser_usec 7\nsystem_usec 8\n");
+        let limits = murmur_artifact::ResourceCapabilities {
+            cgroup_memory_bytes: Some(1000),
+            cgroup_cpu_percent: Some(50),
+            cgroup_pids_max: Some(64),
+            ..Default::default()
+        };
+        let unset = murmur_artifact::ResourceCapabilities::default();
+        let used = |peak: u64, limit: Option<u64>| json!({ "peak": peak, "limit": limit });
+        let cases = [
+            (
+                "every file present",
+                [Some("900\n"), Some("6\n"), Some(&*cpu("1"))],
+                limits,
+                json!({
+                    "cgroup_memory_bytes": used(900, Some(1000)),
+                    "cgroup_cpu_percent": used(1, Some(50)),
+                    "cgroup_pids_max": used(6, Some(64)),
+                }),
+            ),
+            (
+                "no limit set",
+                [Some("900\n"), Some("6\n"), Some(&*cpu("2500000"))],
+                unset,
+                json!({
+                    "cgroup_memory_bytes": used(900, None),
+                    "cgroup_cpu_percent": used(250, None),
+                    "cgroup_pids_max": used(6, None),
+                }),
+            ),
+            (
+                "files holding 0",
+                [Some("0\n"), Some("0\n"), Some(&*cpu("0"))],
+                limits,
+                json!({
+                    "cgroup_memory_bytes": used(0, Some(1000)),
+                    "cgroup_cpu_percent": used(0, Some(50)),
+                    "cgroup_pids_max": used(0, Some(64)),
+                }),
+            ),
+            ("no file present", [None, None, None], limits, json!({})),
+            (
+                "files that do not parse",
+                [Some("max\n"), Some(""), Some("user_usec 7\n")],
+                limits,
+                json!({}),
+            ),
+        ];
+        for (label, files, limits, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, contents) in ["memory.peak", "pids.peak", "cpu.stat"]
+                .into_iter()
+                .zip(files)
+            {
+                if let Some(contents) = contents {
+                    std::fs::write(dir.path().join(name), contents).unwrap();
+                }
+            }
+            let recorded = ResourcesUsed::new(
+                None,
+                CgroupPeaks::read(dir.path()),
+                &limits,
+                Duration::from_secs(1),
+            );
+            assert_eq!(serde_json::to_value(recorded).unwrap(), expected, "{label}");
+        }
     }
 
     /// The baseline must be a real, plausible count — a `0` here would silently turn

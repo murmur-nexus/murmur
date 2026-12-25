@@ -2003,6 +2003,15 @@ fn a_task_crosses_to_a_sub_capsule_and_its_answer_comes_back() {
     assert_eq!(completion["reported_by"], "child", "{completion}");
     assert_eq!(completion["delivered"], json!(true), "{completion}");
     assert_eq!(completion["status"], "ok", "{completion}");
+    assert!(
+        completion["resources_used"]["workdir_max_bytes"]["peak"].is_u64(),
+        "{completion}"
+    );
+    let ended = child_trace
+        .iter()
+        .find(|event| event["event_type"] == "session_end")
+        .expect("the child's trace ends");
+    assert_eq!(completion["resources_used"], ended["resources_used"]);
 
     // The row closes out of that file rather than out of the text.
     let events = parent.events("delegation");

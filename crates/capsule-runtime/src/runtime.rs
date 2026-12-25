@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Instant,
 };
@@ -2030,6 +2030,7 @@ async fn end_unreported_delegation(
         reported_by: crate::delegation::Reporter::Launcher,
         delivered: false,
         delivery_error: None,
+        resources_used: None,
     };
     crate::delegation::OutcomeNotice::recorded(
         &outcome,
@@ -5355,6 +5356,7 @@ fn launch(
         let shell_enforcement_for_state = shell_enforcement.clone();
         let harness_enforcement_for_state = harness_enforcement.clone();
         let shell_enforcement_for_teardown = shell_enforcement.clone();
+        let reported_resources_used = Arc::clone(&delegation.resources_used);
         let otel_endpoint = staged.otel_endpoint;
         let eval_config_json = staged.eval_config_json;
         let case_id = staged.case_id;
@@ -6691,6 +6693,10 @@ fn launch(
                         }
                     }
 
+                    let used =
+                        shell_enforcement_for_teardown.resources_used(trace.session_elapsed());
+                    let _ = reported_resources_used.set(used);
+                    trace.set_resources_used(used);
                     let _ = trace
                         .write_session_end_if_not_ended(session_exit_status)
                         .await;
@@ -7163,6 +7169,11 @@ fn launch(
                 "trace write failed: {error}"
             )));
         }
+        let used = state
+            .shell_enforcement
+            .resources_used(session.trace.session_elapsed());
+        let _ = delegation.resources_used.set(used);
+        session.trace.set_resources_used(used);
         let exit_status = script_exit_status(&ran);
         let ended = rt.block_on(async {
             let written = session.trace.write_session_end(exit_status).await;
@@ -7877,6 +7888,9 @@ struct DelegationReport {
     records_root: WorkdirRoot,
     started: Instant,
     status: crate::delegation::DelegationStatus,
+    /// Set as the session ends, where `session_end` takes the same figures: the session's cgroup
+    /// scope is removed before this report drops. Unset for a session that failed before then.
+    resources_used: Arc<OnceLock<crate::resources::ResourcesUsed>>,
 }
 
 impl DelegationReport {
@@ -7891,6 +7905,7 @@ impl DelegationReport {
             records_root: staged.records_root.clone(),
             started: Instant::now(),
             status: crate::delegation::DelegationStatus::Error,
+            resources_used: Arc::default(),
         })
     }
 
@@ -7948,6 +7963,7 @@ impl Drop for DelegationReport {
             reported_by: crate::delegation::Reporter::Child,
             delivered: false,
             delivery_error: None,
+            resources_used: self.resources_used.get().copied(),
         };
         crate::delegation::report_completion(&handle, &address, outcome, &self.records_root);
     }
@@ -33301,6 +33317,7 @@ inference:
             reported_by: crate::delegation::Reporter::Child,
             delivered: true,
             delivery_error: None,
+            resources_used: None,
         };
         fs::write(
             planted.workdir.join(child).join("completion.json"),

@@ -1191,6 +1191,7 @@ fn end_for_canceled_task(
             reported_by: crate::delegation::Reporter::Launcher,
             delivered: false,
             delivery_error: None,
+            resources_used: None,
         },
     );
 }

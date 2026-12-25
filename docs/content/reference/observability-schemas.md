@@ -307,6 +307,51 @@ call, or an unsupported stop reason — succeeded, and is recorded with the prov
 A spend ceiling that refuses a call before it is sent, a canceled call, and a `process` harness
 failure of kind `max-turns` or `canceled` write no failed record.
 
+### Resources used { #resources-used }
+
+`session_end.resources_used` holds, for each [`capabilities.resources`](resource-limits.md#host-resource-limits)
+limit `mur` can measure, the largest value the session reached (`peak`) and the value it ran under
+(`limit`). A delegated child's [`completion.json`](roost-api.md#what-the-completion-carries) carries the
+same object.
+
+```json
+"resources_used": {
+  "workdir_max_bytes":   { "peak": 104923136, "limit": 209715200 },
+  "cgroup_memory_bytes": { "peak": 529534976, "limit": 1073741824 },
+  "cgroup_cpu_percent":  { "peak": 12,        "limit": null },
+  "cgroup_pids_max":     { "peak": 6,         "limit": 256 }
+}
+```
+
+| Key | `peak` | `limit` |
+|---|---|---|
+| `workdir_max_bytes` | Bytes. The largest sum of the work folder, `$HOME` and `$TMPDIR` that the [size checks](resource-limits.md#host-resource-limits) took, so it can be a little below the true peak between two checks. For a session ended by [`E-RUN-013`](workdir.md#work-folder-ceiling), the byte count the error names | `workdir_max_bytes`, declared or default |
+| `cgroup_memory_bytes` | Bytes, page cache included: files the commands read and wrote count as well as what they allocated | `cgroup_memory_bytes`, declared or default |
+| `cgroup_cpu_percent` | Percent of one core, averaged over the whole session and rounded up. Two cores busy throughout read `200`; a short burst in a long session reads low | `cgroup_cpu_percent`, or `null` when undeclared |
+| `cgroup_pids_max` | Tasks alive at once. Every thread counts | `cgroup_pids_max`, declared or default |
+
+A `workdir_max_bytes` `peak` can be above its `limit` in a session that `E-RUN-013` did not end. A
+script capsule's run and a canceled task are not checked against the ceiling when they stop, though
+what they left on disk can still be measured.
+
+In an [unconfined](containment.md#unconfined) session a limit the manifest does not declare is
+`null`. A `peak` of `0` is a measured zero, such as a session that ran no command.
+
+A key is absent when nothing measured it:
+
+| Absent key | When |
+|---|---|
+| `workdir_max_bytes` | The session has no size check: it is unconfined and does not declare `workdir_max_bytes` |
+| The three `cgroup_*` keys | The session has no session cgroup: the platform is not Linux, the capsule can start no process, or it is unconfined and declares no `cgroup_*` field |
+| `cgroup_memory_bytes` | The kernel has no `memory.peak`, which Linux 5.19 added |
+| `cgroup_pids_max` | The kernel has no `pids.peak`, which Linux 6.1 added |
+
+`cgroup_io_bytes_per_sec` is never recorded: the kernel counts total bytes and keeps no peak rate.
+
+The `cgroup_*` peaks cover the [session cgroup](resource-limits.md#cgroup-placement): shell
+commands, `murmur:process` programs, a `transport: process` harness and every process they start.
+Guest workers and a [plan](plans.md)'s shell steps run in cgroups of their own and are not counted.
+
 ### `call_deadline` { #call-deadline }
 
 Written when a component call is stopped at
@@ -961,6 +1006,7 @@ loop has exited, on every exit path
 | `total_shell_calls` | u32 | Equals the count of `shell` plus `shell_detached` lines |
 | `duration_ms` | u64 | Wall-clock time from session start |
 | `exit_status` | string | `"ok"` \| `"failed"` \| `"max_turns_reached"` \| `"spend_ceiling_reached"` \| `"canceled"` \| `"formation_ended"` \| `"deadline_reached"` for an agent session, and `"ok"` \| `"trapped"` \| `"deadline_exceeded"` \| `"resource_limit"` \| `"failed"` for a [script capsule](#script-capsule-endings). For an agent session, the launch's outcome, which is the status [`mur run`](cli.md#mur-run-status) prints. The first [task that decides the launch](cli.md#mur-run-status) and ended anything but `"ok"` sets it, and no later run replaces it. `"formation_ended"`: a formation member was running a task when its [formation ended](roster.md#launch-stop), and the wind-down canceled that task. `"deadline_reached"`: the session reached its [deadline](cli.md#mur-run-deadline), own or inherited, whether or not a task was running |
+| `resources_used` | object | The peak the session reached against each resource limit, and the limit it ran under; see [Resources used](#resources-used) |
 
 <span id="script-capsule-endings"></span>A [script capsule](../concepts/capsules.md#script-capsules)'s
 `exit_status` says how its `run` ended:

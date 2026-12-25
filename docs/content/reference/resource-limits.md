@@ -76,6 +76,10 @@ capabilities:
 The `Resources` block of [`mur run --explain-scope`](cli.md#mur-run) prints the value of every field
 this session would run under, and whether the manifest declared it or the default applies.
 
+To set a limit from a measured run, read
+[`session_end.resources_used`](observability-schemas.md#resources-used) in that run's trace: the
+peak the session reached against each limit.
+
 Three mechanisms enforce the block, in descending order of portability:
 
 | Mechanism | Fields | Platforms | Notes |

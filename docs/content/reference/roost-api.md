@@ -491,7 +491,8 @@ What the child's own trace records depends on how it went down:
 | Is still running after the 5 seconds, or is killed together with a parent that was itself killed | No `session_end`. [`mur trace show`](cli.md#mur-trace-show) reads it as `ended without a session_end` and names its last event |
 
 Whatever the child records about itself, its `completion.json` is the launcher's `terminated`
-record, written once the child has exited.
+record, written once the child has exited. It keeps the child's `resources_used` and nothing else
+of the child's own record.
 
 A plan `capsule` step's child is ended the same way when the step returns, which it does within
 about a second of the delegating task being cancelled, and otherwise ends with the parent's
@@ -762,14 +763,15 @@ parent's runtime reads it there and hands it over in the [outcome block](#how-th
 | `detail` | The exit status and the child's last stderr lines, on a `crashed` or `terminated` outcome |
 
 The same fields are written to `completion.json` in the child's own
-[records directory](workdir.md#records-directory), with three more that
-describe the delivery rather than the outcome.
+[records directory](workdir.md#records-directory), with four more:
+three describe the delivery and one what the child used.
 
 | Field of `completion.json` only | Meaning |
 |---|---|
 | `reported_by` | `child` or `launcher` — which of the two reporters built the record |
 | `delivered` | Whether the notification reached the parent's door |
 | `delivery_error` | Why delivery failed, when one was attempted and refused |
+| `resources_used` | The peak the child reached against each resource limit, the same object as in its `session_end`; see [Resources used](observability-schemas.md#resources-used). Absent on a `crashed` record, on a `terminated` record whose child recorded no completion of its own, and when the child's session failed before it reached its end |
 
 ### How it travels
 

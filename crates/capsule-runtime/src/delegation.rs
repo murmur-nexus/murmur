@@ -284,6 +284,11 @@ pub struct DelegationOutcome {
     /// Why delivery failed, when one was attempted and refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_error: Option<String>,
+    /// What the child reached against each of its limits, as its `session_end` records it. Absent
+    /// when the child's session ended before it could measure them, and on a launcher's record
+    /// that had no record of the child's to take them from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources_used: Option<crate::resources::ResourcesUsed>,
 }
 
 impl DelegationOutcome {
@@ -834,6 +839,7 @@ mod tests {
             reported_by: Reporter::Child,
             delivered: false,
             delivery_error: None,
+            resources_used: None,
         }
     }
 

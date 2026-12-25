@@ -2952,6 +2952,39 @@ impl ShellEnforcement {
         guard.breach()
     }
 
+    /// What the session reached against each limit something measured, with the limit in force:
+    /// the declared value alone on [`EnforcementTier::Unconfined`], the resolved one elsewhere.
+    /// `wall` is how long the session has run.
+    ///
+    /// Call after [`Self::end_session`], when the scope's counters no longer move, and before the
+    /// last clone drops, which removes the scope the counters are read from.
+    pub(crate) fn resources_used(
+        &self,
+        wall: std::time::Duration,
+    ) -> crate::resources::ResourcesUsed {
+        let limits = if self.tier == EnforcementTier::Unconfined {
+            self.declared_resources
+        } else {
+            murmur_artifact::ResourceCapabilities {
+                cgroup_memory_bytes: Some(self.resource_limits.cgroup_memory_bytes),
+                cgroup_pids_max: Some(self.resource_limits.cgroup_pids_max),
+                cgroup_cpu_percent: self.resource_limits.cgroup_cpu_percent,
+                ..Default::default()
+            }
+        };
+        crate::resources::ResourcesUsed::new(
+            self.workdir_guard
+                .as_ref()
+                .and_then(|guard| guard.resource_use()),
+            self.cgroup_scope
+                .as_ref()
+                .map(|scope| scope.peaks())
+                .unwrap_or_default(),
+            &limits,
+            wall,
+        )
+    }
+
     /// Refuse to spawn once the workdir ceiling has been crossed.
     ///
     /// Called by both subprocess spawn paths before `Command::spawn()`. Stopping at the spawn
