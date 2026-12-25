@@ -16,6 +16,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur build-cache list` | List the imported Cargo target folders |
 | `mur cgroup sweep` | Remove the cgroups killed launches left under the delegated parent |
 | `mur list` | List installed artifacts in the project or global store |
+| `mur pins` | Show what `murmur.lock` pins for each artifact `murmur.yaml` declares, and whether each pin fits this `mur`; changes nothing |
 | `mur doctor` | Check every artifact declared in `murmur.yaml` against the project and global stores |
 | `mur version` | Print this `mur`'s version, the WIT level it serves and that level's package versions |
 | `mur run` | Run a capsule with lockfile-aware artifact resolution |
@@ -107,6 +108,7 @@ loses its key.
 | `eval show --json` | 1 | [`mur eval show`](#mur-eval-show) |
 | `install --json` | 1 | [`mur install --json`](#mur-install-json): one object naming what was installed and each failure; exit 0 when everything installed, 1 when anything failed |
 | `list --json` | 1 | [`mur list --json`](#mur-list-json) |
+| `pins --json` | 1 | [`mur pins --json`](#mur-pins-json) |
 | `precompile --json` | 1 | [`mur precompile`](#mur-precompile) |
 | `ps --json` | 1 | [`mur ps --json`](#mur-ps-json) |
 | `run --explain-scope --json` | 4 | The `--explain-scope` row of [`mur run`](#mur-run). Schema 3 carries `inference`; schema 4 adds `inference.from_roster`, the keys a [roster member](roster.md#member-inference) set. A `mur` reporting 3 or higher honours the [`effort` and `thinking`](manifest.md#inference-effort-thinking) keys; one reporting a lower number warns [`W-SEC-019`](diagnostics.md#w-sec-019) and runs without them |
@@ -1250,6 +1252,70 @@ Each exits non-zero and removes nothing.
 | [`E-IO-003`](diagnostics.md#index) | No `--parent` was given and `mur`'s cgroup has no parent; or the host is not Linux | `this process's cgroup has no parent to sweep: <reason>`; `cgroups exist only on Linux` |
 
 ---
+
+## `mur pins`
+
+Show what would change in the project's artifact pins, and change nothing. `mur pins` reads `murmur.yaml` and `murmur.lock` in the [project root](installing-artifacts.md#local-artifact-cache) and the project store (`.murmur/artifacts/`), writes nothing, and never reaches the network.
+
+```bash
+mur pins
+mur pins --json
+```
+
+It prints one row for every artifact `murmur.yaml` declares, in manifest order: the name, the declared version, the version `murmur.lock` pins (`-` when it pins none), and a status.
+
+| Status | Means |
+|---|---|
+| `ok` | The lock pins the declared version, the project store holds it, and it fits this `mur` |
+| `not pinned` | The lock has no entry for the artifact |
+| `lock differs` | The lock pins another version than the one declared. The pinned version is not checked for fit |
+| `does not fit` | The pinned version cannot run on this `mur`, and the row says why (below) |
+| `not installed` | The lock pins the declared version but the project store does not hold it, so its fit is not known |
+
+Whether a pinned version fits is decided by the rule `mur install` and `mur run` use: the `requires.mur` and the `murmur:*` interfaces of the stored version, read from its sidecar and payload. `requires.nexus` is ignored. A `does not fit` row names either the `mur` release the artifact requires and the one running, or each interface this `mur` does not serve: its package, the version the artifact has and the version this `mur` serves.
+
+A project with no `murmur.lock` pins nothing: every row reads `not pinned`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Every row is `ok` |
+| `1` | At least one row is not `ok` |
+| `2` | `murmur.yaml` or `murmur.lock` exists but cannot be read, or there is no project root. Standard error names the file; standard output is empty |
+
+Example output:
+
+```text
+NAME           DECLARED  PINNED  STATUS
+local/counter  0.1.0     0.1.0   ok
+local/alpha    0.1.0     -       not pinned
+local/beta     0.3.0     0.1.0   lock differs: murmur.lock pins 0.1.0, murmur.yaml declares 0.3.0
+local/later    0.1.0     0.1.0   does not fit: requires mur 999.0.0, this mur is 0.19.0
+local/stale    0.1.0     0.1.0   does not fit: exports murmur:tool (found version 0.0.7); this mur serves murmur:tool@0.2.0
+local/ghost    0.1.0     0.1.0   not installed: the project store does not hold it
+```
+
+### `mur pins --json` { #mur-pins-json }
+
+Print the same rows as one pretty-printed JSON object, with the same exit codes. The object has these keys, in this order:
+
+| Key | Type | Holds |
+|---|---|---|
+| `mur_version` | string | The release of the running `mur`, without a pre-release |
+| `exit_code` | number | `0` or `1`, as the command exits |
+| `artifacts` | array | One row per declared artifact, in manifest order |
+
+Every row carries all eight keys, in this order:
+
+| Key | Type | Holds |
+|---|---|---|
+| `name` | string | The full `<scope>/<name>` |
+| `declared_version` | string | The `version:` of the `murmur.yaml` entry |
+| `pinned_version` | string or `null` | The `resolved_version` of the lock entry. `null` when the lock has none |
+| `status` | string | `ok`, `not pinned`, `lock differs`, `does not fit` or `not installed` |
+| `reason` | string or `null` | The sentence the table prints after the status. `null` for `ok` and `not pinned` |
+| `unserved` | array | For `does not fit` on interfaces: one object per interface, with `interface`, `direction` (`exports` or `imports`), `package`, `version_found` (string or `null`) and `version_served` (string, or `null` when this `mur` serves no version of the package). Empty otherwise |
+| `required_mur` | string or `null` | For `does not fit` on `requires.mur`: the release the artifact requires. `null` otherwise |
+| `running_mur` | string or `null` | For the same row: the release of the running `mur`. `null` otherwise |
 
 ## `mur list`
 
