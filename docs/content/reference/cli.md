@@ -18,6 +18,7 @@ Every `mur` command, its flags, and what each one does.
 | `mur list` | List installed artifacts in the project or global store |
 | `mur pins` | Show what `murmur.lock` pins for each artifact `murmur.yaml` declares, and whether each pin fits this `mur`; changes nothing |
 | `mur pins set` | Pick an exact version of one declared artifact, in `murmur.yaml` and `murmur.lock` |
+| `mur pins apply` | Move every pin that does not fit this `mur` to a version that does, in `murmur.yaml` and `murmur.lock` |
 | `mur doctor` | Check every artifact declared in `murmur.yaml` against the project and global stores |
 | `mur version` | Print this `mur`'s version, the WIT level it serves and that level's package versions |
 | `mur run` | Run a capsule with lockfile-aware artifact resolution |
@@ -1340,6 +1341,26 @@ Only the one `version:` value of `murmur.yaml` changes; its comments, key order 
 |---|---|
 | `0` | The version is set. When `murmur.yaml` and `murmur.lock` already held it, the line says `nothing changed` |
 | `2` | Any refusal or failure: the artifact is not declared, the version is not exact, no store or source holds it, it does not fit, its bytes do not match the index, or a file cannot be written. Both files are as they were |
+
+### `mur pins apply` { #mur-pins-apply }
+
+Fix the pins that do not fit, in one run.
+
+```bash
+mur pins apply
+```
+
+For each artifact `mur pins` shows as `does not fit`, `lock differs` or `not pinned`, it moves the pin to a version that fits this `mur`, taken from the project store, the global store and the index of the artifact's scope source. For `lock differs` and `not pinned` that is the version `murmur.yaml` declares, when it fits; otherwise the newest version that fits. For `does not fit` it is the newest version that fits. A pin that is `ok` is never touched, and neither is one that is `not installed`. Fit is the rule `mur pins` and `mur install` use; `requires.nexus` is ignored. The newest version is chosen as `mur install` chooses one when none is given.
+
+It prints each change as `name old -> new` (`not pinned` stands for the old version of an artifact the lock does not pin), then each pin it left behind with the reason: the interface this `mur` does not serve, or the `mur` release the version requires and the one running. A pin with no fitting version stays as it is, and the others are still changed. `apply` takes no `--json`.
+
+`murmur.yaml` changes only where a declared version moves, keeping its comments and layout. The two files change together or not at all, as in [`mur pins set`](#mur-pins-set).
+
+| Exit | Meaning |
+|---|---|
+| `0` | Everything that needed a change was changed and nothing was left behind |
+| `1` | At least one pin has no version that fits and was left as it is; the other pins were changed |
+| `2` | A real error: an index that does not answer, a failed fetch or sha256 check, or a file that cannot be written. Nothing is written |
 
 ## `mur list`
 
