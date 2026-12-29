@@ -548,8 +548,18 @@ pub(crate) fn spawn_contained(
     // run, and it is the only point where the invoked name is still in hand.
     let resolved_binary = crate::sandbox::resolve_invoked_binary_path(binary);
 
+    // A downloaded browser on macOS looks for its data files beside the path it was started
+    // through, so it cannot be started through the store's `bin/` link.
+    let program_file = cfg!(target_os = "macos")
+        .then(|| pinned_program_file(binary, &env, policy))
+        .flatten();
+
     let started = Instant::now();
-    let mut command = Command::new(binary);
+    let mut command = Command::new(
+        program_file
+            .as_deref()
+            .unwrap_or(std::path::Path::new(binary)),
+    );
     command
         .args(args)
         .current_dir(accessible_workdir.path())
@@ -1831,6 +1841,26 @@ pub(crate) fn append_pinned_program_path(
     };
     env.insert(key, joined);
     Ok(())
+}
+
+/// The store's own file for `binary`, when looking `binary` up on `env`'s `PATH` reaches the
+/// pinned copy staging chose. `None` for every other program, a host program included.
+fn pinned_program_file(
+    binary: &str,
+    env: &BTreeMap<OsString, OsString>,
+    policy: &CapabilityPolicy,
+) -> Option<std::path::PathBuf> {
+    use crate::pinned_programs::PinnedSource;
+
+    let path_dirs: Vec<_> = std::env::split_paths(env.get(&OsString::from("PATH"))?).collect();
+    let found = crate::pinned_programs::host_program(binary, &path_dirs)?;
+    policy
+        .shell_pinned_programs
+        .iter()
+        .any(|program| {
+            matches!(&program.source, PinnedSource::Pinned { path, .. } if *path == found)
+        })
+        .then_some(found)
 }
 
 /// The environment of one unconfined shell command, plan shell step or `murmur:process` program:

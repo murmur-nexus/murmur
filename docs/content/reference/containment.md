@@ -1752,6 +1752,10 @@ Then:
 | Otherwise, the store's entry pins the declared sha256 and its `bin/<program>` leads to an executable file | `pinned` | The entry's `bin/` folder last on every command's `PATH`, and the grants below |
 | Otherwise | `missing` | Nothing; the reason names `run mur install` or the fault |
 
+On macOS, a `pinned` program that mur starts itself, such as one a tool runs, is started by the path
+of its file under `files/`, not through the `bin/` link. A program that another program starts by
+name, such as `chromium` typed inside a shell command, is still started through the link.
+
 A `missing` program never refuses a launch: a command naming it fails as an unknown command does,
 and [`mur doctor`](cli.md#mur-doctor) warns with [`W-RUN-012`](diagnostics.md#w-run-012). The
 capsule's manifest and the operator's `PATH` carry no path for a pinned program.
