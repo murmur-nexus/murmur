@@ -32,6 +32,5 @@ docs/home/site/
 .murmur/
 **/.nexus/*
 !/.nexus/transit/
-/.nexus/transit/proving/
-/.nexus/transit/DESIGN.md
-/.nexus/transit/CHANGELOG.md
+/.nexus/transit/*
+!/.nexus/transit/.preset-install.json
