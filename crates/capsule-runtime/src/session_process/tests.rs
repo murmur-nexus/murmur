@@ -763,6 +763,48 @@ fn connect_ignores_a_listener_bound_to_a_non_loopback_address() {
     );
 }
 
+/// On macOS the check reads `libproc`: run against real sockets this process holds, in its own
+/// process group.
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(unsafe_code)]
+fn the_macos_check_finds_only_a_listener_the_group_holds() {
+    // SAFETY: `getpgrp` takes no arguments and cannot fail.
+    let own_group = unsafe { libc::getpgrp() };
+    let port_of = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
+    let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    assert_eq!(
+        host_owned_listener(own_group, port_of(&v4)),
+        Some(ListenerFamily::V4)
+    );
+    assert_eq!(
+        host_owned_listener(own_group, port_of(&wildcard)),
+        Some(ListenerFamily::V4)
+    );
+    if let Ok(v6) = std::net::TcpListener::bind("[::1]:0") {
+        assert_eq!(
+            host_owned_listener(own_group, port_of(&v6)),
+            Some(ListenerFamily::V6)
+        );
+    }
+    // A connected socket is not a listener. (A port this test released is not checked: another
+    // test in this process may bind it next, and then this group does hold it.)
+    let client = std::net::TcpStream::connect(v4.local_addr().unwrap()).unwrap();
+    assert_eq!(
+        host_owned_listener(own_group, client.local_addr().unwrap().port()),
+        None
+    );
+    // Another group does not hold this process's listener.
+    let mut other = std::process::Command::new("sleep");
+    std::os::unix::process::CommandExt::process_group(&mut other, 0);
+    let mut other = other.arg("30").spawn().unwrap();
+    let other_group = i32::try_from(other.id()).unwrap();
+    assert_eq!(host_owned_listener(other_group, port_of(&v4)), None);
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_reaches_a_real_listener_of_the_handles_own_group() {
     if std::process::Command::new("python3")
