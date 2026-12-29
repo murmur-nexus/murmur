@@ -1184,10 +1184,9 @@ impl SessionProcesses {
             return Err(wit::ProcessError::NotRunning);
         }
         let pgid = process.pgid();
-        let owned =
-            crate::panic_scope::spawn_blocking(move || owned_listener(&ProcFs::host(), pgid, port))
-                .await
-                .map_err(|error| wit::ProcessError::Failed(error.to_string()))?;
+        let owned = crate::panic_scope::spawn_blocking(move || host_owned_listener(pgid, port))
+            .await
+            .map_err(|error| wit::ProcessError::Failed(error.to_string()))?;
         let Some(family) = owned else {
             return Err(self
                 .refuse(
@@ -1419,11 +1418,27 @@ pub(crate) enum ListenerFamily {
     V6,
 }
 
+/// Whether a process in group `pgid` holds a socket listening on `port` at a loopback or wildcard
+/// address, asked of the host the way its kernel answers: `/proc` on Linux, `libproc` on macOS,
+/// which has no `/proc`. Elsewhere nothing is found, so `connect` refuses.
+fn host_owned_listener(pgid: i32, port: u16) -> Option<ListenerFamily> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin_listener::owned_listener(pgid, port)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        owned_listener(&ProcFs::host(), pgid, port)
+    }
+}
+
 /// Where `/proc` is read from: the host's, or a constructed tree in a test.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct ProcFs {
     root: std::path::PathBuf,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl ProcFs {
     pub(crate) fn host() -> Self {
         Self {
@@ -1483,6 +1498,7 @@ impl ProcFs {
 
 /// The process group field of a `/proc/<pid>/stat` line: the fifth, counted after the command
 /// name's closing parenthesis (which may itself contain spaces and parentheses).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn stat_pgrp(stat: &str) -> Option<i32> {
     let after = &stat[stat.rfind(')')? + 1..];
     after.split_whitespace().nth(2)?.parse().ok()
@@ -1490,6 +1506,7 @@ fn stat_pgrp(stat: &str) -> Option<i32> {
 
 /// The inodes of the sockets in a `/proc/net/tcp`-format `table` listening on `port` at a
 /// loopback or wildcard address.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn listening_inodes(table: &str, port: u16, v6: bool) -> Vec<u64> {
     table
         .lines()
@@ -1512,6 +1529,7 @@ fn listening_inodes(table: &str, port: u16, v6: bool) -> Vec<u64> {
 
 /// `address` as `/proc/net/tcp` prints it (the address's four bytes as one native-endian hex
 /// word) is `0.0.0.0` or in `127.0.0.0/8`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn v4_loopback_or_wildcard(address: &str) -> bool {
     let Ok(word) = u32::from_str_radix(address, 16) else {
         return false;
@@ -1522,6 +1540,7 @@ fn v4_loopback_or_wildcard(address: &str) -> bool {
 
 /// `address` as `/proc/net/tcp6` prints it (four native-endian hex words) is `::`, `::1` or an
 /// IPv4-mapped loopback address.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn v6_loopback_or_wildcard(address: &str) -> bool {
     if address.len() != 32 {
         return false;
@@ -1533,7 +1552,11 @@ fn v6_loopback_or_wildcard(address: &str) -> bool {
         };
         chunk.copy_from_slice(&word.to_ne_bytes());
     }
-    let ip = std::net::Ipv6Addr::from(bytes);
+    v6_reachable(std::net::Ipv6Addr::from(bytes))
+}
+
+/// `ip` is `::`, `::1` or an IPv4-mapped loopback address.
+fn v6_reachable(ip: std::net::Ipv6Addr) -> bool {
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
@@ -1542,6 +1565,7 @@ fn v6_loopback_or_wildcard(address: &str) -> bool {
 /// Whether a process in group `pgid` holds a socket listening on `port` at a loopback or wildcard
 /// address, read from the group leader's own view of its network namespace; the family to reach
 /// it on when one does.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn owned_listener(proc_fs: &ProcFs, pgid: i32, port: u16) -> Option<ListenerFamily> {
     let v4 = listening_inodes(&proc_fs.tcp_table(pgid, "tcp"), port, false);
     let v6 = listening_inodes(&proc_fs.tcp_table(pgid, "tcp6"), port, true);
@@ -1592,6 +1616,160 @@ fn connect_in_session(
     #[cfg(not(target_os = "linux"))]
     {
         Err("this platform has no session network namespace to connect inside".to_string())
+    }
+}
+
+/// `connect`'s ownership check on macOS, read from the kernel through `libproc` (what `lsof` uses)
+/// because there is no `/proc`: the group's pids, each one's open sockets, and each socket's TCP
+/// state, local port and local address.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod darwin_listener {
+    use super::ListenerFamily;
+
+    // `<sys/proc_info.h>` values the `libc` crate does not carry.
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    const INI_IPV4: u8 = 0x1;
+    const INI_IPV6: u8 = 0x2;
+
+    // Byte offsets into `struct socket_fdinfo`, whose fields are all fixed-width, so they are the
+    // same on arm64 and x86_64. `struct socket_info` follows the 24-byte `struct proc_fileinfo`;
+    // its `soi_proto` union starts with `struct in_sockinfo` (inside `tcp_sockinfo` for TCP).
+    const SOCKET_INFO: usize = 24;
+    const SOI_KIND: usize = SOCKET_INFO + 232;
+    const SOI_PROTO: usize = SOCKET_INFO + 240;
+    const INSI_LPORT: usize = SOI_PROTO + 4;
+    const INSI_VFLAG: usize = SOI_PROTO + 24;
+    const INSI_LADDR: usize = SOI_PROTO + 48;
+    const TCPSI_STATE: usize = SOI_PROTO + 80;
+    /// `sizeof(struct socket_fdinfo)`: what `proc_pidfdinfo` returns for a socket.
+    const SOCKET_FDINFO_SIZE: usize = 792;
+
+    /// The `libproc` side of [`super::owned_listener`]: the same answer, from the same facts.
+    pub(super) fn owned_listener(pgid: i32, port: u16) -> Option<ListenerFamily> {
+        let mut v6 = false;
+        for pid in group_members(pgid) {
+            for fd in socket_fds(pid) {
+                match listener_family(pid, fd, port) {
+                    Some(ListenerFamily::V4) => return Some(ListenerFamily::V4),
+                    Some(ListenerFamily::V6) => v6 = true,
+                    None => {}
+                }
+            }
+        }
+        v6.then_some(ListenerFamily::V6)
+    }
+
+    /// The pids whose process group is `pgid`.
+    ///
+    /// `proc_listpids` with `PROC_PGRP_ONLY` returns the bytes it wrote; `proc_listpgrppids`, which
+    /// looks like the same call, returns a pid count instead.
+    fn group_members(pgid: i32) -> Vec<i32> {
+        let Ok(pgid) = u32::try_from(pgid) else {
+            return Vec::new();
+        };
+        let mut capacity = 256usize;
+        loop {
+            let mut pids = vec![0i32; capacity];
+            let size = byte_len::<i32>(capacity);
+            // SAFETY: `pids` holds `capacity` `i32`s, which is `size` bytes.
+            let written = unsafe {
+                libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), size)
+            };
+            let Ok(written) = usize::try_from(written) else {
+                return Vec::new();
+            };
+            let count = written / std::mem::size_of::<i32>();
+            if count < capacity {
+                pids.truncate(count);
+                pids.retain(|&pid| pid > 0);
+                return pids;
+            }
+            capacity *= 2;
+        }
+    }
+
+    /// The descriptors `pid` holds open on sockets.
+    fn socket_fds(pid: i32) -> Vec<i32> {
+        let mut capacity = 256usize;
+        loop {
+            let mut fds = vec![
+                libc::proc_fdinfo {
+                    proc_fd: 0,
+                    proc_fdtype: 0,
+                };
+                capacity
+            ];
+            let size = byte_len::<libc::proc_fdinfo>(capacity);
+            // SAFETY: `fds` holds `capacity` `proc_fdinfo`s, which is `size` bytes.
+            let written = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size)
+            };
+            let Ok(written) = usize::try_from(written) else {
+                return Vec::new();
+            };
+            let count = written / std::mem::size_of::<libc::proc_fdinfo>();
+            if count < capacity {
+                return fds[..count]
+                    .iter()
+                    .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+                    .map(|fd| fd.proc_fd)
+                    .collect();
+            }
+            capacity *= 2;
+        }
+    }
+
+    /// The family to reach `pid`'s socket `fd` on, when it is a TCP socket listening on `port` at a
+    /// loopback or wildcard address.
+    fn listener_family(pid: i32, fd: i32, port: u16) -> Option<ListenerFamily> {
+        // Larger than the struct, so a kernel whose struct grew at its end still answers.
+        let mut info = [0u8; 2 * SOCKET_FDINFO_SIZE];
+        let size = libc::c_int::try_from(info.len()).ok()?;
+        // SAFETY: `info` is `size` writable bytes, and `proc_pidfdinfo` writes at most that.
+        let written = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDSOCKETINFO,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if usize::try_from(written).ok()? < SOCKET_FDINFO_SIZE {
+            return None;
+        }
+        let int = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().unwrap_or_default());
+        if int(SOI_KIND) != SOCKINFO_TCP || int(TCPSI_STATE) != TSI_S_LISTEN {
+            return None;
+        }
+        // `insi_lport` holds the port in network byte order, widened to an `int`.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let local_port = u16::from_be(int(INSI_LPORT) as u16);
+        if local_port != port {
+            return None;
+        }
+        let flags = info[INSI_VFLAG];
+        let address: [u8; 16] = info[INSI_LADDR..INSI_LADDR + 16].try_into().ok()?;
+        if flags & INI_IPV4 != 0 {
+            // An IPv4 address sits in the last four bytes (`struct in4in6_addr`).
+            let v4 = std::net::Ipv4Addr::new(address[12], address[13], address[14], address[15]);
+            if v4.is_unspecified() || v4.is_loopback() {
+                return Some(ListenerFamily::V4);
+            }
+        }
+        if flags & INI_IPV6 != 0 && super::v6_reachable(std::net::Ipv6Addr::from(address)) {
+            return Some(ListenerFamily::V6);
+        }
+        None
+    }
+
+    /// The byte size of `count` `T`s, as `libproc`'s buffer-size argument.
+    fn byte_len<T>(count: usize) -> libc::c_int {
+        libc::c_int::try_from(count * std::mem::size_of::<T>()).unwrap_or(libc::c_int::MAX)
     }
 }
 
