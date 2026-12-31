@@ -442,7 +442,7 @@ fn escape_controls(text: &str) -> String {
 }
 
 /// Truncate a context ID for display: "ctx_XXXXXXXX..." (first 8 hex chars after the prefix).
-/// Every control character is escaped, newline included: a sender names its own context.
+/// Every control character is escaped, newline and tab included: a sender names its own context.
 fn truncate_context_id(ctx_id: &str) -> String {
     let (prefix, id, width) = match ctx_id.strip_prefix("ctx_") {
         Some(rest) => ("ctx_", rest, 8),
@@ -451,7 +451,9 @@ fn truncate_context_id(ctx_id: &str) -> String {
     let shown: String = id.chars().take(width).collect();
     format!(
         "{prefix}{}...",
-        escape_controls(&shown).replace('\n', "\\n")
+        escape_controls(&shown)
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
     )
 }
 
@@ -805,11 +807,11 @@ mod tests {
 
         // The sender names the context, so the bracket is no way around the escaping.
         let hostile = format!("{threaded}{}{}", task_frame(1, public("x", 0)), working(2))
-            .replace("ctx_1", r"ctx_\n\u001b[2J");
+            .replace("ctx_1", r"ctx_\n\t\u001b[2J");
         assert_eq!(
             read(&hostile).1,
-            "[ctx_\\n\\u{1b}[2J... / prompt] from: event, public | x\n\
-             [ctx_\\n\\u{1b}[2J... / turn 1 / working]  inference turn 1\n"
+            "[ctx_\\n\\t\\u{1b}[2J... / prompt] from: event, public | x\n\
+             [ctx_\\n\\t\\u{1b}[2J... / turn 1 / working]  inference turn 1\n"
         );
     }
 

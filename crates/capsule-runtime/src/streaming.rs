@@ -738,7 +738,7 @@ pub(crate) fn emit_frame(sink: &StreamSink, task: &StreamTask, frame: MurmurFram
     publish(sink, [frame_draft(task, TaskState::Working, &frame)]);
 }
 
-/// The message `task` was started or answered with: a [`emit_frame`] carrier whose state is
+/// The message `task` was started or answered with: an [`emit_frame`] carrier whose state is
 /// `TASK_STATE_SUBMITTED` for a message that started the task, which no lane has run yet, and
 /// `TASK_STATE_WORKING` for one that answered it.
 ///

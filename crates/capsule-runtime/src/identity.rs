@@ -4795,6 +4795,10 @@ mod tests {
             caller_member: Option<&'static str>,
             origin: TaskOrigin,
             message: Value,
+            /// The registry has no room for a new task.
+            queue_full: bool,
+            /// The task loop's receiver is gone, so the hand-off fails.
+            loop_gone: bool,
             /// The frame's carrier state and payload, or `None` when nothing is written.
             written: Option<(&'static str, Value)>,
         }
@@ -4804,6 +4808,8 @@ mod tests {
             caller_member: None,
             origin: TaskOrigin::Event,
             message,
+            queue_full: false,
+            loop_gone: false,
             written,
         };
         let new_task = |parts: Value| {
@@ -4869,18 +4875,24 @@ mod tests {
                 new_task(serde_json::json!([{"text": "hi"}])),
                 Some((TASK, frame("task", "hi", 0, "credential", "alice".into()))),
             ),
-            case(
-                "a full queue",
-                TaskCaller::Public,
-                new_task(serde_json::json!([{"text": "hi"}])),
-                None,
-            ),
-            case(
-                "a failed hand-off",
-                TaskCaller::Public,
-                new_task(serde_json::json!([{"text": "hi"}])),
-                None,
-            ),
+            Case {
+                queue_full: true,
+                ..case(
+                    "a full queue",
+                    TaskCaller::Public,
+                    new_task(serde_json::json!([{"text": "hi"}])),
+                    None,
+                )
+            },
+            Case {
+                loop_gone: true,
+                ..case(
+                    "a failed hand-off",
+                    TaskCaller::Public,
+                    new_task(serde_json::json!([{"text": "hi"}])),
+                    None,
+                )
+            },
             case(
                 "an unknown task",
                 TaskCaller::Public,
@@ -4903,11 +4915,11 @@ mod tests {
 
         for case in cases {
             let (registry, _waiter) = routing_registry();
-            if case.name != "a full queue" {
+            if !case.queue_full {
                 registry.lock().unwrap().queue_depth = 4;
             }
             let (task_tx, task_rx) = mpsc::channel::<IncomingTask>(4);
-            let _task_rx = (case.name != "a failed hand-off").then_some(task_rx);
+            let _task_rx = (!case.loop_gone).then_some(task_rx);
             let (sse_tx, _sse_rx) = tokio::sync::broadcast::channel::<Arc<StreamEvent>>(16);
             let sse_buffer = Arc::new(Mutex::new(SseEventBuffer::new(16)));
             let sender = MessageSender {
