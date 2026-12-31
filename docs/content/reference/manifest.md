@@ -26,6 +26,7 @@ The manifest that ships inside a `.mur.zip`, read by `mur build` and `mur publis
 | `models` | map | no | `runtime: driver` only. Each model id the driver serves, with its `max_output_tokens`, `context_window` and optionally `max_input_tokens`, `vision`, `effort` and `thinking`. Default: empty. A capsule on the driver takes its output cap, context window and input ceiling from here. See [`models:` block](#driver-models). |
 | `inference_settings` | map | no | `runtime: driver` only. The `effort` and `thinking` values the driver takes for a model whose `models:` entry does not list its own. Default: absent, nothing declared. See [Declaring effort and thinking](#driver-inference-settings). |
 | `serves_only_listed_models` | boolean | no | `runtime: driver` only. Whether the driver refuses every model its `models:` table does not list: a capsule on any other model is refused at launch with [`E-RUN-068`](diagnostics.md#e-run-068). Default: `true` when `models:` lists a model, `false` when it lists none. `false` is for a driver that serves models it does not list, such as a gateway or a self-hosted server that serves whatever model it is given. `true` is accepted, means the same as the default, and needs a non-empty `models:` table. See [`models:` block](#driver-models). |
+| <span id="artifact-manifest-tool-call-limit-secs">`tool_call_limit_secs`</span> | integer | no | `runtime: driver` only, for a [process driver](#process-driver). The harness waits at least this many seconds for one tool call. `20` to `86400`. Default: absent, and the session keeps the 45-second bounds. Declare no more than the harness really waits. See [The bridged call bound](#bridged-call-bound). |
 | `provider_tool` | map | no | `runtime: tool` only. Says the tool is one the model's provider defines itself: `kind: computer` with `display_width` and `display_height`. Default: absent, an ordinary tool. A capsule that declares such a tool must run `sealed`. See [`provider_tool:` block](#provider-tool). |
 | `programs` | map | no | `runtime: tool` only. What each host program the tool runs needs from the host, named portably: by soname, by file name beside a declared library, relative to the program's folder, by system location or by `/etc` name, never by host path, and optionally a pinned download of the program per platform. Default: absent, no needs and no downloads. A capsule gets a program's needs and its pinned copy only when it pins the tool with an `operator` lock origin and grants the program in `capabilities.shell.allow`. See [`programs:` block](#artifact-programs). |
 
@@ -244,6 +245,7 @@ models:
 | A packed `murmur.yaml` whose `models:` is malformed | `mur install` and `mur publish` refuse with [`E-REG-011`](diagnostics.md#e-reg-011), naming `name@version` and the field, and write nothing to the store or `murmur.lock` |
 | A stored driver whose `models:` is malformed | `mur run` refuses with [`E-RUN-052`](diagnostics.md#e-run-052), naming the driver and the field |
 | `serves_only_listed_models` malformed: not a boolean, or `true` on an artifact whose `runtime` is not `driver` or with `models:` absent or empty | `mur build` refuses with [`E-BLD-005`](diagnostics.md#e-bld-005); `mur install` and `mur publish` with [`E-REG-011`](diagnostics.md#e-reg-011); a stored driver refuses the launch with [`E-RUN-052`](diagnostics.md#e-run-052) |
+| `tool_call_limit_secs` malformed: not a whole number from `20` to `86400`, or on an artifact whose `runtime` is not `driver` | `mur build` refuses with [`E-BLD-005`](diagnostics.md#e-bld-005); `mur install` and `mur publish` with [`E-REG-011`](diagnostics.md#e-reg-011); a `transport: process` capsule on a stored driver is refused at launch with [`E-RUN-052`](diagnostics.md#e-run-052) |
 | The table lists no entry for a choice's model, and the driver declares `serves_only_listed_models: false` or lists no models | The capsule's own `inference.max_tokens` and `context.max_tokens` apply; see [Output cap](#inference-max-tokens) |
 | The table lists no entry for `inference.model`, an alternate's `model` or a set `inference.compaction.model`, and the driver does not declare `serves_only_listed_models: false` | `mur run` refuses with [`E-RUN-068`](diagnostics.md#e-run-068), whatever `inference.max_tokens` and `context.max_tokens` say |
 
@@ -3728,18 +3730,55 @@ field of its `task_end` record. The session's end kills them.
 #### The bridged call bound { #bridged-call-bound }
 
 On `transport: process` every tool call reaches murmur through the tool bridge, and the harness
-gives up on a call that takes longer than its own limit, about a minute for Claude Code. Murmur
-answers every bridged call within a bound of its own, below that limit:
+gives up on a call that takes longer than its own limit. Claude Code gives up after 60 seconds,
+measured on 2.1.358, unless its MCP server entry sets `timeout`. A result that comes later never
+reaches the agent, so murmur bounds the calls from its side.
 
-| Setting | Value |
+A process driver says how long its harness waits with
+[`tool_call_limit_secs`](#artifact-manifest-tool-call-limit-secs) in its own `murmur.yaml`:
+
+```yaml
+name: driver-example
+version: 1.0.0
+runtime: driver
+tool_call_limit_secs: 660
+```
+
+!!! warning "Declare no more than the harness really waits"
+    Murmur takes the number as given. A driver that declares more than its harness waits loses the
+    result of every call that runs past the harness's real limit.
+
+The bounds are worked out once, when the session starts. `L` is the declared limit in seconds:
+
+| Bound | `tool_call_limit_secs: L` | Key absent |
+|---|---|---|
+| A shell command moves to the background, and its call returns the work id, at | 45 seconds, at most `L - 15` | 45 seconds |
+| The longest `background-command` `wait`, which is also the default of `wait_secs` | 540 seconds, at most `L - 15` | 45 seconds |
+| Murmur answers any bridged call, finished or not, at | `L - 5` | None |
+
+With `tool_call_limit_secs: 660` a command moves to the background after 45 seconds, one `wait`
+blocks for up to 9 minutes, and any other call, such as a slow WASM tool or a plan, is answered
+within 655 seconds. With the key absent, the harness gives up on such a call by itself.
+
+[`MURMUR_BRIDGE_CALL_SECS`](roost-api.md#environment-variables) replaces the 45 and 540 seconds
+together:
+
+| `tool_call_limit_secs` | `MURMUR_BRIDGE_CALL_SECS: N` |
 |---|---|
-| Default | 45 seconds |
-| Changed by | [`MURMUR_BRIDGE_CALL_SECS`](roost-api.md#environment-variables), whole seconds, read once when the session starts |
-| A shell command still running at the bound | Moves to the background; the call returns its work id |
-| A `background-command` `wait` | Waits at most the bound; `wait_secs` defaults to it |
+| `L` | A shell command moves to the background at `N`, at most `L - 15`. A `wait` blocks at most `N`, 540 seconds or `L - 15`, whichever is smallest |
+| absent | Both are `N`, however long the harness waits |
 
-The capsule's system prompt and `MURMUR.md` state the bound in force as the time after which a
-shell command moves to the background.
+A call still unfinished at `L - 5` returns a failed result that names the tool and the seconds, and
+says whether anything ran. A shell command that had started moves to the background; anything else
+may still be running, and its result is discarded. `trace.jsonl` records a
+[`harness_note`](observability-schemas.md#harness-note) for it.
+
+While a blocking policy hook runs, murmur neither reads nor answers bridged calls, so a hook that
+runs past the harness's limit still loses the calls waiting meanwhile. A hook call ends at
+its own [call deadline](#hook-artifacts), 30 seconds by default.
+
+The capsule's system prompt and `MURMUR.md` state the time after which a shell command moves to the
+background. The description of `background-command` states the longest `wait`.
 
 #### When a command exits while something it started holds its output { #shell-output-holders }
 

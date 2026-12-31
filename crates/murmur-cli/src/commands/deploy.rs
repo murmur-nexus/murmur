@@ -1119,18 +1119,14 @@ impl Drop for RemoteStagingGuard<'_> {
 /// ([`resolve_installed_model_limits`](super::resolve_installed_model_limits)), made on the
 /// `staged` artifacts before anything is sent to `host`. A refusal is `mur run`'s own code
 /// (`E-RUN-052`, `-054`, `-055` or `-068`), its message ending in `nothing was sent to <host>`.
-/// Under `transport: process`, or when a choice's driver is not staged or its `murmur.yaml`
-/// cannot be read, nothing is checked here and the host's `mur run` decides.
+/// When a choice's driver is not staged or its `murmur.yaml` cannot be read, nothing is checked
+/// here and the host's `mur run` decides.
 fn check_model_limits(
     manifest: &RuntimeManifest,
     staged: &[StagedArtifact],
     host: &str,
 ) -> Result<(), CliError> {
-    let Some(inference) = manifest
-        .inference
-        .as_ref()
-        .filter(|inference| inference.transport == "http")
-    else {
+    let Some(inference) = manifest.inference.as_ref() else {
         return Ok(());
     };
     let installed: Vec<(String, String, String)> = staged

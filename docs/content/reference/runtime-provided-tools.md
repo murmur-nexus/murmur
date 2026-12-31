@@ -185,7 +185,11 @@ the transport:
 | Transport | A shell command moves to the background at | `background-command` offered | Longest `wait` |
 |---|---|---|---|
 | `http` | [`lifecycle.shell_grace_secs`](manifest.md#lifecycle-shell-grace-secs); with none set, never | When `lifecycle.shell_grace_secs` is set | 600 seconds |
-| `process` | The [bridged call bound](manifest.md#bridged-call-bound), 45 seconds by default, or a `lifecycle.shell_grace_secs` below it | Always, with a shell tool | The bridged call bound |
+| `process` | The [bridged call bound](manifest.md#bridged-call-bound), 45 seconds by default, or a `lifecycle.shell_grace_secs` below it | Always, with a shell tool | 540 seconds, or 15 seconds below the driver's [`tool_call_limit_secs`](manifest.md#bridged-call-bound) when that is less; 45 seconds on a driver that declares none |
+
+On `process`, `MURMUR_BRIDGE_CALL_SECS` replaces the 45 and 540 seconds, still at most 540 seconds
+for a `wait` and 15 seconds below a declared `tool_call_limit_secs`. The tool's description states
+the longest `wait` in force.
 
 `background-command` takes that id:
 

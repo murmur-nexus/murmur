@@ -1860,7 +1860,7 @@ The run ends with [`E-RUN-033`](diagnostics.md#e-run-033) naming the same kind.
 | `attempt` | u32 | Which attempt the harness is on |
 | `reason` | string | Why it is retrying |
 
-**`harness_note`** — written for:
+**`harness_note`**{ #harness-note } — written for:
 
 - anything else the harness said;
 - a tool result that matched no call;
@@ -1868,6 +1868,9 @@ The run ends with [`E-RUN-033`](diagnostics.md#e-run-033) naming the same kind.
 - an interrupt that could not be delivered;
 - a `classify-exit` call the driver never answered;
 - a tool call whose connection the harness closed before the call returned;
+- a tool call murmur answered with a failure because it had not finished 5 seconds before the
+  driver's [`tool_call_limit_secs`](manifest.md#bridged-call-bound), naming the tool, the seconds
+  and whether anything ran;
 - a tool call refused at the [concurrent tool call limit](../how-to/run-capsule-on-subscription.md#step-7-know-the-three-fixed-limits);
 - the windows of a `quota` report the runtime refused, each named with why, in one note;
 - each event other than `quota`, `suggested-prompt` and `note` the driver read

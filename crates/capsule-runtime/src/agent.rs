@@ -1,5 +1,5 @@
 mod claude_bridge;
-pub(crate) use claude_bridge::{bridge_call_limit, DEFAULT_BRIDGE_CALL_LIMIT};
+pub(crate) use claude_bridge::{BridgedCallBounds, DEFAULT_BRIDGE_CALL_LIMIT};
 pub(crate) mod inventory;
 pub(crate) mod process;
 mod process_a2a;

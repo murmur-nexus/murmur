@@ -693,7 +693,9 @@ pub fn parse_inference_settings(
     };
     let table = model_limits_table(root)?;
     serves_only_listed(root, &table)?;
-    driver_inference_settings(root)
+    let settings = driver_inference_settings(root)?;
+    tool_call_limit(root)?;
+    Ok(settings)
 }
 
 /// The declarations of an artifact manifest's top-level mapping whose `models:` table
@@ -828,7 +830,8 @@ const SERVES_ONLY_LISTED_MODELS_KEY: &str = "serves_only_listed_models";
 /// integer in `1..=u32::MAX`, a `vision` that is not a boolean, or a `max_input_tokens` above its
 /// `context_window`; `serves_only_listed_models` that is not a boolean, or `true` on an artifact
 /// whose `runtime` is not `driver` or whose `models:` table is absent or empty. `false` is valid
-/// with or without a table.
+/// with or without a table. A `tool_call_limit_secs` that [`tool_call_limit_secs`] refuses is
+/// refused here too.
 pub fn parse_model_limits(
     manifest_yaml: &str,
 ) -> Result<BTreeMap<String, ModelLimits>, ManifestError> {
@@ -839,6 +842,7 @@ pub fn parse_model_limits(
     let table = model_limits_table(root)?;
     serves_only_listed(root, &table)?;
     driver_inference_settings(root)?;
+    tool_call_limit(root)?;
     Ok(table)
 }
 
@@ -855,7 +859,64 @@ pub fn serves_only_listed_models(manifest_yaml: &str) -> Result<bool, ManifestEr
     let table = model_limits_table(root)?;
     let only_listed = serves_only_listed(root, &table)?;
     driver_inference_settings(root)?;
+    tool_call_limit(root)?;
     Ok(only_listed)
+}
+
+/// The top-level key under which a process driver's own `murmur.yaml` says how long its harness
+/// waits for one tool call.
+const TOOL_CALL_LIMIT_SECS_KEY: &str = "tool_call_limit_secs";
+
+/// The values `tool_call_limit_secs` takes. The floor leaves room for the margins the runtime
+/// keeps below the limit.
+const TOOL_CALL_LIMIT_SECS_RANGE: std::ops::RangeInclusive<u64> = 20..=86_400;
+
+/// How many seconds a process driver's bundled manifest text says its harness waits, at least, for
+/// one tool call; `None` when it does not say.
+///
+/// `Err` names `tool_call_limit_secs`: a value that is not a whole number, one outside 20 to
+/// 86400, or the key on an artifact whose `runtime` is not `driver`. No other key is checked.
+/// [`parse_model_limits`] refuses the same declarations.
+pub fn tool_call_limit_secs(manifest_yaml: &str) -> Result<Option<u64>, ManifestError> {
+    let value = parse_manifest_value(manifest_yaml)?;
+    value.as_mapping().map_or(Ok(None), tool_call_limit)
+}
+
+/// The value of `tool_call_limit_secs` in an artifact manifest's top-level mapping; see
+/// [`tool_call_limit_secs`].
+fn tool_call_limit(root: &serde_norway::Mapping) -> Result<Option<u64>, ManifestError> {
+    const FIELD: &str = TOOL_CALL_LIMIT_SECS_KEY;
+    let Some(value) = root.get(Value::String(FIELD.to_string())) else {
+        return Ok(None);
+    };
+    let runtime = optional_string(root, "runtime").unwrap_or_default();
+    if runtime != "driver" {
+        return Err(ManifestError::InvalidValue {
+            field: FIELD.to_string(),
+            message: format!(
+                "is only valid on an artifact whose runtime is driver; this one is runtime: \
+                 {runtime}"
+            ),
+        });
+    }
+    let secs = value.as_u64().ok_or_else(|| ManifestError::InvalidType {
+        field: FIELD.to_string(),
+        expected: "whole number of seconds".to_string(),
+        got: value
+            .as_f64()
+            .map_or_else(|| yaml_type_name(value), |number| number.to_string()),
+    })?;
+    if !TOOL_CALL_LIMIT_SECS_RANGE.contains(&secs) {
+        return Err(ManifestError::InvalidValue {
+            field: FIELD.to_string(),
+            message: format!(
+                "is {secs}; it must be a whole number of seconds from {} to {}",
+                TOOL_CALL_LIMIT_SECS_RANGE.start(),
+                TOOL_CALL_LIMIT_SECS_RANGE.end()
+            ),
+        });
+    }
+    Ok(Some(secs))
 }
 
 /// The value of `serves_only_listed_models`, checked against the artifact's `runtime` and
@@ -2974,6 +3035,36 @@ mod model_limits_tests {
             let message = refusal(models);
             assert!(message.contains(expected), "{models:?}: {message}");
         }
+
+        for (value, accepted) in [
+            ("20", Some(20)),
+            ("86400", Some(86_400)),
+            ("0", None),
+            ("19", None),
+            ("86401", None),
+            ("-1", None),
+            ("1.5", None),
+            ("\"660\"", None),
+            ("[660]", None),
+            ("{ secs: 660 }", None),
+        ] {
+            let block = format!("tool_call_limit_secs: {value}\n");
+            let read = tool_call_limit_secs(&driver(&block)).map_err(|err| err.to_string());
+            match accepted {
+                Some(_) => {
+                    assert_eq!(read, Ok(accepted));
+                    parse_model_limits(&driver(&block)).expect("the declaration is accepted");
+                }
+                None => {
+                    let message = refusal(&block);
+                    assert!(
+                        message.contains("field 'tool_call_limit_secs'"),
+                        "{value}: {message}"
+                    );
+                    assert_eq!(read, Err(message));
+                }
+            }
+        }
     }
 
     #[test]
@@ -3024,6 +3115,7 @@ mod model_limits_tests {
                 "inference_settings",
                 "inference_settings:\n  effort: [low]\n",
             ),
+            ("tool_call_limit_secs", "tool_call_limit_secs: 660\n"),
         ] {
             let message = refused(&format!("name: t\nversion: 0.1.0\nruntime: tool\n{block}"));
             assert!(

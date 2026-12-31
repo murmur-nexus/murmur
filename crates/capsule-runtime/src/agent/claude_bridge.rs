@@ -74,32 +74,84 @@ use crate::{
 /// is a call that hangs behind a long one.
 pub(super) const MAX_IN_FLIGHT_CALLS: usize = 16;
 
-/// How long a bridged call runs before murmur answers it, when [`BRIDGE_CALL_LIMIT_ENV`] does not
-/// set another value.
+/// When a bridged shell command moves to the background, and the longest bridged
+/// `background-command` `wait` on a driver that declares no `tool_call_limit_secs`, when
+/// [`BRIDGE_CALL_LIMIT_ENV`] does not set another value.
 ///
-/// Below the harness's own limit on one tool call, about a minute for Claude Code, so murmur's
-/// answer always reaches the harness before the harness gives up on the call. A shell command
-/// still running at this bound moves to the background and the call returns its work id; a
-/// `background-command` `wait` on the bridge waits at most this long.
+/// Below the 60 seconds Claude Code waits for one tool call when its MCP server entry sets no
+/// `timeout`, measured on 2.1.358.
 pub(crate) const DEFAULT_BRIDGE_CALL_LIMIT: Duration = Duration::from_secs(45);
 
-/// Environment variable setting the bridged call bound for this process, in whole seconds, over
-/// [`DEFAULT_BRIDGE_CALL_LIMIT`]. A value that is not a positive integer is ignored.
+/// Environment variable setting [`BridgedCallBounds::call`] and [`BridgedCallBounds::wait`] for
+/// this process, in whole seconds. A value that is not a positive integer is ignored.
 pub(crate) const BRIDGE_CALL_LIMIT_ENV: &str = "MURMUR_BRIDGE_CALL_SECS";
 
-/// The bridged call bound `value` sets: a positive whole number of seconds, surrounding
-/// whitespace allowed, or [`DEFAULT_BRIDGE_CALL_LIMIT`] for anything else, an absent value and `0`
-/// included.
-pub(crate) fn bridge_call_limit_from(value: Option<&str>) -> Duration {
-    value
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .map_or(DEFAULT_BRIDGE_CALL_LIMIT, Duration::from_secs)
+/// How far below the harness's declared limit a bridged shell command and a bridged `wait` end:
+/// time to stop the wait, build the result and get it to the harness.
+const HARNESS_LIMIT_MARGIN: Duration = Duration::from_secs(15);
+
+/// How far below the harness's declared limit murmur answers a call that has not finished. Less
+/// than [`HARNESS_LIMIT_MARGIN`], so a command or a wait that ends at its own bound is answered
+/// with its result.
+const ANSWER_MARGIN: Duration = Duration::from_secs(5);
+
+/// The longest bridged `wait` however long the harness waits. Below the runner's
+/// `PROCESS_INACTIVITY_TIMEOUT`, which a call in progress does not restart, so a harness that
+/// prints nothing during a wait is not killed as silent.
+const LONGEST_BRIDGED_WAIT: Duration = Duration::from_secs(540);
+
+/// When murmur ends each kind of bridged call, resolved once per session at staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BridgedCallBounds {
+    /// When a bridged shell command moves to the background.
+    pub(crate) call: Duration,
+    /// The longest bridged `background-command` `wait`, and its default.
+    pub(crate) wait: Duration,
+    /// When murmur answers a call whatever its state. `None` when the driver declares no limit:
+    /// murmur then does not know how long the harness waits, and ending a call could lose a
+    /// result the harness would have taken.
+    pub(crate) answer: Option<Duration>,
 }
 
-/// The bridged call bound this process runs with, read from [`BRIDGE_CALL_LIMIT_ENV`].
-pub(crate) fn bridge_call_limit() -> Duration {
-    bridge_call_limit_from(std::env::var(BRIDGE_CALL_LIMIT_ENV).ok().as_deref())
+impl BridgedCallBounds {
+    /// The bounds for a driver that declares `harness_limit` as its `tool_call_limit_secs`, under
+    /// `env_value`, the text of [`BRIDGE_CALL_LIMIT_ENV`].
+    ///
+    /// `env_value` replaces the defaults of `call` and `wait` when it is a positive whole number
+    /// of seconds, surrounding whitespace allowed. With a declared limit both stay
+    /// [`HARNESS_LIMIT_MARGIN`] below it, and `wait` at most [`LONGEST_BRIDGED_WAIT`], whatever
+    /// `env_value` says; with none the value is taken as it is.
+    pub(crate) fn resolve(harness_limit: Option<Duration>, env_value: Option<&str>) -> Self {
+        let set = env_value
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs);
+        let call = set.unwrap_or(DEFAULT_BRIDGE_CALL_LIMIT);
+        let Some(limit) = harness_limit else {
+            return Self {
+                call,
+                wait: call,
+                answer: None,
+            };
+        };
+        let safe = limit.saturating_sub(HARNESS_LIMIT_MARGIN);
+        Self {
+            call: call.min(safe),
+            wait: set
+                .unwrap_or(LONGEST_BRIDGED_WAIT)
+                .min(LONGEST_BRIDGED_WAIT)
+                .min(safe),
+            answer: Some(limit.saturating_sub(ANSWER_MARGIN)),
+        }
+    }
+
+    /// [`Self::resolve`] under this process's [`BRIDGE_CALL_LIMIT_ENV`].
+    pub(crate) fn from_env(harness_limit: Option<Duration>) -> Self {
+        Self::resolve(
+            harness_limit,
+            std::env::var(BRIDGE_CALL_LIMIT_ENV).ok().as_deref(),
+        )
+    }
 }
 
 /// How many connections the bridge holds open at once. Further connections wait in the kernel's
@@ -124,6 +176,20 @@ fn at_capacity_text(limit: usize) -> String {
     )
 }
 
+/// The failing tool result's text for a call murmur stopped waiting for `after_secs` seconds into
+/// it. `decided` is [`BridgeNote::Unfinished`]'s.
+fn unfinished_text(tool_name: &str, after_secs: u64, decided: bool) -> String {
+    let outcome = if decided {
+        "The call may still be running; its result is discarded."
+    } else {
+        "The call had not been allowed to run yet, so nothing ran."
+    };
+    format!(
+        "Failed: the call to {tool_name} had not finished after {after_secs} seconds, the longest \
+         this session waits for one tool call. {outcome}"
+    )
+}
+
 /// Something the bridge saw that belongs in the trace: a `harness_note`, or a demoted command's
 /// `shell_detached`.
 ///
@@ -135,6 +201,15 @@ pub(super) enum BridgeNote {
     Abandoned {
         tool_name: String,
         elapsed_ms: u64,
+        /// Whether the decision point had answered. Undecided means nothing was dispatched.
+        decided: bool,
+    },
+    /// Murmur answered a call with a failure because it had not finished at
+    /// [`BridgedCallBounds::answer`].
+    Unfinished {
+        tool_name: String,
+        /// The bound, in whole seconds.
+        after_secs: u64,
         /// Whether the decision point had answered. Undecided means nothing was dispatched.
         decided: bool,
     },
@@ -167,6 +242,25 @@ impl BridgeNote {
                  with no task to deliver its completion to, runs to the end with its result \
                  discarded; anything else still running finishes unobserved."
             ),
+            BridgeNote::Unfinished {
+                tool_name,
+                after_secs,
+                decided: false,
+            } => format!(
+                "Murmur stopped waiting for the call to {tool_name} after {after_secs} seconds, \
+                 before the harness would have given up on it. The call was not decided, so \
+                 nothing ran."
+            ),
+            BridgeNote::Unfinished {
+                tool_name,
+                after_secs,
+                decided: true,
+            } => format!(
+                "Murmur stopped waiting for the call to {tool_name} after {after_secs} seconds, \
+                 before the harness would have given up on it. A shell command still running is \
+                 moved to the background; anything else may still be running, and its result is \
+                 discarded."
+            ),
             BridgeNote::Demoted(info) => format!(
                 "The shell command {} was moved to the background.",
                 info.work_id
@@ -198,6 +292,16 @@ impl Drop for InFlightSlot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// How the wait for one dispatched `tools/call` ended.
+enum CallEnd<T> {
+    /// The dispatch returned.
+    Answered(T),
+    /// The harness closed the connection.
+    PeerClosed,
+    /// [`BridgedCallBounds::answer`] passed.
+    OutOfTime,
 }
 
 /// What reading one request produced.
@@ -503,6 +607,10 @@ impl BridgeHandle {
     /// dropped, a shell command still in the foreground is demoted to the background, and a
     /// [`BridgeNote::Abandoned`] goes to `notes`.
     ///
+    /// A call still unfinished at the store's [`BridgedCallBounds::answer`] is abandoned the same
+    /// way, answered with a failing tool result and noted as [`BridgeNote::Unfinished`]. The bound
+    /// runs from when the request was read, and holds only while this future is polled.
+    ///
     /// `on_request` is called once per accepted connection, before it is read — a refused one
     /// included. A harness working through a long tool call writes nothing to stdout, so this is
     /// the other half of the evidence that it is still alive — see the runner's inactivity clock.
@@ -569,6 +677,7 @@ impl BridgeHandle {
             }
             Ok(Incoming::Gone) | Err(_) => return,
         };
+        let request_read = tokio::time::Instant::now();
 
         let rpc_method = request.get("method").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").cloned();
@@ -613,6 +722,7 @@ impl BridgeHandle {
                     return;
                 };
 
+                let answer_bound = store.bridged_call_bounds.and_then(|bounds| bounds.answer);
                 let abandon = AbandonSignal::new();
                 let decided = AtomicBool::new(false);
                 let started = Instant::now();
@@ -627,12 +737,17 @@ impl BridgeHandle {
                 // A client that half-closes its write side after sending its request reads here
                 // as one that went away, and its call is abandoned: a client must keep the
                 // connection open until the response arrives.
-                let result = tokio::select! {
-                    result = dispatch => Some(result),
-                    () = peer_closed(&mut reader) => None,
+                //
+                // Biased, so a call that finishes as its bound passes is answered with its result.
+                let end = tokio::select! {
+                    biased;
+                    result = dispatch => CallEnd::Answered(result),
+                    () = peer_closed(&mut reader) => CallEnd::PeerClosed,
+                    () = tokio::time::sleep_until(request_read + answer_bound.unwrap_or_default()),
+                        if answer_bound.is_some() => CallEnd::OutOfTime,
                 };
-                match result {
-                    Some((result, report, detached)) => {
+                match end {
+                    CallEnd::Answered((result, report, detached)) => {
                         // Sent before the answer is written: the harness reports the call's
                         // result only after reading the answer, so the demotion and the report
                         // always reach the driving task ahead of that result.
@@ -644,7 +759,20 @@ impl BridgeHandle {
                         }
                         write_json_rpc(&mut writer, &id, result, None).await;
                     }
-                    None => {
+                    CallEnd::OutOfTime => {
+                        // As for a closed connection below.
+                        abandon.raise();
+                        let after_secs = answer_bound.unwrap_or_default().as_secs();
+                        let decided = decided.load(Ordering::SeqCst);
+                        let text = unfinished_text(&tool_name, after_secs, decided);
+                        let _ = notes.send(BridgeNote::Unfinished {
+                            tool_name,
+                            after_secs,
+                            decided,
+                        });
+                        write_json_rpc(&mut writer, &id, error_result(text), None).await;
+                    }
+                    CallEnd::PeerClosed => {
                         // The dispatch future is already dropped. A shell command it left on the
                         // blocking pool reads this at its next poll and demotes.
                         abandon.raise();
@@ -737,7 +865,7 @@ impl BridgeHandle {
     /// model, carrying the refusal's own text unaltered — its no-retry sentence is what stops the
     /// model asking again.
     ///
-    /// `abandon` is raised by the caller if the harness goes away; see
+    /// `abandon` is raised by the caller if the harness goes away or the call runs out of time; see
     /// [`CapsuleStoreState::dispatch_bridged_tool_async`].
     ///
     /// Returns the result with the call's [`CallReport`], when it has one, and the demotion of a shell command the call moved
@@ -974,22 +1102,42 @@ async fn write_response_with_header(
 mod tests {
     use super::*;
 
-    /// Absent, empty, zero, negative, fractional and non-numeric values give the default; a
-    /// positive whole number gives that many seconds, whitespace around it allowed.
+    /// Each row is a declared limit, the variable, and the call, wait and answer bounds they give,
+    /// in seconds. An absent, empty, zero, negative, fractional or non-numeric variable sets
+    /// nothing; whitespace around a number is allowed.
     #[test]
     fn bridge_call_limit_reads_whole_positive_seconds() {
-        assert_eq!(bridge_call_limit_from(None), Duration::from_secs(45));
-        assert_eq!(bridge_call_limit_from(Some("")), Duration::from_secs(45));
-        assert_eq!(bridge_call_limit_from(Some("2")), Duration::from_secs(2));
-        assert_eq!(
-            bridge_call_limit_from(Some(" 7 \n")),
-            Duration::from_secs(7)
-        );
-        for invalid in ["0", "-1", "abc", "2.5", " "] {
+        let rows = [
+            (None, None, 45, 45, None),
+            (None, Some(""), 45, 45, None),
+            (None, Some(" "), 45, 45, None),
+            (None, Some("0"), 45, 45, None),
+            (None, Some("-1"), 45, 45, None),
+            (None, Some("abc"), 45, 45, None),
+            (None, Some("2.5"), 45, 45, None),
+            (None, Some("2"), 2, 2, None),
+            (None, Some(" 7 \n"), 7, 7, None),
+            (None, Some("300"), 300, 300, None),
+            (Some(20), None, 5, 5, Some(15)),
+            (Some(20), Some("50"), 5, 5, Some(15)),
+            (Some(60), None, 45, 45, Some(55)),
+            (Some(60), Some("240"), 45, 45, Some(55)),
+            (Some(120), None, 45, 105, Some(115)),
+            (Some(660), None, 45, 540, Some(655)),
+            (Some(660), Some("0"), 45, 540, Some(655)),
+            (Some(660), Some("2"), 2, 2, Some(655)),
+            (Some(660), Some("240"), 240, 240, Some(655)),
+            (Some(660), Some("5000"), 645, 540, Some(655)),
+        ];
+        for (limit, value, call, wait, answer) in rows {
             assert_eq!(
-                bridge_call_limit_from(Some(invalid)),
-                DEFAULT_BRIDGE_CALL_LIMIT,
-                "{invalid:?}"
+                BridgedCallBounds::resolve(limit.map(Duration::from_secs), value),
+                BridgedCallBounds {
+                    call: Duration::from_secs(call),
+                    wait: Duration::from_secs(wait),
+                    answer: answer.map(Duration::from_secs),
+                },
+                "limit {limit:?}, variable {value:?}"
             );
         }
         assert_eq!(BRIDGE_CALL_LIMIT_ENV, "MURMUR_BRIDGE_CALL_SECS");
@@ -1678,6 +1826,77 @@ mod tests {
         };
         tokio::select! {
             () = serve => panic!("serve returned"),
+            () = body => {}
+        }
+    }
+
+    /// A call still parked at the answer bound is answered with a failure, its question closed and
+    /// one note sent. A call parked before it on a bridge with no answer bound stays parked.
+    #[tokio::test]
+    async fn a_call_past_the_answer_bound_is_answered_and_its_dispatch_dropped() {
+        let bounded_by = |answer| BridgedCallBounds {
+            call: DEFAULT_BRIDGE_CALL_LIMIT,
+            wait: DEFAULT_BRIDGE_CALL_LIMIT,
+            answer,
+        };
+        let mut unbounded = Fixture::new().await;
+        unbounded.store.bridged_call_bounds = Some(bounded_by(None));
+        let mut bounded = Fixture::new().await;
+        bounded.store.bridged_call_bounds = Some(bounded_by(Some(Duration::from_millis(100))));
+        let (report_tx, _report_rx) = mpsc::unbounded_channel();
+        let (parked_gate_tx, mut parked_gate_rx) = mpsc::unbounded_channel();
+        let (parked_note_tx, mut parked_note_rx) = mpsc::unbounded_channel();
+        let (gate_tx, mut gate_rx) = mpsc::unbounded_channel();
+        let (note_tx, mut note_rx) = mpsc::unbounded_channel();
+        let serve_unbounded = unbounded.handle.serve(
+            &unbounded.store,
+            &parked_gate_tx,
+            &parked_note_tx,
+            &report_tx,
+            &|| {},
+        );
+        let serve_bounded =
+            bounded
+                .handle
+                .serve(&bounded.store, &gate_tx, &note_tx, &report_tx, &|| {});
+
+        let body = async {
+            let _parked_response = unbounded.client().call_in_background("A");
+            let parked = next_gate(&mut parked_gate_rx).await;
+
+            let response = bounded.client().call_in_background("B");
+            let mut b = next_gate(&mut gate_rx).await;
+            within("the closed question", b.reply.closed()).await;
+            let response = within("the failed result", response).await.unwrap();
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            let text = text_of(&response);
+            assert!(
+                text.contains("echo-tool") && text.contains("nothing ran"),
+                "{text}"
+            );
+            let note = note_rx
+                .try_recv()
+                .expect("the note is sent before the answer");
+            assert_eq!(
+                note,
+                BridgeNote::Unfinished {
+                    tool_name: "echo-tool".to_string(),
+                    after_secs: 0,
+                    decided: false,
+                }
+            );
+            assert!(note.text().contains("nothing ran"), "{}", note.text());
+            assert!(matches!(note_rx.try_recv(), Err(TryRecvError::Empty)));
+
+            assert!(!parked.reply.is_closed(), "no bound ends this call");
+            assert!(matches!(
+                parked_note_rx.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+        };
+        tokio::select! {
+            () = serve_unbounded => panic!("serve returned"),
+            () = serve_bounded => panic!("serve returned"),
             () = body => {}
         }
     }

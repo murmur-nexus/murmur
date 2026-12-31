@@ -933,10 +933,9 @@ pub(crate) struct DetachPolicy {
     /// before it is demoted, unless `call_limit` is shorter. With neither set the command stays
     /// in the foreground until it exits unless `abandoned` or `canceled` demotes it.
     pub grace: Option<Duration>,
-    /// The bound murmur sets on a call the process-transport tool bridge serves
-    /// ([`crate::agent::DEFAULT_BRIDGE_CALL_LIMIT`] or `MURMUR_BRIDGE_CALL_SECS`). Set only for a
-    /// call that arrived through the bridge; the foreground deadline is the earlier of this and
-    /// `grace`.
+    /// The session's [`crate::agent::BridgedCallBounds::call`]. Set only for a call that arrived
+    /// through the process-transport tool bridge; the foreground deadline is the earlier of this
+    /// and `grace`.
     pub call_limit: Option<Duration>,
     /// Whether the session offers `background-command`, which decides what
     /// [`demotion_tool_result`] names.

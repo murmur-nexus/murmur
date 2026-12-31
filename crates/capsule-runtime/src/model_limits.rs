@@ -36,8 +36,9 @@
 //! leaves compaction calls no input budget, `E-RUN-055`.
 //!
 //! Staging and `mur doctor` both resolve through [`resolve_model_limits`], so the two never
-//! disagree on a number or on the warning's text. `transport: process` resolves nothing: the
-//! harness owns its model and its output.
+//! disagree on a number or on the warning's text. `transport: process` resolves nothing, because
+//! the harness owns its model and its output; it only checks the primary driver's
+//! `tool_call_limit_secs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -248,7 +249,9 @@ pub enum ModelLimitsError {
         model: String,
         driver: String,
     },
-    /// A choice's driver ships a `models:` table that does not parse.
+    /// A choice's driver ships a `models:` table that does not parse, or a declaration
+    /// [`murmur_artifact::parse_model_limits`] checks beside it, such as `tool_call_limit_secs`,
+    /// that is malformed.
     #[error("driver {driver} ships a malformed models: table: {reason}")]
     MalformedTable { driver: String, reason: String },
     /// `inference.compaction.max_tokens` exceeds the primary driver's `max_output_tokens` for the
@@ -299,9 +302,21 @@ pub enum ModelLimitsError {
     },
 }
 
+/// The refusal of `driver`'s bundled manifest for `err`.
+fn malformed_table(
+    driver: &DriverManifest<'_>,
+    err: &murmur_artifact::ManifestError,
+) -> ModelLimitsError {
+    ModelLimitsError::MalformedTable {
+        driver: driver.label.to_string(),
+        reason: err.to_string(),
+    }
+}
+
 /// Resolves the output cap, context window, input ceiling and input budget of every driver
 /// choice `inference` declares, the primary first and the alternates in manifest order. Empty
-/// under `transport: process`.
+/// under `transport: process`, where a malformed `tool_call_limit_secs` on the primary driver is
+/// refused with [`ModelLimitsError::MalformedTable`] and nothing else is read.
 ///
 /// `driver_manifest` takes a choice's driver as `inference` names it (its tool name) to that
 /// driver's label and bundled manifest. Each driver's table is parsed once.
@@ -314,14 +329,19 @@ pub fn resolve_model_limits<'a>(
     context: Option<&ContextConfig>,
     mut driver_manifest: impl FnMut(&str) -> DriverManifest<'a>,
 ) -> Result<Vec<ChoiceModelLimits>, ModelLimitsError> {
-    if inference.transport != "http" {
-        return Ok(Vec::new());
-    }
     let primary_driver = inference
         .driver
         .as_ref()
         .map(|driver| driver.artifact.as_str())
         .unwrap_or_default();
+    if inference.transport == "process" {
+        let manifest = driver_manifest(primary_driver);
+        murmur_artifact::tool_call_limit_secs(manifest.manifest_yaml)
+            .map_err(|err| malformed_table(&manifest, &err))?;
+    }
+    if inference.transport != "http" {
+        return Ok(Vec::new());
+    }
     let choices = std::iter::once((
         PRIMARY_DRIVER_CHOICE,
         "inference.model".to_string(),
@@ -351,10 +371,7 @@ pub fn resolve_model_limits<'a>(
     let mut resolved = Vec::new();
     for (choice, field, driver, model) in choices {
         let manifest = driver_manifest(driver);
-        let malformed = |err: murmur_artifact::ManifestError| ModelLimitsError::MalformedTable {
-            driver: manifest.label.to_string(),
-            reason: err.to_string(),
-        };
+        let malformed = |err: murmur_artifact::ManifestError| malformed_table(&manifest, &err);
         let table = match tables.get(driver) {
             Some(table) => table,
             None => {
@@ -832,6 +849,33 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("models.m.max_output_tokens"), "{message}");
+
+        // On `transport: process` the primary driver's `tool_call_limit_secs` alone is read.
+        let mut process = manifest.inference.clone().unwrap();
+        process.transport = "process".to_string();
+        for (declared, refused) in [
+            ("tool_call_limit_secs: 19\n", true),
+            ("tool_call_limit_secs: \"660\"\n", true),
+            ("tool_call_limit_secs: 660\n", false),
+            ("models: [a]\n", false),
+        ] {
+            let yaml = format!("name: drv\nversion: 0.1.0\nruntime: driver\n{declared}");
+            let resolved = resolve_model_limits(&process, None, |driver| {
+                assert_eq!(driver, "local/drv");
+                DriverManifest {
+                    label: "local/drv@0.1.0",
+                    manifest_yaml: &yaml,
+                }
+            });
+            match resolved {
+                Err(ModelLimitsError::MalformedTable { driver, reason }) if refused => {
+                    assert_eq!(driver, "local/drv@0.1.0");
+                    assert!(reason.contains("tool_call_limit_secs"), "{reason}");
+                }
+                Ok(choices) if !refused => assert!(choices.is_empty(), "{declared}"),
+                other => panic!("{declared}: {other:?}"),
+            }
+        }
     }
 
     #[test]
