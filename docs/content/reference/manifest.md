@@ -3773,9 +3773,9 @@ says whether anything ran. A shell command that had started moves to the backgro
 may still be running, and its result is discarded. `trace.jsonl` records a
 [`harness_note`](observability-schemas.md#harness-note) for it.
 
-While a blocking policy hook runs, murmur neither reads nor answers bridged calls, so a hook that
-runs past the harness's limit still loses the calls waiting meanwhile. A hook call ends at
-its own [call deadline](#hook-artifacts), 30 seconds by default.
+While a blocking policy hook runs, murmur neither reads nor answers bridged calls. A call that
+reaches the harness's limit during that time is lost. A hook call ends at its own
+[call deadline](#hook-artifacts), 30 seconds by default.
 
 The capsule's system prompt and `MURMUR.md` state the time after which a shell command moves to the
 background. The description of `background-command` states the longest `wait`.

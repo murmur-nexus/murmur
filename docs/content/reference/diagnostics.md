@@ -2014,13 +2014,17 @@ unlisted model; any other driver refuses it first with [`E-RUN-068`](#e-run-068)
 [`mur doctor`](cli.md#mur-doctor) reports the same condition as a fix.
 
 A driver whose own `models:` table or `serves_only_listed_models` key is malformed refuses the
-launch under the same code, naming the driver and the field. So does a malformed
-[`tool_call_limit_secs`](manifest.md#bridged-call-bound), on `transport: process` as well. An entry's `max_input_tokens` above its `context_window` is one such table:
+launch under the same code, naming the driver and the field. An entry's `max_input_tokens` above its
+`context_window` is one such table:
 
 ```text
 error[E-RUN-052]: driver local/driver-glm@0.1.0 ships a malformed models: table: murmur.yaml: field 'models.glm-5.3.max_output_tokens' must be an integer from 1 to 4294967295
   hint: the driver's own murmur.yaml is at fault; use a release of the driver whose models: table and tool_call_limit_secs are well formed
 ```
+
+On `transport: process` a driver whose
+[`tool_call_limit_secs`](manifest.md#bridged-call-bound) is malformed refuses the launch under the
+same code.
 
 `mur install` and `mur publish` refuse such a payload with [`E-REG-011`](#e-reg-011), so the launch
 meets one only in a store written some other way.

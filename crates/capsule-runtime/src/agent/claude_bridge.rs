@@ -79,7 +79,7 @@ pub(super) const MAX_IN_FLIGHT_CALLS: usize = 16;
 /// [`BRIDGE_CALL_LIMIT_ENV`] does not set another value.
 ///
 /// Below the 60 seconds Claude Code waits for one tool call when its MCP server entry sets no
-/// `timeout`, measured on 2.1.358.
+/// `timeout`.
 pub(crate) const DEFAULT_BRIDGE_CALL_LIMIT: Duration = Duration::from_secs(45);
 
 /// Environment variable setting [`BridgedCallBounds::call`] and [`BridgedCallBounds::wait`] for
