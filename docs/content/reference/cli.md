@@ -3879,9 +3879,11 @@ itself, use [`mur stop`](#mur-stop).
 When the program reading stdout goes away, the watch ends with exit 0 at the next event it would
 have printed, and the capsule keeps running. See [Piped output](#piped-output).
 
-Output format:
+Output format, for a task that asks a question in `TASK_STATE_INPUT_REQUIRED` before it completes:
 
 ```text
+[prompt] from: event, operator | Print hello from a script,
+  then ask which branch to use.
 [working]  inference turn 1
 [artifact] tool: bash [ok, exit 0, 12ms] | <untrusted-content source=tool:bash>
   Exit code: 0
@@ -3890,18 +3892,36 @@ Output format:
 
   </untrusted-content>
 [working]  inference turn 2
+[input-required]  Which branch?
+[answer] from: event, credential alice | main
+[working]  resumed
+[working]  inference turn 3
 [completed]
+  Done on main.
 ```
 
 A status line is `[<state>]  <message>`; a task's terminal status is `[<state>]` alone, and a
 completed task's answer follows it, wrapped and indented. `<state>` is murmur's word for the
 [`TASK_STATE_*` name](agent-card.md#task-states) the door writes, so `TASK_STATE_INPUT_REQUIRED`
 prints as `[input-required]`. Streamed model text is printed as it arrives, with nothing between
-two pieces; a status or artifact line after text that did not end its line starts on a new line.
-On a capsule declaring `lifecycle.conversation: threaded`, the
+two pieces; a status, artifact or prompt line after text that did not end its line starts on a new
+line. On a capsule declaring `lifecycle.conversation: threaded`, the
 bracket is `[<context id> / turn <n> / <state>]`. The context id is shortened to `ctx_` and its
 next 8 characters, then `...`; an id without the `ctx_` prefix shows its first 12 characters, then
-`...`.
+`...`. Control characters in it are printed escaped.
+
+A `[prompt]` line is the message that started a task, and an `[answer]` line the reply to a task
+waiting for input, whoever sent it, read from the
+[`task-prompt` frame](streaming-protocol.md#event-task-prompt). The line is
+`[prompt] from: <sender> | <text>`, with later lines of the text indented by two spaces:
+
+| Part | Printed as |
+|---|---|
+| `<sender>` | The message's `origin`, then `, <caller>`, then the caller's name when it has one: `event, public`, `event, credential alice`, `peer, member planner`. The launch's own task is `user` |
+| Image count | ` [1 image]` or ` [<n> images]` after the sender, when the message carried images |
+| No text | The line ends after the sender |
+| Control characters other than newline and tab | Escaped, such as `\u{1b}` |
+| Bracket under `lifecycle.conversation: threaded` | `[<context id> / prompt]` or `[<context id> / answer]`, with no turn number: a queued message belongs to a later turn than the one running |
 
 The bracket after a tool name is the call's outcome, read from the
 [`artifact` frame](streaming-protocol.md#event-artifact):

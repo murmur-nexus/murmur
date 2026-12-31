@@ -1885,10 +1885,15 @@ impl TaskRegistry {
     }
 
     /// Deliver external input to an input-required task, transitioning it back to Working.
+    ///
+    /// `before_wake` runs once `Working` is recorded and before the waiter gets `text`. The task
+    /// writes to its stream as soon as it wakes, without this registry's lock, so whatever has to
+    /// come before that is written here. It does not run when the input is refused.
     pub(crate) fn deliver_input(
         &mut self,
         task_id: &str,
         text: String,
+        before_wake: impl FnOnce(),
     ) -> Result<(), &'static str> {
         let state = self.history.get(task_id).map(|(s, _)| s);
         if !matches!(state, Some(TaskState::InputRequired)) {
@@ -1900,6 +1905,7 @@ impl TaskRegistry {
         if let Some((_, ctx)) = self.history.get(task_id).cloned() {
             self.record_state(task_id, TaskState::Working, ctx);
         }
+        before_wake();
         // Sending may fail if the receiver was dropped (timeout path), which is fine.
         let _ = tx.send(text);
         Ok(())
@@ -2414,7 +2420,16 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         r.set_input_required("tsk_001", "which branch?".into(), tx)
             .unwrap();
-        r.deliver_input("tsk_001", "main".to_string()).unwrap();
+        let mut waiter_before_wake = None;
+        r.deliver_input("tsk_001", "main".to_string(), || {
+            waiter_before_wake = Some(rx.try_recv());
+        })
+        .unwrap();
+        assert_eq!(
+            waiter_before_wake,
+            Some(Err(oneshot::error::TryRecvError::Empty)),
+            "the step runs before the waiter is woken"
+        );
         // Oneshot should have received the value
         assert_eq!(rx.try_recv().unwrap(), "main");
         let task = r.get_task("tsk_001").unwrap();
@@ -2425,7 +2440,11 @@ mod tests {
     #[test]
     fn deliver_input_fails_when_not_input_required() {
         let mut r = running_registry("tsk_001");
-        assert!(r.deliver_input("tsk_001", "text".into()).is_err());
+        assert!(r
+            .deliver_input("tsk_001", "text".into(), || unreachable!(
+                "a refused input runs no step"
+            ))
+            .is_err());
     }
 
     #[test]
@@ -2674,7 +2693,7 @@ mod tests {
         r.set_input_required("tsk_a", "which?".to_string(), tx)
             .unwrap();
         assert_eq!(all(&r), ["tsk_a", "tsk_b", "tsk_c"]);
-        r.deliver_input("tsk_a", "left".to_string()).unwrap();
+        r.deliver_input("tsk_a", "left".to_string(), || {}).unwrap();
         r.finish_task(TaskState::Completed);
         r.record_ending("tsk_c", "", None, false, &[], &[]);
         assert_eq!(all(&r), ["tsk_c", "tsk_a", "tsk_b"]);

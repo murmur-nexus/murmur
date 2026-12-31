@@ -4,13 +4,14 @@
 //! Every event is numbered, buffered and broadcast once, here, as a [`StreamEvent`] holding the
 //! `StreamResponse` it renders to with and without the extension. Each connection renders it with
 //! its own JSON-RPC request id ([`sse_event`]), so one buffer serves connections that differ in
-//! both. The writers both transports call are [`emit_status`], [`emit_input_required`],
-//! [`emit_task_ending`] and [`emit_frame`].
+//! both. The writers both transports call are [`emit_task_prompt`], [`emit_status`],
+//! [`emit_input_required`], [`emit_task_ending`] and [`emit_frame`].
 //!
-//! A murmur frame rides in a `statusUpdate` of its task that repeats `TASK_STATE_WORKING` with no
+//! A murmur frame rides in a `statusUpdate` of its task that repeats the task's state with no
 //! message, under `metadata` keyed by [`STREAM_EXTENSION_URI`], so a v1.0 client that does not
-//! know the extension reads a status it already holds. A frame that belongs to no task rides in a
-//! `message`.
+//! know the extension reads a status it already holds. That state is `TASK_STATE_WORKING` for
+//! every frame a running task writes and `TASK_STATE_SUBMITTED` for the message that started it. A
+//! frame that belongs to no task rides in a `message`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -240,10 +241,42 @@ impl StreamArtifact {
     }
 }
 
+/// The message a task was started or answered with, as a `task-prompt` frame reports it.
+///
+/// Every key is always written. `caller` and `caller_name` are `null` for the launch's own task,
+/// which did not cross the door.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskPrompt {
+    pub kind: PromptKind,
+    /// What the sender sent, as [`crate::a2a::IncomingMessage::agent_text`] renders it: no fence
+    /// and no reference block, never shortened, and empty when the message held no text.
+    pub text: String,
+    /// How many image parts the message carried.
+    pub images: usize,
+    /// The message's own origin, spelled as on `task_start.origin`.
+    pub origin: &'static str,
+    /// Who the door let the message in as, spelled as [`crate::trace::received_from`] spells it.
+    pub caller: Option<&'static str>,
+    /// The declared credential's name, or the formation member's roster name.
+    pub caller_name: Option<String>,
+}
+
+/// What a message did to its task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PromptKind {
+    /// It started the task.
+    Task,
+    /// It answered the task's request for input.
+    Answer,
+}
+
 /// A murmur frame: the name every frame carries under `frame`, first, and the vocabulary the
 /// stream extension's `params.frames` lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamFrame {
+    TaskPrompt,
     Text,
     Thinking,
     ToolCallStarted,
@@ -259,7 +292,8 @@ pub(crate) enum StreamFrame {
 
 impl StreamFrame {
     /// Every frame, in the order the stream extension's `params.frames` lists them.
-    pub(crate) const ALL: [StreamFrame; 11] = [
+    pub(crate) const ALL: [StreamFrame; 12] = [
+        StreamFrame::TaskPrompt,
         StreamFrame::Text,
         StreamFrame::Thinking,
         StreamFrame::ToolCallStarted,
@@ -276,6 +310,7 @@ impl StreamFrame {
     /// The frame's `frame` value, and its name in `params.frames`.
     pub(crate) fn wire_name(self) -> &'static str {
         match self {
+            StreamFrame::TaskPrompt => "task-prompt",
             StreamFrame::Text => "text",
             StreamFrame::Thinking => "thinking",
             StreamFrame::ToolCallStarted => "tool-call-started",
@@ -296,6 +331,8 @@ impl StreamFrame {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "frame", rename_all = "kebab-case")]
 pub(crate) enum MurmurFrame {
+    /// A message the capsule accepted, written before anything its task writes because of it.
+    TaskPrompt(TaskPrompt),
     /// Streamed text. `final` marks the cursor removal (empty) and the whole answer a
     /// non-streaming driver sends at once.
     Text { text: String, r#final: bool },
@@ -343,6 +380,7 @@ pub(crate) enum MurmurFrame {
 impl MurmurFrame {
     pub(crate) fn kind(&self) -> StreamFrame {
         match self {
+            MurmurFrame::TaskPrompt(_) => StreamFrame::TaskPrompt,
             MurmurFrame::Text { .. } => StreamFrame::Text,
             MurmurFrame::Thinking { .. } => StreamFrame::Thinking,
             MurmurFrame::ToolCallStarted { .. } => StreamFrame::ToolCallStarted,
@@ -697,16 +735,34 @@ pub(crate) fn ending_results(task: &A2aTask) -> Vec<String> {
 
 /// One murmur frame of `task`, which is working: a carrier only an activated connection receives.
 pub(crate) fn emit_frame(sink: &StreamSink, task: &StreamTask, frame: MurmurFrame) {
+    publish(sink, [frame_draft(task, TaskState::Working, &frame)]);
+}
+
+/// The message `task` was started or answered with: an [`emit_frame`] carrier whose state is
+/// `TASK_STATE_SUBMITTED` for a message that started the task, which no lane has run yet, and
+/// `TASK_STATE_WORKING` for one that answered it.
+///
+/// Takes the buffer lock and nothing else, so the door calls it holding the task registry's.
+pub(crate) fn emit_task_prompt(sink: &StreamSink, task: &StreamTask, prompt: TaskPrompt) {
+    let state = match prompt.kind {
+        PromptKind::Task => TaskState::Submitted,
+        PromptKind::Answer => TaskState::Working,
+    };
     publish(
         sink,
-        [Draft {
-            task_id: task.task_id.clone(),
-            plain: None,
-            extended: status_carrier(task, TaskState::Working, &frame),
-            state: None,
-            ends: None,
-        }],
+        [frame_draft(task, state, &MurmurFrame::TaskPrompt(prompt))],
     );
+}
+
+/// `frame` in a carrier of `task` in `state`, for an activated connection alone.
+fn frame_draft(task: &StreamTask, state: TaskState, frame: &MurmurFrame) -> Draft {
+    Draft {
+        task_id: task.task_id.clone(),
+        plain: None,
+        extended: status_carrier(task, state, frame),
+        state: None,
+        ends: None,
+    }
 }
 
 /// One streamed text fragment of `task`.
@@ -800,6 +856,28 @@ mod tests {
     #[test]
     fn every_frame_payload_puts_frame_first_then_its_keys_in_order() {
         let cases = [
+            (
+                MurmurFrame::TaskPrompt(TaskPrompt {
+                    kind: PromptKind::Answer,
+                    text: "main".into(),
+                    images: 0,
+                    origin: "event",
+                    caller: Some("credential"),
+                    caller_name: Some("alice".into()),
+                }),
+                r#"{"frame":"task-prompt","kind":"answer","text":"main","images":0,"origin":"event","caller":"credential","callerName":"alice"}"#,
+            ),
+            (
+                MurmurFrame::TaskPrompt(TaskPrompt {
+                    kind: PromptKind::Task,
+                    text: String::new(),
+                    images: 2,
+                    origin: "user",
+                    caller: None,
+                    caller_name: None,
+                }),
+                r#"{"frame":"task-prompt","kind":"task","text":"","images":2,"origin":"user","caller":null,"callerName":null}"#,
+            ),
             (
                 MurmurFrame::Text {
                     text: "Hel".into(),

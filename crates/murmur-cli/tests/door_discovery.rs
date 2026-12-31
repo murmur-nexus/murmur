@@ -447,6 +447,7 @@ fn a_capsule_that_accepts_no_tasks_lists_neither_task_starting_method() {
     assert_eq!(
         common::card_stream_frames(&card),
         [
+            "task-prompt",
             "text",
             "thinking",
             "tool-call-started",

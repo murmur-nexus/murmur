@@ -197,7 +197,8 @@ fn records(records_dir: &Path, event_type: &str) -> Vec<Value> {
 
 /// S1: while the launch task's model request is held, `ListTasks` lists exactly it, working,
 /// under the launch's context; `GetTask` agrees; a `SubscribeToTask` stream opened then ends with
-/// its completion. The trace names the same task, still `task_md` from the user, and nothing
+/// its completion, and the session's first event is the launch's task as its prompt, from the user
+/// and no caller of the door. The trace names the same task, still `task_md` from the user, and nothing
 /// says it arrived over the door. `mur run --json` prints its readiness line and nothing else,
 /// and exits 0.
 #[test]
@@ -230,7 +231,11 @@ fn a_launch_task_is_a_task_on_the_door_while_it_runs() {
     let subscription = thread::spawn(move || {
         stream::subscribe(&url, Some(&subscriber_token), &followed, false, None)
     });
-    // The stream is opened while the request is still held.
+    let (url, replayer_token, replayed) = (launch.url(), token.clone(), task_id.clone());
+    let replay = thread::spawn(move || {
+        stream::subscribe(&url, Some(&replayer_token), &replayed, true, Some(0)).1
+    });
+    // The streams are opened while the request is still held.
     thread::sleep(Duration::from_secs(1));
     held.release();
     let (response, events) = subscription.join().unwrap();
@@ -241,6 +246,15 @@ fn a_launch_task_is_a_task_on_the_door_while_it_runs() {
     assert!(last.is_terminal_status(), "{events:?}");
     assert_eq!(last.task_id(), Some(task_id.as_str()), "{events:?}");
     assert_eq!(last.state(), Some("TASK_STATE_COMPLETED"), "{events:?}");
+    let replayed = replay.join().unwrap();
+    // The opening task is unnumbered.
+    assert_eq!(replayed[1].id, Some(1), "{replayed:?}");
+    assert_eq!(replayed[1].state(), Some("TASK_STATE_SUBMITTED"));
+    assert_eq!(
+        replayed[1].frame(),
+        &json!({"frame": "task-prompt", "kind": "task", "text": TASK, "images": 0,
+            "origin": "user", "caller": null, "callerName": null})
+    );
 
     let records_dir = launch.records_dir();
     let (code, rest, stderr) = launch.finish();

@@ -24,9 +24,9 @@ use crate::resource_plane::{
 };
 pub(crate) use crate::streaming::STREAM_EXTENSION_URI;
 use crate::streaming::{
-    ending_results, message_carrier, sse_event, status_carrier, task_result, MurmurFrame,
-    ReplayResult, SseBroadcast, SseEventBuffer, StreamEnd, StreamEvent, StreamFrame, StreamTask,
-    SSE_HEARTBEAT_COMMENT, SSE_HEARTBEAT_INTERVAL,
+    emit_task_prompt, ending_results, message_carrier, sse_event, status_carrier, task_result,
+    MurmurFrame, PromptKind, ReplayResult, SseBroadcast, SseEventBuffer, StreamEnd, StreamEvent,
+    StreamFrame, StreamSink, StreamTask, TaskPrompt, SSE_HEARTBEAT_COMMENT, SSE_HEARTBEAT_INTERVAL,
 };
 use crate::types::{CapabilityPolicy, InstalledArtifactSummary};
 
@@ -232,7 +232,8 @@ pub(crate) fn writes_frame(
 ) -> bool {
     let (on_task_stream, on_watch_session, transports): (bool, bool, &[TransportKind]) = match frame
     {
-        StreamFrame::Text
+        StreamFrame::TaskPrompt
+        | StreamFrame::Text
         | StreamFrame::Thinking
         | StreamFrame::ToolCallStarted
         | StreamFrame::ToolCallProgress
@@ -1239,6 +1240,7 @@ async fn handle_connection(
                     },
                     forgettable_session,
                     sse_tx,
+                    sse_buffer,
                     closing,
                 )
                 .await;
@@ -1580,11 +1582,10 @@ async fn handle_message_stream(
 ) {
     use tokio::io::AsyncWriteExt;
 
-    // Subscribe before the message is routed, so no event the task writes once it is enqueued or
-    // handed its input is missed. The sender is not kept: the channel closes once the session's
-    // own senders are gone.
+    // Subscribe before the message is routed, so neither its own `task-prompt` nor any event the
+    // task writes once it is enqueued or handed its input is missed.
     let rx = sse_tx.subscribe();
-    drop(sse_tx);
+    let stream: StreamSink = Some((sse_tx, Arc::clone(&sse_buffer)));
 
     let mut extensions = Vec::new();
     let routed = match read_message(&req.id, &req.params, forgettable_session) {
@@ -1592,10 +1593,13 @@ async fn handle_message_stream(
             if message.door_extension {
                 extensions.push(DOOR_EXTENSION_URI);
             }
-            route_message(&req.id, message, task_registry, task_tx, sender)
+            route_message(&req.id, message, task_registry, task_tx, sender, &stream)
         }
         Err(response) => MessageRoute::Refused(response),
     };
+    // The sender is not kept past routing: the channel closes once the session's own senders are
+    // gone.
+    drop(stream);
     if request.activated {
         extensions.push(STREAM_EXTENSION_URI);
     }
@@ -2242,12 +2246,18 @@ enum MessageRoute {
 /// The text delivered is [`IncomingMessage::agent_text`] followed by the
 /// [`TaskRegistry::reference_block`] for its `referenceTaskIds`, rendered under the same lock, so
 /// each referenced task is named as it stood when the message arrived. `id` is the request's.
+///
+/// A message that is started or continued is written to `stream` as a `task-prompt` frame under
+/// that lock, ahead of every event its task writes because of it. The frame carries the text
+/// without the reference block, and `sender` as the one who sent this message, not as the task's
+/// owner. A rejected or refused message writes nothing.
 fn route_message(
     id: &Value,
     message: IncomingMessage,
     task_registry: &Mutex<TaskRegistry>,
     task_tx: &mpsc::Sender<IncomingTask>,
     sender: MessageSender,
+    stream: &StreamSink,
 ) -> MessageRoute {
     // Decoded and checked outside the lock the rest of the route holds: an image can be megabytes
     // of base64, and no other door request should wait on it.
@@ -2258,15 +2268,31 @@ fn route_message(
     };
     let mut reg = lock_tasks(task_registry);
     let caller = &sender.caller;
-    let mut text = message.agent_text();
-    if let Some(block) = reg.reference_block(&message.reference_task_ids, |task_id| {
+    let sent_text = message.agent_text();
+    let text = match reg.reference_block(&message.reference_task_ids, |task_id| {
         visible_to(&reg, task_id, caller)
     }) {
-        text = format!("{text}\n\n{block}");
-    }
+        Some(block) => format!("{sent_text}\n\n{block}"),
+        None => sent_text.clone(),
+    };
+    let (received_from, caller_name) =
+        crate::trace::received_from(caller, sender.caller_member.as_deref());
+    let prompt = TaskPrompt {
+        kind: match message.task_id {
+            None => PromptKind::Task,
+            Some(_) => PromptKind::Answer,
+        },
+        text: sent_text,
+        images: images.len(),
+        origin: sender.provenance.origin().as_str(),
+        caller: Some(received_from),
+        caller_name: caller_name.map(str::to_string),
+    };
 
     let Some(task_id) = message.task_id.clone() else {
-        return start_task(id, message, text, images, &mut reg, task_tx, sender);
+        return start_task(
+            id, message, text, images, &mut reg, task_tx, sender, prompt, stream,
+        );
     };
     let Some((state, task_context)) = reg
         .history
@@ -2312,7 +2338,9 @@ fn route_message(
             ),
         ));
     }
-    if reg.deliver_input(&task_id, text).is_err() {
+    let stream_task = StreamTask::new(&task_id, &task_context);
+    let write_prompt = || emit_task_prompt(stream, &stream_task, prompt);
+    if reg.deliver_input(&task_id, text, write_prompt).is_err() {
         return unsupported(format!("task {task_id} is no longer waiting for input"));
     }
     match reg.get_task(&task_id) {
@@ -2322,7 +2350,9 @@ fn route_message(
 }
 
 /// [`route_message`] for a message that names no task: a new task, minted, checked against the
-/// registry's capacity, enqueued and handed to the task loop, all under the caller's lock.
+/// registry's capacity, enqueued, written to `stream` as `prompt` and handed to the task loop, all
+/// under the caller's lock.
+#[allow(clippy::too_many_arguments)]
 fn start_task(
     id: &Value,
     message: IncomingMessage,
@@ -2331,6 +2361,8 @@ fn start_task(
     reg: &mut TaskRegistry,
     task_tx: &mpsc::Sender<IncomingTask>,
     sender: MessageSender,
+    prompt: TaskPrompt,
+    stream: &StreamSink,
 ) -> MessageRoute {
     let task_id = format!("tsk_{}", uuid::Uuid::now_v7().simple());
     let context_id = message
@@ -2385,15 +2417,19 @@ fn start_task(
         working_note: None,
     };
     // Capacity was checked under this lock, so the channel has room; a failure is unexpected and
-    // takes the task back out of the registry.
-    if task_tx.try_send(incoming).is_err() {
+    // takes the task back out of the registry. The slot is reserved before the prompt is written
+    // and filled after, so a task that is not handed over writes nothing, and one that is cannot
+    // write an event ahead of its prompt.
+    let Ok(slot) = task_tx.try_reserve() else {
         reg.withdraw(&task_id);
         return MessageRoute::Refused(JsonRpcResponse::err(
             id.clone(),
             INTERNAL_ERROR,
             "internal error: queue send failed",
         ));
-    }
+    };
+    emit_task_prompt(stream, &StreamTask::new(&task_id, &context_id), prompt);
+    slot.send(incoming);
 
     // Still under the lock it was enqueued under, so this is the `submitted` view, carrying the
     // registry's timestamp for it.
@@ -2477,6 +2513,7 @@ fn accept_message_send(
     task_tx: &mpsc::Sender<IncomingTask>,
     sender: MessageSender,
     forgettable_session: bool,
+    stream: &StreamSink,
 ) -> SendAnswer {
     let message = match read_message(&id, params, forgettable_session) {
         Ok(message) => message,
@@ -2488,7 +2525,7 @@ fn accept_message_send(
         &[]
     };
     let return_immediately = message.return_immediately;
-    let task = match route_message(&id, message, task_registry, task_tx, sender) {
+    let task = match route_message(&id, message, task_registry, task_tx, sender, stream) {
         MessageRoute::Refused(response) => return SendAnswer::Now(response.into_http_response()),
         MessageRoute::Rejected(task) => task,
         MessageRoute::Started(task) | MessageRoute::Continued(task) if !return_immediately => {
@@ -2523,24 +2560,29 @@ async fn handle_message_send(
     sender: MessageSender,
     forgettable_session: bool,
     sse_tx: SseBroadcast,
+    sse_buffer: Arc<Mutex<SseEventBuffer>>,
     closing: watch::Receiver<bool>,
 ) {
     use tokio::io::AsyncWriteExt;
 
     // Subscribe before the message is routed, so no event of a task that settles straight after
-    // it is enqueued or handed its input is missed. The sender is not kept: the channel closes
-    // once the session's own senders are gone.
+    // it is enqueued or handed its input is missed.
     let rx = sse_tx.subscribe();
-    drop(sse_tx);
+    let stream: StreamSink = Some((sse_tx, sse_buffer));
 
-    let response = match accept_message_send(
+    let answer = accept_message_send(
         req.id,
         &req.params,
         task_registry,
         task_tx,
         sender,
         forgettable_session,
-    ) {
+        &stream,
+    );
+    // The sender is not kept past routing: the channel closes once the session's own senders are
+    // gone.
+    drop(stream);
+    let response = match answer {
         SendAnswer::Now(response) => response,
         SendAnswer::Held(held) => {
             let task = hold_until_settled(&held.task, rx, task_registry, closing).await;
@@ -3087,6 +3129,7 @@ mod tests {
     /// stream extension's `params.frames` under every acceptance, since `murmur.WatchSession` is
     /// served under each.
     const ALL_FRAMES: &[&str] = &[
+        "task-prompt",
         "text",
         "thinking",
         "tool-call-started",
@@ -3102,6 +3145,7 @@ mod tests {
 
     /// Every frame but the two only a process driver's harness reports.
     const HTTP_ALL_FRAMES: &[&str] = &[
+        "task-prompt",
         "text",
         "thinking",
         "tool-call-started",
@@ -3358,7 +3402,7 @@ mod tests {
                             "description": "The murmur frames this capsule writes in addition to the A2A v1.0 events: sent on SendStreamingMessage and SubscribeToTask when the request's A2A-Extensions header names this URI, and always on murmur.WatchSession. Each is carried in a StreamResponse under metadata keyed by this URI.",
                             "required": false,
                             "params": {
-                                "frames": ["text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
+                                "frames": ["task-prompt", "text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
                             }
                         }
                     ]
@@ -3926,7 +3970,7 @@ mod tests {
                             "description": "The murmur frames this capsule writes in addition to the A2A v1.0 events: sent on SendStreamingMessage and SubscribeToTask when the request's A2A-Extensions header names this URI, and always on murmur.WatchSession. Each is carried in a StreamResponse under metadata keyed by this URI.",
                             "required": false,
                             "params": {
-                                "frames": ["text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
+                                "frames": ["task-prompt", "text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
                             }
                         }
                     ]
@@ -3984,7 +4028,7 @@ mod tests {
                         { "uri": "https://docs.murmur.nexus/reference/agent-card/#murmur-capsule-v1", "description": "The session answering this address and what the capsule may do. Served only to authenticated callers once the door authenticates.", "required": false,
                           "params": { "sessionId": "ses_019f01a940ce7761854e768ecbe3d399", "tools": ["bash"], "shell": true, "network": true, "planes": ["files"] } },
                         { "uri": "https://docs.murmur.nexus/reference/streaming-protocol/#murmur-stream-v1", "description": "The murmur frames this capsule writes in addition to the A2A v1.0 events: sent on SendStreamingMessage and SubscribeToTask when the request's A2A-Extensions header names this URI, and always on murmur.WatchSession. Each is carried in a StreamResponse under metadata keyed by this URI.", "required": false,
-                          "params": { "frames": ["text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"] } }
+                          "params": { "frames": ["task-prompt", "text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"] } }
                     ]
                 },
                 "securitySchemes": {
@@ -4178,6 +4222,27 @@ mod tests {
         sender: MessageSender,
         forgettable_session: bool,
     ) -> String {
+        send_now_on(
+            &None,
+            id,
+            params,
+            task_registry,
+            task_tx,
+            sender,
+            forgettable_session,
+        )
+    }
+
+    /// [`send_now`] on a door that writes to `stream`.
+    fn send_now_on(
+        stream: &StreamSink,
+        id: Value,
+        params: &Value,
+        task_registry: &Arc<Mutex<TaskRegistry>>,
+        task_tx: &mpsc::Sender<IncomingTask>,
+        sender: MessageSender,
+        forgettable_session: bool,
+    ) -> String {
         let mut params = params.clone();
         params["configuration"] = serde_json::json!({ "returnImmediately": true });
         match accept_message_send(
@@ -4187,6 +4252,7 @@ mod tests {
             task_tx,
             sender,
             forgettable_session,
+            stream,
         ) {
             SendAnswer::Now(response) => response,
             SendAnswer::Held(_) => unreachable!("a message returning immediately is never held"),
@@ -4714,6 +4780,188 @@ mod tests {
             reg.get_task("tsk_wait").unwrap().status.state,
             TaskState::InputRequired
         );
+    }
+
+    /// Every message the door takes writes one `task-prompt` frame of its task, holding what its
+    /// sender sent and who that was; a message it refuses, rejects or fails to hand over writes
+    /// none.
+    #[test]
+    fn a_taken_message_writes_one_prompt_frame_and_a_refused_one_writes_none() {
+        const TASK: &str = "TASK_STATE_SUBMITTED";
+        const ANSWER: &str = "TASK_STATE_WORKING";
+        struct Case {
+            name: &'static str,
+            caller: TaskCaller,
+            caller_member: Option<&'static str>,
+            origin: TaskOrigin,
+            message: Value,
+            /// The registry has no room for a new task.
+            queue_full: bool,
+            /// The task loop's receiver is gone, so the hand-off fails.
+            loop_gone: bool,
+            /// The frame's carrier state and payload, or `None` when nothing is written.
+            written: Option<(&'static str, Value)>,
+        }
+        let case = |name, caller, message, written| Case {
+            name,
+            caller,
+            caller_member: None,
+            origin: TaskOrigin::Event,
+            message,
+            queue_full: false,
+            loop_gone: false,
+            written,
+        };
+        let new_task = |parts: Value| {
+            serde_json::json!({"messageId": "m", "role": "ROLE_USER", "contextId": "ctx_new",
+                "parts": parts})
+        };
+        let frame = |kind: &str, text: &str, images: u64, caller: &str, name: Value| {
+            serde_json::json!({"frame": "task-prompt", "kind": kind, "text": text,
+                "images": images, "origin": "event", "caller": caller, "callerName": name})
+        };
+        let image = serde_json::json!({"raw": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            "mediaType": "image/png"});
+        let mut referencing = new_task(serde_json::json!([{"text": "sum"}, {"data": [1, 2]}]));
+        referencing["referenceTaskIds"] = serde_json::json!(["tsk_done"]);
+        let mut referencing_answer = naming("tsk_wait", None, "main");
+        referencing_answer["referenceTaskIds"] = serde_json::json!(["tsk_done"]);
+
+        let cases = [
+            case(
+                "a new task with a data part and a referenced task",
+                TaskCaller::Public,
+                referencing,
+                Some((
+                    TASK,
+                    frame(
+                        "task",
+                        "sum\n```data\n[\n  1,\n  2\n]\n```",
+                        0,
+                        "public",
+                        Value::Null,
+                    ),
+                )),
+            ),
+            case(
+                "images and no text",
+                TaskCaller::Operator,
+                new_task(serde_json::json!([image, image])),
+                Some((TASK, frame("task", "", 2, "operator", Value::Null))),
+            ),
+            Case {
+                caller_member: Some("planner"),
+                origin: TaskOrigin::Peer,
+                ..case(
+                    "an answer from the member that started the task",
+                    credential("member:planner"),
+                    referencing_answer,
+                    Some((ANSWER, {
+                        let mut answer = frame("answer", "main", 0, "member", "planner".into());
+                        answer["origin"] = "peer".into();
+                        answer
+                    })),
+                )
+            },
+            case(
+                "an answer from someone other than who started the task",
+                TaskCaller::Operator,
+                naming("tsk_wait", None, "main"),
+                Some((ANSWER, frame("answer", "main", 0, "operator", Value::Null))),
+            ),
+            case(
+                "a declared credential",
+                credential("alice"),
+                new_task(serde_json::json!([{"text": "hi"}])),
+                Some((TASK, frame("task", "hi", 0, "credential", "alice".into()))),
+            ),
+            Case {
+                queue_full: true,
+                ..case(
+                    "a full queue",
+                    TaskCaller::Public,
+                    new_task(serde_json::json!([{"text": "hi"}])),
+                    None,
+                )
+            },
+            Case {
+                loop_gone: true,
+                ..case(
+                    "a failed hand-off",
+                    TaskCaller::Public,
+                    new_task(serde_json::json!([{"text": "hi"}])),
+                    None,
+                )
+            },
+            case(
+                "an unknown task",
+                TaskCaller::Public,
+                naming("tsk_nope", None, "x"),
+                None,
+            ),
+            case(
+                "a task that waits for nothing",
+                TaskCaller::Public,
+                naming("tsk_done", None, "x"),
+                None,
+            ),
+            case(
+                "no parts",
+                TaskCaller::Public,
+                new_task(serde_json::json!([])),
+                None,
+            ),
+        ];
+
+        for case in cases {
+            let (registry, _waiter) = routing_registry();
+            if !case.queue_full {
+                registry.lock().unwrap().queue_depth = 4;
+            }
+            let (task_tx, task_rx) = mpsc::channel::<IncomingTask>(4);
+            let _task_rx = (!case.loop_gone).then_some(task_rx);
+            let (sse_tx, _sse_rx) = tokio::sync::broadcast::channel::<Arc<StreamEvent>>(16);
+            let sse_buffer = Arc::new(Mutex::new(SseEventBuffer::new(16)));
+            let sender = MessageSender {
+                traceparent: None,
+                provenance: TaskProvenance::derive(case.origin, None),
+                caller_member: case.caller_member.map(str::to_string),
+                member_request_id: None,
+                caller: case.caller,
+            };
+            let answer = response_json(&send_now_on(
+                &Some((sse_tx, Arc::clone(&sse_buffer))),
+                serde_json::json!(1),
+                &serde_json::json!({ "message": case.message }),
+                &registry,
+                &task_tx,
+                sender,
+                false,
+            ));
+
+            let events = crate::streaming::buffered(&sse_buffer);
+            let Some((state, payload)) = case.written else {
+                assert!(events.is_empty(), "{}: {events:?}", case.name);
+                assert!(
+                    answer.get("error").is_some()
+                        || answer["result"]["task"]["status"]["state"] == "TASK_STATE_REJECTED",
+                    "{}: {answer}",
+                    case.name
+                );
+                continue;
+            };
+            assert_eq!(events.len(), 1, "{}: {events:?}", case.name);
+            assert_eq!(
+                crate::streaming::frame_of(&events[0]),
+                payload,
+                "{}",
+                case.name
+            );
+            let (task, update) = (&answer["result"]["task"], &events[0]["statusUpdate"]);
+            assert_eq!(update["taskId"], task["id"], "{}", case.name);
+            assert_eq!(update["contextId"], task["contextId"], "{}", case.name);
+            crate::a2a::assert_bare_status(&update["status"], state);
+        }
     }
 
     /// `GetTask` names the task it reads, and nothing else stands in for one.
@@ -5705,12 +5953,13 @@ mod tests {
         wait_for_subscriber(&sse_tx).await;
         let task_id = task_rx.recv().await.unwrap().task_id;
 
+        // Id 1 is the task's own `task-prompt`, a murmur frame.
         for event in [
-            stream_event(1, &task_id, false, None),
-            stream_event(2, &task_id, true, None),
-            stream_event(3, "tsk_other", false, Some(StreamEnd::Terminal)),
-            stream_event(4, &task_id, false, Some(StreamEnd::Terminal)),
-            stream_event(5, &task_id, false, None),
+            stream_event(2, &task_id, false, None),
+            stream_event(3, &task_id, true, None),
+            stream_event(4, "tsk_other", false, Some(StreamEnd::Terminal)),
+            stream_event(5, &task_id, false, Some(StreamEnd::Terminal)),
+            stream_event(6, &task_id, false, None),
         ] {
             sse_tx.send(event).unwrap();
         }
@@ -5737,9 +5986,9 @@ mod tests {
         );
         assert_eq!(
             events[1..].iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [Some(1), Some(4)]
+            [Some(2), Some(5)]
         );
-        assert_eq!(ns(&events), [1, 4]);
+        assert_eq!(ns(&events), [2, 5]);
     }
 
     /// The burst sent to a lagging connection: `LAG_QUEUE + LAG_MISSED` events of `task_id` with
@@ -5872,10 +6121,12 @@ mod tests {
         wait_for_subscriber(&sse_tx).await;
         let task_id = task_rx.recv().await.unwrap().task_id;
 
+        // The connection has read the task's own prompt, so the burst alone overruns its queue.
+        let mut received = String::new();
+        collect_sse_lines(&lines, &mut received, Some("task-prompt")).await;
         for event in lag_burst(&task_id, true) {
             sse_tx.send(event).unwrap();
         }
-        let mut received = String::new();
         collect_sse_lines(&lines, &mut received, Some("{\"n\":7}")).await;
         sse_tx
             .send(stream_event(
@@ -5904,7 +6155,11 @@ mod tests {
         );
         let events = events_of(body);
         assert!(events[0].1["result"].get("task").is_some(), "{body}");
-        let (id, lagged) = &events[1];
+        assert_eq!(
+            crate::streaming::event_kind(&events[1].1["result"]),
+            "task-prompt"
+        );
+        let (id, lagged) = &events[2];
         assert_eq!(*id, None);
         assert_eq!(
             lagged["result"]["statusUpdate"]["taskId"],
@@ -5995,7 +6250,9 @@ mod tests {
     async fn message_stream_continuation_past_an_evicted_cursor_writes_a_gap_only_when_activated() {
         for activated in [true, false] {
             let (sse_tx, _sse_rx) = tokio::sync::broadcast::channel::<Arc<StreamEvent>>(16);
-            let sse_buffer = Arc::new(Mutex::new(SseEventBuffer::new(2)));
+            // Room for one of the other task's events, the ending below and the answer's own
+            // `task-prompt`.
+            let sse_buffer = Arc::new(Mutex::new(SseEventBuffer::new(3)));
             let sink = Some((sse_tx.clone(), Arc::clone(&sse_buffer)));
             let other = StreamTask::new("tsk_other", "ctx_other");
             for turn in 1..=3 {
@@ -6095,7 +6352,7 @@ mod tests {
         let task_id = task_rx.recv().await.unwrap().task_id;
 
         sse_tx
-            .send(stream_event(1, &task_id, false, Some(StreamEnd::Terminal)))
+            .send(stream_event(2, &task_id, false, Some(StreamEnd::Terminal)))
             .unwrap();
         closing_tx.send(true).unwrap();
 
@@ -6106,8 +6363,8 @@ mod tests {
 
         let events = events_of(sse_body(&received));
         assert_eq!(events.len(), 2, "{received}");
-        assert_eq!(events[1].0, Some(1));
-        assert_eq!(ns(&events), [1]);
+        assert_eq!(events[1].0, Some(2));
+        assert_eq!(ns(&events), [2]);
     }
 
     /// A `murmur.WatchSession` observer is written every event it was sent before the door closed,
@@ -7170,6 +7427,7 @@ mod tests {
         let (read_half, write_half) = sock.into_split();
         let handler = {
             let (registry, sse) = (Arc::clone(&registry), sse_tx.clone());
+            let sse_buffer = Arc::new(Mutex::new(SseEventBuffer::new(16)));
             tokio::spawn(async move {
                 let _read_half = read_half;
                 handle_message_send(
@@ -7184,6 +7442,7 @@ mod tests {
                     operator(),
                     false,
                     sse,
+                    sse_buffer,
                     closing,
                 )
                 .await;

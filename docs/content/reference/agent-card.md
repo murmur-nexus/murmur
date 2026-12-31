@@ -49,7 +49,7 @@ The card a capsule `my-agent` 0.1.0 serves on port 41873, with `lifecycle.task_a
         "description": "The murmur frames this capsule writes in addition to the A2A v1.0 events: sent on SendStreamingMessage and SubscribeToTask when the request's A2A-Extensions header names this URI, and always on murmur.WatchSession. Each is carried in a StreamResponse under metadata keyed by this URI.",
         "required": false,
         "params": {
-          "frames": ["text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
+          "frames": ["task-prompt", "text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
         }
       }
     ]
@@ -204,7 +204,7 @@ the session:
 
 `murmur.WatchSession` and `murmur.StopSession` are the session's own methods. A credential holding either
 reaches every task through it, whatever that credential started: `murmur.WatchSession` carries every
-task's events, and `murmur.StopSession` cancels every live task and, with `"exit": true`, ends the
+task's events, the [messages other callers sent](#watch-session) among them, and `murmur.StopSession` cancels every live task and, with `"exit": true`, ends the
 `mur run` process.
 
 ### The public card of an authenticated door { #authenticated-public-card }
@@ -238,7 +238,7 @@ task's events, and `murmur.StopSession` cancels every live task and, with `"exit
         "description": "The murmur frames this capsule writes in addition to the A2A v1.0 events: sent on SendStreamingMessage and SubscribeToTask when the request's A2A-Extensions header names this URI, and always on murmur.WatchSession. Each is carried in a StreamResponse under metadata keyed by this URI.",
         "required": false,
         "params": {
-          "frames": ["text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
+          "frames": ["task-prompt", "text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]
         }
       }
     ]
@@ -948,6 +948,15 @@ The observer stream of this session: every task's events, across turns and tasks
 anything. `SendStreamingMessage` follows the one task its message starts or continues;
 `murmur.WatchSession` follows them all, and stays open when a task ends. `params` is `{}`, and is
 not read.
+
+A watcher reads both sides of every task: the message each caller sent, as a
+[`task-prompt`](streaming-protocol.md#event-task-prompt) frame naming that caller, and the replies,
+reasoning and tool results it led to.
+
+| Door | Who reads the messages other callers sent |
+|---|---|
+| Public | Any caller that reaches the port |
+| Declaring `network.authentication` | The `operator` token, and every credential holding the `murmur.WatchSession` scope. A credential without the scope receives a `task-prompt` only for a task it [sees](#task-access), on `SendStreamingMessage` or `SubscribeToTask` |
 
 ```bash
 curl -N -X POST http://localhost:41873/ \

@@ -145,7 +145,7 @@ terminal status, and the moment it was written for every other status. See
 
 | `status.state` | Murmur's word | `status.message` |
 |---|---|---|
-| `TASK_STATE_SUBMITTED` | `submitted` | On the opening `task` of a new task only. No message |
+| `TASK_STATE_SUBMITTED` | `submitted` | On the opening `task` of a new task, and on the carrier of its [`task-prompt`](#event-task-prompt). No message |
 | `TASK_STATE_WORKING` | `working` | One of the [working messages](#working-messages). No message on the opening `task` of a continued task |
 | `TASK_STATE_INPUT_REQUIRED` | `input-required` | The prompt a tool passed to [`request-input`](wit-interfaces.md#murmurtasktask), or the prompt for a driver's [safety checks](wit-interfaces.md#safety-checks) on a tool call |
 | `TASK_STATE_COMPLETED` | `completed` | `task completed` |
@@ -208,8 +208,8 @@ A `SendMessage` naming the task delivers the same reply without a stream.
 
 The one difference from `SendStreamingMessage` is the end: a `TASK_STATE_INPUT_REQUIRED` status
 does not end a subscription. The reply comes on a `SendMessage` or `SendStreamingMessage` naming the
-task, and the subscription then carries the task's `TASK_STATE_WORKING` status with message
-`resumed`.
+task, and the subscription then carries the reply as a [`task-prompt`](#event-task-prompt) frame
+when activated, and the task's `TASK_STATE_WORKING` status with message `resumed`.
 
 The launch's own task — `mur run --task`, or a `task.md` in the workdir — is a live task from the
 moment the door is announced, so a subscription to it, found with
@@ -269,8 +269,8 @@ accepted one.
 
 ## The stream extension { #murmur-stream-v1 }
 
-The murmur frames — streamed text and reasoning, tool calls being written, tool results, and the
-connection-level frames — are an A2A extension with URI
+The murmur frames — the messages tasks were sent, streamed text and reasoning, tool calls being
+written, tool results, and the connection-level frames — are an A2A extension with URI
 `https://docs.murmur.nexus/reference/streaming-protocol/#murmur-stream-v1`. It is listed in the
 agent card's `capabilities.extensions` after the door and capsule extensions, with
 `required: false` — see [Agent Card: Extensions](agent-card.md#extensions). On the public card of a
@@ -282,7 +282,7 @@ carries it too.
   "uri": "https://docs.murmur.nexus/reference/streaming-protocol/#murmur-stream-v1",
   "description": "The murmur frames this capsule writes in addition to the A2A v1.0 events: sent on SendStreamingMessage and SubscribeToTask when the request's A2A-Extensions header names this URI, and always on murmur.WatchSession. Each is carried in a StreamResponse under metadata keyed by this URI.",
   "required": false,
-  "params": {"frames": ["text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]}
+  "params": {"frames": ["task-prompt", "text", "thinking", "tool-call-started", "tool-call-progress", "artifact", "gap", "lagged", "connection-ack", "capsule-closed"]}
 }
 ```
 
@@ -292,6 +292,7 @@ carries it too.
 
 | Frame | A task stream, activated | `murmur.WatchSession` |
 |---|---|---|
+| [`task-prompt`](#event-task-prompt) | yes | yes |
 | [`text`](#event-text) | yes | yes |
 | [`thinking`](#event-thinking) | yes | yes |
 | [`tool-call-started`](#event-tool-call-started) | yes | yes |
@@ -336,8 +337,15 @@ key naming the frame; the reopen annotation has none, which is how a client tell
 
 | The frame belongs to | Carrier |
 |---|---|
-| A task (`text`, `thinking`, `tool-call-started`, `tool-call-progress`, `artifact`, and `gap` and `lagged` on a task stream) | A `statusUpdate` of the task repeating its state with no `status.message`, its `status.timestamp` the moment the carrier was written. A task's frames are written only while it works, so the state is `TASK_STATE_WORKING`. A `gap` repeats the opening `task`'s state; a `lagged` repeats the state of the last `task` or status the connection wrote |
+| A task (`task-prompt`, `text`, `thinking`, `tool-call-started`, `tool-call-progress`, `artifact`, `quota`, `suggested-prompt`, and `gap` and `lagged` on a task stream) | A `statusUpdate` of the task repeating its state with no `status.message`, its `status.timestamp` the moment the carrier was written |
 | No task (`connection-ack`, `capsule-closed`, and `gap` and `lagged` on `murmur.WatchSession`) | A `message` from `ROLE_AGENT`, `messageId` `msg_` and a UUIDv7, no `contextId`, and one text part holding the frame's name |
+
+| Frame of a task | State its carrier repeats |
+|---|---|
+| `task-prompt`, `kind` `task` | `TASK_STATE_SUBMITTED` |
+| `gap` | The opening `task`'s |
+| `lagged` | That of the last `task` or status the connection wrote |
+| Every other | `TASK_STATE_WORKING` |
 
 ```json
 {"statusUpdate":{"taskId":"tsk_0199c4e2f1b7712a9d3e4f5061728394","contextId":"ctx_0199c4e2f1b7712a9d3e4f50617283a1","status":{"state":"TASK_STATE_WORKING","timestamp":"2026-10-13T09:00:00.123Z"},"metadata":{"https://docs.murmur.nexus/reference/streaming-protocol/#murmur-stream-v1":{"frame":"text","text":"README.md describes","final":false}}}}
@@ -394,7 +402,10 @@ A provider retry writes no event on either transport; the driver reports it to t
 
 ### Event order within a task { #task-frame-order }
 
-One attempt of a task writes its events in this order:
+A task's first event is the message that started it, a [`task-prompt`](#event-task-prompt) frame
+written when the capsule accepts the message. A queued task's is therefore written while another
+task runs, and a task the runtime starts for itself has none. Each attempt of the task then writes
+its events in this order:
 
 1. A `TASK_STATE_WORKING` status, message `inference turn <n>`, at the start of each inference
    turn, before the driver is called.
@@ -407,9 +418,9 @@ One attempt of a task writes its events in this order:
 3. When the turn streamed text, one `text` `"final":true` frame with empty text once the driver
    returns.
 4. One [`artifact`](#event-artifact) per tool call, written when the call returns, in dispatch
-   order. A tool's own streamed `text` and `thinking` frames, and the `TASK_STATE_INPUT_REQUIRED`
-   and `TASK_STATE_WORKING` `resumed` statuses of its `request-input` wait, come before its
-   `artifact`.
+   order. A tool's own streamed `text` and `thinking` frames come before its `artifact`, and so do
+   the events of its `request-input` wait: the `TASK_STATE_INPUT_REQUIRED` status, the reply as a
+   `task-prompt` frame, then the `TASK_STATE_WORKING` `resumed` status.
 5. The next turn repeats from step 1.
 6. When the attempt completes, one `artifact` per hook artifact, then the whole reply as one
    `text` `"final":true` frame when the last turn streamed no text.
@@ -421,6 +432,53 @@ One attempt of a task writes its events in this order:
    artifact when it completed with one.
 
 A plain connection receives steps 1, 4's statuses, 8 and 9 only.
+
+---
+
+## `task-prompt` { #event-task-prompt }
+
+A message the capsule accepted: the one that started a task, or the reply to a task waiting for
+input. It has the task's id and context id, and a lower event id than anything the task writes
+because of it, so a client reading the stream has both sides of the conversation, including
+messages another client sent.
+
+| Key | Type | Notes |
+|---|---|---|
+| `frame` | string | `task-prompt` |
+| `kind` | string | `task` for the message that started the task, `answer` for the reply to a request for input |
+| `text` | string | What the sender sent: its text parts, and each data part as a labelled code block, joined by newlines. Never shortened. `""` when the message held neither |
+| `images` | u64 | How many image parts the message carried. Their bytes are in no frame |
+| `origin` | string | The message's origin, spelled as on [`task_start.origin`](observability-schemas.md#session-trace-tracejsonl): `event` for a client's message, `peer` for another capsule's, `user` for the launch's own task |
+| `caller` | string \| null | Who the door let the message in as: `public`, `operator`, `credential` or `member`. `null` for the launch's own task, which does not cross the door |
+| `callerName` | string \| null | The credential's name when `caller` is `credential`, the member's [roster](roster.md) name when it is `member`, otherwise `null` |
+
+Every key is present on every frame. On an `answer`, `origin`, `caller` and `callerName` are those
+of whoever sent the reply, not of whoever started the task.
+
+The text the model receives can hold more than `text`: the runtime adds the
+[untrusted fence](untrusted-fence.md) and the block describing
+[referenced tasks](agent-card.md#reference-task-ids), and the frame carries neither.
+
+| Message | Frame |
+|---|---|
+| A new task from `SendMessage` or `SendStreamingMessage` | `kind` `task`, when the message is accepted, whether or not the task has to wait in the queue |
+| The launch's own task: `mur run --task`, or a `task.md` or `input.txt` in the workdir | `kind` `task` |
+| A reply to a [`request-input`](wit-interfaces.md#murmurtasktask) prompt or to a driver's [safety checks](wit-interfaces.md#safety-checks) | `kind` `answer`, after the `TASK_STATE_INPUT_REQUIRED` status and before the `resumed` one |
+| A message the door answers with an error or with `TASK_STATE_REJECTED` | None |
+| A sub-capsule's completion | None |
+| A detached command's result, a resumed launch's report of commands it lost, or a [`dispatch-task`](roost-api.md#dispatch-task) outcome, which the runtime starts as a task itself | None. A `dispatch-task` outcome is named by its [working message](#working-messages) |
+
+A `murmur.WatchSession` connection receives every task's `task-prompt`, whoever sent the message:
+see [Agent Card: `murmur.WatchSession`](agent-card.md#watch-session). A task stream receives its own
+task's only. Known credential values in `text` are replaced by `[redacted]`, as in every event.
+
+```json
+{"frame":"task-prompt","kind":"task","text":"Summarise README.md","images":0,"origin":"event","caller":"public","callerName":null}
+```
+
+```json
+{"frame":"task-prompt","kind":"answer","text":"main","images":0,"origin":"event","caller":"credential","callerName":"alice"}
+```
 
 ---
 
@@ -807,7 +865,7 @@ that tells a client is under [`capsule-closed`](#event-capsule-closed).
 | Event | Carries `id:` |
 |---|---|
 | Every `statusUpdate` and `artifactUpdate` of a task | yes |
-| Every murmur frame of a task: `text`, `thinking`, `tool-call-started`, `tool-call-progress`, `artifact` | yes |
+| Every murmur frame of a task: `task-prompt`, `text`, `thinking`, `tool-call-started`, `tool-call-progress`, `artifact`, `quota`, `suggested-prompt` | yes |
 | The opening `task` of a task stream, and a `TASK_STATE_REJECTED` `task` refused at the door | no |
 | `gap`, `lagged`, `connection-ack`, `capsule-closed` | no |
 | The ending or `TASK_STATE_INPUT_REQUIRED` status a [lagged](#lagged) task stream writes in place of a lost one | no |
@@ -891,11 +949,12 @@ follows them.
 | `statusUpdate` | Printed to stdout as `[<state>]  <message>`, the state in murmur's word; a task's terminal status as `[<state>]` alone |
 | `artifactUpdate` `response` | Held, and printed wrapped under its task's `[completed]` line |
 | `task` | Ignored |
+| `task-prompt` | Printed to stdout as a `[prompt]` line naming the sender, or an `[answer]` line for a reply. Control characters in the text are printed escaped |
 | `text`, `artifact` | Printed to stdout; text is printed as it arrives, and the next status or artifact line after text that did not end its line starts on a new line |
 | `thinking` | Not shown |
 | `tool-call-started`, `tool-call-progress` | Not shown |
 | `quota`, `suggested-prompt` | Not shown |
-| `connection-ack` | Read for `conversationMode`, which sets how status lines are labelled |
+| `connection-ack` | Read for `conversationMode`, which sets how status and prompt lines are labelled |
 | Heartbeat | Read and discarded |
 | `gap` | A warning on stderr naming `firstAvailableId` |
 | `lagged` | A warning on stderr naming `missed` |

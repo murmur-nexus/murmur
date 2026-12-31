@@ -1741,6 +1741,25 @@ pub(crate) const RECEIVED_FROM_CREDENTIAL: &str = "credential";
 /// `a2a_task_received.caller` for a task a door with no `network.authentication` let in.
 pub(crate) const RECEIVED_FROM_PUBLIC: &str = "public";
 
+/// Who the door let a message in as, one of the `RECEIVED_FROM_*` words, and that caller's name:
+/// the roster name of a member, the declared name of a credential, `None` for the operator and a
+/// public caller. A message with a `caller_member` is the member's, whatever credential its token
+/// was minted for.
+///
+/// `a2a_task_received` and the `task-prompt` frame both name the sender through this.
+pub(crate) fn received_from<'a>(
+    caller: &'a crate::identity::TaskCaller,
+    caller_member: Option<&'a str>,
+) -> (&'static str, Option<&'a str>) {
+    use crate::identity::TaskCaller;
+    match (caller_member, caller) {
+        (Some(member), _) => (RECEIVED_FROM_MEMBER, Some(member)),
+        (None, TaskCaller::Operator) => (RECEIVED_FROM_OPERATOR, None),
+        (None, TaskCaller::Public) => (RECEIVED_FROM_PUBLIC, None),
+        (None, TaskCaller::Credential(name)) => (RECEIVED_FROM_CREDENTIAL, Some(name)),
+    }
+}
+
 #[derive(Serialize)]
 struct A2aSendEvent {
     event_type: &'static str,
@@ -4506,15 +4525,10 @@ impl TraceWriter {
         member_request_id: Option<&str>,
         message_text: &str,
     ) -> std::io::Result<()> {
-        use crate::identity::TaskCaller;
-        let (received_from, caller_credential) = match (caller_member, caller) {
-            (Some(_), _) => (RECEIVED_FROM_MEMBER, None),
-            (None, TaskCaller::Operator) => (RECEIVED_FROM_OPERATOR, None),
-            (None, TaskCaller::Public) => (RECEIVED_FROM_PUBLIC, None),
-            (None, TaskCaller::Credential(name)) => {
-                (RECEIVED_FROM_CREDENTIAL, Some(name.to_string()))
-            }
-        };
+        let (received_from, caller_name) = received_from(caller, caller_member);
+        let caller_credential = caller_name
+            .filter(|_| received_from == RECEIVED_FROM_CREDENTIAL)
+            .map(str::to_string);
         let message_sha256 = if self.capture.captures_hashes() {
             let message_text = crate::secret_mask::mask_text(message_text);
             let sha = murmur_artifact::sha256_hex(message_text.as_bytes());

@@ -847,6 +847,7 @@ fn text_a_tool_call_and_an_answer_write_the_same_frames() {
         &http_events,
         &process_events,
         &[
+            "task-prompt",
             "status:working:inference turn 1",
             "artifact",
             "status:working:inference turn 2",
@@ -909,6 +910,7 @@ fn streamed_text_arrives_in_the_same_shape() {
         &http_events,
         &process_events,
         &[
+            "task-prompt",
             "status:working:inference turn 1",
             "text:chunk",
             "text:chunk",
@@ -1067,7 +1069,8 @@ fn a_process_capsule_advertises_cancellation_and_streaming() {
 }
 
 /// The stream extension's `params.frames` of an http capsule that serves `SendStreamingMessage`.
-const HTTP_FRAMES: [&str; 9] = [
+const HTTP_FRAMES: [&str; 10] = [
+    "task-prompt",
     "text",
     "thinking",
     "tool-call-started",
@@ -1081,7 +1084,8 @@ const HTTP_FRAMES: [&str; 9] = [
 
 /// The stream extension's `params.frames` of a `transport: process` capsule that serves
 /// `SendStreamingMessage`: an http capsule's, with the two frames only a harness reports.
-const PROCESS_FRAMES: [&str; 11] = [
+const PROCESS_FRAMES: [&str; 12] = [
+    "task-prompt",
     "text",
     "thinking",
     "tool-call-started",
@@ -1353,6 +1357,7 @@ fn a_started_tool_call_streams_its_start_and_size_before_its_artifact() {
     assert_eq!(
         kinds,
         [
+            "task-prompt",
             "status:working:inference turn 1",
             "tool-call-started",
             "tool-call-progress",
@@ -1421,10 +1426,12 @@ fn a_reconnecting_watcher_replays_a_started_tool_call() {
     println!("replay: {:?}", ids_and_kinds(&replayed));
     assert_eq!(ids_and_kinds(&replayed), ids_and_kinds(&live));
 
-    let working = live[0].id.expect("the first working status is numbered");
+    assert_eq!(live[0].event_type, "task-prompt");
+    assert_eq!(live[1].event_type, "status");
+    let working = live[1].id.expect("the first working status is numbered");
     let resumed = watch_until_final(&capsule.url(), working);
     println!("resumed after {working}: {:?}", ids_and_kinds(&resumed));
-    assert_eq!(ids_and_kinds(&resumed), ids_and_kinds(&live[1..]));
+    assert_eq!(ids_and_kinds(&resumed), ids_and_kinds(&live[2..]));
     assert_eq!(resumed[0].event_type, "tool-call-started");
     for events in [&replayed, &resumed] {
         assert!(events.iter().all(|event| event.event_type != "gap"));
@@ -1496,8 +1503,8 @@ fn a_large_tool_input_writes_a_bounded_number_of_progress_frames() {
     assert!(replayed.iter().all(|event| event.event_type != "gap"));
     assert_eq!(replayed[0].id, events[0].id);
     assert_eq!(
-        frame_kinds(&replayed[..1]),
-        ["status:working:inference turn 1"]
+        frame_kinds(&replayed[..2]),
+        ["task-prompt", "status:working:inference turn 1"]
     );
 }
 
@@ -1518,7 +1525,7 @@ fn no_frame_carries_any_part_of_a_started_call_s_input() {
     let live = collect_sse_events(&capsule.url(), STREAM_TIMEOUT);
     let replayed = watch_until_final(&capsule.url(), 0);
     assert_eq!(
-        frame_kinds(&live)[1..5],
+        frame_kinds(&live)[2..6],
         [
             "tool-call-started",
             "tool-call-progress",
@@ -1604,6 +1611,7 @@ fn a_started_tool_call_streams_its_start_and_size_on_http() {
         &http_events,
         &process_events,
         &[
+            "task-prompt",
             "status:working:inference turn 1",
             "tool-call-started",
             "tool-call-progress",
@@ -1660,6 +1668,7 @@ fn text_and_thinking_still_stream_beside_a_started_tool_call_on_http() {
     assert_eq!(
         kinds,
         [
+            "task-prompt",
             "status:working:inference turn 1",
             "thinking:chunk",
             "text:chunk",
@@ -1703,10 +1712,12 @@ fn a_reconnecting_watcher_replays_a_started_tool_call_on_http() {
     println!("replay: {:?}", ids_and_kinds(&replayed));
     assert_eq!(ids_and_kinds(&replayed), ids_and_kinds(&live));
 
-    let working = live[0].id.expect("the first working status is numbered");
+    assert_eq!(live[0].event_type, "task-prompt");
+    assert_eq!(live[1].event_type, "status");
+    let working = live[1].id.expect("the first working status is numbered");
     let resumed = watch_until_final(&capsule.url(), working);
     println!("resumed after {working}: {:?}", ids_and_kinds(&resumed));
-    assert_eq!(ids_and_kinds(&resumed), ids_and_kinds(&live[1..]));
+    assert_eq!(ids_and_kinds(&resumed), ids_and_kinds(&live[2..]));
     assert_eq!(resumed[0].event_type, "tool-call-started");
     for events in [&replayed, &resumed] {
         assert!(events.iter().all(|event| event.event_type != "gap"));
@@ -1773,8 +1784,8 @@ fn a_large_tool_input_on_http_writes_a_bounded_number_of_progress_frames() {
     assert!(replayed.iter().all(|event| event.event_type != "gap"));
     assert_eq!(replayed[0].id, events[0].id);
     assert_eq!(
-        frame_kinds(&replayed[..1]),
-        ["status:working:inference turn 1"]
+        frame_kinds(&replayed[..2]),
+        ["task-prompt", "status:working:inference turn 1"]
     );
 }
 
@@ -1793,8 +1804,9 @@ fn an_unruly_http_driver_writes_no_frame_that_breaks_the_contract() {
     let kinds = frame_kinds(&events);
     println!("http: {kinds:?}");
     assert_eq!(
-        kinds[..4],
+        kinds[..5],
         [
+            "task-prompt",
             "status:working:inference turn 1",
             "tool-call-started",
             "tool-call-progress",
@@ -1879,6 +1891,7 @@ fn an_inference_hook_artifact_writes_the_same_frames() {
         &http_events,
         &process_events,
         &[
+            "task-prompt",
             "status:working:inference turn 1",
             "artifact",
             "status:working:inference turn 2",
@@ -1927,6 +1940,7 @@ fn a_streamed_answer_places_the_hook_artifact_after_the_cursor_removal() {
         &http_events,
         &process_events,
         &[
+            "task-prompt",
             "status:working:inference turn 1",
             "text:chunk",
             "text:chunk",

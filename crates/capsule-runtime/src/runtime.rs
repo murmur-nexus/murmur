@@ -115,8 +115,8 @@ use crate::{
     spend::{MachineLedger, SpendMeter},
     stream_events::{self, StreamEventsTarget},
     streaming::{
-        emit_input_required, emit_status, emit_task_ending, SseBroadcast, SseEventBuffer,
-        StreamTask,
+        emit_input_required, emit_status, emit_task_ending, emit_task_prompt, PromptKind,
+        SseBroadcast, SseEventBuffer, StreamSink, StreamTask, TaskPrompt,
     },
     tool_annotations::ToolAnnotationMap,
     tool_call_progress::ToolCallProgress,
@@ -5986,6 +5986,7 @@ fn launch(
                         &mut pending_forget_session,
                         &task_registry,
                         &mut lanes,
+                        &Some((sse_tx.clone(), Arc::clone(&sse_buffer))),
                     );
 
                     let _running_record = write_running_record(&running_record, &records_root);
@@ -17655,7 +17656,8 @@ async fn refuse_undelivered_tasks(
 /// Called once per launch, before the door is announced, so the task is listed, followed and
 /// cancelled like any task a client sent, and a `single` door refuses a second task while it
 /// runs. It has no owner: it is the operator's. `can_accept` is not consulted, as for a detached
-/// report: the launch admitted it. `mur run --forget-session` is spent on it.
+/// report: the launch admitted it. `mur run --forget-session` is spent on it. Its `task-prompt`
+/// frame, the session's first event, names no caller: the task did not cross the door.
 ///
 /// A refused read of the task is latched, and the task fails on it at its activation checkpoint.
 fn enqueue_launch_task(
@@ -17664,6 +17666,7 @@ fn enqueue_launch_task(
     pending_forget_session: &mut bool,
     task_registry: &Mutex<TaskRegistry>,
     lanes: &mut LaneQueue,
+    sse: &StreamSink,
 ) {
     if pending_task_input(runtime_root).is_none() {
         return;
@@ -17686,6 +17689,18 @@ fn enqueue_launch_task(
         working_note: None,
     };
     crate::a2a::lock_tasks(task_registry).enqueue(&task.task_id, &task.context_id);
+    emit_task_prompt(
+        sse,
+        &StreamTask::new(&task.task_id, &task.context_id),
+        TaskPrompt {
+            kind: PromptKind::Task,
+            text: task.message_text.clone(),
+            images: 0,
+            origin: task.provenance.origin().as_str(),
+            caller: None,
+            caller_name: None,
+        },
+    );
     lanes.push(task);
 }
 

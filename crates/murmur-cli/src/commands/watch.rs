@@ -236,7 +236,7 @@ impl WatchView {
             .unwrap_or(&Value::Null);
         let frame = &body["metadata"][capsule_runtime::STREAM_EXTENSION_URI];
         if let Some(name) = frame.get("frame").and_then(Value::as_str) {
-            return self.murmur_frame(out, name, frame);
+            return self.murmur_frame(out, name, frame, body);
         }
         if let Some(status) = result.get("statusUpdate") {
             self.status_line(out, status)?;
@@ -254,15 +254,25 @@ impl WatchView {
         Ok(None)
     }
 
-    /// Render one murmur frame. Reasoning, tool calls being written and frames this client does
-    /// not know print nothing.
+    /// Render one murmur frame, `carrier` being the `statusUpdate` or `message` it rides in.
+    /// Reasoning, tool calls being written and frames this client does not know print nothing.
     fn murmur_frame(
         &mut self,
         out: &mut impl Write,
         name: &str,
         frame: &Value,
+        carrier: &Value,
     ) -> std::io::Result<Option<StreamEnd>> {
         match name {
+            "task-prompt" => {
+                self.end_text_line(out)?;
+                let context = (self.conversation_mode == "threaded")
+                    .then(|| carrier["contextId"].as_str())
+                    .flatten();
+                let header = prompt_header(frame, context);
+                let text = frame.get("text").and_then(Value::as_str).unwrap_or("");
+                write_headed(out, &header, &escape_controls(text))?;
+            }
             "connection-ack" => {
                 if let Some(mode) = frame.get("conversationMode").and_then(Value::as_str) {
                     self.conversation_mode = mode.to_string();
@@ -293,15 +303,7 @@ impl WatchView {
                 self.end_text_line(out)?;
                 let header = artifact_header(frame);
                 let content = frame.get("content").and_then(Value::as_str).unwrap_or("");
-                let mut content_lines = content.lines();
-                if let Some(first) = content_lines.next() {
-                    writeln!(out, "{header} | {first}")?;
-                    for rest in content_lines {
-                        writeln!(out, "  {rest}")?;
-                    }
-                } else {
-                    writeln!(out, "{header}")?;
-                }
+                write_headed(out, &header, content)?;
             }
             _ => {}
         }
@@ -381,14 +383,78 @@ fn artifact_text(artifact: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Truncate a context ID for display: "ctx_XXXXXXXX..." (first 8 hex chars after the prefix).
-fn truncate_context_id(ctx_id: &str) -> String {
-    if let Some(rest) = ctx_id.strip_prefix("ctx_") {
-        let truncated: String = rest.chars().take(8).collect();
-        format!("ctx_{truncated}...")
-    } else {
-        format!("{:.12}...", ctx_id)
+/// Write `<header> | <first line of text>`, then each later line indented by two spaces, or
+/// `header` alone for an empty `text`.
+fn write_headed(out: &mut impl Write, header: &str, text: &str) -> std::io::Result<()> {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return writeln!(out, "{header}");
+    };
+    writeln!(out, "{header} | {first}")?;
+    for rest in lines {
+        writeln!(out, "  {rest}")?;
     }
+    Ok(())
+}
+
+/// The header of one `task-prompt` frame's line, without the text that follows it:
+/// `[prompt] from: event, credential alice [2 images]`.
+///
+/// `context` is the context to name in the bracket, in threaded mode. It carries no turn number: a
+/// queued message belongs to a later turn than the one running.
+fn prompt_header(frame: &Value, context: Option<&str>) -> String {
+    let label = match frame.get("kind").and_then(Value::as_str) {
+        Some("answer") => "answer",
+        _ => "prompt",
+    };
+    let bracket = match context {
+        Some(context) => format!("[{} / {label}]", truncate_context_id(context)),
+        None => format!("[{label}]"),
+    };
+    let word = |key: &str| frame.get(key).and_then(Value::as_str);
+    let mut sender = word("origin").unwrap_or("unknown").to_string();
+    if let Some(caller) = word("caller") {
+        sender.push_str(&format!(", {caller}"));
+    }
+    if let Some(name) = word("callerName") {
+        sender.push_str(&format!(" {name}"));
+    }
+    match frame.get("images").and_then(Value::as_u64).unwrap_or(0) {
+        0 => {}
+        1 => sender.push_str(" [1 image]"),
+        images => sender.push_str(&format!(" [{images} images]")),
+    }
+    format!("{bracket} from: {sender}")
+}
+
+/// `text` with every control character but newline and tab in its escaped form, so what a stranger
+/// sent cannot drive the terminal it is printed on.
+fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Truncate a context ID for display: "ctx_XXXXXXXX..." (first 8 hex chars after the prefix).
+/// Every control character is escaped, newline and tab included: a sender names its own context.
+fn truncate_context_id(ctx_id: &str) -> String {
+    let (prefix, id, width) = match ctx_id.strip_prefix("ctx_") {
+        Some(rest) => ("ctx_", rest, 8),
+        None => ("", ctx_id, 12),
+    };
+    let shown: String = id.chars().take(width).collect();
+    format!(
+        "{prefix}{}...",
+        escape_controls(&shown)
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
+    )
 }
 
 fn terminal_width() -> usize {
@@ -675,6 +741,78 @@ mod tests {
         let working = status(Some(3), "TASK_STATE_WORKING", Some("inference turn 2"));
         let body = format!("{}{}{}{working}", ack(), text(1, "done\n"), text(2, ""));
         assert_eq!(read(&body).1, "done\n[working]  inference turn 2\n");
+    }
+
+    /// A `task-prompt` prints who sent the message and what it says, in the bracket its kind and
+    /// the conversation mode give it, and no control character of the text reaches the terminal.
+    #[test]
+    fn a_task_prompt_prints_its_sender_and_its_text_with_control_characters_escaped() {
+        let prompt = |kind: &str,
+                      text: &str,
+                      images: u64,
+                      origin: &str,
+                      caller: Option<&str>,
+                      name: Option<&str>| {
+            json!({"frame": "task-prompt", "kind": kind, "text": text, "images": images,
+                "origin": origin, "caller": caller, "callerName": name})
+        };
+        let public =
+            |text: &str, images: u64| prompt("task", text, images, "event", Some("public"), None);
+        let cases = [
+            (public("Summarise it", 0), "[prompt] from: event, public | Summarise it\n"),
+            (
+                prompt("answer", "main", 0, "event", Some("credential"), Some("alice")),
+                "[answer] from: event, credential alice | main\n",
+            ),
+            (
+                prompt("task", "a\n\nb", 0, "peer", Some("member"), Some("planner")),
+                "[prompt] from: peer, member planner | a\n  \n  b\n",
+            ),
+            (prompt("task", "go", 0, "user", None, None), "[prompt] from: user | go\n"),
+            (public("look", 1), "[prompt] from: event, public [1 image] | look\n"),
+            (public("", 2), "[prompt] from: event, public [2 images]\n"),
+            (public("", 0), "[prompt] from: event, public\n"),
+            (
+                public("\u{1b}[2J\r\u{7}\u{9b}31m\tred\u{7f}\r\nend", 0),
+                "[prompt] from: event, public | \\u{1b}[2J\\r\\u{7}\\u{9b}31m\tred\\u{7f}\\r\n  end\n",
+            ),
+        ];
+        for (frame, expected) in cases {
+            let body = format!("{}{}{}", ack(), text(1, "4"), task_frame(2, frame));
+            assert_eq!(read(&body).1, format!("4\n{expected}"));
+        }
+
+        let threaded = message_frame(
+            json!({"frame": "connection-ack", "role": "observer", "conversationMode": "threaded"}),
+        );
+        let working = |id| status(Some(id), "TASK_STATE_WORKING", Some("inference turn 1"));
+        let body = format!(
+            "{threaded}{}{}{}{}{}{}",
+            task_frame(1, public("one", 0)),
+            working(2),
+            task_frame(3, public("two", 0)),
+            task_frame(4, prompt("answer", "yes", 0, "event", Some("public"), None)),
+            status(Some(5), "TASK_STATE_FAILED", None),
+            working(6),
+        );
+        assert_eq!(
+            read(&body).1,
+            "[ctx_1... / prompt] from: event, public | one\n\
+             [ctx_1... / turn 1 / working]  inference turn 1\n\
+             [ctx_1... / prompt] from: event, public | two\n\
+             [ctx_1... / answer] from: event, public | yes\n\
+             [ctx_1... / turn 1 / failed]\n\
+             [ctx_1... / turn 2 / working]  inference turn 1\n"
+        );
+
+        // The sender names the context, so the bracket is no way around the escaping.
+        let hostile = format!("{threaded}{}{}", task_frame(1, public("x", 0)), working(2))
+            .replace("ctx_1", r"ctx_\n\t\u001b[2J");
+        assert_eq!(
+            read(&hostile).1,
+            "[ctx_\\n\\t\\u{1b}[2J... / prompt] from: event, public | x\n\
+             [ctx_\\n\\t\\u{1b}[2J... / turn 1 / working]  inference turn 1\n"
+        );
     }
 
     #[test]
