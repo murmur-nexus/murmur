@@ -3078,6 +3078,24 @@ fn a_dispatched_sub_capsule_outlives_its_task_and_its_outcome_arrives_as_a_new_t
         .position(|text| text == "inference turn 1")
         .unwrap();
     assert!(announced < first_turn, "{texts:?}");
+    // The runtime started task C for itself, and nobody sent it.
+    let prompts: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|event| event.kind() == "task-prompt")
+        .map(|event| {
+            (
+                event.task_id().unwrap(),
+                event.frame()["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            (task_a.as_str(), "dispatch it"),
+            (task_b.as_str(), "anything else?"),
+        ]
+    );
     let texts_a = status_texts(&events, &task_a);
     assert!(
         !texts_a.iter().any(|text| text.contains("waiting on")),

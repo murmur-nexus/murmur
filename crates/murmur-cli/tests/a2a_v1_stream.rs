@@ -340,7 +340,8 @@ fn plain_stream_is_pure_v1_and_ends_after_the_terminal_status() {
 }
 
 /// An activated stream carries the same standard events as a plain one for the same work,
-/// plus murmur's frames as `WORKING` carriers of the task, and echoes the extension.
+/// plus murmur's frames as `WORKING` carriers of the task, and echoes the extension. The one frame
+/// ahead of `WORKING` is the message that started the task, whose carrier says `SUBMITTED`.
 #[test]
 fn activated_stream_adds_murmur_frames_and_echoes_the_extension() {
     let plain_door = Door::tool_progress("activated-plain");
@@ -387,9 +388,16 @@ fn activated_stream_adds_murmur_frames_and_echoes_the_extension() {
                 && event.murmur_state() == Some("working")
         })
         .expect("a working status");
+    assert_eq!(
+        events[1].frame(),
+        &json!({"frame": "task-prompt", "kind": "task", "text": "go", "images": 0,
+            "origin": "event", "caller": "public", "callerName": null})
+    );
     for (index, event) in events.iter().enumerate().filter(|(_, e)| e.is_frame()) {
+        let is_prompt = event.kind() == "task-prompt";
+        assert_eq!(is_prompt, index == 1, "one prompt, first: {event:?}");
         assert!(
-            index > first_working,
+            is_prompt || index > first_working,
             "a carrier precedes WORKING: {event:?}"
         );
         assert_eq!(event.kind(), event.frame()["frame"].as_str().unwrap());
@@ -401,7 +409,10 @@ fn activated_stream_adds_murmur_frames_and_echoes_the_extension() {
         );
         assert_eq!(
             *status,
-            json!({"state": "TASK_STATE_WORKING", "timestamp": timestamp}),
+            json!({
+                "state": if is_prompt { "TASK_STATE_SUBMITTED" } else { "TASK_STATE_WORKING" },
+                "timestamp": timestamp,
+            }),
             "{event:?}"
         );
         assert!(event.id.is_some(), "a task's frame is numbered: {event:?}");
@@ -499,7 +510,8 @@ fn activated_by_an_exact_entry_on_any_a2a_extensions_line() {
 /// A stream ends once its task stops for input, carrying the prompt; the reply naming the task
 /// continues it on a new stream that opens with the task working, resumes after the client's
 /// cursor and ends after `COMPLETED`. Resuming from `0` replays the task's earlier events after
-/// the opening task without ending on the replayed `INPUT_REQUIRED`.
+/// the opening task without ending on the replayed `INPUT_REQUIRED`. The reply is written between
+/// that status and `resumed`.
 #[test]
 fn input_required_ends_the_stream_and_the_reply_continues_it() {
     let door = Door::request_input(common::ScriptedServer::start(vec![
@@ -582,6 +594,29 @@ fn input_required_ends_the_stream_and_the_reply_continues_it() {
             .any(|event| event.status_text() == Some("inference turn 1")),
         "the replay holds the task's first turn: {replayed:#?}"
     );
+    let resumed = replayed
+        .iter()
+        .position(|event| event.status_text() == Some("resumed"))
+        .expect("the task resumed");
+    let prompts: Vec<(usize, &str, &str)> = replayed
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.kind() == "task-prompt")
+        .map(|(index, event)| {
+            let frame = event.frame();
+            let word = |key: &str| frame[key].as_str().unwrap();
+            (index, word("kind"), word("text"))
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        [(1, "task", "edit"), (interrupted + 1, "answer", "lib.rs")]
+    );
+    assert_eq!(
+        replayed[interrupted + 1].state(),
+        Some("TASK_STATE_WORKING")
+    );
+    assert!(interrupted + 1 < resumed, "{replayed:#?}");
     assert_eq!(
         replayed.last().unwrap().state(),
         Some("TASK_STATE_COMPLETED")
@@ -589,7 +624,8 @@ fn input_required_ends_the_stream_and_the_reply_continues_it() {
 }
 
 /// A `SendStreamingMessage` stream carries only its own task, even activated and with another
-/// task running, while a `murmur.WatchSession` opened first sees both and ends on neither.
+/// task running, while a `murmur.WatchSession` opened first sees both and ends on neither, each
+/// from the message its sender sent.
 #[test]
 fn own_task_only_on_a_message_stream_and_every_task_on_watch() {
     let door = Door::anthropic(
@@ -633,12 +669,23 @@ fn own_task_only_on_a_message_stream_and_every_task_on_watch() {
         watch.read_until(Duration::from_secs(60), |event| event.is_terminal_status()
             && event.task_id() == Some(second.as_str()))
     );
-    for task in [&first, &second] {
+    for (task, text) in [(&first, "a"), (&second, "b")] {
+        let seen = of_task(&watch.events, task);
         assert!(
-            of_task(&watch.events, task)
-                .iter()
-                .any(|event| event.is_terminal_status()),
+            seen.iter().any(|event| event.is_terminal_status()),
             "the watch saw {task} end"
+        );
+        assert_eq!(
+            seen[0].frame(),
+            &json!({"frame": "task-prompt", "kind": "task", "text": text, "images": 0,
+                "origin": "event", "caller": "public", "callerName": null}),
+            "{task} opens with its prompt: {seen:#?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|event| event.kind() == "task-prompt")
+                .count(),
+            1
         );
     }
     assert!(
@@ -753,6 +800,7 @@ fn card_says_what_the_stream_extension_adds() {
     assert_eq!(
         stream["params"]["frames"],
         json!([
+            "task-prompt",
             "text",
             "thinking",
             "tool-call-started",

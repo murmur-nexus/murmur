@@ -415,7 +415,7 @@ fn the_page_covers_every_frame_a_task_writes() {
         }
         frames.insert(name);
     }
-    for expected in ["connection-ack", "artifact", "text"] {
+    for expected in ["connection-ack", "task-prompt", "artifact", "text"] {
         assert!(
             frames.contains(expected),
             "no `{expected}` frame seen: {frames:?}"
@@ -870,7 +870,8 @@ fn watch_prints_the_same_lines() {
 
 /// What `mur watch` prints for [`watch_prints_the_same_lines`]'s task, with every `<n>ms` written
 /// `Nms`. The stream's wire form must not change these lines.
-const WATCH_TRANSCRIPT: &str = "[working]  inference turn 1
+const WATCH_TRANSCRIPT: &str = "[prompt] from: event, public | call a tool
+[working]  inference turn 1
 [artifact] tool: no-such-tool [error, Nms] | tool 'no-such-tool' is not declared in manifest allowlist
 [working]  inference turn 2
 done

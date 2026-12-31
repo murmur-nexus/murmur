@@ -1628,7 +1628,7 @@ token.
 |---|---|
 | `SendMessage` | Starting a task with `SendMessage` |
 | `SendStreamingMessage` | Starting or continuing a task with `SendStreamingMessage`; the connection carries [that task's events](streaming-protocol.md#endpoints) while it is open |
-| `murmur.WatchSession` | [Watching every task](agent-card.md#watch-session) on the session |
+| `murmur.WatchSession` | [Watching every task](agent-card.md#watch-session) on the session, including the text of the messages other callers sent |
 | `GetTask` | Reading a task the credential started |
 | `ListTasks` | Listing the tasks the credential started, a page at a time |
 | `CancelTask` | Cancelling a task the credential started |

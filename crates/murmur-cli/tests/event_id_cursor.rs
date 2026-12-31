@@ -207,13 +207,13 @@ fn ids_ascend_across_tasks() {
     let first = &replay[0];
     assert_eq!(
         first.kind(),
-        "status-update",
-        "id 1 should be a status: {first:?}"
+        "task-prompt",
+        "id 1 should be the first task's prompt: {first:?}"
     );
     assert_eq!(
         first.murmur_state(),
-        Some("working"),
-        "id 1 should be the first task's working status: {first:?}"
+        Some("submitted"),
+        "the first task had not started when its prompt was written: {first:?}"
     );
 
     let tasks = task_order(&replay);
