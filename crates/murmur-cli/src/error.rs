@@ -24,7 +24,7 @@ pub const E_REG_006: &str = "E-REG-006"; // a source did not answer an artifact 
 pub const E_REG_007: &str = "E-REG-007"; // an artifact name on the command line is not scope/name
 pub const E_REG_009: &str = "E-REG-009"; // a source's index states a scope the source does not own
 pub const E_REG_010: &str = "E-REG-010"; // a scope's GitHub owner id is not the one recorded for it (murmur.lock, a stored payload, or compiled in for murmur)
-pub const E_REG_011: &str = "E-REG-011"; // a payload's packed murmur.yaml ships a malformed models: table, so the store refuses it
+pub const E_REG_011: &str = "E-REG-011"; // a payload's packed murmur.yaml ships a malformed models: table or tool_call_limit_secs, so the store refuses it
 pub const E_REG_012: &str = "E-REG-012"; // a payload's packed murmur.yaml declares implementation: native or execution: native, so the store refuses it
 pub const E_REG_013: &str = "E-REG-013"; // a tool's pinned program download could not be fetched (transport error, non-2xx status, over the size cap)
 pub const E_REG_014: &str = "E-REG-014"; // a tool's pinned program download does not hash to the sha256 the tool pins
@@ -112,7 +112,7 @@ pub const E_RUN_048: &str = "E-RUN-048"; // `mur token` named a session whose do
 pub const E_RUN_049: &str = "E-RUN-049"; // `mur token --credential` named a credential the session did not mint
 pub const E_RUN_050: &str = "E-RUN-050"; // a runtime write, read, create or removal inside the workdir met a symbolic link or the wrong kind of file
 pub const E_RUN_051: &str = "E-RUN-051"; // a delegated child's --workdir is not the directory its parent created
-pub const E_RUN_052: &str = "E-RUN-052"; // a driver choice has no output cap, or its driver ships a malformed models: table (an input ceiling above its window included)
+pub const E_RUN_052: &str = "E-RUN-052"; // a driver choice has no output cap, or its driver ships a malformed models: table (an input ceiling above its window included) or tool_call_limit_secs
 pub const E_RUN_053: &str = "E-RUN-053"; // the session reached its mur run --deadline, or a launch cannot enforce the deadline it was staged with
 pub const E_RUN_054: &str = "E-RUN-054"; // inference.compaction.max_tokens is above the primary driver's output ceiling for the compaction model
 pub const E_RUN_055: &str = "E-RUN-055"; // a driver choice's output cap, or inference.compaction.max_tokens, leaves no input budget in its context window
@@ -542,7 +542,7 @@ pub(crate) fn model_limits_error(
         ModelLimitsError::MalformedTable { .. } => (
             E_RUN_052,
             "the driver's own murmur.yaml is at fault; use a release of the driver whose models: \
-             table is well formed"
+             table and tool_call_limit_secs are well formed"
                 .to_string(),
         ),
         ModelLimitsError::CompactionCapAboveCeiling { ceiling, .. } => (
@@ -1539,7 +1539,8 @@ impl From<RegistryError> for CliError {
                 E_REG_011,
                 error.to_string(),
                 "the driver's own murmur.yaml is at fault; use a release of the driver whose \
-                 models: table is well formed — mur build refuses the same table with E-BLD-005",
+                 models: table and tool_call_limit_secs are well formed — mur build refuses the \
+                 same declaration with E-BLD-005",
             ),
             error @ RegistryError::NativeTool { .. } => {
                 CliError::with_hint(E_REG_012, error.to_string(), NATIVE_TOOL_INSTALL_HINT)
@@ -1700,8 +1701,9 @@ impl From<BuildError> for CliError {
                  context_window, and optionally max_input_tokens (at most context_window), each \
                  an integer from 1 to 4294967295, and vision, a boolean; \
                  serves_only_listed_models is a boolean, true only on a driver whose models: \
-                 table lists a model; a driver shipped with a malformed table is refused at \
-                 launch with E-RUN-052",
+                 table lists a model; tool_call_limit_secs is a whole number of seconds from 20 \
+                 to 86400, only on a driver; a driver shipped with any of them malformed is \
+                 refused at launch with E-RUN-052",
             ),
             error @ BuildError::ProviderTool(_) => CliError::with_hint(
                 E_BLD_006,

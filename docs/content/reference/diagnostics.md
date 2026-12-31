@@ -20,7 +20,7 @@ section that explains it.
 | `E-BLD-002` | `requires_files:` entry is unsafe (absolute, `..`, symlink) or collides inside the archive, or a skill folder holds a symlink or a root `murmur-build.json` | [E-BLD-002](#e-bld-002) |
 | `E-BLD-003` | Packed entry set is not a launchable wasm payload | [E-BLD-003](#e-bld-003) |
 | `E-BLD-004` | Artifact manifest declares `inference_auth:`, the former name of `upstream_auth:` | [E-BLD-004](#e-bld-004) |
-| `E-BLD-005` | A driver's `models:` table is malformed — a `max_input_tokens` above its `context_window` included — or `models:` is declared on an artifact that is not a driver | [E-BLD-005](#e-bld-005) |
+| `E-BLD-005` | A driver's `models:` table is malformed — a `max_input_tokens` above its `context_window` included — or its `tool_call_limit_secs` is, or either is declared on an artifact that is not a driver | [E-BLD-005](#e-bld-005) |
 | `E-BLD-006` | An artifact's `provider_tool:` block is malformed, or declared on a `driver`, `hook` or `skill` artifact | [E-BLD-006](#e-bld-006) |
 | `E-BLD-007` | An artifact's `murmur.yaml` declares `implementation: native` or `execution: native` | [E-BLD-007](#e-bld-007) |
 | `E-BLD-008` | An artifact's `programs:` block names a need by host path, is malformed, or is declared on a `driver`, `hook` or `skill` artifact | [E-BLD-008](#e-bld-008) |
@@ -113,7 +113,7 @@ section that explains it.
 | `E-REG-007` | An artifact name on the command line is not `<scope>/<name>`, or a `github:` owner claims a reserved scope | [E-REG-007](#e-reg-007) |
 | `E-REG-009` | A source's index lists a scope the source does not own | [E-REG-009](#e-reg-009) |
 | `E-REG-010` | A scope's GitHub owner id is not the one recorded for it in `murmur.lock`, in the stored payload, or compiled in for `murmur` | [E-REG-010](#e-reg-010) |
-| `E-REG-011` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` ships a malformed `models:` table or `serves_only_listed_models` key | [E-REG-011](#e-reg-011) |
+| `E-REG-011` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` ships a malformed `models:` table, `serves_only_listed_models` key or `tool_call_limit_secs` key | [E-REG-011](#e-reg-011) |
 | `E-REG-012` | `mur install` or `mur publish` was handed a payload whose packed `murmur.yaml` declares `implementation: native` or `execution: native` | [E-REG-012](#e-reg-012) |
 | `E-REG-013` | `mur install` could not fetch a program download a tool pins: a transport failure, a non-2xx status, or more than 2 GiB | [E-REG-013](#e-reg-013) |
 | `E-REG-014` | A program download a tool pins does not hash to the sha256 the tool pins; nothing was stored | [E-REG-014](#e-reg-014) |
@@ -183,7 +183,7 @@ section that explains it.
 | `E-RUN-049` | `mur token --credential` named a credential the session did not mint | [E-RUN-049](#e-run-049) |
 | `E-RUN-050` | The runtime met a symbolic link, or the wrong kind of file, inside the workdir — while staging the session, or during the task `mur run` ran — or `mur trace rm` met one on the way to a directory it removes | [E-RUN-050](#e-run-050) |
 | `E-RUN-051` | A delegated child's `--workdir` is not the directory its parent created; nothing was written | [E-RUN-051](#e-run-051) |
-| `E-RUN-052` | A driver choice has no output cap — its driver lists no limits for its model and the manifest sets no `inference.max_tokens` — or its driver ships a malformed `models:` table, a `max_input_tokens` above its `context_window` included | [E-RUN-052](#e-run-052) |
+| `E-RUN-052` | A driver choice has no output cap — its driver lists no limits for its model and the manifest sets no `inference.max_tokens` — or its driver ships a malformed `models:` table, a `max_input_tokens` above its `context_window` included, or a malformed `tool_call_limit_secs` | [E-RUN-052](#e-run-052) |
 | `E-RUN-053` | The session reached its deadline, own or inherited, and was ended; a formation's `--deadline` fell before its entry member started; or a launch was handed a deadline it cannot enforce | [E-RUN-053](#e-run-053) |
 | `E-RUN-054` | `inference.compaction.max_tokens` is above the output ceiling the primary driver's `models:` table declares for the compaction model | [E-RUN-054](#e-run-054) |
 | `E-RUN-055` | A driver choice's output cap, or `inference.compaction.max_tokens`, is at or above its context window, leaving its calls no input budget | [E-RUN-055](#e-run-055) |
@@ -2014,12 +2014,17 @@ unlisted model; any other driver refuses it first with [`E-RUN-068`](#e-run-068)
 [`mur doctor`](cli.md#mur-doctor) reports the same condition as a fix.
 
 A driver whose own `models:` table or `serves_only_listed_models` key is malformed refuses the
-launch under the same code, naming the driver and the field. An entry's `max_input_tokens` above its `context_window` is one such table:
+launch under the same code, naming the driver and the field. An entry's `max_input_tokens` above its
+`context_window` is one such table:
 
 ```text
 error[E-RUN-052]: driver local/driver-glm@0.1.0 ships a malformed models: table: murmur.yaml: field 'models.glm-5.3.max_output_tokens' must be an integer from 1 to 4294967295
-  hint: the driver's own murmur.yaml is at fault; use a release of the driver whose models: table is well formed
+  hint: the driver's own murmur.yaml is at fault; use a release of the driver whose models: table and tool_call_limit_secs are well formed
 ```
+
+On `transport: process` a driver whose
+[`tool_call_limit_secs`](manifest.md#bridged-call-bound) is malformed refuses the launch under the
+same code.
 
 `mur install` and `mur publish` refuse such a payload with [`E-REG-011`](#e-reg-011), so the launch
 meets one only in a store written some other way.
@@ -3032,7 +3037,7 @@ unchanged.
 
 ```text
 error[E-BLD-005]: murmur.yaml: field 'models.glm-5.3.max_output_tokens' must be an integer from 1 to 4294967295
-  hint: models: is a driver's table of model id to max_output_tokens and context_window, and optionally max_input_tokens (at most context_window), each an integer from 1 to 4294967295, and vision, a boolean; serves_only_listed_models is a boolean, true only on a driver whose models: table lists a model; a driver shipped with a malformed table is refused at launch with E-RUN-052
+  hint: models: is a driver's table of model id to max_output_tokens and context_window, and optionally max_input_tokens (at most context_window), each an integer from 1 to 4294967295, and vision, a boolean; serves_only_listed_models is a boolean, true only on a driver whose models: table lists a model; tool_call_limit_secs is a whole number of seconds from 20 to 86400, only on a driver; a driver shipped with any of them malformed is refused at launch with E-RUN-052
 ```
 
 `mur build` refuses before writing the `.mur.zip`, naming the field:
@@ -3051,8 +3056,11 @@ error[E-BLD-005]: murmur.yaml: field 'models.glm-5.3.max_output_tokens' must be 
 | `serves_only_listed_models` that is not a boolean | `serves_only_listed_models` |
 | `serves_only_listed_models: true` on an artifact whose `runtime` is not `driver` | `serves_only_listed_models` |
 | `serves_only_listed_models: true` with `models:` absent or empty | `serves_only_listed_models` |
+| `tool_call_limit_secs` that is not a whole number from `20` to `86400` | `tool_call_limit_secs` |
+| `tool_call_limit_secs` on an artifact whose `runtime` is not `driver` | `tool_call_limit_secs` |
 
-The block's shape is in [`models:` block](manifest.md#driver-models).
+The block's shape is in [`models:` block](manifest.md#driver-models), and what
+`tool_call_limit_secs` does in [The bridged call bound](manifest.md#bridged-call-bound).
 
 ### E-BLD-006 — malformed `provider_tool:` block { #e-bld-006 }
 
@@ -3973,12 +3981,13 @@ To trust the new owner, delete the scope's entries from `murmur.lock` and instal
 
 `mur install` — from a file, GitHub, the global store or a manifest's dependencies — and
 `mur publish` read the payload's packed `murmur.yaml` before anything is stored. A
-[`models:`](manifest.md#driver-models) table or `serves_only_listed_models` key
-[`E-BLD-005`](#e-bld-005) would refuse is refused here too, and neither the store nor `murmur.lock` is written:
+[`models:`](manifest.md#driver-models) table, `serves_only_listed_models` key or
+[`tool_call_limit_secs`](manifest.md#bridged-call-bound) key [`E-BLD-005`](#e-bld-005) would refuse
+is refused here too, and neither the store nor `murmur.lock` is written:
 
 ```text
 error[E-REG-011]: local/murmur-driver-anthropic@0.1.0 cannot be stored: its murmur.yaml ships a malformed models: table: murmur.yaml: field 'models.test-model.max_input_tokens' is 1050001, above this entry's context_window of 1050000; an input ceiling is at most the window
-  hint: the driver's own murmur.yaml is at fault; use a release of the driver whose models: table is well formed — mur build refuses the same table with E-BLD-005
+  hint: the driver's own murmur.yaml is at fault; use a release of the driver whose models: table and tool_call_limit_secs are well formed — mur build refuses the same declaration with E-BLD-005
 ```
 
 A payload with no readable `murmur.yaml` declares no table, and is stored.

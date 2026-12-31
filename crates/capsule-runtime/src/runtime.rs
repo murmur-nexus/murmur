@@ -4197,13 +4197,22 @@ pub fn stage_session(
     // the roster lets call another, its schema's `enum` the members it may call.
     write_member_call_tool_manifest(&runtime_root, request.formation_member.as_deref())?;
     write_end_without_answer_tool_manifest(&runtime_root, request.formation_member.as_deref())?;
-    // Read once per session, here, so the `background-command` description, the facts the model
-    // is told and every bridged call of the session agree on one bound.
-    let bridged_call_limit = request
-        .inference
+    // Resolved once per session, here, so the `background-command` description, the facts the
+    // model is told and every bridged call of the session agree on the same bounds.
+    let bridged_call_bounds = driver_choices
         .as_ref()
-        .filter(|inference| inference.transport == "process")
-        .map(|_| crate::agent::bridge_call_limit());
+        .filter(|_| {
+            request
+                .inference
+                .as_ref()
+                .is_some_and(|inference| inference.transport == "process")
+        })
+        .map(|choices| {
+            crate::agent::BridgedCallBounds::from_env(harness_call_limit(
+                &installed_manifests,
+                &choices.primary().driver,
+            ))
+        });
     warn_on_member_calls_without_egress(
         &records_root,
         request.formation_member.as_deref(),
@@ -4250,7 +4259,7 @@ pub fn stage_session(
             .as_ref()
             .and_then(|lifecycle| lifecycle.shell_grace_secs),
         request.code_mode.as_ref(),
-        bridged_call_limit,
+        bridged_call_bounds,
     )?;
 
     // Read once, here, from the manifests just staged: the schema is fixed before the session
@@ -4336,7 +4345,9 @@ pub fn stage_session(
                 inference,
                 &lifecycle,
                 runtime_dir_tools.clone(),
-                bridged_call_limit.unwrap_or(crate::agent::DEFAULT_BRIDGE_CALL_LIMIT),
+                bridged_call_bounds.map_or(crate::agent::DEFAULT_BRIDGE_CALL_LIMIT, |bounds| {
+                    bounds.call
+                }),
             ),
             // `WorkdirGuard` measures the work folder, `tmp/` and `home/` of every http session.
             work_folder_ceiling: (inference.transport != "process")
@@ -4497,7 +4508,7 @@ pub fn stage_session(
         held_bootstrap_log,
         host_probe,
         provider_tool_terms,
-        bridged_call_limit,
+        bridged_call_bounds,
         temp_mapping,
         staged_enforcement,
         protected_paths,
@@ -5823,7 +5834,7 @@ fn launch(
                         detached: Some(Arc::clone(&detached)),
                         session_processes: Some(session_processes),
                         shell_grace_secs: effective_lifecycle.shell_grace_secs,
-                        bridged_call_limit: staged.bridged_call_limit,
+                        bridged_call_bounds: staged.bridged_call_bounds,
                         background_results_delivered: effective_lifecycle
                             .can_receive_background_tasks(),
                         a2a_task_registry: Some(Arc::clone(&task_registry)),
@@ -7016,7 +7027,7 @@ fn launch(
         session_processes: None,
         code_mode: None,
         shell_grace_secs: None,
-        bridged_call_limit: None,
+        bridged_call_bounds: None,
         background_results_delivered: false,
         a2a_task_registry: None,
         a2a_sse: None,
@@ -10096,12 +10107,10 @@ pub(crate) struct CapsuleStoreState {
     /// is demoted. Read from the resolved lifecycle once per launch. `None` demotes no command on
     /// the grace clock.
     pub(crate) shell_grace_secs: Option<u64>,
-    /// The bound on one call the process-transport tool bridge serves
-    /// ([`crate::agent::DEFAULT_BRIDGE_CALL_LIMIT`], or `MURMUR_BRIDGE_CALL_SECS`), resolved once
-    /// at staging. `Some` exactly for a `transport: process` session: a bridged shell call still
-    /// running at it is demoted, and a bridged `background-command` `wait` waits at most this
-    /// long. `None` for http sessions, script capsules and test stores.
-    pub(crate) bridged_call_limit: Option<std::time::Duration>,
+    /// When murmur ends each kind of call the process-transport tool bridge serves, resolved once
+    /// at staging. `Some` exactly for a `transport: process` session; `None` for http sessions,
+    /// script capsules and test stores.
+    pub(crate) bridged_call_bounds: Option<crate::agent::BridgedCallBounds>,
     /// Whether a demoted command's completion reaches the model as a later task: the effective
     /// lifecycle's `can_receive_background_tasks`.
     pub(crate) background_results_delivered: bool,
@@ -10277,7 +10286,7 @@ impl CapsuleStoreState {
             detached: self.detached.clone(),
             session_processes: self.session_processes.clone(),
             shell_grace_secs: self.shell_grace_secs,
-            bridged_call_limit: self.bridged_call_limit,
+            bridged_call_bounds: self.bridged_call_bounds,
             background_results_delivered: self.background_results_delivered,
             a2a_task_registry: self.a2a_task_registry.clone(),
             a2a_sse: self.a2a_sse.clone(),
@@ -10975,6 +10984,20 @@ fn stage_driver_choices(
     choices
 }
 
+/// The `tool_call_limit_secs` that `driver`, a tool name, declares in its installed manifest.
+/// `None` for one that declares none. [`stage_model_limits`] has already refused a launch whose
+/// process driver declares a malformed one.
+fn harness_call_limit(
+    installed_manifests: &[(String, String)],
+    driver: &str,
+) -> Option<std::time::Duration> {
+    installed_manifests
+        .iter()
+        .find(|(name, _)| name == driver)
+        .and_then(|(_, yaml)| murmur_artifact::tool_call_limit_secs(yaml).ok().flatten())
+        .map(std::time::Duration::from_secs)
+}
+
 /// Resolves every driver choice's output cap, context window, input ceiling and input budget from
 /// the `models:` table of the driver just staged for it, and records them on `choices`. Returns
 /// the `W-RUN-009` texts to print once the bootstrap log exists, and the caps a hook's
@@ -10986,7 +11009,8 @@ fn stage_driver_choices(
 /// when `provider_tools` holds a computer tool and a choice's model is `vision: false`. Also
 /// returns every such choice, which a runtime pull of a computer tool is checked against, and the
 /// settings a hook's `run-inference` sends. Under `transport: process` no limit is resolved, and
-/// only `inference.effort` and `inference.thinking` are checked, against the process driver.
+/// only `inference.effort`, `inference.thinking` and the process driver's `tool_call_limit_secs`
+/// are checked, against the process driver.
 #[allow(clippy::too_many_arguments)]
 fn stage_model_limits(
     inference: &InferenceConfig,
@@ -12660,7 +12684,7 @@ impl CapsuleStoreState {
     /// `lifecycle.shell_grace_secs` or runs on `transport: process`.
     fn shell_background_command_offered(&self) -> bool {
         !self.capability_policy.shell_allow.is_empty()
-            && (self.shell_grace_secs.is_some() || self.bridged_call_limit.is_some())
+            && (self.shell_grace_secs.is_some() || self.bridged_call_bounds.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12867,7 +12891,10 @@ impl CapsuleStoreState {
                     grace: self.shell_grace_secs.map(std::time::Duration::from_secs),
                     // Only a call the bridge serves has a harness waiting on it with a limit of
                     // its own, and only such a call carries an abandon signal.
-                    call_limit: abandon.as_ref().and(self.bridged_call_limit),
+                    call_limit: abandon
+                        .as_ref()
+                        .and(self.bridged_call_bounds)
+                        .map(|bounds| bounds.call),
                     tool_offered: self.shell_background_command_offered(),
                     delivered: self.background_results_delivered,
                     registry: Arc::clone(registry),
@@ -13920,14 +13947,19 @@ impl CapsuleStoreState {
     ///
     /// The wait is raced against the task's cancel on this task, never on the blocking pool, and
     /// dropping it mid-wait leaves nothing behind. `bridged` is whether the call arrived through
-    /// the process-transport tool bridge, whose waits are capped at the bridged call bound.
+    /// the process-transport tool bridge, whose waits are capped at
+    /// [`crate::agent::BridgedCallBounds::wait`].
     async fn dispatch_background_command(
         &self,
         input: murmur::tool::run::ToolInput,
         bridged: bool,
     ) -> Result<DispatchOutcome, String> {
         use crate::background_command::{self, Operation};
-        let wait_cap = background_command::wait_cap(self.bridged_call_limit.filter(|_| bridged));
+        let wait_cap = background_command::wait_cap(
+            self.bridged_call_bounds
+                .filter(|_| bridged)
+                .map(|bounds| bounds.wait),
+        );
 
         if self.detached.is_none() && self.code_mode.is_none() {
             return Err(background_command::not_available());
@@ -15873,15 +15905,15 @@ fn write_session_status_tool_manifest(
 /// `capabilities.shell.allow` is non-empty and the transport is `process` or `shell_grace_secs`
 /// (`lifecycle.shell_grace_secs`, which no `--lifecycle-*` flag changes) is set, or
 /// `code_mode.detach_after_secs` is set. The description names what the capsule has and the
-/// longest `wait`: `bridged_call_limit` on `transport: process`, whose every call goes through the
-/// tool bridge, and [`crate::background_command::MAX_WAIT_SECS`] otherwise.
+/// longest `wait`: the `wait` of `bridged_call_bounds` on `transport: process`, whose every call
+/// goes through the tool bridge, and [`crate::background_command::MAX_WAIT_SECS`] otherwise.
 fn write_background_command_tool_manifest(
     runtime_root: &WorkdirRoot,
     inference: Option<&InferenceConfig>,
     policy: &CapabilityPolicy,
     shell_grace_secs: Option<u64>,
     code_mode: Option<&murmur_artifact::CodeModeConfig>,
-    bridged_call_limit: Option<std::time::Duration>,
+    bridged_call_bounds: Option<crate::agent::BridgedCallBounds>,
 ) -> Result<(), RuntimeError> {
     let process = inference.is_some_and(|inference| inference.transport == "process");
     let shell = !policy.shell_allow.is_empty() && (process || shell_grace_secs.is_some());
@@ -15899,7 +15931,11 @@ fn write_background_command_tool_manifest(
             crate::background_command::description(
                 shell,
                 code_mode_tool,
-                crate::background_command::wait_cap(bridged_call_limit.filter(|_| process)),
+                crate::background_command::wait_cap(
+                    bridged_call_bounds
+                        .filter(|_| process)
+                        .map(|bounds| bounds.wait),
+                ),
             ),
             crate::background_command::INPUT_SCHEMA.to_string(),
         ),
@@ -18823,8 +18859,9 @@ mod tests {
             .find_map(|line| line.strip_prefix(&format!("{key}: ")))
     }
 
-    /// [`background_state`] for a `transport: process` session whose bridged call bound is two
-    /// seconds, with `grace` as its declared `lifecycle.shell_grace_secs`.
+    /// [`background_state`] for a `transport: process` session whose bridged shell calls are
+    /// bounded at two seconds and waits at four, with `grace` as its declared
+    /// `lifecycle.shell_grace_secs`.
     fn bridged_state(
         workdir: &Path,
         runtime: &Path,
@@ -18835,7 +18872,11 @@ mod tests {
     ) {
         let (mut state, reports) = background_state(workdir, runtime);
         state.shell_grace_secs = grace;
-        state.bridged_call_limit = Some(std::time::Duration::from_secs(2));
+        state.bridged_call_bounds = Some(crate::agent::BridgedCallBounds {
+            call: std::time::Duration::from_secs(2),
+            wait: std::time::Duration::from_secs(4),
+            answer: None,
+        });
         (state, reports)
     }
 
@@ -18940,8 +18981,9 @@ mod tests {
         assert!(started.elapsed() >= std::time::Duration::from_secs(6));
     }
 
-    /// A bridged `wait` returns at the bound with the command still running and can be made
-    /// again; `output` pages the log along `next_offset`, and the pages joined are the log.
+    /// A bridged shell call returns at the call bound. A bridged `wait` outlasts that bound,
+    /// returns at the wait bound with the command still running and can be made again; `output`
+    /// pages the log along `next_offset`, and the pages joined are the log.
     #[tokio::test]
     async fn bridged_wait_is_capped_at_the_bound_and_output_pages_the_log() {
         let workdir = TempDir::new().unwrap();
@@ -18951,11 +18993,13 @@ mod tests {
         let outcome = call_bridged(
             &state,
             "bash",
-            serde_json::json!({"command": "echo START; read -t 5 <> <(:); seq 1 9000; exit 3"}),
+            serde_json::json!({"command": "echo START; read -t 9 <> <(:); seq 1 9000; exit 3"}),
         )
         .await
         .expect("bash dispatches");
-        let work_id = outcome.detached.expect("demoted at the bound").work_id;
+        let detached = outcome.detached.expect("demoted at the bound");
+        assert_eq!(detached.call_limit_ms, Some(2_000));
+        let work_id = detached.work_id;
 
         let mut running_waits = 0;
         let exited = loop {
@@ -18967,13 +19011,14 @@ mod tests {
             )
             .await
             .expect("the wait is answered");
-            assert!(started.elapsed() < std::time::Duration::from_secs(4));
+            assert!(started.elapsed() < std::time::Duration::from_secs(6));
             let data = wait.result.data.unwrap();
             let waited: u64 = line_value(&data, "waited_secs").unwrap().parse().unwrap();
-            assert!(waited <= 2, "{data}");
+            assert!(waited <= 4, "{data}");
             if line_value(&data, "state") == Some("exited") {
                 break data;
             }
+            assert!(waited > 2, "the wait ended at the call bound: {data}");
             running_waits += 1;
             assert!(running_waits < 20, "{data}");
         };
@@ -19352,13 +19397,13 @@ mod tests {
             shell_allow: vec!["bash".to_string()],
             ..CapabilityPolicy::default()
         };
-        let bound = std::time::Duration::from_secs(45);
+        let bounds = crate::agent::BridgedCallBounds::resolve(None, None);
         for transport in ["http", "process"] {
             let inference = murmur_artifact::InferenceConfig {
                 transport: transport.to_string(),
                 ..inference_without_prompt()
             };
-            let bridged = (transport == "process").then_some(bound);
+            let bridged = (transport == "process").then_some(bounds);
             let write = |policy: &CapabilityPolicy, grace: Option<u64>| {
                 let dir = TempDir::new().unwrap();
                 super::write_background_command_tool_manifest(
@@ -19378,7 +19423,7 @@ mod tests {
                     .unwrap();
             assert_eq!(manifest["name"].as_str(), Some(BACKGROUND_COMMAND_TOOL));
             assert!(manifest.get("implementation").is_none());
-            let cap = crate::background_command::wait_cap(bridged);
+            let cap = crate::background_command::wait_cap(bridged.map(|bounds| bounds.wait));
             assert_eq!(
                 manifest["description"].as_str(),
                 Some(crate::background_command::description(true, None, cap).as_str())
@@ -19435,8 +19480,8 @@ mod tests {
         ));
     }
 
-    /// The process capsule's text names the bridged call bound as the wait's default and cap; the
-    /// http capsule's still names 600 seconds whatever bound the process holds.
+    /// The process capsule's text names the bridged wait bound as the wait's default and cap; the
+    /// http capsule's names 600 seconds whatever bounds the process holds.
     #[test]
     fn write_background_command_tool_manifest_describes_the_transports_wait_cap() {
         let with_shell = CapabilityPolicy {
@@ -19467,13 +19512,17 @@ mod tests {
             let manifest: Value = serde_norway::from_str(&text).unwrap();
             manifest["description"].as_str().unwrap().to_string()
         };
-        let two = Some(std::time::Duration::from_secs(2));
-        let process = description("process", None, two);
+        let bounds = Some(crate::agent::BridgedCallBounds {
+            call: std::time::Duration::from_secs(2),
+            wait: std::time::Duration::from_secs(4),
+            answer: None,
+        });
+        let process = description("process", None, bounds);
         assert!(
-            process.contains("`wait_secs` defaults to 2, which is also the most it can be"),
+            process.contains("`wait_secs` defaults to 4, which is also the most it can be"),
             "{process}"
         );
-        let http = description("http", Some(10), two);
+        let http = description("http", Some(10), bounds);
         assert!(
             http.contains("`wait_secs` defaults to 600, which is also the most it can be"),
             "{http}"
@@ -23516,7 +23565,7 @@ inference:
             session_processes: None,
             code_mode: None,
             shell_grace_secs: None,
-            bridged_call_limit: None,
+            bridged_call_bounds: None,
             background_results_delivered: false,
             a2a_task_registry: None,
             a2a_sse: None,

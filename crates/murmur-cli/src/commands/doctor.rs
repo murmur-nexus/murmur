@@ -2005,24 +2005,22 @@ fn check_formation(formation_dir: &Path) -> Result<(u32, Findings), CliError> {
 /// `E-RUN-054`, `E-RUN-055` or `E-RUN-068` refusal as an error.
 /// `installed` is each installed artifact's declared name, `name@version` and bundled
 /// `murmur.yaml`; a choice whose driver is not installed is left to the missing line the
-/// checklist already printed.
+/// checklist already printed. Under `transport: process` no limit is resolved: only an
+/// `E-RUN-052` refusal of the driver's `tool_call_limit_secs` is reported.
 fn report_model_limits(
     runtime_manifest: &RuntimeManifest,
     installed: &[(String, String, String)],
     findings: &mut Findings,
 ) {
-    let Some(inference) = runtime_manifest
-        .inference
-        .as_ref()
-        .filter(|inference| inference.transport == "http")
-    else {
+    let Some(inference) = runtime_manifest.inference.as_ref() else {
         return;
     };
-    let resolved = match resolve_installed_model_limits(
-        inference,
-        runtime_manifest.context.as_ref(),
-        installed,
-    ) {
+    let resolved =
+        resolve_installed_model_limits(inference, runtime_manifest.context.as_ref(), installed);
+    if inference.transport != "http" && !matches!(resolved, Ok(Err(_))) {
+        return;
+    }
+    let resolved = match resolved {
         Ok(resolved) => resolved,
         Err(missing) => {
             capsule_runtime::report_println!(

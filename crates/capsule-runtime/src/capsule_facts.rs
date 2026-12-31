@@ -68,9 +68,9 @@ pub(crate) struct DispatchLimits {
 impl CapsuleFacts {
     /// The facts for an agent session staged from `policy`, `inference` and the resolved
     /// `lifecycle`, whose staged tools preopened at `murmur-runtime/` are `runtime_dir_tools`.
-    /// `bridged_call_limit` is the session's bound on one call the process-transport tool bridge
-    /// serves, read only on `transport: process`. The `--lifecycle-*` overrides change neither
-    /// field read from `lifecycle`.
+    /// `bridged_call_limit` is the session's [`crate::agent::BridgedCallBounds::call`], when a
+    /// bridged shell command moves to the background, read only on `transport: process`. The
+    /// `--lifecycle-*` overrides change neither field read from `lifecycle`.
     pub(crate) fn resolve(
         policy: &CapabilityPolicy,
         inference: &InferenceConfig,

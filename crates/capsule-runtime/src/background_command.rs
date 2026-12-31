@@ -18,7 +18,7 @@ pub const BACKGROUND_COMMAND_TOOL: &str = "background-command";
 
 /// The longest one `wait` blocks, in seconds, and what it blocks for when `wait_secs` is absent,
 /// for a call that does not arrive through the process-transport tool bridge. A bridged call's
-/// cap is the bridged call bound instead; see [`wait_cap`].
+/// cap is the session's bridged wait bound instead; see [`wait_cap`].
 pub const MAX_WAIT_SECS: u64 = 600;
 
 /// How long `stop` waits after `SIGTERM` before it sends `SIGKILL`.
@@ -30,16 +30,16 @@ pub(crate) const STOP_KILL_WAIT: Duration = Duration::from_secs(3);
 /// `background-command`'s input schema.
 pub const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"operation":{"type":"string","enum":["status","wait","output","stop"]},"work_id":{"type":"string"},"wait_secs":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0}},"required":["operation","work_id"]}"#;
 
-/// The longest one `wait` blocks: `bridged_call_limit` for a call the process-transport tool
-/// bridge serves, whose harness gives up on a call that takes longer, and [`MAX_WAIT_SECS`]
-/// otherwise.
-pub fn wait_cap(bridged_call_limit: Option<Duration>) -> Duration {
-    bridged_call_limit.unwrap_or(Duration::from_secs(MAX_WAIT_SECS))
+/// The longest one `wait` blocks: `bridged_wait`, the session's
+/// [`crate::agent::BridgedCallBounds::wait`], for a call the process-transport tool bridge serves,
+/// whose harness gives up on a call that outlasts its own limit, and [`MAX_WAIT_SECS`] otherwise.
+pub fn wait_cap(bridged_wait: Option<Duration>) -> Duration {
+    bridged_wait.unwrap_or(Duration::from_secs(MAX_WAIT_SECS))
 }
 
 /// `background-command`'s description for what the capsule has: `shell`, shell commands that can
 /// be moved to the background, and `code_mode_tool`, the code mode tool whose calls can be.
-/// `wait_cap` is [`wait_cap`]'s value for the session: the bridged call bound on
+/// `wait_cap` is [`wait_cap`]'s value for the session: the bridged wait bound on
 /// `transport: process`, [`MAX_WAIT_SECS`] on `transport: http`. A capsule with shell demotion
 /// alone is described by [`shell_description`].
 pub fn description(shell: bool, code_mode_tool: Option<&str>, wait_cap: Duration) -> String {
@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(description(true, None, HTTP_CAP), SHELL_ONLY_DESCRIPTION);
     }
 
-    /// On `transport: process` the bridged call bound is both the default and the longest wait,
+    /// On `transport: process` the bridged wait bound is both the default and the longest wait,
     /// and every other sentence is the http text's.
     #[test]
     fn background_command_process_description_states_the_bound_as_the_wait_cap() {
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(effective_wait(Some(100_000), cap), Duration::from_secs(600));
     }
 
-    /// A bridged call's wait is capped at the bridged call bound, which is also its default.
+    /// A bridged call's wait is capped at the bridged wait bound, which is also its default.
     #[test]
     fn wait_secs_on_the_bridge_is_capped_at_the_call_bound() {
         let cap = wait_cap(Some(Duration::from_secs(2)));

@@ -853,10 +853,10 @@ pub struct StagedSession {
     /// The provider tools this session staged with and what a runtime pull of one is checked
     /// against. Its `declared` list is empty for a capsule that declares no provider tool.
     pub(crate) provider_tool_terms: crate::provider_tool::ProviderToolTerms,
-    /// The bound on one call the process-transport tool bridge serves, read once from
-    /// `MURMUR_BRIDGE_CALL_SECS` when the session is staged. `Some` exactly for a
-    /// `transport: process` session.
-    pub(crate) bridged_call_limit: Option<std::time::Duration>,
+    /// When murmur ends each kind of call the process-transport tool bridge serves, resolved once
+    /// when the session is staged from the driver's `tool_call_limit_secs` and
+    /// `MURMUR_BRIDGE_CALL_SECS`. `Some` exactly for a `transport: process` session.
+    pub(crate) bridged_call_bounds: Option<crate::agent::BridgedCallBounds>,
     /// Whether a literal `/tmp` reaches the session's temporary folder, decided once by
     /// `stage_session` from [`Self::host_probe`]: [`Self::scope_report`]'s `temp_dir` says it and
     /// `launch_session` hands it to the enforcement that installs it.

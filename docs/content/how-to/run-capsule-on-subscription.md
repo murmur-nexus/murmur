@@ -227,13 +227,15 @@ Two kinds of entry reach the model this way:
 
 Murmur runs the harness's tool calls concurrently, up to the [concurrent tool call limit](#step-7-know-the-three-fixed-limits), so a long shell command does not hold up the other calls the harness makes while it runs.
 
-Murmur answers every call within the [bridged call bound](../reference/manifest.md#bridged-call-bound), 45 seconds unless [`MURMUR_BRIDGE_CALL_SECS`](../reference/roost-api.md#environment-variables) sets another, which is below the harness's own limit on one call. A shell command still running at the bound moves to the background, and the call returns its work id. The agent then follows it with [`background-command`](../reference/runtime-provided-tools.md#background-command), which a capsule with a shell tool always has on this transport:
+The harness gives up on a tool call that takes too long: Claude Code after 60 seconds, measured on 2.1.358. A shell command still running at the [bridged call bound](../reference/manifest.md#bridged-call-bound), 45 seconds unless [`MURMUR_BRIDGE_CALL_SECS`](../reference/roost-api.md#environment-variables) sets another, moves to the background, and the call returns its work id. The agent then follows it with [`background-command`](../reference/runtime-provided-tools.md#background-command), which a capsule with a shell tool always has on this transport:
 
 | Operation | What it does |
 |---|---|
-| `wait` | Returns once the command exits, or at the bound with the command still running; it can be called again and again, so a build or test run of any length is followed to its end |
+| `wait` | Returns once the command exits, or at the longest `wait` with the command still running; it can be called again and again, so a build or test run of any length is followed to its end |
 | `output` | Reads the command's whole log in pages of up to 16 KiB, by byte offset |
 | `status`, `stop` | Report on the command, or stop it |
+
+The longest `wait` depends on the driver. `murmur/driver-claude-code` keeps it at 45 seconds unless the release's `murmur.yaml` declares [tool_call_limit_secs](../reference/manifest.md#bridged-call-bound), which says how long its harness waits for one call; with `tool_call_limit_secs: 660` one `wait` blocks for up to 9 minutes. The agent reads the longest `wait` in force in the tool's description.
 
 A [lifecycle.shell_grace_secs](../reference/manifest.md#lifecycle-shell-grace-secs) below the bound moves commands to the background sooner; one above it is capped at the bound.
 

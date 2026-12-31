@@ -1549,12 +1549,12 @@ For a `transport: http` capsule whose drivers are installed, a `Model limits:` b
 |---|---|
 | `✓ <choice> (<driver>@<version>, model <model>): output cap <n> (<source>), context window <n \| none> (<source>), input ceiling <n \| none> (<source>), input budget <n \| none> (<basis>)` | One per driver choice, `primary` first. Each source is `manifest`, `driver` or, for a window or a ceiling, `none`. The basis is `max_input_tokens`, `context_window_less_output_cap` or, with no window, `none` — see [input budget](manifest.md#inference-max-tokens) |
 | `[mur doctor] warning[W-RUN-009]: …` on stderr | The text [`W-RUN-009`](diagnostics.md#w-run-009) prints at launch. Counted as a warning with a `Fix:` line naming `context.max_tokens`; the exit code stays `0` |
-| `✗ error[E-RUN-052]: …` | A choice with no output cap, or a driver with a malformed `models:` table. Adds a `Fix:` line and makes `mur doctor` exit `1` |
+| `✗ error[E-RUN-052]: …` | A choice with no output cap, or a driver with a malformed `models:` table or `tool_call_limit_secs`. Adds a `Fix:` line and makes `mur doctor` exit `1` |
 | `✗ error[E-RUN-055]: …` | A choice, or the compaction call, left no input budget: [`E-RUN-055`](diagnostics.md#e-run-055). Adds a `Fix:` line and makes `mur doctor` exit `1` |
 | `✗ error[E-RUN-068]: …` | A choice's model, or `inference.compaction.model`, is one its driver does not serve: [`E-RUN-068`](diagnostics.md#e-run-068). Adds a `Fix:` line naming the field and makes `mur doctor` exit `1` |
 | `Model limits: not checked, driver <name> is not installed` | A choice's driver is missing; the checklist already names it |
 
-For a `transport: process` capsule, a `Process harness` block follows the model limits: whether the harness binary resolves, whether its version is one the process driver was tested against, and whether the driver reads it as logged in. See [Process harness](#doctor-process-harness).
+For a `transport: process` capsule the block appears only when the driver's [`tool_call_limit_secs`](manifest.md#bridged-call-bound) is malformed, with the `E-RUN-052` line. A `Process harness` block follows: whether the harness binary resolves, whether its version is one the process driver was tested against, and whether the driver reads it as logged in. See [Process harness](#doctor-process-harness).
 
 For a capsule whose installed tools declare [needs](containment.md#declared-program-needs) for a program its `capabilities.shell.allow` grants, a `Declared needs:` block follows:
 

@@ -851,22 +851,7 @@ fn s16_a_long_command_moves_to_the_background_at_the_bound_and_is_waited_for_and
             .unwrap();
         assert!(secs <= 2, "{text}");
     }
-    let list =
-        fs::read_to_string(common::find_file(&run.workdir, "tools-list.answer").unwrap()).unwrap();
-    let list: Value = serde_json::from_str(list.trim()).unwrap();
-    let description = list["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| {
-            tool["name"]
-                .as_str()
-                .is_some_and(|name| name.ends_with("background-command"))
-        })
-        .unwrap_or_else(|| panic!("no background-command in {list}"))["description"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let description = background_command_description(&run);
     assert!(
         description.contains("`wait_secs` defaults to 2, which is also the most it can be"),
         "{description}"
@@ -902,6 +887,55 @@ fn s16_a_long_command_moves_to_the_background_at_the_bound_and_is_waited_for_and
         .filter(|line| line["operation"] == "output")
         .count();
     assert_eq!(outputs, pages.len());
+}
+
+/// A driver's `tool_call_limit_secs` bounds the session's bridged calls, and caps a
+/// `MURMUR_BRIDGE_CALL_SECS` set above it: the command moves to the background at the capped bound
+/// and the wait's advertised maximum is the capped one.
+#[test]
+fn s16_a_drivers_declared_limit_bounds_the_calls_and_caps_the_variable() {
+    const TEST: &str = "s16_a_drivers_declared_limit_bounds_the_calls_and_caps_the_variable";
+    if common::skip_without_host_support(TEST) {
+        return;
+    }
+    let capsule = Built::new()
+        .with_tool()
+        .shell(&["bash"])
+        .driver_declares("tool_call_limit_secs: 20\n")
+        .build();
+    let run = capsule
+        .run("long-command", &[("MURMUR_BRIDGE_CALL_SECS", "50")])
+        .succeeded();
+    assert!(run.result().contains("LONG-RESULT"), "{}", run.text);
+
+    let detached = run.one("shell_detached");
+    assert_eq!(detached["demoted_by"], "call_limit", "{detached}");
+    assert_eq!(detached["call_limit_ms"], 5000, "{detached}");
+    let description = background_command_description(&run);
+    assert!(
+        description.contains("`wait_secs` defaults to 5, which is also the most it can be"),
+        "{description}"
+    );
+}
+
+/// The `background-command` description in the `tools/list` answer the profile kept.
+fn background_command_description(run: &Run) -> String {
+    let list =
+        fs::read_to_string(common::find_file(&run.workdir, "tools-list.answer").unwrap()).unwrap();
+    let list: Value = serde_json::from_str(list.trim()).unwrap();
+    list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("background-command"))
+        })
+        .unwrap_or_else(|| panic!("no background-command in {list}"))["description"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 fn regex_work_id(text: &str) -> String {
