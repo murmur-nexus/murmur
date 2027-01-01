@@ -18,7 +18,8 @@ use murmur_artifact::{
     artifact_name_format_error, load_manifest_from_artifact_bytes, sha256_hex, version_fit,
     ArtifactError, ArtifactIndex, ArtifactIndexError, ArtifactName, FitSubject, IndexedArtifact,
     IndexedVersion, LockedDownload, Manifest, ManifestError, MurmurLock, RegistryError,
-    UnservedInterface, VersionFit, ARTIFACT_INDEX_FILE_NAME, MURMUR_SCOPE, RESERVED_SCOPES,
+    UnservedInterface, VersionFit, ARTIFACT_INDEX_FILE_NAME, LOCAL_SCOPE, MURMUR_SCOPE,
+    RESERVED_SCOPES,
 };
 
 use crate::attestation::{
@@ -95,13 +96,14 @@ pub(crate) fn split_github_repo(repo: &str) -> Option<(&str, &str)> {
         .filter(|(owner, name)| usable(owner) && usable(name) && !name.contains('/'))
 }
 
-/// The hint under a reserved-scope refusal of a GitHub owner.
-pub(crate) fn reserved_scope_hint() -> String {
-    format!(
-        "'{}' names artifacts installed from a .mur.zip file and '{MURMUR_SCOPE}' names \
-         those from {MURMUR_ARTIFACTS_REPO}; no GitHub owner can claim either",
-        murmur_artifact::LOCAL_SCOPE
-    )
+/// The hint under a refusal of `scope`, one of [`RESERVED_SCOPES`]: why that scope is reserved.
+pub(crate) fn reserved_scope_hint(scope: &str) -> String {
+    let reason = match scope {
+        LOCAL_SCOPE => "names artifacts installed from a .mur.zip file".to_string(),
+        MURMUR_SCOPE => format!("names artifacts from {MURMUR_ARTIFACTS_REPO}"),
+        _ => "is reserved because it could pass as an official Murmur scope".to_string(),
+    };
+    format!("'{scope}' {reason}; no GitHub owner can claim it")
 }
 
 /// [`scope_of_github_repo`] for `mur install github:<owner>/<repo>`, refused `E-REG-007`.
@@ -110,7 +112,7 @@ pub(crate) fn github_scope(owner: &str, repo: &str) -> Result<String, CliError> 
         GithubScopeError::Reserved { scope } => CliError::with_hint(
             E_REG_007,
             format!("github:{owner}/{repo} cannot be installed: '{scope}' is a reserved scope"),
-            reserved_scope_hint(),
+            reserved_scope_hint(&scope),
         ),
         GithubScopeError::InvalidOwner { reason } => CliError::new(
             E_REG_007,
@@ -221,7 +223,7 @@ fn configured_source(
         GithubScopeError::Reserved { scope } => CliError::with_hint(
             E_CFG_003,
             format!("{file}: {at} repo '{repo_ref}' claims the reserved scope '{scope}'"),
-            reserved_scope_hint(),
+            reserved_scope_hint(&scope),
         ),
         GithubScopeError::InvalidOwner { reason } => CliError::with_hint(
             E_CFG_003,
@@ -362,13 +364,29 @@ impl Sources {
             .collect()
     }
 
-    /// `E-REG-018` when `registry.scopes.allow` refuses `scope`, naming `target`, what was asked
-    /// for. Makes no request.
+    /// Refuses `scope` when nothing may be fetched from it, naming `target`, what was asked for:
+    /// `E-REG-001` for a reserved scope with no source, whatever `registry.scopes.allow` says,
+    /// else `E-REG-018` when that list refuses it. The [`LOCAL_SCOPE`] is held to the list alone,
+    /// so a caller that can be handed it refuses it itself. Makes no request.
     pub(crate) fn check_scope(&self, scope: &str, target: &str) -> Result<(), CliError> {
+        if RESERVED_SCOPES.contains(&scope) && ![LOCAL_SCOPE, MURMUR_SCOPE].contains(&scope) {
+            return Err(CliError::with_hint(
+                E_REG_001,
+                format!("{target} cannot be fetched: no source serves '{scope}', a reserved scope"),
+                reserved_scope_hint(scope),
+            ));
+        }
         self.policy.check(scope, target)
     }
 
-    /// The source of `name`'s scope. `local/` is refused as it always is, without a request.
+    /// [`Sources::check_scope`] for an artifact a store holds: nothing is fetched for it, so a
+    /// reserved scope is no refusal and only `registry.scopes.allow` applies (`E-REG-018`).
+    pub(crate) fn check_held_scope(&self, scope: &str, target: &str) -> Result<(), CliError> {
+        self.policy.check(scope, target)
+    }
+
+    /// The source of `name`'s scope, refused as [`Sources::check_scope`] refuses it. A `local/`
+    /// name is refused with [`local_store_miss`]. Makes no request.
     pub(crate) fn source_for(
         &self,
         name: &ArtifactName,

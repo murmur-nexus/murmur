@@ -13,9 +13,10 @@
 
 Every name on the command line is a full name, `<scope>/<name>` — see
 [Artifact names](../concepts/registry.md#artifact-names). A bare name such as `tool-git` is refused
-with [`E-REG-007`](diagnostics.md#e-reg-007), and so is a `github:` reference whose owner is
-`local` or `murmur`. A version of `latest`, `stable` or `edge` is refused with
-[`E-REG-004`](diagnostics.md#index): leave the version out to get the newest that fits.
+with [`E-REG-007`](diagnostics.md#e-reg-007), and so is a `github:` reference whose owner names a
+[reserved scope](../concepts/registry.md#reserved-scopes). A version of `latest`, `stable` or
+`edge` is refused with [`E-REG-004`](diagnostics.md#index): leave the version out to get the
+newest that fits.
 
 ```bash
 mur install murmur/tool-git@{{ v.murmur_tool_git }}
@@ -29,7 +30,8 @@ Each scope has exactly one source, a GitHub repository its owner publishes from:
 |---|---|
 | `murmur` | `murmur-nexus/murmur-artifacts`, built in. It is present with or without a config file, and no other repository serves it |
 | `local` | None. A `local/` artifact is installed from its `.mur.zip` file |
-| Any other, such as `ana` | The `registry.sources` entry whose `repo` is owned by `ana`, in the [effective config](config.md#configuration-files). With no such entry, `ana/murmur-artifacts` |
+| Any other [reserved scope](../concepts/registry.md#reserved-scopes) | None. Fetching from it is refused with [`E-REG-001`](diagnostics.md#e-reg-001) |
+| Any scope that is not reserved, such as `ana` | The `registry.sources` entry whose `repo` is owned by `ana`, in the [effective config](config.md#configuration-files). With no such entry, `ana/murmur-artifacts` |
 
 ```yaml
 registry:
@@ -40,7 +42,7 @@ registry:
 
 The scope of an entry is its owner, lowercased: `Ana/artifacts` serves `ana`. One file may hold one entry per scope, and a project file's entry replaces the global file's entry for the same scope. An entry for `murmur-nexus/murmur-artifacts` lends the built-in source its `token:` and nothing else. Field reference: [`registry:` section](config.md#registry-section).
 
-An owner who publishes from a repository named `murmur-artifacts` needs no entry: `mur install ana/tool-x@1.0.0` asks `ana/murmur-artifacts`. When that repository does not exist, or is private and no token is sent, the install fails with [`E-REG-001`](diagnostics.md#e-reg-001). `registry.sources: []` names no source, so every scope but `murmur` and `local` goes to its owner's `murmur-artifacts` repository.
+An owner who publishes from a repository named `murmur-artifacts` needs no entry: `mur install ana/tool-x@1.0.0` asks `ana/murmur-artifacts`. When that repository does not exist, or is private and no token is sent, the install fails with [`E-REG-001`](diagnostics.md#e-reg-001). `registry.sources: []` names no source, so every scope that is not [reserved](../concepts/registry.md#reserved-scopes) goes to its owner's `murmur-artifacts` repository.
 
 A `github:<owner>/<repo>@<tag>` reference needs no entry: it names its repository, and its assets install in the owner's scope.
 
@@ -281,7 +283,7 @@ Installing a capsule package, a payload whose packed `murmur.yaml` declares `run
 | Rule | Effect |
 |---|---|
 | Lookup | A pin, and a published member, is taken from the store being installed into when it is there, then from the global store, then from the source of its scope, with the fit, owner and attestation checks of `mur install <scope>/<name>@<version>`. A `local/` pin or member comes from a store or fails with [`E-REG-001`](diagnostics.md#e-reg-001) |
-| Scope | The scope of every pin outside `local` is checked against [`registry.scopes.allow`](config.md#allowed-scopes) before the capsule is stored, wherever its bytes would come from. One refused scope refuses the capsule with [`E-REG-018`](diagnostics.md#e-reg-018): nothing of it is stored and the refused scope is never asked |
+| Scope | The scope of every pin outside `local` is checked against [`registry.scopes.allow`](config.md#allowed-scopes) before the capsule is stored, wherever its bytes would come from. One refused scope refuses the capsule with [`E-REG-018`](diagnostics.md#e-reg-018): nothing of it is stored and the refused scope is never asked. A pin under a [reserved scope](../concepts/registry.md#reserved-scopes) that no store holds refuses the capsule the same way, with [`E-REG-001`](diagnostics.md#e-reg-001) |
 | `murmur.lock` | Never holds a pin or member. `mur install` in a roster folder writes no entry, and a published roster writes only its own. A member whose version the roster folder's `murmur.lock` pins must match that entry's bytes, or fails with `E-REG-005` |
 | Once | A pin or member named by several capsules or members is installed once per command |
 | Depth | A pin's own packed manifest is not read, and `capabilities.spawn.allow` children are not installed |

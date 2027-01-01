@@ -6424,6 +6424,7 @@ murmur-cli::cli_m_z	record_check::conversation_truncate_refuses_a_keep_that_orph
 murmur-cli::cli_m_z	record_check::malformed_arguments_are_refused_without_echoing_them	isolation	e2e	beta-all	false
 murmur-cli::cli_m_z	record_check::resume_after_refusal_continues_from_the_original_messages_under_both_drivers	isolation	e2e	beta-all	false
 murmur-cli::cli_m_z	record_check::resume_mode_compact_refused_keeps_the_loaded_history	isolation	e2e	beta-all	false
+murmur-cli::cli_m_z	regress_reserved_pins::a_held_pin_under_a_reserved_scope_installs_and_an_unheld_one_is_refused	isolation	e2e	beta-all	false
 murmur-cli::cli_m_z	reserved_tool_names::a_shell_binary_name_is_not_reserved	isolation	e2e	beta-all	false
 murmur-cli::cli_m_z	reserved_tool_names::an_artifact_under_a_reserved_name_refuses_the_launch	isolation	e2e	beta-all	false
 murmur-cli::cli_m_z	reserved_tool_names::explain_scope_refuses_the_same_manifest	isolation	e2e	beta-all	false

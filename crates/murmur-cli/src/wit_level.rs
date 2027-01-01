@@ -8,7 +8,7 @@
 use capsule_runtime::{served_wit_level, RuntimeError};
 use murmur_artifact::{level_has_phrase, ArtifactName, UnservedInterface, WitLevel};
 
-use crate::error::{CliError, E_WIT_LEVEL_001};
+use crate::error::{CliError, E_REG_018, E_WIT_LEVEL_001};
 use crate::source::{newest_fitting, Sources};
 
 /// The `PACKAGE  VERSION` table of `level`, one row per package in ascending order, each column
@@ -147,9 +147,13 @@ fn fitting_hint(full_name: &str, level: u64) -> String {
         }
     };
     if let Err(refused) = sources.check_scope(name.scope(), full_name) {
+        let allow = if refused.code == E_REG_018 {
+            "allow the scope, or "
+        } else {
+            ""
+        };
         return format!(
-            "{}; no source was asked for a version that fits level {level}: allow the scope, or \
-             {rebuild}",
+            "{}; no source was asked for a version that fits level {level}: {allow}{rebuild}",
             refused.message
         );
     }

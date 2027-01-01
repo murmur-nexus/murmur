@@ -369,6 +369,28 @@ pub fn write_no_source_config(home: &Path) {
     fs::write(dir.join("config.yaml"), "registry:\n  sources: []\n").unwrap();
 }
 
+/// Every reserved scope, written out so that a name dropped from
+/// [`murmur_artifact::RESERVED_SCOPES`] fails the tests that read this.
+pub const RESERVED_SCOPES: [&str; 17] = [
+    "local",
+    "murmur",
+    "murmurnexus",
+    "murmur-artifacts",
+    "murmur-official",
+    "mur-cli",
+    "nexus",
+    "mur",
+    "mcc",
+    "official",
+    "verified",
+    "security",
+    "builtin",
+    "core",
+    "system",
+    "std",
+    "map",
+];
+
 /// Write `home/.murmur/config.yaml` allowing `scopes` in `registry.scopes.allow`, `*` for every
 /// scope, and naming no third-party source: each allowed scope but `murmur` is served by its
 /// owner's `murmur-artifacts` repository.

@@ -1089,6 +1089,17 @@ fn an_empty_source_list_leaves_other_scopes_to_their_murmur_artifacts_repository
         &["could not resolve ana/tool-x@1.0.0: github:ana/murmur-artifacts has no such repository"],
     );
     assert_eq!(stub.paths(), ["/repos/ana/murmur-artifacts"]);
+
+    stub.clear_requests();
+    common::write_scopes_config(home.path(), &["*"]);
+    let stderr = refused(
+        install(home.path(), cwd.path(), &stub, &["-g", "core/tool-x@1.0.0"]),
+        "E-REG-001",
+        &[&global_store(home.path())],
+    );
+    assert_contains(&stderr, &["'core'"]);
+    assert!(!stderr.contains("local/"), "{stderr}");
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
 }
 
 #[test]
@@ -1127,7 +1138,19 @@ fn a_murmur_artifacts_entry_lends_the_built_in_source_its_token() {
 fn every_removed_config_form_is_refused_naming_the_file() {
     let stub = MockGitHub::start();
     let cwd = tempfile::tempdir().unwrap();
-    for (config, needles) in [
+    let reserved = common::RESERVED_SCOPES.map(|scope| {
+        (
+            format!("registry:\n  sources:\n    - repo: {scope}/x\n"),
+            format!("reserved scope '{scope}'"),
+        )
+    });
+    let reserved = reserved
+        .each_ref()
+        .map(|(config, needle)| (config.as_str(), [needle.as_str()]));
+    let reserved = reserved
+        .iter()
+        .map(|(config, needles)| (*config, needles.as_slice()));
+    for (config, needles) in reserved.chain([
         (
             "registry:\n  default: official\n",
             &["sets registry.default"][..],
@@ -1157,14 +1180,6 @@ fn every_removed_config_form_is_refused_naming_the_file() {
             &["registry.sources[0] repo 'ana/x/y'"][..],
         ),
         (
-            "registry:\n  sources:\n    - repo: murmur/x\n",
-            &["reserved scope 'murmur'"][..],
-        ),
-        (
-            "registry:\n  sources:\n    - repo: local/x\n",
-            &["reserved scope 'local'"][..],
-        ),
-        (
             "registry:\n  sources:\n    - repo: ana/a\n    - repo: Ana/b\n",
             &[
                 "registry.sources[0] (ana/a)",
@@ -1173,7 +1188,7 @@ fn every_removed_config_form_is_refused_naming_the_file() {
                 "keep one of them",
             ][..],
         ),
-    ] {
+    ]) {
         let home = tempfile::tempdir().unwrap();
         let path = write_config(home.path(), config);
         stub.clear_requests();
@@ -1502,7 +1517,8 @@ fn a_source_served_version_change_re_pins_but_new_bytes_for_the_pinned_version_a
 // ─── registry.scopes.allow ───────────────────────────────────────────────────
 
 /// With no config file only the `murmur` scope is fetched from: any other is refused before a
-/// request, and the hint names the command that allows it.
+/// request, and the hint names the command that allows it, except for a reserved scope, which
+/// nothing can allow.
 #[test]
 fn with_no_config_file_only_the_murmur_scope_is_fetched_from() {
     let stub = MockGitHub::start();
@@ -1522,6 +1538,15 @@ fn with_no_config_file_only_the_murmur_scope_is_fetched_from() {
             "`mur config set -g registry.scopes.allow murmur,ana`",
         ],
     );
+    assert!(stub.paths().is_empty(), "{:?}", stub.paths());
+
+    let stderr = refused(
+        install(home.path(), cwd.path(), &stub, &["-g", "core/tool-x@1.0.0"]),
+        "E-REG-001",
+        &[&global_store(home.path())],
+    );
+    assert_contains(&stderr, &["'core'"]);
+    assert!(!stderr.contains("mur config set"), "{stderr}");
     assert!(stub.paths().is_empty(), "{:?}", stub.paths());
 }
 

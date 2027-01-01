@@ -92,7 +92,7 @@ fn repo_scope(repo: &str) -> Result<String, CliError> {
         GithubScopeError::Reserved { scope } => CliError::with_hint(
             E_IDX_003,
             format!("--repo '{repo}' would index under '{scope}', a reserved scope"),
-            reserved_scope_hint(),
+            reserved_scope_hint(&scope),
         ),
         GithubScopeError::InvalidOwner { reason } => CliError::new(
             E_IDX_003,

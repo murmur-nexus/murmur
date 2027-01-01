@@ -104,7 +104,7 @@ section that explains it.
 | `E-NEW-005` | `mur new` was given `--index local`, the global store, which is not a published artifact index | [`mur new`](cli.md#mur-new) |
 | `E-NEW-006` | `mur new` could not read the artifact index it takes the versions of the artifacts it writes from | [E-NEW-006](#e-new-006) |
 | `E-NEW-007` | The artifact index `mur new` read lists no version of an artifact it writes that fits this `mur` | [E-NEW-007](#e-new-007) |
-| `E-REG-001` | The scope's index lists no such name, no such version, or no version that fits this `mur`; or a `local/` artifact is not in the store, and no source serves the `local` scope; or `mur deploy run` of a capsule that spawns finds the capsule, or a capsule it may spawn, missing from the global store | [E-REG-001](#e-reg-001) |
+| `E-REG-001` | The scope's index lists no such name, no such version, or no version that fits this `mur`; or a `local/` artifact is not in the store, and no source serves the `local` scope; or the scope is a [reserved scope](../concepts/registry.md#reserved-scopes) with no source; or `mur deploy run` of a capsule that spawns finds the capsule, or a capsule it may spawn, missing from the global store | [E-REG-001](#e-reg-001) |
 | `E-REG-002` | Artifact bytes do not match the sha256 recorded for them or listed in the source's index, or an artifact's packed `name:` or `version:` is not the one it is installed as | [E-REG-002](#e-reg-002) |
 | `E-REG-003` | An artifact of that name and version is already published | [`mur publish`](cli.md#mur-publish) |
 | `E-REG-004` | Reserved version string (`latest`, `stable`, `edge`), given to `mur publish` or `mur install` | [`mur install`](cli.md#mur-install) |
@@ -3464,7 +3464,7 @@ error[E-CFG-003]: /home/ana/.murmur/config.yaml sets registry.default, which thi
 | `registry.sources[N] sets name:`, `type:` or `url:` | Delete those keys and keep `repo:` and `token:` |
 | `registry.sources[N] names no repo` | Add `repo: <owner>/<repo>` |
 | `repo '…' is not a GitHub repository written <owner>/<repo>` | Write the repository as `<owner>/<repo>` |
-| `repo '…' claims the reserved scope 'local'` or `'murmur'` | Remove the entry. Only `murmur-nexus/murmur-artifacts` serves `murmur`, and an entry naming it may only set its `token:` |
+| `repo '…' claims the reserved scope '…'` | Remove the entry: no owner can claim a [reserved scope](../concepts/registry.md#reserved-scopes). Only `murmur-nexus/murmur-artifacts` serves `murmur`, and an entry naming it may only set its `token:` |
 | `repo '…' names no usable scope` | The owner is not a valid scope; name another repository |
 | `registry.sources[N] (…) and registry.sources[M] (…) both serve scope '…'` | Keep one of them |
 | `registry.scopes.allow[N] is 'local'` | Remove the entry: a `local/` artifact is never fetched |
@@ -3780,12 +3780,12 @@ error[E-IDX-002]: github:ana/artifacts publishes no artifacts-index.json on its 
 
 `--repo` must be a GitHub repository `<owner>/<repo>` whose owner is a valid scope, and
 `--release` a tag with no whitespace. The scope comes from `--repo` by the rule
-`mur install github:<owner>/<repo>@<tag>` uses, so the reserved scopes `local` and `murmur` are
-refused, except `murmur` for `murmur-nexus/murmur-artifacts`:
+`mur install github:<owner>/<repo>@<tag>` uses, so an owner that names a
+[reserved scope](../concepts/registry.md#reserved-scopes) is refused:
 
 ```text
-error[E-IDX-003]: --repo 'murmur/tools' would index under 'murmur', a reserved scope
-  hint: 'local' names artifacts installed from a .mur.zip file and 'murmur' names those from murmur-nexus/murmur-artifacts; no GitHub owner can claim either
+error[E-IDX-003]: --repo 'nexus/tools' would index under 'nexus', a reserved scope
+  hint: 'nexus' is reserved because it could pass as an official Murmur scope; no GitHub owner can claim it
 ```
 
 An index given to `--merge` must have the scope `--repo` names:
@@ -3824,6 +3824,15 @@ A `local/` artifact missing from the store is refused with the same code; no sou
 ```text
 error[E-REG-001]: artifact local/tool-gi@1.0.0 is not in the store, and no source serves the 'local' scope
   hint: a local/ artifact is installed from its .mur.zip file: mur install ./tool-gi-1.0.0.mur.zip
+```
+
+`murmur` is the only [reserved scope](../concepts/registry.md#reserved-scopes) with a source. A
+fetch from any other is refused, whether or not `registry.scopes.allow` lists it. Name the artifact
+by the scope it is published under:
+
+```text
+error[E-REG-001]: core/tool-x@1.0.0 cannot be fetched: no source serves 'core', a reserved scope
+  hint: 'core' is reserved because it could pass as an official Murmur scope; no GitHub owner can claim it
 ```
 
 A launch whose `murmur.yaml` names an artifact neither store holds is refused at staging:
@@ -3926,12 +3935,12 @@ hint:
 error[E-REG-007]: 'a/b/c' is not a valid artifact name: expected exactly one '/', between the scope and the name
 ```
 
-`local` and `murmur` are reserved scopes, so a `github:` reference whose owner is either is
-refused:
+A `github:` reference whose owner names a [reserved scope](../concepts/registry.md#reserved-scopes)
+is refused:
 
 ```text
-error[E-REG-007]: github:local/repo cannot be installed: 'local' is a reserved scope
-  hint: 'local' names artifacts installed from a .mur.zip file and 'murmur' names those from murmur-nexus/murmur-artifacts; no GitHub owner can claim either
+error[E-REG-007]: github:nexus/repo cannot be installed: 'nexus' is a reserved scope
+  hint: 'nexus' is reserved because it could pass as an official Murmur scope; no GitHub owner can claim it
 ```
 
 ### E-REG-008 — retired { #e-reg-008 }
