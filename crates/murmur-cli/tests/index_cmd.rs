@@ -2,6 +2,8 @@
 //! checked against the published JSON Schema, the files' own digests and the store's record of
 //! the same payloads.
 
+use crate::common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -613,6 +615,7 @@ fn the_scope_comes_from_the_repository_by_the_install_rule() {
         ("ana/my-artifacts", "ana"),
         ("Ana/my-artifacts", "ana"),
         ("murmur-nexus/murmur-artifacts", "murmur"),
+        ("murmur-nexus/other", "murmur-nexus"),
     ] {
         let out = TempDir::new().unwrap();
         mur_index(
@@ -638,16 +641,18 @@ fn the_scope_comes_from_the_repository_by_the_install_rule() {
 fn an_unusable_repo_or_release_is_refused() {
     let dir = TempDir::new().unwrap();
     pack_echo_tool(dir.path(), "0.1.0");
-    for (repo, reason) in [
-        ("local/x", "reserved scope"),
-        ("murmur/x", "reserved scope"),
+    let reserved = common::RESERVED_SCOPES.map(|scope| format!("{scope}/x"));
+    let reserved = reserved
+        .iter()
+        .map(|repo| (repo.as_str(), "reserved scope"));
+    for (repo, reason) in reserved.chain([
         ("ana", "is not a GitHub repository written <owner>/<repo>"),
         (
             "ana/x/y",
             "is not a GitHub repository written <owner>/<repo>",
         ),
         ("an_a/x", "is not a valid artifact scope"),
-    ] {
+    ]) {
         let out = TempDir::new().unwrap();
         let assert = mur_index(
             out.path(),

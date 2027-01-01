@@ -27,8 +27,28 @@ pub const LOCAL_SCOPE: &str = "local";
 /// The scope of the artifacts published from `murmur-nexus/murmur-artifacts`.
 pub const MURMUR_SCOPE: &str = "murmur";
 
-/// The scopes no `github:` owner can claim.
-pub const RESERVED_SCOPES: [&str; 2] = [LOCAL_SCOPE, MURMUR_SCOPE];
+/// The scopes no `github:` owner can claim: [`LOCAL_SCOPE`], [`MURMUR_SCOPE`], and names that
+/// could pass as an official Murmur scope. `murmur-nexus` is left off because its repositories
+/// other than `murmur-nexus/murmur-artifacts` publish under it.
+pub const RESERVED_SCOPES: [&str; 17] = [
+    LOCAL_SCOPE,
+    MURMUR_SCOPE,
+    "murmurnexus",
+    "murmur-artifacts",
+    "murmur-official",
+    "mur-cli",
+    "nexus",
+    "mur",
+    "mcc",
+    "official",
+    "verified",
+    "security",
+    "builtin",
+    "core",
+    "system",
+    "std",
+    "map",
+];
 
 /// A validated `<scope>/<name>`. Ordered, compared and hashed as its text; serialized as a plain
 /// string.

@@ -474,7 +474,7 @@ Each `sources` entry has these keys:
 
 | Key | Required | Notes |
 |---|---:|---|
-| `repo` | yes | The GitHub repository, `<owner>/<repo>`. It serves the scope `<owner>`, lowercased. An owner of `local` or `murmur` is refused, except `murmur-nexus/murmur-artifacts` |
+| `repo` | yes | The GitHub repository, `<owner>/<repo>`. It serves the scope `<owner>`, lowercased. An owner that names a [reserved scope](../concepts/registry.md#reserved-scopes) is refused |
 | `token` | no | A GitHub token sent with the source's requests: `${VAR}`, `VAR`, or the literal token — see [Authentication](installing-artifacts.md#authentication). Default: `GITHUB_TOKEN` |
 
 An entry for `murmur-nexus/murmur-artifacts` only sets the token of the built-in `murmur` source.

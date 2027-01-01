@@ -1786,10 +1786,9 @@ fn payload_pins(
 }
 
 /// [`check_payload`], then [`capsule_pins`] or [`roster_pins`] of `name@version`, with the scope
-/// of every pin outside `local` checked against `registry.scopes.allow`, wherever its bytes
-/// would come from. A refused scope refuses
-/// the capsule with `E-REG-018` naming the pin and the capsule, before anything of it is stored
-/// and with no request to that scope.
+/// of every pin outside `local` checked by [`Sources::check_scope`], wherever its bytes would come
+/// from. A refused scope refuses the capsule, naming the pin and the capsule, before anything of it
+/// is stored and with no request to that scope.
 fn checked_pins(
     name: &ArtifactName,
     version: &str,

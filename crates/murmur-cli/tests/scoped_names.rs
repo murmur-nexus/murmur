@@ -444,13 +444,17 @@ fn a_local_store_miss_names_the_file_install_and_asks_no_source() {
         "{stderr}"
     );
 
-    for reserved in ["github:local/repo@v1", "github:murmur/repo@v1"] {
+    for owner in common::RESERVED_SCOPES.into_iter().chain(["Nexus"]) {
         let assert = mur(&home, cwd.path(), &source.api_base)
-            .args(["install", "-g", reserved])
+            .args(["install", "-g", &format!("github:{owner}/repo@v1")])
             .assert()
             .failure();
         let stderr = stderr_of(&assert);
-        assert!(stderr.contains("reserved scope"), "{reserved}: {stderr}");
+        assert!(
+            stderr.contains("error[E-REG-007]")
+                && stderr.contains(&format!("'{}'", owner.to_lowercase())),
+            "{owner}: {stderr}"
+        );
     }
 
     assert!(
@@ -546,6 +550,7 @@ fn a_github_release_is_stored_under_the_scope_of_its_repository() {
     for (owner, repo, scope, owner_id) in [
         ("ana", "repo", "ana", 1111),
         ("murmur-nexus", "murmur-artifacts", "murmur", 190_196_424),
+        ("murmur-nexus", "other", "murmur-nexus", 190_196_424),
     ] {
         let home = tempfile::tempdir().unwrap();
         common::write_scopes_config(home.path(), &[scope]);

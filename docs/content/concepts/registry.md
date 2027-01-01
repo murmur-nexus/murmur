@@ -48,8 +48,7 @@ The scope is chosen by where the artifact is installed from:
 | A `.mur.zip` file (`mur install <path>`), or written by `mur publish` | `local`. No source is ever asked for a `local/` artifact |
 | Any other GitHub repository | The repository owner, lowercased: `github:Ana/tools@v1` installs as `ana/<name>` |
 
-`murmur` and `local` are reserved: a `github:` owner named either is refused with
-[`E-REG-007`](../reference/diagnostics.md#e-reg-007).
+Some scopes are [reserved](#reserved-scopes): no GitHub owner can publish under them.
 
 Everything that resolves an artifact takes the full name: `mur install`, `mur run --capsule`,
 `artifacts:` entries in `murmur.yaml`, `members[].capsule` in `roster.yaml`, `murmur.lock`, and
@@ -70,6 +69,38 @@ at `local/my-tool`.
 Because a session names each artifact by its bare name, two artifacts a capsule declares cannot
 share one: `murmur/tool-edit` and `ana/tool-edit` together are refused with
 [`E-CAP-020`](../reference/diagnostics.md#e-cap-020).
+
+### Reserved scopes { #reserved-scopes }
+
+A reserved scope is one no GitHub owner can claim, in any letter case:
+
+| Reserved because | Scopes |
+|---|---|
+| It has a fixed meaning | `local`, `murmur` |
+| It looks like one of Murmur's own names | `murmurnexus`, `murmur-artifacts`, `murmur-official`, `mur-cli` |
+| It is a product name | `nexus`, `mur`, `mcc` |
+| It suggests endorsement | `official`, `verified`, `security`, `builtin` |
+| It suggests something built in | `core`, `system`, `std`, `map` |
+
+A GitHub owner with one of these names cannot publish artifacts for `mur` from that account. Each
+place that turns an owner into a scope refuses it before any network request:
+
+| Where the owner is named | Refused with |
+|---|---|
+| `mur install github:<owner>/<repo>@<tag>` | [`E-REG-007`](../reference/diagnostics.md#e-reg-007) |
+| The `repo` of a [`registry.sources`](../reference/config.md#registry-section) entry | [`E-CFG-003`](../reference/diagnostics.md#e-cfg-003) |
+| `mur index --repo <owner>/<repo>` | [`E-IDX-003`](../reference/diagnostics.md#e-idx-003) |
+
+No source serves a reserved scope other than `murmur`, so fetching an artifact by a name such as
+`core/tool-x` is refused with [`E-REG-001`](../reference/diagnostics.md#e-reg-001), whatever
+[`registry.scopes.allow`](../reference/config.md#allowed-scopes) lists.
+
+Repositories of the `murmur-nexus` organization map to two scopes:
+
+| Repository | Scope |
+|---|---|
+| `murmur-nexus/murmur-artifacts` | `murmur` |
+| Any other `murmur-nexus` repository | `murmur-nexus` |
 
 ### Store layout { #store-layout }
 
