@@ -283,7 +283,7 @@ Installing a capsule package, a payload whose packed `murmur.yaml` declares `run
 | Rule | Effect |
 |---|---|
 | Lookup | A pin, and a published member, is taken from the store being installed into when it is there, then from the global store, then from the source of its scope, with the fit, owner and attestation checks of `mur install <scope>/<name>@<version>`. A `local/` pin or member comes from a store or fails with [`E-REG-001`](diagnostics.md#e-reg-001) |
-| Scope | The scope of every pin outside `local` is checked against [`registry.scopes.allow`](config.md#allowed-scopes) before the capsule is stored, wherever its bytes would come from. One refused scope refuses the capsule with [`E-REG-018`](diagnostics.md#e-reg-018): nothing of it is stored and the refused scope is never asked |
+| Scope | The scope of every pin outside `local` is checked against [`registry.scopes.allow`](config.md#allowed-scopes) before the capsule is stored, wherever its bytes would come from. One refused scope refuses the capsule with [`E-REG-018`](diagnostics.md#e-reg-018): nothing of it is stored and the refused scope is never asked. A pin under a [reserved scope](../concepts/registry.md#reserved-scopes) that no store holds refuses the capsule the same way, with [`E-REG-001`](diagnostics.md#e-reg-001) |
 | `murmur.lock` | Never holds a pin or member. `mur install` in a roster folder writes no entry, and a published roster writes only its own. A member whose version the roster folder's `murmur.lock` pins must match that entry's bytes, or fails with `E-REG-005` |
 | Once | A pin or member named by several capsules or members is installed once per command |
 | Depth | A pin's own packed manifest is not read, and `capabilities.spawn.allow` children are not installed |

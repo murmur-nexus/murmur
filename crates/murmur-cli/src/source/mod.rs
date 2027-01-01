@@ -379,6 +379,12 @@ impl Sources {
         self.policy.check(scope, target)
     }
 
+    /// [`Sources::check_scope`] for an artifact a store holds: nothing is fetched for it, so a
+    /// reserved scope is no refusal and only `registry.scopes.allow` applies (`E-REG-018`).
+    pub(crate) fn check_held_scope(&self, scope: &str, target: &str) -> Result<(), CliError> {
+        self.policy.check(scope, target)
+    }
+
     /// The source of `name`'s scope, refused as [`Sources::check_scope`] refuses it. A `local/`
     /// name is refused with [`local_store_miss`]. Makes no request.
     pub(crate) fn source_for(

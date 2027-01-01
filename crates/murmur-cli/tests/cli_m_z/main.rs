@@ -51,6 +51,8 @@ mod publish_install;
 mod read_only_scope;
 #[path = "../record_check.rs"]
 mod record_check;
+#[path = "../regress_reserved_pins.rs"]
+mod regress_reserved_pins;
 #[path = "../reserved_tool_names.rs"]
 mod reserved_tool_names;
 #[path = "../resume.rs"]

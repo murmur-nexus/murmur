@@ -93,7 +93,8 @@ place that turns an owner into a scope refuses it before any network request:
 
 No source serves a reserved scope other than `murmur`, so fetching an artifact by a name such as
 `core/tool-x` is refused with [`E-REG-001`](../reference/diagnostics.md#e-reg-001), whatever
-[`registry.scopes.allow`](../reference/config.md#allowed-scopes) lists.
+[`registry.scopes.allow`](../reference/config.md#allowed-scopes) lists. An artifact that a store
+already holds under a reserved scope installs from that store and runs.
 
 Repositories of the `murmur-nexus` organization map to two scopes:
 

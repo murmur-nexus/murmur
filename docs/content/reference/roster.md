@@ -258,7 +258,9 @@ It is `serde_json` pretty JSON with sorted keys and a trailing newline:
 | Each pin of each private member | The global store, whatever the target, `pinned_by` the roster: private members resolve from it | The `sha256` its member's `murmur.lock` records, else [`E-REG-002`](diagnostics.md#e-reg-002) for that pin while the rest stay stored; the scope allow-list |
 
 Every pin's scope is checked against `registry.scopes.allow` before anything is stored
-([`E-REG-018`](diagnostics.md#e-reg-018)). A pin shared by several members is installed once.
+([`E-REG-018`](diagnostics.md#e-reg-018)). A pin under a
+[reserved scope](../concepts/registry.md#reserved-scopes) that no store holds is refused with
+[`E-REG-001`](diagnostics.md#e-reg-001). A pin shared by several members is installed once.
 
 ### Running a roster by name { #roster-run-by-name }
 

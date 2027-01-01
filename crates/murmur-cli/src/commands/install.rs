@@ -711,7 +711,7 @@ fn install_github_release(
                         .as_ref()
                         .and_then(|_| source.asset_id(tag, &bundle_file)),
                 });
-            let pins = checked_pins(&name, &version, &payload.bytes)?;
+            let pins = checked_pins(&name, &version, &payload.bytes, store)?;
             let keep = bundle.filter(|_| matches!(state, AttestationState::Verified { .. }));
             let meta = source_meta(&name, &version, &manifest, Some(owner_id));
             let (recorded, kept) = store_and_pin(
@@ -1757,6 +1757,7 @@ fn payload_pins(
     name: &ArtifactName,
     version: &str,
     bytes: &[u8],
+    store: &LocalRegistry,
     target: Target<'_>,
     follow: bool,
 ) -> Result<Option<CapsulePins>, RefError> {
@@ -1778,7 +1779,7 @@ fn payload_pins(
         }
     }
     if follow {
-        checked_pins(name, version, bytes)
+        checked_pins(name, version, bytes, store)
     } else {
         check_payload(name.as_str(), version, bytes)?;
         Ok(None)
@@ -1786,13 +1787,15 @@ fn payload_pins(
 }
 
 /// [`check_payload`], then [`capsule_pins`] or [`roster_pins`] of `name@version`, with the scope
-/// of every pin outside `local` checked by [`Sources::check_scope`], wherever its bytes would come
-/// from. A refused scope refuses the capsule, naming the pin and the capsule, before anything of it
+/// of every pin outside `local` checked against `registry.scopes.allow`, wherever its bytes would
+/// come from, and of a pin that neither `store` nor the global store holds checked as a fetch is
+/// ([`Sources::check_scope`]). A refused scope refuses the capsule, naming the pin and the capsule, before anything of it
 /// is stored and with no request to that scope.
 fn checked_pins(
     name: &ArtifactName,
     version: &str,
     bytes: &[u8],
+    store: &LocalRegistry,
 ) -> Result<Option<CapsulePins>, RefError> {
     check_payload(name.as_str(), version, bytes)?;
     let pins = match capsule_pins(name.as_str(), version, bytes)? {
@@ -1805,10 +1808,23 @@ fn checked_pins(
     let capsule = format!("{name}@{version}");
     if pins.iter().any(|pin| !pin.name.is_local()) {
         let sources = Sources::load()?;
+        let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
         for pin in pins.iter().filter(|pin| !pin.name.is_local()) {
             let coordinate = format!("{}@{}", pin.name, pin.version);
             let target = format!("{coordinate} (pinned by {capsule})");
-            if let Err(error) = sources.check_scope(pin.name.scope(), &target) {
+            // A store that cannot read its copy still holds it, and installing it says why.
+            let held = [store, &global_store].iter().any(|store| {
+                !matches!(
+                    store.resolve(&pin.name, &pin.version),
+                    Err(RegistryError::NotFound { .. })
+                )
+            });
+            let checked = if held {
+                sources.check_held_scope(pin.name.scope(), &target)
+            } else {
+                sources.check_scope(pin.name.scope(), &target)
+            };
+            if let Err(error) = checked {
                 return Err(RefError::Pin(Failure {
                     subject: coordinate,
                     pinned_by: Some(capsule),
@@ -1834,7 +1850,7 @@ fn install_unlocked(
     lock: Option<&MurmurLock>,
     follow: bool,
 ) -> Result<(Stored, Option<CapsulePins>), RefError> {
-    let pins_of = |bytes: &[u8]| payload_pins(name, version, bytes, target, follow);
+    let pins_of = |bytes: &[u8]| payload_pins(name, version, bytes, store, target, follow);
     let global_store = LocalRegistry::from_default_home().map_err(CliError::from)?;
     let in_global = global_store.root() == store.root();
     match store.resolve(name, version) {
@@ -1904,7 +1920,7 @@ fn copy_from_global_store(
     }
     verify_sha256(name.as_str(), version, &resolved.bytes, &resolved.sha256)
         .map_err(CliError::from)?;
-    let pins = payload_pins(name, version, &resolved.bytes, target, follow)?;
+    let pins = payload_pins(name, version, &resolved.bytes, store, target, follow)?;
     let stored =
         install_from_global_store(name, version, resolved, &global_store, store, target, lock)?;
     Ok(Some((stored, pins)))
@@ -2108,7 +2124,7 @@ fn install_single(
         lock.as_ref(),
     )
     .map_err(install_resolve_error)?;
-    let pins = checked_pins(&name, &resolved.version, &resolved.bytes)?;
+    let pins = checked_pins(&name, &resolved.version, &resolved.bytes, store)?;
     let stored = install_resolved(store, &name, resolved, Target::named(lock_path.as_deref()))?;
     batch.add(stored, pins, store, lock_path.as_deref());
     Ok(())
@@ -3240,7 +3256,7 @@ fn install_from_local_file(
             format!("{path_str} declares a name that cannot be installed: {error}"),
         )
     })?;
-    let pins = checked_pins(&name, &manifest.version, &bytes)?;
+    let pins = checked_pins(&name, &manifest.version, &bytes, store)?;
     let sha256 = sha256_hex(&bytes);
     let meta = ArtifactMeta {
         name: name.clone(),
